@@ -69,7 +69,7 @@ describe("Devices settings", () => {
 
     response.resolve(overview());
     await vi.waitFor(() => {
-      expect(panel).toHaveTextContent("No devices attached. Agents work on this machine only.");
+      expect(panel).toHaveTextContent("No devices attached. Agents work on the gateway machine only.");
       expect(panel).not.toHaveTextContent("Loading devices…");
     });
   });

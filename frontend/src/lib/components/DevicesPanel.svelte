@@ -51,7 +51,7 @@
   {#if devices === null && !error}
     <p class="settings-empty">Loading devices…</p>
   {:else if devices && devices.length === 0}
-    <p class="settings-empty">No devices attached. Agents work on this machine only.</p>
+    <p class="settings-empty">No devices attached. Agents work on the gateway machine only.</p>
   {:else if devices}
     <ul class="devices">
       {#each devices as device (device.device_id)}
@@ -75,8 +75,9 @@
 <section class="settings-group">
   <h2>Attach a device</h2>
   <p class="settings-group-lead">
-    Attach a device from the command line: issue a one-time pairing code on the gateway and redeem it on the device,
-    then run <code>swage device connect</code>. It appears above once registered.
+    Attach a device from the command line: issue and redeem a one-time pairing code against the gateway
+    (from the gateway host or a paired client), then run <code>swage device connect</code> on the device.
+    It appears above once registered.
   </p>
   <p class="settings-group-lead">
     The steps are in the documentation under “Devices”, in “Registration and pairing”.
