@@ -31,13 +31,7 @@ pub fn recorded_reasoning(kept: &swage_core::NativeReasoning) -> String {
         NativeReasoningFormat::AnthropicMessages if item["type"] == "thinking" => {
             item["thinking"].as_str().unwrap_or_default().to_owned()
         }
-        NativeReasoningFormat::OpenaiResponses if item["type"] == "reasoning" => item["summary"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "summary_text")
-            .filter_map(|part| part["text"].as_str())
-            .collect(),
+        NativeReasoningFormat::OpenaiResponses => responses::summary_text(item),
         _ => String::new(),
     }
 }
