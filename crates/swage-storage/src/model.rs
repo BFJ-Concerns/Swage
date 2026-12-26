@@ -1361,6 +1361,32 @@ pub struct PromptCacheObservation {
     pub stated_lifetime_seconds: Option<u64>,
 }
 
+/// A session that also caused one completion. Look up these events by
+/// `(session_id, event_kind)` alone. This kind always names a completion,
+/// and filtering on `entity_kind` too can make SQLite scan every completion.
+/// Union their `entity_id` values with direct `model_calls.event_id` values
+/// before paging or summing. No other work of either session is shared.
+pub const MODEL_CALL_CAUSE_EVENT: &str = "model_call_cause";
+
+impl NewAuditEvent {
+    /// Kept beside the completion in the same transaction. The first
+    /// session already owns the completion and its single model_calls row.
+    /// Both foreign keys cascade on deletion, so a surviving cause must
+    /// take ownership before the owning session is deleted.
+    #[must_use]
+    pub fn model_call_cause(completion: Uuid, session: Uuid) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session),
+            entity_kind: "completion".into(),
+            entity_id: completion.to_string(),
+            event_kind: MODEL_CALL_CAUSE_EVENT.into(),
+            summary: "This conversation also caused the model call".into(),
+            metadata: serde_json::json!({}),
+        }
+    }
+}
+
 /// A read of the model calls the record holds, newest first: those recorded
 /// under any of `sessions`, or with `sessions` absent those recorded under
 /// no session. `before` is the cursor the previous page handed back, and

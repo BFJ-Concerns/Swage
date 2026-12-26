@@ -20,9 +20,10 @@
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
 //! by the agent during execution (`swage_provider::attribution`). A call
-//! outside a session is recorded under the session whose work set it going,
-//! where whoever made it names one, and otherwise without a session. Each
-//! record says what its call was for, as whoever asked for it named it
+//! outside a session is filed under its first causing session, if any.
+//! Each other cause points directly to that completion, even when the
+//! call leads to no further work. Each record says what its call was for,
+//! as whoever asked for it named it
 //! (`swage_provider::attribution::made_for`), and says nothing of it where
 //! nobody did. Beside each event, in the same write, goes what a list of
 //! model calls shows of its call (`swage_storage::NewModelCall`), so that
@@ -318,12 +319,19 @@ impl CompletionAccount {
         })
     }
 
-    /// The session the call is recorded under: the one it was made in, or
-    /// for a call made outside any, the one whose work set it going.
+    /// A turn belongs to its own session alone. Outside a turn the first
+    /// cause owns the record and any others point to that same completion.
+    fn sessions(&self) -> &[Uuid] {
+        if let Some(attribution) = &self.attribution {
+            return std::slice::from_ref(&attribution.session_id);
+        }
+        self.made_for
+            .as_ref()
+            .map_or(&[], MadeFor::causing_sessions)
+    }
+
     fn session_id(&self) -> Option<Uuid> {
-        self.attribution
-            .map(|attribution| attribution.session_id)
-            .or_else(|| self.made_for.and_then(|made_for| made_for.caused_by))
+        self.sessions().first().copied()
     }
 
     /// The input and output tokens reported, the provider's own totals
@@ -527,6 +535,7 @@ impl CompletionAccount {
             turn_id: self.attribution.and_then(|attribution| attribution.turn_id),
             purpose: self
                 .made_for
+                .as_ref()
                 .map(|made_for| made_for.purpose.as_str().to_owned()),
             model: self.model.clone(),
             outcome: outcome.to_owned(),
@@ -571,7 +580,7 @@ impl CompletionAccount {
                 true
             }
         };
-        let purpose = self.made_for.map(|made_for| made_for.purpose);
+        let purpose = self.made_for.as_ref().map(|made_for| made_for.purpose);
         let mut metadata = json!({
             "model": self.model,
             "purpose": purpose.map(swage_protocol::hosting::ModelCallPurpose::as_str),
@@ -673,9 +682,17 @@ impl CompletionRecorder {
             })
             .ok();
         let id = Uuid::new_v4();
-        // The completion and what its request left out are one account: both
-        // are written, or neither is.
-        let left_out = account.left_out_event(id);
+        let beside = account
+            .left_out_event(id)
+            .into_iter()
+            .chain(
+                account
+                    .sessions()
+                    .iter()
+                    .skip(1)
+                    .map(|&session| NewAuditEvent::model_call_cause(id, session)),
+            )
+            .collect();
         let observation = prompt_cache
             .as_ref()
             .map(|prompt_cache| prompt_cache.observation(id, &account));
@@ -687,7 +704,7 @@ impl CompletionRecorder {
         );
         if let Err(error) = self
             .storage
-            .record_model_call(completion, call, left_out.into_iter().collect())
+            .record_model_call(completion, call, beside)
             .await
         {
             tracing::warn!(%error, "failed to record a completion in the audit record");

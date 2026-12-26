@@ -12,8 +12,8 @@
 //! summary or a judgement, names itself around its own call, the nearer
 //! name standing. A call nobody named is recorded as for nothing known
 //! ([`current_purpose`]). A call made outside any session can still be
-//! work a session set going, a workflow run's wake check for one, and
-//! names that session beside its purpose ([`MadeFor::caused_by`]).
+//! work several sessions set going. It names those sessions beside its
+//! purpose ([`MadeFor::causing_sessions`]).
 //!
 //! An attempt is named the same way, one layer down. Whoever opens the
 //! record of an attempt names it ([`opening_attempt`], [`during_attempt`])
@@ -51,15 +51,12 @@ pub fn current_attribution() -> Option<CompletionAttribution> {
         .ok()
 }
 
-/// What a completion is for and, where it is made outside any session,
-/// the session whose work asked for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a completion is for and which sessions asked for it when it
+/// runs outside a session. A turn's own attribution takes precedence.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MadeFor {
     pub purpose: ModelCallPurpose,
-    /// The session whose work set going a call made outside any session's
-    /// own scope. A call made inside a session is that session's
-    /// ([`CompletionAttribution`]) and names none here.
-    pub caused_by: Option<Uuid>,
+    causing_sessions: Vec<Uuid>,
 }
 
 impl MadeFor {
@@ -68,18 +65,30 @@ impl MadeFor {
     pub fn purpose(purpose: ModelCallPurpose) -> Self {
         Self {
             purpose,
-            caused_by: None,
+            causing_sessions: Vec::new(),
         }
     }
 
-    /// A call made for `purpose` outside any session, as the work of
-    /// `session` where a session set it going.
+    /// Name the sessions that caused this call, in order of preference
+    /// for filing the completion. An optional single session works too.
     #[must_use]
-    pub fn outside_a_session(purpose: ModelCallPurpose, session: Option<Uuid>) -> Self {
-        Self {
-            purpose,
-            caused_by: session,
+    pub fn outside_a_session(
+        purpose: ModelCallPurpose,
+        sessions: impl IntoIterator<Item = Uuid>,
+    ) -> Self {
+        let mut call = Self::purpose(purpose);
+        for session in sessions {
+            if !call.causing_sessions.contains(&session) {
+                call.causing_sessions.push(session);
+            }
         }
+        call
+    }
+
+    /// Each cause once, in the order supplied. The first owns the record.
+    #[must_use]
+    pub fn causing_sessions(&self) -> &[Uuid] {
+        &self.causing_sessions
     }
 }
 
@@ -92,7 +101,7 @@ tokio::task_local! {
 /// What the call being made on this task is for, if whoever asked for it
 /// said.
 pub fn current_purpose() -> Option<MadeFor> {
-    MADE_FOR.try_with(|made_for| *made_for).ok()
+    MADE_FOR.try_with(Clone::clone).ok()
 }
 
 /// Run `future` with every completion it makes named as made for
@@ -211,9 +220,9 @@ mod tests {
         assert_eq!(current_purpose(), None);
         let reply = MadeFor::purpose(ModelCallPurpose::Reply);
         let summary = MadeFor::purpose(ModelCallPurpose::ConversationSummary);
-        made_for(reply, async {
-            assert_eq!(current_purpose(), Some(reply));
-            made_for(summary, async {
+        made_for(reply.clone(), async {
+            assert_eq!(current_purpose(), Some(reply.clone()));
+            made_for(summary.clone(), async {
                 assert_eq!(current_purpose(), Some(summary));
             })
             .await;
@@ -225,13 +234,17 @@ mod tests {
 
     #[tokio::test]
     async fn what_is_spawned_to_serve_a_call_keeps_what_the_call_is_for() {
-        let session = Uuid::new_v4();
-        let wake_check =
-            MadeFor::outside_a_session(ModelCallPurpose::WorkflowWakeCheck, Some(session));
-        let carried = made_for(wake_check, async { CallPurpose::current() }).await;
+        let firing = Uuid::new_v4();
+        let creator = Uuid::new_v4();
+        let check =
+            MadeFor::outside_a_session(ModelCallPurpose::ScheduleCheck, [firing, creator, firing]);
+        let carried = made_for(check, async { CallPurpose::current() }).await;
         let seen = tokio::spawn(carried.carried(async { current_purpose() }))
             .await
             .expect("the spawned task ends");
-        assert_eq!(seen, Some(wake_check));
+        let seen = seen.expect("the spawned task knows what its call is for");
+        assert_eq!(seen.purpose, ModelCallPurpose::ScheduleCheck);
+        assert_eq!(seen.causing_sessions(), &[firing, creator]);
+        assert_eq!(current_purpose(), None);
     }
 }
