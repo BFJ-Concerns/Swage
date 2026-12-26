@@ -13,6 +13,8 @@
     labelledBy: string;
     bundles: Record<string, string[]>;
     tools: readonly SettingsChoice[];
+    /** Names protected during a rename, including unavailable plugin tools. */
+    toolNames: ReadonlySet<string>;
     /** Whether the installation's tools have been read. */
     known: boolean;
     /**
@@ -27,7 +29,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, known, waitingForYes = [], rules = [], onchange }: Props = $props();
+  let { id, labelledBy, bundles, tools, toolNames, known, waitingForYes = [], rules = [], onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -41,7 +43,7 @@
     if (renaming && !known && rules.some((list) => list.includes(renaming))) {
       return "Wait for the tool list or try loading it again before renaming this bundle. A tool may share either name.";
     }
-    if (renaming && tools.some((tool) => tool.value === name)
+    if (renaming && toolNames.has(name)
         && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
       return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;
     }

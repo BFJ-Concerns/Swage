@@ -44,6 +44,9 @@
     { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
   ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
   const tools = $derived(choicesOf(choices, "tool"));
+  // A plugin that cannot serve still owns its name in existing rules.
+  // Keep these names out of the picker while protecting both ends of a rename.
+  const toolNames = $derived(new Set([...tools.map((tool) => tool.value), ...(choices?.unavailable_tool_names ?? [])]));
   // A shared name selects both the tool and the bundle in a single rule.
   const ruleChoices = $derived.by(() => {
     const byName = new Map(tools.map((tool) => [tool.value, tool]));
@@ -51,7 +54,8 @@
     for (const [value, members] of Object.entries(settings.tools.bundles).sort(([a], [b]) => a.localeCompare(b))) {
       const tool = byName.get(value);
       const bundle = members.length ? `Stands for ${members.join(", ")}.` : "Stands for no tool yet.";
-      const description = tool ? `${tool.description || "Names a tool."} Also a bundle. ${bundle}` : bundle;
+      const meaning = tool ? tool.description || "Names a tool." : toolNames.has(value) ? "Names a tool that is currently unavailable." : null;
+      const description = meaning ? `${meaning} Also a bundle. ${bundle}` : bundle;
       choices.push({ value, description, group: "Bundles" });
       byName.delete(value);
     }
@@ -63,7 +67,7 @@
   ]);
 
   function renamedRules(rules: string[], from: string, to: string): string[] {
-    const keep = /[*?[]/.test(from) || tools.some((tool) => tool.value === from);
+    const keep = /[*?[]/.test(from) || toolNames.has(from);
     return [...new Set(rules.flatMap((entry) => entry !== from ? [entry] : keep ? [from, to] : [to]))];
   }
   // The bundles an approval rule names. Security keeps that list and saves
@@ -138,7 +142,7 @@
   <div class="setting">
     <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
     <div class="setting-control">
-      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={[settings.tools.allow, settings.tools.deny]}
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} {toolNames} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={[settings.tools.allow, settings.tools.deny]}
         onchange={(bundles, renamed) => {
           settings.tools.bundles = bundles;
           if (renamed) {

@@ -2176,6 +2176,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn settings_remembers_tool_names_when_a_plugin_cannot_serve() {
+        use swage_protocol::client::settings_choices::SettingsCatalogue;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("src");
+        write_package(&source, r#"swage.provide.tool("echo", (p) => p);"#);
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let plugins = &state.plugins;
+        plugins.install(&source, &[], None).await.unwrap();
+        for enabled in [true, false] {
+            plugins
+                .set_enablement("echo", None, enabled, None)
+                .await
+                .unwrap();
+            let choices = crate::settings::choices::read(&state).await.unwrap();
+            assert!(choices.offers(SettingsCatalogue::Tool, "echo"));
+            assert!(choices.unavailable_tool_names.is_none());
+        }
+        std::fs::remove_dir_all(dir.path().join("plugins/echo/1")).unwrap();
+        plugins.load().await.unwrap();
+        let choices = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!choices.offers(SettingsCatalogue::Tool, "echo"));
+        assert_eq!(choices.unavailable_tool_names, Some(vec!["echo".into()]));
+
+        plugins
+            .remove(
+                "echo",
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .unwrap();
+        let removed = crate::settings::choices::read(&state).await.unwrap();
+        assert!(!removed.offers(SettingsCatalogue::Tool, "echo"));
+        assert_eq!(removed.unavailable_tool_names, Some(vec!["echo".into()]));
+
+        plugins.install(&source, &[], None).await.unwrap();
+        let restored = crate::settings::choices::read(&state).await.unwrap();
+        assert!(restored.offers(SettingsCatalogue::Tool, "echo"));
+        assert!(restored.unavailable_tool_names.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_fresh_service_loads_the_recorded_installs_and_their_enablement() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("src");
