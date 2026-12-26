@@ -9,6 +9,7 @@ use swage_core::{GatewayError, ToolError};
 use swage_storage::NewLoginRequest;
 use swage_tool::context::ToolContext;
 use swage_tool::session_policy::CallEffect;
+use swage_tool::tool::AboutOtherTools;
 
 use crate::tool::Tool;
 use crate::tool_executor::GatewayToolContext;
@@ -56,9 +57,16 @@ impl Tool for LoginTool {
          a password, an access token, an SSH key or an app's one-time codes, which Swage keeps \
          under a name. You use it by its name or its reference, and no call shows you its \
          value.\n\n\
-         Look here when something has to be signed in to. Get a login that is not here with \
-         `ask`, and never by having the person tell you a password or a code: what they type or \
-         say to you reaches you and stays in the conversation.\n\n\
+         When a website or a program has to be signed in to, look in `list` first. Where no \
+         login there fits, `ask` for one if a password, a token, a key or an authenticator app's \
+         setup key is enough to sign in. The person enters it once and it is kept, so it serves \
+         again, in a program or with nobody there. It does not serve where the person has to \
+         take the step themselves: a code sent to their phone, a check that a person is there, a \
+         website that signs in through another provider, or a sign-in they would rather do \
+         themselves and not have kept. On a website, `browser_hand_over` gives them the page for \
+         such a step, while they are there to take it.\n\n\
+         Never have the person tell you a password or a code: what they type or say to you \
+         reaches you and stays in the conversation.\n\n\
          `list` returns each login you can use or ask to use: its `name`, which is `login:` and \
          the name it is kept under, its `kind`, its `reference`, its `purpose` and `username` \
          where it has them, and `only_on`, the one website it is kept for, where there is one. \
@@ -77,6 +85,14 @@ impl Tool for LoginTool {
          and under what name, or that they chose not to give it to you. Meanwhile do other work, \
          or end your turn: asking or listing again brings the answer no sooner. A `name` that a \
          login you may use already has is refused."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["browser_hand_over"],
+            text: " On a website, `browser_hand_over` gives them the page for such a step, while \
+                   they are there to take it.",
+        }]
     }
 
     fn parameters(&self) -> Value {

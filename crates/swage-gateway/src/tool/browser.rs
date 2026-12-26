@@ -12,7 +12,7 @@ use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::session_policy::{CallEffect, TurnAttendance};
-use swage_tool::tool::SecretDestination;
+use swage_tool::tool::{AboutOtherTools, SecretDestination};
 
 use crate::browser::{
     BrowserActionKind, BrowserObservation, BrowserTurn, CapturedScreenshot, SiteDecisions,
@@ -554,6 +554,10 @@ impl Tool for BrowserHandOverTool {
 
     fn description(&self) -> &str {
         hand_over_definition::DESCRIPTION
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[hand_over_definition::ABOUT_LOGIN]
     }
 
     fn parameters(&self) -> Value {
