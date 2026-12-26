@@ -2217,8 +2217,7 @@ pub async fn discover_models_for(
     })
 }
 
-/// Whether two provider entries reach the same listing: the same protocol,
-/// address, adapter and credential.
+/// Whether two provider entries reach the same listing.
 pub(crate) fn same_endpoint(
     a: &swage_config::ProviderEndpointConfig,
     b: &swage_config::ProviderEndpointConfig,
