@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use swage_core::secret_masking::{
@@ -138,7 +139,11 @@ pub struct SecretManager {
     store: LoginsConfig,
     /// Shared by every manager made from this one, so that a login is never
     /// removed at its end while a change gives it a later one.
-    retention: Arc<OneAtATime>,
+    retention: Arc<OneAtATime<Uuid>>,
+    /// Shared likewise, by the name in lower case. A name is found free and
+    /// then given with nobody else taking it between, though the person's
+    /// password store may be a minute saving the login.
+    names: Arc<OneAtATime<String>>,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -292,6 +297,7 @@ impl SecretManager {
             caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
             store: LoginsConfig::default(),
             retention: Arc::default(),
+            names: Arc::default(),
         }
     }
 
@@ -302,6 +308,7 @@ impl SecretManager {
             caller: caller.into(),
             store: self.store.clone(),
             retention: Arc::clone(&self.retention),
+            names: Arc::clone(&self.names),
         }
     }
 
@@ -442,9 +449,12 @@ impl SecretManager {
     ) -> Result<SecretResponse, GatewayError> {
         let value = prepared.value.clone();
         let is_login = presented_by_swage(&prepared.material_kind).is_none();
+        let _name = if is_login {
+            Some(self.take_name(&prepared.name, prepared.id).await?)
+        } else {
+            None
+        };
         if is_login {
-            self.refuse_a_taken_name(&prepared.name, prepared.id)
-                .await?;
             self.refuse_an_end_that_has_come(prepared.details.kept_until.as_ref())
                 .await?;
         }
@@ -542,14 +552,14 @@ impl SecretManager {
                 existing.name
             )));
         }
-        if is_login(&existing) {
-            if name != existing.name {
-                self.refuse_a_taken_name(&name, id).await?;
-            }
-            if details.kept_until != existing.details.kept_until {
-                self.refuse_an_end_that_has_come(details.kept_until.as_ref())
-                    .await?;
-            }
+        let _name = if is_login(&existing) && name != existing.name {
+            Some(self.take_name(&name, id).await?)
+        } else {
+            None
+        };
+        if is_login(&existing) && details.kept_until != existing.details.kept_until {
+            self.refuse_an_end_that_has_come(details.kept_until.as_ref())
+                .await?;
         }
         let changed = self
             .storage
@@ -684,9 +694,12 @@ impl SecretManager {
         Ok(())
     }
 
-    /// Refuse a name another login has: a program asks for a login by its
-    /// name, so a name finds one.
-    async fn refuse_a_taken_name(&self, name: &str, id: Uuid) -> Result<(), GatewayError> {
+    /// Take `name` for the login `id`, or refuse one another login has: a
+    /// program asks for a login by its name, so a name finds one. Nobody else
+    /// can take it until what this returns is dropped, which is once the login
+    /// is stored under it.
+    async fn take_name(&self, name: &str, id: Uuid) -> Result<OwnedMutexGuard<()>, GatewayError> {
+        let turn = self.names.take_turn(name_as_compared(name)).await;
         let taken = self
             .storage
             .list_secrets()
@@ -700,7 +713,7 @@ impl SecretManager {
                  the one you have."
             )));
         }
-        Ok(())
+        Ok(turn)
     }
 
     /// Refuse to keep a login until something that is already over, which
@@ -1521,7 +1534,11 @@ fn one_time_codes(setup: &str) -> Result<OneTimeCodes, GatewayError> {
 /// Whether two names are one login's: a name is compared without regard to
 /// case, as a person says it.
 pub(crate) fn same_login_name(one: &str, other: &str) -> bool {
-    one.trim().to_lowercase() == other.trim().to_lowercase()
+    name_as_compared(one) == name_as_compared(other)
+}
+
+fn name_as_compared(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 /// What is kept with a login, with empty text left out and each agent named
@@ -2907,6 +2924,63 @@ pub(crate) mod tests {
         first.remove_ended().await.unwrap();
         assert!(storage.list_secrets().await.unwrap().is_empty());
         assert!(!root.path().join("first").join(bank.id.to_string()).exists());
+    }
+
+    /// Two conversations can ask for one login, and the person can answer both
+    /// while their password store is still saving the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_login_has_a_name_that_several_are_given_at_once() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let kept = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let post = manager.create_secret(login("post")).await.unwrap();
+        let manager = manager.storing_in(&LoginsConfig {
+            save_command: format!(
+                "touch '{}'; until [ -e '{}' ]; do sleep 0.01; done; cat > {kept}",
+                at("saving").display(),
+                at("go").display()
+            ),
+            read_command: format!("cat {kept}"),
+            remove_command: format!("rm {kept}"),
+        });
+        let store = |name: &str| {
+            let (manager, request) = (manager.clone(), login(name));
+            tokio::spawn(async move { manager.create_secret(request).await })
+        };
+
+        let first = store("mail");
+        while !at("saving").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let second = store(" Mail ");
+        let renaming = manager.clone();
+        let renamed = tokio::spawn(async move {
+            let request = ChangeSecretRequest {
+                name: "MAIL".into(),
+                details: LoginDetails::default(),
+            };
+            renaming.change_secret(post.id, request).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(at("go"), "").unwrap();
+
+        let mail = first.await.unwrap().unwrap();
+        for refused in [second.await.unwrap(), renamed.await.unwrap()] {
+            let refused = refused.expect_err("another login has the name");
+            assert!(refused.to_string().contains("already a login"), "{refused}");
+        }
+        let named: Vec<_> = storage
+            .list_secrets()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|login| same_login_name(&login.name, "mail"))
+            .map(|login| login.id)
+            .collect();
+        assert_eq!(named, [mail.id]);
     }
 
     /// Logins are removed one after another, and each may wait on the person's

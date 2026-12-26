@@ -1,30 +1,30 @@
-//! Work on one record that must not overlap: each piece reads what the piece
-//! before it left. Work on another record goes on beside it.
+//! Work on one thing, such as a record or a name, that must not overlap: each
+//! piece reads what the piece before it left. Work on another goes on beside it.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
-use uuid::Uuid;
 
-/// The records with work under way or waiting, by id.
+/// The things with work under way or waiting, by what tells one from another.
 #[derive(Default)]
-pub(crate) struct OneAtATime {
-    records: Mutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
+pub(crate) struct OneAtATime<K> {
+    things: Mutex<HashMap<K, Weak<AsyncMutex<()>>>>,
 }
 
-impl OneAtATime {
-    /// Wait until no other work on the record `id` is under way. Work on it
+impl<K: Eq + Hash> OneAtATime<K> {
+    /// Wait until no other work on `thing` is under way. Work on it
     /// that comes later waits for what this returns to be dropped.
-    pub(crate) async fn take_turn(&self, id: Uuid) -> OwnedMutexGuard<()> {
+    pub(crate) async fn take_turn(&self, thing: K) -> OwnedMutexGuard<()> {
         let turn = {
-            let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-            match records.get(&id).and_then(Weak::upgrade) {
+            let mut things = self.things.lock().unwrap_or_else(PoisonError::into_inner);
+            match things.get(&thing).and_then(Weak::upgrade) {
                 Some(turn) => turn,
                 None => {
-                    records.retain(|_, turn| turn.strong_count() != 0);
+                    things.retain(|_, turn| turn.strong_count() != 0);
                     let turn = Arc::new(AsyncMutex::new(()));
-                    records.insert(id, Arc::downgrade(&turn));
+                    things.insert(thing, Arc::downgrade(&turn));
                     turn
                 }
             }

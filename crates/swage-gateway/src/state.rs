@@ -397,7 +397,7 @@ pub struct GatewayState {
     /// The scripts schedules are running, to stop one by its schedule.
     pub(crate) running_scripts: crate::schedule::RunningScripts,
     /// Makes each session's effort changes one at a time.
-    pub(crate) effort_changes: Arc<crate::one_at_a_time::OneAtATime>,
+    pub(crate) effort_changes: Arc<crate::one_at_a_time::OneAtATime<Uuid>>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
         Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
