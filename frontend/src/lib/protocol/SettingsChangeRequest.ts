@@ -28,7 +28,7 @@ export type SettingsChangeRequest = {
 /**
  * The settings to change, as a merge patch over the saved document.
  */
-change: Record<string, unknown>, 
+change: Record<string, unknown>,
 /**
  * What the caller read of the settings the change was made for, in
  * the shape of the document and naming only those settings. With it,

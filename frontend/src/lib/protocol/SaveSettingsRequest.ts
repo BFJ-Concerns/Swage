@@ -42,7 +42,7 @@ light_model?: string | null, models: { [key in string]: ModelSettings },
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.
  */
-model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, 
+model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig },
 /**
  * The runtime sections as the caller read them before editing. With a
  * section here, the same section of the save changes only the settings

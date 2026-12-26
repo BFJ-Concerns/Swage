@@ -10030,6 +10030,155 @@
         },
         "type": "object"
       },
+      "RuntimeSettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "attachments": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AttachmentsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "communication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommunicationConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "connections": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "display": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "hitl": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HitlConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "judge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JudgeConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "memory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "observability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObservabilityConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "pricing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PricingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ToolConfigUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VoiceConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "type": "object"
+      },
       "SandboxConfig": {
         "additionalProperties": false,
         "properties": {
@@ -10470,6 +10619,17 @@
               "$ref": "#/components/schemas/SaveProviderSettings"
             },
             "type": "object"
+          },
+          "runtime_baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeSettingsUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runtime sections as the caller read them before editing. With a\nsection here, the same section of the save changes only the settings\nit holds otherwise than this, and every other setting of the section\nstays as the gateway holds it. A section the save names and this\ndoes not is taken whole."
           },
           "sessions": {
             "anyOf": [
@@ -13398,6 +13558,14 @@
             "additionalProperties": true,
             "description": "The settings to change, as a merge patch over the saved document.",
             "type": "object"
+          },
+          "expecting": {
+            "additionalProperties": true,
+            "description": "What the caller read of the settings the change was made for, in\nthe shape of the document and naming only those settings. With it,\nthe change is made only while the document still holds each as read:\nwhere one has been changed since, nothing is changed and the refusal\nnames it. A setting read as `null` is one the document did not hold.",
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [

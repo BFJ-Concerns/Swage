@@ -10017,6 +10017,155 @@
       },
       "type": "object"
     },
+    "RuntimeSettingsUpdate": {
+      "additionalProperties": false,
+      "properties": {
+        "attachments": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttachmentsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "communication": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommunicationConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "connections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisplayConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hitl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HitlConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "judge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JudgeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "observability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObservabilityConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pricing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PricingConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sessions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolConfigUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "voice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VoiceConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
     "SandboxConfig": {
       "additionalProperties": false,
       "properties": {
@@ -10457,6 +10606,17 @@
             "$ref": "#/$defs/SaveProviderSettings"
           },
           "type": "object"
+        },
+        "runtime_baseline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeSettingsUpdate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The runtime sections as the caller read them before editing. With a\nsection here, the same section of the save changes only the settings\nit holds otherwise than this, and every other setting of the section\nstays as the gateway holds it. A section the save names and this\ndoes not is taken whole."
         },
         "sessions": {
           "anyOf": [
@@ -13385,6 +13545,14 @@
           "additionalProperties": true,
           "description": "The settings to change, as a merge patch over the saved document.",
           "type": "object"
+        },
+        "expecting": {
+          "additionalProperties": true,
+          "description": "What the caller read of the settings the change was made for, in\nthe shape of the document and naming only those settings. With it,\nthe change is made only while the document still holds each as read:\nwhere one has been changed since, nothing is changed and the refusal\nnames it. A setting read as `null` is one the document did not hold.",
+          "type": [
+            "object",
+            "null"
+          ]
         }
       },
       "required": [
