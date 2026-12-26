@@ -666,7 +666,7 @@ describe("a run's decisions", () => {
     }];
     show(parked);
     expect(document.querySelector(".decision")?.textContent?.replace(/\s+/g, " "))
-      .toContain("agent decider answered maybe at");
+      .toContain("An answer of maybe from agent decider at");
   });
 });
 

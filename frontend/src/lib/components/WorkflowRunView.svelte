@@ -419,7 +419,7 @@
   {@const key = slot(decision)}
   {@const awaited = sent[key]}
   {@const error = answerErrors[key]}
-  <div class="decision" class:open={decision.state === "open"}>
+  <div class="decision">
     {#if decision.stage}<h4>{decision.stage}</h4>{/if}
     <div class="question"><RenderedMarkdown text={decision.content} /></div>
     {#if decision.state === "answered"}
@@ -459,7 +459,7 @@
     {/if}
     {#each decision.refused as refusal (refusal.id)}
       <p class="detail">
-        {describeAnswerer(refusal.source)} answered {refusal.verdict} at {@render recordedTime(refusal.at)}, which this decision does not take.
+        An answer of {refusal.verdict} from {describeAnswerer(refusal.source)} at {@render recordedTime(refusal.at)} was refused: this decision does not take it.
       </p>
     {/each}
   </div>
