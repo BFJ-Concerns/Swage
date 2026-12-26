@@ -54,6 +54,14 @@
     })),
     ...tools,
   ]);
+  // The bundles an approval rule names. Security keeps that list and saves
+  // it apart from this page, so a change of name here could not take the
+  // rule with it, and the bundle's tools would stop waiting for a yes.
+  const bundlesWaitingForYes = $derived(
+    (settings.tools.require_approval ?? [])
+      .map((entry) => typeof entry === "string" ? entry : entry.tool)
+      .filter((name) => name in settings.tools.bundles),
+  );
   // A deny entry that is no tool's name is a pattern where it holds one of
   // the characters a pattern is written with.
   function denyPattern(entry: string): string | null {
@@ -114,7 +122,7 @@
   <div class="setting">
     <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
     <div class="setting-control">
-      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null}
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null} waitingForYes={bundlesWaitingForYes}
         onchange={(bundles, renamed) => {
           settings.tools.bundles = bundles;
           // A renamed bundle is still what the allow rules named.

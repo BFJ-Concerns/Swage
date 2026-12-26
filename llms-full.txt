@@ -2349,6 +2349,14 @@ not yet taken as an unsaved change and takes it when the page is left. It
 reads the choices when it opens and again after each save, since a save can
 change what is offered.
 
+`settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
+neither renames nor removes a bundle that an entry of
+`tools.require_approval` names: Security saves that list by its own route, so
+the entry would keep the old name, which `expand_require_approval_entries`
+(`turn/workspace.rs`) no longer finds among the bundles, and the bundle's
+tools would run without their gate. A bundle's new name is taken when its
+field is left, and counts as unsaved until then.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and

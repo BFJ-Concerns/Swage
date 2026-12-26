@@ -776,6 +776,12 @@ pattern such as `browser_*` in **Tool deny rules**. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
+A bundle can be renamed, and **Tool allow rules** follow the new name. A
+bundle whose tools wait for your yes, because **Settings → Security** names
+it among the tools that ask first, keeps its name and cannot be removed here:
+that rule would not follow a new name, and its tools would stop asking. Take
+the bundle off that list first.
+
 The other settings that name something the installation holds work the same
 way: the judge's model, the context assembly, the voice provider and its two
 models, and the schemes an image reference may arrive under. Each still takes

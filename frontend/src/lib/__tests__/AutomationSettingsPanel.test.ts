@@ -79,6 +79,23 @@ it("says what each tool a rule names does, and which entry the installation does
   expect(entries("Tools in research")).toEqual(["web_search Searches the web.", "web_fetch Reads a page."]);
 });
 
+it("keeps a bundle that an approval rule names under its name, whichever form the rule takes", () => {
+  const settings = emptySettings();
+  settings.tools.bundles = { risky: ["shell"], slow: ["web_fetch"], reading: ["file_read"] };
+  // A rule that names a tool, or a bundle since removed, holds no bundle here.
+  settings.tools.require_approval = ["risky", { tool: "slow", timeout: 30 }, "file_read", "gone"];
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
+  flushSync();
+  const name = (bundle: string) => document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${bundle}"]`)!;
+  const remove = (bundle: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="Remove the bundle ${bundle}"]`)!;
+  for (const bundle of ["risky", "slow"]) {
+    expect(name(bundle).readOnly, bundle).toBe(true);
+    expect(remove(bundle), bundle).toBeDisabled();
+  }
+  expect(name("reading").readOnly).toBe(false);
+  expect(remove("reading")).toBeEnabled();
+});
+
 it("holds back its judgement of an entry until the installation's tools have been read", () => {
   const settings = emptySettings();
   settings.tools.deny = ["shell"];

@@ -15,11 +15,17 @@
     tools: readonly SettingsChoice[];
     /** Whether the installation's tools have been read. */
     known: boolean;
+    /**
+     * The bundles a rule elsewhere names, whose tools wait for the person's
+     * yes because of it. Such a rule follows no change of name made here,
+     * so a bundle it names keeps its name and stays until the rule lets go.
+     */
+    waitingForYes?: readonly string[];
     /** The bundles as changed, and the renaming where the change was one. */
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, known, onchange }: Props = $props();
+  let { id, labelledBy, bundles, tools, known, waitingForYes = [], onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -44,7 +50,7 @@
 
   function rename(from: string, field: HTMLInputElement): void {
     const to = field.value.trim();
-    if (to === from) {
+    if (to === from || waitingForYes.includes(from)) {
       field.value = from;
       refused = null;
       return;
@@ -59,6 +65,7 @@
   }
 
   function remove(name: string): void {
+    if (waitingForYes.includes(name)) return;
     refused = null;
     onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
   }
@@ -66,6 +73,7 @@
 
 <div class="bundles" role="group" aria-labelledby={labelledBy}>
   {#each names as name, index (name)}
+    {@const kept = waitingForYes.includes(name)}
     <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
       <div class="head">
         <input
@@ -76,12 +84,15 @@
           spellcheck="false"
           aria-label={`Name of the bundle ${name}`}
           aria-invalid={refused?.bundle === name ? "true" : undefined}
-          aria-describedby={refused?.bundle === name ? `${id}-refused` : undefined}
+          aria-describedby={refused?.bundle === name ? `${id}-refused` : kept ? `${id}-kept-${index}` : undefined}
+          readonly={kept}
+          data-taken-on-leave
           value={name}
           onchange={(event) => rename(name, event.currentTarget)}
         />
-        <button type="button" class="btn small" aria-label={`Remove the bundle ${name}`} onclick={() => remove(name)}>Remove bundle</button>
+        <button type="button" class="btn small" disabled={kept} aria-label={`Remove the bundle ${name}`} aria-describedby={kept ? `${id}-kept-${index}` : undefined} onclick={() => remove(name)}>Remove bundle</button>
       </div>
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList
         id={`${id}-tools-${index}`}

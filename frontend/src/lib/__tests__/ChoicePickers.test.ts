@@ -303,10 +303,10 @@ describe("a setting that holds several choices", () => {
 });
 
 describe("the named sets of tools", () => {
-  function editor(bundles: Record<string, string[]>) {
+  function editor(bundles: Record<string, string[]>, waitingForYes: string[] = []) {
     const onchange = vi.fn();
     document.body.innerHTML = '<span id="bundles-label">Tool bundles</span>';
-    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, known: true, onchange } });
+    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, known: true, waitingForYes, onchange } });
     flushSync();
     return onchange;
   }
@@ -358,6 +358,31 @@ describe("the named sets of tools", () => {
     rename(named("Name of the bundle research"), " ");
     expect(document.querySelector('[role="alert"]')).toHaveTextContent("A bundle needs a name.");
     expect(onchange).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the name of a bundle whose tools wait for a yes, and keeps the bundle", () => {
+    const onchange = editor({ risky: ["shell"], reading: [] }, ["risky"]);
+    const name = named("Name of the bundle risky");
+    const remove = document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle risky"]')!;
+    expect(name.readOnly).toBe(true);
+    expect(remove).toBeDisabled();
+    for (const control of [name, remove]) {
+      expect(control).toHaveAccessibleDescription(
+        "The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.",
+      );
+    }
+    // A new name that reaches the field some other way is not taken either.
+    rename(name, "harmless");
+    expect(onchange).not.toHaveBeenCalled();
+    expect(name.value).toBe("risky");
+
+    // Its tools can still be changed, and a bundle no rule names is as free as before.
+    const adder = field("Add to Tools in risky");
+    typeInto(adder, "pages");
+    press(adder, "Enter");
+    expect(onchange).toHaveBeenLastCalledWith({ risky: ["shell", "web_search"], reading: [] });
+    expect(named("Name of the bundle reading").readOnly).toBe(false);
+    expect(document.querySelector('button[aria-label="Remove the bundle reading"]')).toBeEnabled();
   });
 
   it("removes a bundle, and says when there are none", () => {

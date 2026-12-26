@@ -2159,6 +2159,30 @@ describe("SettingsPage", () => {
     expect(sent.tools?.allow).toEqual(["looking", "shell"]);
   });
 
+  it("counts a bundle's new name as not saved while it is typed, and takes it when the page is left", async () => {
+    const settings = emptySettings();
+    settings.tools.allow = ["reading"];
+    settings.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const tab = writable<"tools" | "generation">("tools");
+    const currentTab = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return currentTab.current; }, topicId: null } });
+    await flushUi();
+    keyIn(document.querySelector<HTMLInputElement>('input[aria-label="Name of the bundle reading"]')!, "looking");
+    await flushUi();
+    expect(saveState()).toBe("Changes not saved yet");
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+
+    tab.set("generation");
+    await waitForSaveCall();
+    await flushUi();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.tools?.bundles).toEqual({ looking: ["file_read"] });
+    expect(sent.tools?.allow).toEqual(["looking"]);
+    expect(saveState()).toBe("All changes saved");
+  });
+
   it("sends a refused Automation value as saved so a save from another tab goes through", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
     const tab = writable<"tools" | "providers">("tools");
