@@ -13,9 +13,9 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibrarySeeding, ModuleDelivery,
-    ModuleSourceReplacement, NewAuditEvent, NewLibraryEntry, NewLibraryEntryModule, NewSurface,
-    NewSurfaceModule, RemovedSurfaceModule, Surface, SurfaceModule,
+    LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding,
+    ModuleDelivery, ModuleSourceReplacement, NewAuditEvent, NewLibraryEntry, NewLibraryEntryModule,
+    NewSurface, NewSurfaceModule, RemovedSurfaceModule, Surface, SurfaceModule,
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::surface_annotation::{COLUMNS as ANNOTATION_COLUMNS, row_to_annotation};
@@ -579,10 +579,10 @@ impl SurfaceStore for SqliteStorage {
         id: Uuid,
         change: LibraryEntryChange,
         mut audit: NewAuditEvent,
-    ) -> Result<Option<LibraryEntry>, StorageError> {
+    ) -> Result<Option<LibraryEntryUpdate>, StorageError> {
         self.with_conn(move |conn| {
             // The entry's new catalogue line and the event that records it
-            // commit together.
+            // commit together, and both come of this one read of the entry.
             let tx = conn.unchecked_transaction()?;
             let prior = tx
                 .query_row(
@@ -594,22 +594,32 @@ impl SurfaceStore for SqliteStorage {
             let Some(prior) = prior else {
                 return Ok(None);
             };
+            let entry = LibraryEntry {
+                name: change.name.unwrap_or_else(|| prior.name.clone()),
+                description: change
+                    .description
+                    .unwrap_or_else(|| prior.description.clone()),
+                tags: change.tags.unwrap_or_else(|| prior.tags.clone()),
+                updated_at: Utc::now(),
+                ..prior.clone()
+            };
+            if entry.name == prior.name
+                && entry.description == prior.description
+                && entry.tags == prior.tags
+            {
+                return Ok(Some(LibraryEntryUpdate {
+                    entry: prior,
+                    changed: false,
+                }));
+            }
+            audit.metadata["name"] = serde_json::json!(&entry.name);
+            audit.metadata["description"] = serde_json::json!(&entry.description);
+            audit.metadata["tags"] = serde_json::json!(&entry.tags);
             audit.metadata["prior"] = serde_json::json!({
                 "name": &prior.name,
                 "description": &prior.description,
                 "tags": &prior.tags,
             });
-            let now = Utc::now();
-            let entry = LibraryEntry {
-                name: change.name.unwrap_or(prior.name),
-                description: change.description.unwrap_or(prior.description),
-                tags: change.tags.unwrap_or(prior.tags),
-                updated_at: now,
-                id: prior.id,
-                origin_topic_id: prior.origin_topic_id,
-                saved_from_surface_id: prior.saved_from_surface_id,
-                created_at: prior.created_at,
-            };
             tx.execute(
                 "UPDATE surface_library_entries
                     SET name = ?1, description = ?2, tags = ?3, updated_at = ?4
@@ -618,13 +628,16 @@ impl SurfaceStore for SqliteStorage {
                     &entry.name,
                     &entry.description,
                     encode_tags(&entry.tags),
-                    now.to_rfc3339(),
+                    entry.updated_at.to_rfc3339(),
                     id.to_string(),
                 ],
             )?;
             super::audit::insert_audit_event(&tx, audit)?;
             tx.commit()?;
-            Ok(Some(entry))
+            Ok(Some(LibraryEntryUpdate {
+                entry,
+                changed: true,
+            }))
         })
         .await
     }
@@ -1398,7 +1411,8 @@ mod tests {
             entity_id: entry_id.to_string(),
             event_kind: "surface_library_entry_updated".into(),
             summary: "library entry changed".into(),
-            metadata: serde_json::json!({ "tags": ["ops", "daily"] }),
+            // What the caller knows; the store adds what the entry had and has.
+            metadata: serde_json::json!({ "author": "user" }),
         };
 
         let changed = storage
@@ -1413,8 +1427,9 @@ mod tests {
             .await
             .unwrap()
             .expect("the entry exists");
-        assert_eq!(changed.tags, vec!["ops", "daily"]);
-        assert_eq!(changed.name, "Standup", "a part not named stays");
+        assert!(changed.changed);
+        assert_eq!(changed.entry.tags, vec!["ops", "daily"]);
+        assert_eq!(changed.entry.name, "Standup", "a part not named stays");
 
         let stored = storage.get_library_entry(entry.id).await.unwrap().unwrap();
         assert_eq!(stored.tags, vec!["ops", "daily"]);
@@ -1440,9 +1455,36 @@ mod tests {
             .await
             .unwrap()
             .expect("the entry exists");
-        assert_eq!(renamed.name, "Morning standup");
-        assert_eq!(renamed.description, "Notes for the morning call.");
-        assert_eq!(renamed.tags, vec!["ops", "daily"]);
+        assert_eq!(renamed.entry.name, "Morning standup");
+        assert_eq!(renamed.entry.description, "Notes for the morning call.");
+        assert_eq!(renamed.entry.tags, vec!["ops", "daily"]);
+
+        // Asked for what it already has, the entry is left as it is: its
+        // time does not move and nothing is recorded.
+        let same = storage
+            .update_library_entry(
+                entry.id,
+                LibraryEntryChange {
+                    name: Some("Morning standup".into()),
+                    description: None,
+                    tags: Some(vec!["ops".into(), "daily".into()]),
+                },
+                change_audit(entry.id),
+            )
+            .await
+            .unwrap()
+            .expect("the entry exists");
+        assert!(!same.changed);
+        assert_eq!(same.entry.updated_at, renamed.entry.updated_at);
+        assert_eq!(
+            storage
+                .get_library_entry(entry.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            renamed.entry.updated_at
+        );
 
         assert!(
             storage
@@ -1461,19 +1503,39 @@ mod tests {
             .iter()
             .filter(|event| event.event_kind == "surface_library_entry_updated")
             .collect();
-        assert_eq!(recorded.len(), 2, "nothing is recorded for a missing entry");
+        assert_eq!(
+            recorded.len(),
+            2,
+            "nothing is recorded for a missing entry or for no change"
+        );
         let first = recorded
             .iter()
-            .find(|event| event.metadata["prior"]["name"] == "Standup")
+            .find(|event| event.metadata["prior"]["tags"] == serde_json::json!(["standup"]))
             .expect("the first change records the entry as it was saved");
         assert_eq!(first.entity_id, entry.id.to_string());
-        assert_eq!(
-            first.metadata["prior"]["tags"],
-            serde_json::json!(["standup"])
-        );
+        assert_eq!(first.metadata["author"], "user");
+        assert_eq!(first.metadata["prior"]["name"], "Standup");
         assert_eq!(
             first.metadata["prior"]["description"],
             serde_json::json!(entry.description)
+        );
+        assert_eq!(first.metadata["tags"], serde_json::json!(["ops", "daily"]));
+        // The second change named no tags. Its record still says what the
+        // entry's tags were and are, taken from the entry as that change
+        // found it and not from anything its caller read beforehand.
+        let second = recorded
+            .iter()
+            .find(|event| event.metadata["name"] == "Morning standup")
+            .expect("the second change records the entry's new name");
+        assert_eq!(second.metadata["prior"]["name"], "Standup");
+        assert_eq!(
+            second.metadata["prior"]["tags"],
+            serde_json::json!(["ops", "daily"])
+        );
+        assert_eq!(second.metadata["tags"], serde_json::json!(["ops", "daily"]));
+        assert_eq!(
+            second.metadata["description"],
+            "Notes for the morning call."
         );
     }
 

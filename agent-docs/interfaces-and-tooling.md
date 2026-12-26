@@ -1734,8 +1734,9 @@ from it, and `PUT` leaves the entry's saved modules as they are. A change
 and its `surface_library_entry_updated` audit event are written in one
 transaction (`SurfaceStore::update_library_entry`); the event's metadata
 holds the entry's name, description and tags as they now stand and, under
-`prior`, as they were. A request that asks for what the entry already has
-writes and records nothing.
+`prior`, as they were. The store settles both from its own read inside the
+transaction, so the record of a change that met another is still true. A
+request that asks for what the entry already has writes and records nothing.
 
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on

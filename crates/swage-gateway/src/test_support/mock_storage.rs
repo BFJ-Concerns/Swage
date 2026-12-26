@@ -3225,7 +3225,7 @@ impl swage_storage::SurfaceStore for MockStorage {
         _: Uuid,
         _: swage_storage::LibraryEntryChange,
         _: swage_storage::NewAuditEvent,
-    ) -> Result<Option<swage_storage::LibraryEntry>, StorageError> {
+    ) -> Result<Option<swage_storage::LibraryEntryUpdate>, StorageError> {
         Ok(None)
     }
     async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {

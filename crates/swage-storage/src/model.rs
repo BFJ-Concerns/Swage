@@ -1810,11 +1810,21 @@ pub struct NewLibraryEntry {
 /// What to change of a library entry's place in the catalogue. Each part
 /// that is `Some` replaces the entry's, and a part left `None` stays as it
 /// is. The entry's modules are no part of this: what was saved stays saved.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct LibraryEntryChange {
     pub name: Option<String>,
     pub description: Option<String>,
     pub tags: Option<Vec<String>>,
+}
+
+/// What came of a [`LibraryEntryChange`].
+#[derive(Debug, Clone)]
+pub struct LibraryEntryUpdate {
+    /// The entry as it now stands.
+    pub entry: LibraryEntry,
+    /// False where the entry already had everything asked for: nothing was
+    /// written then, and nothing recorded.
+    pub changed: bool,
 }
 
 /// A module's shape and content as the library keeps it.

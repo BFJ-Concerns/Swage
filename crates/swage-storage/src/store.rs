@@ -10,8 +10,8 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
-    LibraryEntryModule, LibrarySeeding, Material, MaterialTitle, Message, MessageHistory,
-    ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, Material, MaterialTitle, Message,
+    MessageHistory, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
     NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
     NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
     NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage,
@@ -2569,16 +2569,19 @@ pub trait SurfaceStore: Send + Sync {
         entry_id: Uuid,
     ) -> Result<Vec<LibraryEntryModule>, StorageError>;
     /// Change a library entry's name, description or tags, and record the
-    /// change, in one transaction. The name, description and tags the entry
-    /// had are written to `audit.metadata["prior"]` before the event is
-    /// inserted. Returns the entry as it now stands, or `None` when there
-    /// is no such entry, and then nothing is recorded.
+    /// change, in one transaction. What the entry had and what it has now
+    /// are both settled here, from the one read the transaction makes, so
+    /// that two changes arriving together each leave a true record: the
+    /// name, description and tags it now has are written to
+    /// `audit.metadata` under those names, and the ones it had under
+    /// `prior`. Where the entry already has everything asked for, nothing
+    /// is written or recorded. `None` when there is no such entry.
     async fn update_library_entry(
         &self,
         id: Uuid,
         change: LibraryEntryChange,
         audit: NewAuditEvent,
-    ) -> Result<Option<LibraryEntry>, StorageError>;
+    ) -> Result<Option<LibraryEntryUpdate>, StorageError>;
     /// Delete a library entry and its modules. Surfaces seeded from it keep
     /// their rows and their recorded origin. Returns true if it existed.
     async fn delete_library_entry(&self, id: Uuid) -> Result<bool, StorageError>;
@@ -3747,7 +3750,7 @@ mod tests {
             _: Uuid,
             _: LibraryEntryChange,
             _: NewAuditEvent,
-        ) -> Result<Option<LibraryEntry>, StorageError> {
+        ) -> Result<Option<LibraryEntryUpdate>, StorageError> {
             unimplemented!()
         }
         async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {

@@ -412,8 +412,10 @@ pub async fn library_entry_response(
 /// Change how a library entry is catalogued: its name, its description or
 /// its tags. A part the request leaves out stays as it is. The modules the
 /// entry saved are not changed, and neither is any surface started from it.
-/// The change and its record are written together; a request that asks for
-/// what the entry already has writes and records nothing.
+/// The change and its record are written together, and the store settles
+/// what the entry had and has from its own read, so the record is true of a
+/// change that met another on its way. A request that asks for what the
+/// entry already has writes and records nothing.
 pub async fn update_library_entry(
     state: &AppState,
     entry_id: Uuid,
@@ -435,46 +437,37 @@ pub async fn update_library_entry(
                 .into(),
         ));
     }
-    let tags = request.tags.as_deref().map(normalised_tags);
-    let change = LibraryEntryChange {
-        name: name.filter(|name| *name != entry.name).map(str::to_owned),
-        description: description
-            .filter(|description| *description != entry.description)
-            .map(str::to_owned),
-        tags: tags.filter(|tags| *tags != entry.tags),
-    };
-    if change == LibraryEntryChange::default() {
-        return library_entry_response(state, entry.id).await;
-    }
-
     let audit = NewAuditEvent {
         id: Uuid::new_v4().to_string(),
         session_id: None,
         entity_kind: "surface_library_entry".into(),
         entity_id: entry.id.to_string(),
         event_kind: "surface_library_entry_updated".into(),
-        summary: format!("library entry changed: {}", entry.name),
-        // The entry as it now stands; the store adds what it had as `prior`.
-        metadata: author.signed(json!({
-            "name": change.name.as_ref().unwrap_or(&entry.name),
-            "description": change.description.as_ref().unwrap_or(&entry.description),
-            "tags": change.tags.as_ref().unwrap_or(&entry.tags),
-        })),
+        // The name this request gives the entry, or the one it was asked by.
+        summary: format!("library entry changed: {}", name.unwrap_or(&entry.name)),
+        // Who made the change; the store adds what the entry had and has.
+        metadata: author.signed(json!({})),
     };
-    if state
+    let change = LibraryEntryChange {
+        name: name.map(str::to_owned),
+        description: description.map(str::to_owned),
+        tags: request.tags.as_deref().map(normalised_tags),
+    };
+    let update = state
         .storage
         .update_library_entry(entry.id, change, audit)
         .await?
-        .is_none()
-    {
-        return Err(GatewayError::Storage(StorageError::NotFound {
-            entity: "surface library entry".into(),
-            id: entry_id.to_string(),
-        }));
+        .ok_or_else(|| {
+            GatewayError::Storage(StorageError::NotFound {
+                entity: "surface library entry".into(),
+                id: entry_id.to_string(),
+            })
+        })?;
+    if update.changed {
+        let _ = state
+            .broadcast
+            .send(ServerEvent::LibraryUpdated { entry_id: entry.id });
     }
-    let _ = state
-        .broadcast
-        .send(ServerEvent::LibraryUpdated { entry_id: entry.id });
 
     library_entry_response(state, entry.id).await
 }
