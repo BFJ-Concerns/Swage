@@ -10,4 +10,9 @@ export type ConversationSocketQuery = {
  * joined by commas. Absent means none. A name the gateway does not
  * recognise is ignored, as `subscribe` ignores it.
  */
-channels?: string | null, };
+channels?: string | null,
+/**
+ * A name the view gives itself, the same on every socket it opens. The
+ * conversation's record names the view that holds its socket by it.
+ */
+view?: string | null, };

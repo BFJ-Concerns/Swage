@@ -816,3 +816,90 @@ async fn a_replay_carries_the_models_words_as_written_and_tool_results_masked() 
         .expect("the replay carries the call");
     assert_eq!(result["output"], "Bearer [REDACTED_SECRET]");
 }
+
+/// The conversation's record, as its route gives it.
+async fn read_record(
+    state: &AppState,
+    session_id: Uuid,
+) -> swage_protocol::client::conversation::ConversationDetail {
+    let response = crate::handlers::conversations::get_conversation(
+        axum::extract::State(state.clone()),
+        crate::error::Path(session_id),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// Read the record until `settled` holds of it.
+async fn record_once(
+    state: &AppState,
+    session_id: Uuid,
+    settled: impl Fn(&swage_protocol::client::conversation::ConversationDetail) -> bool,
+) -> swage_protocol::client::conversation::ConversationDetail {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let record = read_record(state, session_id).await;
+            if settled(&record) {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the record settles")
+}
+
+/// A message read off a socket that then closes is named by the record as
+/// arriving for as long as the gateway takes over it, and is in the queue
+/// once it is not. The record never leaves it out unsaid.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_names_a_message_still_being_taken_in_after_its_view_has_gone() {
+    let (state, session_id, _root) = state_with_session().await;
+    state
+        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
+        .await;
+    let (address, server) = serve(state.clone()).await;
+    let (view, client_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{address}/ws/{session_id}?view={view}"))
+            .await
+            .unwrap();
+    assert!(matches!(
+        next_event(&mut socket).await,
+        ServerEvent::Attached { .. }
+    ));
+    let record = read_record(&state, session_id).await;
+    assert_eq!(record.view, Some(view));
+    assert!(record.arriving.is_empty());
+
+    // Nothing joins the queue while this is held.
+    let queue_held = state.queue_arrivals.lock().await;
+    let frame = serde_json::json!({
+        "type": "send_message", "client_id": client_id, "content": "Sent, and then the page closed",
+    });
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    socket.close(None).await.unwrap();
+
+    let record = record_once(&state, session_id, |record| record.view.is_none()).await;
+    assert_eq!(record.arriving, [client_id]);
+    assert!(record.queued.is_empty());
+
+    drop(queue_held);
+    let record = record_once(&state, session_id, |record| record.arriving.is_empty()).await;
+    assert_eq!(
+        record
+            .queued
+            .iter()
+            .map(|queued| queued.client_id)
+            .collect::<Vec<_>>(),
+        [Some(client_id)]
+    );
+    server.abort();
+}

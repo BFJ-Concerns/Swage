@@ -184,6 +184,10 @@ pub struct ConversationSocketQuery {
     /// recognise is ignored, as `subscribe` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<String>,
+    /// A name the view gives itself, the same on every socket it opens. The
+    /// conversation's record names the view that holds its socket by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Uuid>,
 }
 
 impl ConversationSocketQuery {
@@ -192,6 +196,7 @@ impl ConversationSocketQuery {
         let names: Vec<&str> = channels.into_iter().collect();
         Self {
             channels: (!names.is_empty()).then(|| names.join(",")),
+            view: None,
         }
     }
 
@@ -919,6 +924,7 @@ mod tests {
     fn the_upgrade_query_passes_over_empty_names() {
         let query = ConversationSocketQuery {
             channels: Some(" tools,, retry ,".into()),
+            view: None,
         };
 
         assert_eq!(query.channel_names(), ["tools", "retry"]);

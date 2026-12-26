@@ -2567,6 +2567,14 @@
           "description": "The agent definition the session runs under.",
           "type": "string"
         },
+        "arriving": {
+          "description": "The client ids of messages sent on a socket that the gateway had read\nand not finished taking in as this was read: one that neither\n`messages` nor `queued` shows yet may still come to be there.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": "array"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -2633,6 +2641,14 @@
         },
         "unmatched_model_choice": {
           "description": "A previous release's model choice that could not be matched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "view": {
+          "description": "The view that held the conversation's socket as this was read, by the\nname it gave itself. What it has sent may not have been read yet.",
+          "format": "uuid",
           "type": [
             "string",
             "null"
@@ -2804,6 +2820,14 @@
       "properties": {
         "channels": {
           "description": "The channels in force from the socket's first frame: their names,\njoined by commas. Absent means none. A name the gateway does not\nrecognise is ignored, as `subscribe` ignores it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "view": {
+          "description": "A name the view gives itself, the same on every socket it opens. The\nconversation's record names the view that holds its socket by it.",
+          "format": "uuid",
           "type": [
             "string",
             "null"

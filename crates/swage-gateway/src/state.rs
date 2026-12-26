@@ -455,6 +455,8 @@ pub struct GatewayState {
     pub active_workflow_workers: Arc<Mutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
     /// The conversations a view's socket holds, one view each.
     pub view_holds: crate::websocket::ViewHolds,
+    /// The messages read off a view's socket that no conversation shows yet.
+    pub arrivals: crate::websocket::Arrivals,
     /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
     /// How often a view's socket is sent a heartbeat and how long it may
@@ -783,6 +785,7 @@ impl AppState {
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             view_holds: crate::websocket::ViewHolds::default(),
+            arrivals: crate::websocket::Arrivals::default(),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
             view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),

@@ -306,6 +306,17 @@ pub struct ConversationDetail {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub queued: Vec<QueuedMessageView>,
+    /// The client ids of messages sent on a socket that the gateway had read
+    /// and not finished taking in as this was read: one that neither
+    /// `messages` nor `queued` shows yet may still come to be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub arriving: Vec<Uuid>,
+    /// The view that held the conversation's socket as this was read, by the
+    /// name it gave itself. What it has sent may not have been read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub view: Option<Uuid>,
 }
 
 /// A message held behind a running turn: not yet a message of the

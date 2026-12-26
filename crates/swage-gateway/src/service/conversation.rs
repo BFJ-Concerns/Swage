@@ -836,7 +836,23 @@ impl ConversationService {
             crate::thread_selection::resolve_thread_for_session(self.storage.as_ref(), id, None)
                 .await?;
 
-        let mut all_messages = self.storage.list_messages_by_thread(root_thread.id).await?;
+        // A message leaves the queue for the transcript, and may be put back,
+        // in one write, which can fall between two reads. Both are read until
+        // the queue stands still around the transcript, so that each message
+        // is in one or the other.
+        let mut waiting = self.storage.list_queued_turn_inputs(session.id).await?;
+        let mut all_messages = loop {
+            let messages = self.storage.list_messages_by_thread(root_thread.id).await?;
+            let still_waiting = self.storage.list_queued_turn_inputs(session.id).await?;
+            let stood_still = still_waiting
+                .iter()
+                .map(|input| input.id)
+                .eq(waiting.iter().map(|input| input.id));
+            waiting = still_waiting;
+            if stood_still {
+                break messages;
+            }
+        };
 
         all_messages.sort_by(|a, b| {
             a.created_at
@@ -862,10 +878,7 @@ impl ConversationService {
                 .ok_or(GatewayError::TopicNotFound {
                     id: session.topic_id,
                 })?;
-        let queued = self
-            .storage
-            .list_queued_turn_inputs(session.id)
-            .await?
+        let queued = waiting
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
@@ -895,6 +908,9 @@ impl ConversationService {
             .await?,
             root_thread_id: root_thread.id,
             messages: message_views,
+            // What the gateway's sockets know, which its route adds.
+            arriving: Vec::new(),
+            view: None,
         })
     }
 

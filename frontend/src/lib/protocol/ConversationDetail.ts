@@ -47,4 +47,15 @@ most_recent_thread_id: string, messages: Array<MessageView>,
  * Messages accepted while a turn was running, waiting in arrival order
  * to be the next turn's input. Empty when nothing waits.
  */
-queued?: Array<QueuedMessageView>, };
+queued?: Array<QueuedMessageView>,
+/**
+ * The client ids of messages sent on a socket that the gateway had read
+ * and not finished taking in as this was read: one that neither
+ * `messages` nor `queued` shows yet may still come to be there.
+ */
+arriving?: Array<string>,
+/**
+ * The view that held the conversation's socket as this was read, by the
+ * name it gave itself. What it has sent may not have been read yet.
+ */
+view?: string | null, };
