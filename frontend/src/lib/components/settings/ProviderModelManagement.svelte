@@ -65,7 +65,7 @@
   /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
   const matchingModels = $derived(needle
-    ? models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? "", ...model.aliases]
+    ? models.filter(([key, model]) => nameTyped?.key === key || [key, model.model_id, model.listed?.name ?? "", ...model.aliases]
         .some((text) => text.toLowerCase().includes(needle)))
     : models);
   // A provider can list hundreds of models. The page draws the first of

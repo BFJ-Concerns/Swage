@@ -2088,15 +2088,17 @@ describe("SettingsPage", () => {
 
   it("gives a model a name from its row, shows it in place of the key, and saves it as the first name the model answers to", async () => {
     const settings = configuredProvider("stored");
-    settings.models["proxy:MixedCase-Model"].aliases = ["mixed"];
+    settings.models["proxy:MixedCase-Model"].aliases = ["workhorse"];
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
+    type(document.querySelector<HTMLInputElement>('input[type="search"]')!, "workhorse");
+    flushSync();
     openModelSettings("proxy:MixedCase-Model");
 
     // A name already in the configuration is shown, and can be changed.
-    expect(nameField("proxy:MixedCase-Model").value).toBe("mixed");
+    expect(nameField("proxy:MixedCase-Model").value).toBe("workhorse");
     type(nameField("proxy:MixedCase-Model"), "Homelab fast one ");
     flushSync();
     // The field keeps what is being typed; the model takes it without the space.
@@ -2107,7 +2109,7 @@ describe("SettingsPage", () => {
     const choice = document.querySelector<HTMLSelectElement>("#default-model")!;
     const option = [...choice.options].find((candidate) => candidate.value === "proxy:MixedCase-Model")!;
     expect(option.textContent).toBe("Homelab fast one");
-    expect(option.title).toBe("MixedCase-Model · Homelab proxy");
+    expect(option.title).toBe("proxy:MixedCase-Model · Homelab proxy");
 
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
@@ -2276,8 +2278,8 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const titles = [...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title);
-    expect(titles).toContain("MixedCase-Model · Homelab proxy (proxy)");
-    expect(titles).toContain("MixedCase-Model · Homelab proxy (second)");
+    expect(titles).toContain("proxy:MixedCase-Model · Homelab proxy (proxy)");
+    expect(titles).toContain("second:MixedCase-Model · Homelab proxy (second)");
   });
 
   it("shows readable default labels and disables selecting the current model again", async () => {
@@ -2288,7 +2290,7 @@ describe("SettingsPage", () => {
     expect(choice.labels[0]?.textContent).toBe("Default model");
     expect(choice.value).toBe("proxy:MixedCase-Model");
     expect(choice.selectedOptions[0].textContent).toBe("MixedCase-Model");
-    expect(choice.selectedOptions[0].title).toBe("MixedCase-Model · Homelab proxy");
+    expect(choice.selectedOptions[0].title).toBe("proxy:MixedCase-Model · Homelab proxy");
     // The default model's own row says it is the default and offers no
     // second pick of it.
     const row = offerSwitch("proxy:MixedCase-Model")!.closest("li")!;
@@ -2353,7 +2355,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     expect([...document.querySelectorAll("section[data-provider-id] h2")].map((node) => node.textContent)).toEqual(["Alpha", "Zulu"]);
     expect([...document.querySelectorAll<HTMLOptGroupElement>("#default-model optgroup")].map((group) => group.label)).toEqual(["Alpha", "Zulu"]);
-    expect([...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title)).toEqual(["A · Alpha", "Z · Zulu"]);
+    expect([...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title)).toEqual(["a · Alpha", "z · Zulu"]);
   });
 
   it("explains the empty state and each protocol choice", async () => {

@@ -2711,7 +2711,7 @@ fn refuse_a_name_two_models_would_share(
         for name in next[*key]
             .aliases
             .iter()
-            .filter(|name| !held.contains(name))
+            .filter(|name| !held.contains(name) || (next.contains_key(*name) && !prior.contains_key(*name)))
         {
             if name.trim().is_empty() {
                 return Err(ApiError::validation(format!(
@@ -4169,6 +4169,11 @@ mod tests {
                 names.iter().map(|name| (*name).to_owned()).collect();
             request
         };
+        let mut shadow = request.clone();
+        let mut extra = shadow.models["kept"].clone();
+        extra.model_id = "new-wire".into();
+        shadow.models.insert("Workhorse".into(), extra);
+        assert!(save_settings(&state, shadow).await.unwrap_err().message().contains("key of another model"));
         let shared = save_settings(&state, naming(&["Workhorse"]))
             .await
             .unwrap_err();

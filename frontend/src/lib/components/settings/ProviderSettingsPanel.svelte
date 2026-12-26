@@ -546,6 +546,11 @@
       error = `The model '${id}' is already here.`;
       return error;
     }
+    const conflict = nameRefusal(settings.models, id, id);
+    if (conflict) {
+      error = conflict;
+      return conflict;
+    }
     // The model may already be here under its listing's key, or switched
     // off: a second row would offer it again beside that one.
     const existing = Object.keys(settings.models).sort().find((key) =>
