@@ -856,56 +856,69 @@ impl Refusals {
 }
 
 impl ChatCompletionsRequest {
-    fn template_refused(&self, error: &ProviderError) -> bool {
-        let body = match error {
+    fn has_late_system(&self) -> bool {
+        self.messages.iter().skip(1).any(|m| m.role == "system")
+    }
+
+    fn should_try_joined(&self, error: &ProviderError) -> bool {
+        if !self.has_late_system() {
+            return false;
+        }
+        let (body, validation) = match error {
             ProviderError::HttpError {
                 status: 400 | 422,
                 body,
-            } => body.as_str(),
-            ProviderError::InvalidResponse(message) => return self.refuses_layout(message),
+            } => (body.as_str(), true),
             _ => match crate::http::server_error_body(error) {
-                Some(body) => body,
+                Some(body) => (body, false),
                 None => return false,
             },
         };
-        // Match the diagnostic, never an echoed request or model output.
+        // Template authors choose their own diagnostics. A validation
+        // failure warrants a trial even when it says nothing about roles.
         let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-        let message = parsed.as_ref().map_or(body, |value| {
-            let error = value.get("error").unwrap_or(value);
+        let error = parsed
+            .as_ref()
+            .map(|value| value.get("error").unwrap_or(value));
+        Self::layout_candidate(error, body, validation)
+    }
+
+    fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
+        self.has_late_system() && Self::layout_candidate(Some(error), "", false)
+    }
+
+    fn layout_candidate(error: Option<&serde_json::Value>, body: &str, validation: bool) -> bool {
+        let message = error.map_or(body, |error| {
             error["message"]
                 .as_str()
                 .or_else(|| error["detail"].as_str())
                 .or_else(|| error.as_str())
                 .unwrap_or_default()
         });
-        self.refuses_layout(message)
-    }
-
-    fn refuses_layout(&self, message: &str) -> bool {
-        if !self.messages.iter().skip(1).any(|m| m.role == "system") {
+        if error.is_some_and(|e| {
+            e["code"] == "context_length_exceeded"
+                || e["type"] == "exceed_context_size_error"
+                || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
+        }) {
             return false;
         }
         let text = message.to_ascii_lowercase();
-        ["system message", "system role"].iter().any(|role| {
-            text.split_once(role).is_some_and(|(before, after)| {
-                let after = after.strip_prefix('s').unwrap_or(after);
-                before.ends_with("only one ")
-                    || before.ends_with("multiple ")
-                    || before.ends_with("single ")
-                    || [
-                        " must ",
-                        " should ",
-                        " is only allowed ",
-                        " are only allowed ",
-                    ]
-                    .iter()
-                    .any(|prefix| {
-                        after.strip_prefix(prefix).is_some_and(|rule| {
-                            rule.contains("first") || rule.contains("beginning")
-                        })
-                    })
-            })
-        })
+        if text.contains("context_length_exceeded")
+            || text.contains("context length")
+            || text.contains("context window")
+            || text.contains("context size")
+            || text.contains("too long")
+            || text.contains("too many tokens")
+            || text.contains("request too large")
+        {
+            return false;
+        }
+        validation
+            || text.contains("template")
+            || text.contains("system message")
+            || text
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| matches!(word, "role" | "roles"))
     }
 }
 
@@ -936,12 +949,44 @@ impl OpenAiProvider {
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let body = build();
-        match self.complete_once(&body, report).await {
-            Err(error) if body.template_refused(&error) => {
-                self.single_system.remember(&body.model);
-                self.complete_once(&build(), report).await
+        let first = match self.complete_once(&body, report).await {
+            Err(error) if body.should_try_joined(&error) => error,
+            Ok(response) => {
+                let Some(error) = response
+                    .error
+                    .as_ref()
+                    .filter(|_| response.choices.is_empty())
+                else {
+                    return Ok(response);
+                };
+                let failure = ProviderError::InvalidResponse(crate::provider::without_key(
+                    &stream_error_message(error),
+                    self.config.api_key.as_deref(),
+                ));
+                if !body.embedded_refusal(error) {
+                    return Err(failure);
+                }
+                failure
             }
-            result => result,
+            result => return result,
+        };
+        if let Some(reserve) = crate::retry::correction_reporter()
+            && !reserve(crate::retry::Correction::Trial)
+        {
+            return Err(first);
+        }
+        let joined = crate::retry::trial_request(build);
+        match self.complete_once(&joined, report).await {
+            Ok(response) if !response.choices.is_empty() => {
+                self.single_system.remember(&body.model);
+                Ok(response)
+            }
+            Err(
+                error @ (ProviderError::CallStopped { .. }
+                | ProviderError::Redirect { .. }
+                | ProviderError::ClientUnavailable { .. }),
+            ) => Err(error),
+            _ => Err(first),
         }
     }
 
@@ -967,14 +1012,6 @@ impl OpenAiProvider {
                 },
             )
             .await?;
-        if response.choices.is_empty()
-            && let Some(error) = &response.error
-        {
-            let message = stream_error_message(error);
-            return Err(ProviderError::InvalidResponse(
-                crate::provider::without_key(&message, self.config.api_key.as_deref()),
-            ));
-        }
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -1030,10 +1067,14 @@ impl OpenAiProvider {
         let messages = crate::transcript::portable_call_ids(&messages);
         // Moving a late instruction ahead of the history would invalidate
         // the cached prefix on servers that already accept it in place.
-        Self::convert_messages(&messages, self.single_system.contains(model), &|kept| {
-            self.config
-                .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
-        })
+        Self::convert_messages(
+            &messages,
+            crate::retry::trying_correction() || self.single_system.contains(model),
+            &|kept| {
+                self.config
+                    .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
+            },
+        )
     }
 
     /// Convert `ChatMessage` list to OpenAI wire format, each message
@@ -2120,6 +2161,7 @@ impl LlmProvider for OpenAiProvider {
 
         let provider = self.clone();
         let correction = crate::retry::correction_reporter();
+        let trying = crate::retry::trying_correction();
         let document = Self::request_document(&body, true);
         let cache_terms = self.cache_terms(&body.model);
 
@@ -2133,9 +2175,8 @@ impl LlmProvider for OpenAiProvider {
             };
             let departure = crate::call_wrapper::StreamDeparture::default();
             let resend_here = || {
-                provider.single_system.remember(&body.model);
                 if let Some(correction) = correction {
-                    correction();
+                    correction(crate::retry::Correction::Trial);
                     false
                 } else {
                     true
@@ -2153,10 +2194,13 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    if body.template_refused(&e) && resend_here() {
-                        return crate::retry::resend_stream(&provider, request, tx).await;
+                    let resend = body.should_try_joined(&e) && resend_here();
+                    let failure = without_key(crate::http::failure_chunk(e));
+                    if resend {
+                        return crate::retry::resend_stream(&provider, request, tx, Some(failure))
+                            .await;
                     }
-                    return departure.fail(&tx, without_key(crate::http::failure_chunk(e)));
+                    return departure.fail(&tx, failure);
                 }
             };
 
@@ -2171,6 +2215,7 @@ impl LlmProvider for OpenAiProvider {
             let mut usage = crate::provider::ReportedUsage::default();
 
             let mut ended = false;
+            let mut embedded_refusal = false;
             // Heard at the finish event, the provider's last word: what
             // follows it — late reasoning, usage, [DONE] — is read for a
             // bounded time, and nothing in it undoes the reply.
@@ -2199,13 +2244,23 @@ impl LlmProvider for OpenAiProvider {
                         &mut reasoning,
                         &mut inline_thinking,
                     ),
-                    Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
-                        &event,
-                        &mut tool_acc,
-                        &mut refused,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
+                    Some(Ok(event)) => {
+                        let chunks = OpenAiProvider::parse_stream_event_chunks(
+                            &event,
+                            &mut tool_acc,
+                            &mut refused,
+                            &mut reasoning,
+                            &mut inline_thinking,
+                        );
+                        if matches!(chunks.last(), Some(StreamChunk::Error { .. }))
+                            && let Ok(ErrorFrame {
+                                error: Some(error), ..
+                            }) = serde_json::from_str(&event.data)
+                        {
+                            embedded_refusal = body.embedded_refusal(&error);
+                        }
+                        chunks
+                    }
                     Some(Err(error)) => vec![crate::http::failure_chunk(error)],
                     None => {
                         ended = true;
@@ -2296,11 +2351,14 @@ impl LlmProvider for OpenAiProvider {
                 )
                 .await;
             if !output.saw_output
-                && let StreamChunk::Error { message } = &terminal
-                && body.refuses_layout(message)
+                && embedded_refusal
+                && matches!(terminal, StreamChunk::Error { .. })
                 && resend_here()
             {
-                return crate::retry::resend_stream(&provider, request, tx).await;
+                return crate::retry::resend_stream(&provider, request, tx, Some(terminal)).await;
+            }
+            if trying && matches!(terminal, StreamChunk::Done { .. }) {
+                provider.single_system.remember(&body.model);
             }
             let _ = tx.send(terminal);
         })
@@ -3423,11 +3481,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_layout_diagnostic_changes_the_template() {
+    fn a_validation_error_or_a_template_related_server_error_allows_a_trial() {
         let provider = OpenAiProvider::from_config(local_provider_config());
         let body = provider.build_request(&two_system_messages(), false);
         let refused = |status, reason: &str| {
-            body.template_refused(&crate::http::map_http_error(
+            body.should_try_joined(&crate::http::map_http_error(
                 "local",
                 status,
                 reason.into(),
@@ -3438,15 +3496,33 @@ mod tests {
             assert!(refused(status, TEMPLATE_ERROR));
             assert!(refused(status, "Only one system message is allowed"));
             assert!(!refused(status, "The first system message is too long"));
-            assert!(!refused(status, "Service unavailable"));
+            let validation = matches!(status, 400 | 422);
+            assert_eq!(refused(status, "Service unavailable"), validation);
+            assert_eq!(
+                refused(
+                    status,
+                    r#"{"error":{"message":"Invalid request","input":"System message must be first"}}"#
+                ),
+                validation
+            );
             assert!(!refused(
                 status,
-                r#"{"error":{"message":"Invalid request","input":"System message must be first"}}"#
+                r#"{"error":{"code":"context_length_exceeded","message":"Invalid request"}}"#
             ));
         }
-        for status in [401, 429, 529] {
+        for status in [401, 403, 404, 429, 529] {
             assert!(!refused(status, TEMPLATE_ERROR));
+            assert!(
+                !body.embedded_refusal(
+                    &serde_json::json!({"code":status,"message":"Template error"})
+                )
+            );
         }
+        let mut request = two_system_messages();
+        request.messages.remove(1);
+        assert!(!provider.build_request(&request, false).should_try_joined(
+            &crate::http::map_http_error("local", 400, TEMPLATE_ERROR.into(), None)
+        ));
     }
 
     #[tokio::test]
@@ -3467,7 +3543,7 @@ mod tests {
         assert_eq!(original, provider.provider_request_snapshot(&request, true));
     }
 
-    async fn correct_template(stream_first: bool, status: &'static str) {
+    async fn correct_template(stream_first: bool, status: &'static str, diagnostic: &'static str) {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let server = crate::test_support::serve_requests(3, move |body| {
             let stream = body["stream"] == true;
@@ -3477,10 +3553,10 @@ mod tests {
                     return (
                         status,
                         "text/event-stream",
-                        format!("data: {TEMPLATE_ERROR}\n\n"),
+                        format!("data: {diagnostic}\n\n"),
                     );
                 }
-                return (status, "application/json", TEMPLATE_ERROR.into());
+                return (status, "application/json", diagnostic.into());
             }
             assert_eq!(
                 body["messages"],
@@ -3546,19 +3622,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn template_server_error_whole() {
-        correct_template(false, "500 Internal Server Error").await;
+    async fn different_templates_accept_the_same_correction() {
+        for stream in [true, false] {
+            for diagnostic in [
+                TEMPLATE_ERROR,
+                // Mistral Small 3.2 and Nemo, including Nemo's trailing system case.
+                "After the optional system message, conversation roles must alternate user/assistant/user/assistant/...",
+                "Only user and assistant roles are supported, with the exception of an initial optional system message!",
+                // Ministral 3 and Apertus.
+                "Only user, assistant and tool roles are supported, got system.",
+                "Invalid message role",
+            ] {
+                for status in ["400 Bad Request", "500 Internal Server Error"] {
+                    correct_template(stream, status, diagnostic).await;
+                }
+            }
+            correct_template(stream, "422 Unprocessable Entity", "Invalid conversation").await;
+            correct_template(stream, "200 OK", TEMPLATE_ERROR).await;
+            correct_template(
+                stream,
+                "200 OK",
+                r#"{"error":{"message":"Invalid message role"}}"#,
+            )
+            .await;
+        }
+    }
+
+    async fn failed_layout_trial(
+        stream: bool,
+        retry: bool,
+        status: &'static str,
+        reason: &'static str,
+        expected: &'static [usize],
+    ) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = crate::test_support::serve_requests(expected.len(), move |body| {
+            let count = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "system")
+                .count();
+            assert_eq!(
+                count,
+                expected[calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst)]
+            );
+            if count == 1 {
+                (
+                    "422 Unprocessable Entity",
+                    "text/plain",
+                    "second refusal".into(),
+                )
+            } else {
+                (status, "text/plain", reason.into())
+            }
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let wrapped = crate::retry::RetryProvider::new(
+            provider.clone(),
+            crate::retry::RetryConfig {
+                max_retries: 1,
+                initial_backoff: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let caller: &dyn LlmProvider = if retry { &wrapped } else { &provider };
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, stream);
+        let error = if stream {
+            let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+            let Some(StreamChunk::Error { message }) = chunks.last() else {
+                panic!("{chunks:?}")
+            };
+            message.clone()
+        } else {
+            caller
+                .complete(request.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(
+            original,
+            provider.provider_request_snapshot(&request, stream)
+        );
     }
 
     #[tokio::test]
-    async fn template_server_error_stream() {
-        correct_template(true, "500 Internal Server Error").await;
-    }
-
-    #[tokio::test]
-    async fn template_server_error_in_successful_response() {
-        correct_template(true, "200 OK").await;
-        correct_template(false, "200 OK").await;
+    async fn a_failed_layout_trial_keeps_the_first_error_and_the_original_layout() {
+        for stream in [true, false] {
+            for retry in [true, false] {
+                failed_layout_trial(
+                    stream,
+                    retry,
+                    "400 Bad Request",
+                    "Invalid temperature",
+                    &[2, 1],
+                )
+                .await;
+                failed_layout_trial(
+                    stream,
+                    retry,
+                    "400 Bad Request",
+                    "context_length_exceeded",
+                    &[2],
+                )
+                .await;
+            }
+            failed_layout_trial(
+                stream,
+                true,
+                "500 Internal Server Error",
+                "template error",
+                &[2, 1, 2],
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

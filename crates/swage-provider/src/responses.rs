@@ -1311,9 +1311,9 @@ impl LlmProvider for ResponsesProvider {
                     if body.summary_refused(&error) {
                         provider.no_summary.remember(&body.model);
                         if let Some(correction) = correction {
-                            correction();
+                            correction(crate::retry::Correction::Learned);
                         } else {
-                            return crate::retry::resend_stream(&provider, request, tx).await;
+                            return crate::retry::resend_stream(&provider, request, tx, None).await;
                         }
                     }
                     let mut failure = crate::http::failure_chunk(error);

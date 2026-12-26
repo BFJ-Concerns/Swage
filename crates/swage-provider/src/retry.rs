@@ -5,7 +5,7 @@
 //! states a restriction. Only transient failures retry the same request.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,17 +27,34 @@ use crate::provider::{
 // Configuration
 // ---------------------------------------------------------------------------
 
-tokio::task_local! {
-    // An adapter that learnt a restriction from a rejected request lets
-    // the retry layer open a fresh attempt for the corrected request.
-    static CORRECTED: Arc<std::sync::atomic::AtomicBool>;
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Correction {
+    /// The provider stated a restriction the adapter has already learnt.
+    Learned,
+    /// Try an alternative once, keeping the original failure if it fails.
+    Trial,
 }
 
-/// Captured when opening the stream, before the adapter spawns its sender.
-/// Without a retry layer the adapter makes the corrected request itself.
-pub(crate) fn correction_reporter() -> Option<impl FnOnce()> {
+tokio::task_local! {
+    static CORRECTED: Arc<OnceLock<Correction>>;
+    // Only the trial attempt and its snapshot use the alternative. Other
+    // calls to the same model continue to use the normal request.
+    static TRYING: bool;
+}
+
+pub(crate) fn trying_correction() -> bool {
+    TRYING.try_with(|trying| *trying).unwrap_or(false)
+}
+
+pub(crate) fn trial_request<T>(build: impl FnOnce() -> T) -> T {
+    TRYING.sync_scope(true, build)
+}
+
+/// Captured before spawning the sender. A bare adapter makes the
+/// corrected request itself. Whole replies share the flag across retries.
+pub(crate) fn correction_reporter() -> Option<impl FnOnce(Correction) -> bool> {
     let corrected = CORRECTED.try_with(Arc::clone).ok()?;
-    Some(move || corrected.store(true, std::sync::atomic::Ordering::Release))
+    Some(move |kind| corrected.set(kind).is_ok())
 }
 
 /// A bare adapter has no attempt recorder to resend a corrected request.
@@ -46,18 +63,34 @@ pub(crate) async fn resend_stream(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    first_refusal: Option<StreamChunk>,
 ) {
+    let trying = first_refusal.is_some();
     if tx
         .send(StreamChunk::ProviderRequestSent {
-            request: provider.provider_request_snapshot(&request, true),
+            request: TRYING.sync_scope(trying, || {
+                provider.provider_request_snapshot(&request, true)
+            }),
             destination: provider.provider_request_destination(&request, true),
         })
         .is_err()
     {
         return;
     }
-    let mut stream = provider.stream(request);
+    let mut stream = TRYING.sync_scope(trying, || provider.stream(request));
+    let mut output_started = false;
     while let Some(chunk) = stream.next().await {
+        output_started |= contains_user_visible_content(&chunk);
+        if !output_started
+            && matches!(
+                chunk,
+                StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }
+            )
+            && let Some(first) = first_refusal
+        {
+            let _ = tx.send(first);
+            return;
+        }
         if tx.send(chunk).is_err() {
             return;
         }
@@ -276,9 +309,16 @@ impl LlmProvider for RetryProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         let mut attempt = 0u32;
         let mut resent_at_learned_limit = false;
+        let corrected = Arc::new(OnceLock::new());
         loop {
             let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match self.inner.complete_reporting(request.clone(), report).await {
+            match CORRECTED
+                .scope(
+                    corrected.clone(),
+                    self.inner.complete_reporting(request.clone(), report),
+                )
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if !matches!(
@@ -319,11 +359,15 @@ impl LlmProvider for RetryProvider {
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let mut attempt = 0u32;
         let mut resent_at_learned_limit = false;
+        let corrected = Arc::new(OnceLock::new());
         loop {
             let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match self
-                .inner
-                .complete_with_tools_reporting(request.clone(), report)
+            match CORRECTED
+                .scope(
+                    corrected.clone(),
+                    self.inner
+                        .complete_with_tools_reporting(request.clone(), report),
+                )
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -371,13 +415,16 @@ impl LlmProvider for RetryProvider {
             let mut attempt = 0u32;
             let mut active_retry: Option<u32> = None;
             let mut resent_after_refusal = false;
+            let mut first_refusal = None;
 
             loop {
                 if tx.is_closed() {
                     return;
                 }
                 let limit_before = provider_output_limit(inner.as_ref(), request.model.as_deref());
-                let snapshot = inner.provider_request_snapshot(&request, true);
+                let trying = first_refusal.is_some();
+                let snapshot =
+                    TRYING.sync_scope(trying, || inner.provider_request_snapshot(&request, true));
                 let mut attempt_record = ProviderAttemptRecord {
                     provider: snapshot["provider"]
                         .as_str()
@@ -413,9 +460,11 @@ impl LlmProvider for RetryProvider {
                 }
                 // Everything beneath, down to what stands around the
                 // request, reads this attempt's name as its record has it.
-                let corrected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let corrected = Arc::new(OnceLock::new());
                 let mut stream = opening_attempt(AttemptId(attempt_record.id.clone()), || {
-                    CORRECTED.sync_scope(corrected.clone(), || inner.stream(request.clone()))
+                    CORRECTED.sync_scope(corrected.clone(), || {
+                        TRYING.sync_scope(trying, || inner.stream(request.clone()))
+                    })
                 });
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
@@ -607,15 +656,26 @@ impl LlmProvider for RetryProvider {
 
                 if matches!(terminal, StreamChunk::Error { .. })
                     && !resent_after_refusal
-                    && (corrected.load(std::sync::atomic::Ordering::Acquire)
+                    && (corrected.get().is_some()
                         || (request.max_tokens.is_none()
                             && provider_output_limit(inner.as_ref(), request.model.as_deref())
                                 != limit_before))
                 {
                     resent_after_refusal = true;
+                    if corrected.get() == Some(&Correction::Trial) {
+                        first_refusal = Some(terminal);
+                    }
                     continue;
                 }
 
+                // Both attempts keep their actual errors in the record.
+                // Only the first decides normal retries and what is shown.
+                let terminal = match terminal {
+                    StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } => {
+                        first_refusal.take().unwrap_or(terminal)
+                    }
+                    other => other,
+                };
                 let permanent = match &terminal {
                     StreamChunk::Error { message } => is_permanent_stream_error(message),
                     StreamChunk::ProviderClientUnavailable { .. }
