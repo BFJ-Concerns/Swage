@@ -93,9 +93,11 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      The result gives `default_effort` as it applies to a turn, including any adjustment to a \
      supported level. If the provider stops offering a control, a saved default can remain. \
      A null `default_effort` with source `model` or `listing` means that default is not sent. \
-     A null source means there is no default. A model whose only control is an on/off switch \
-     carries `effort_switches_reasoning: true`. Its `default_effort` of `off` starts sessions \
-     with reasoning off. Every other level turns it on at a depth the model chooses.\n\n\
+     A null source means there is no default. Only a `switch` carries \
+     `effort_switches_reasoning: true`. A request for `off` switches reasoning off \
+     and any other level switches it on at a depth the model chooses. With `off_only`, \
+     an explicit `off` disables reasoning. On Anthropic this sets `thinking.type` to `disabled`. \
+     Swage omits any other requested level, leaving reasoning to the model's own default.\n\n\
      It applies when the person asks which providers or models are configured, or asks for one \
      of these settings to be changed. A request to make a provider the default is a request for \
      one of its models to become the installation's default model; where the provider serves \
@@ -154,7 +156,9 @@ pub(super) const EFFORT_DESCRIPTION: &str = "For update, declare the reasoning c
      all accepted levels, each once, drawn from `minimal`, `low`, `medium`, `high`, `xhigh` \
      and `max`. Express `off` through `can_disable`. For `budget`, include `min_tokens` and \
      `max_tokens`, non-negative integers with the minimum no greater than the maximum. \
-     For `switch` (on/off only) and `none` (no effort control), `control` is the only field. \
+     Where the model takes neither levels nor a budget, give only `control`. Use `switch` \
+     if Swage can turn reasoning both on and off, `off_only` if it can only turn reasoning \
+     off, and `none` if it can do neither. \
      Null clears the override. Omit to keep it. `default_effort` chooses the starting effort. \
      Swage refuses controls the provider cannot carry. A switch that depends on the \
      listing for its request field works only once the listing names that field.";
@@ -198,7 +202,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update, choose the starting effort for sessions on this model that have no effort of their own. Use `effort` to declare the control the model accepts. `model_list` shows which levels it serves as requested. For an unsupported level, Swage uses the next lower reasoning level or, failing that, the lowest. Only `off` can switch reasoning off. On a switch, every other level turns reasoning on at the model's own depth. An empty list means there is no control. To set a default, even `off`, the model must have a usable control after the update. Null clears the model's default. The provider's listed default then applies where supported. A listed on/off default applies only to a switch. With no default or session choice, requests carry no effort setting."
+                "description": "For update, choose the starting effort for sessions on this model that have no effort of their own. Use `effort` to declare the control the model accepts. `model_list` shows which levels it serves as requested. If the control after the update is `off_only`, Swage refuses a new default other than `off`. With `switch`, `off` turns reasoning off and every other level turns it on at the model's own depth. With named levels or a budget, an unsupported level falls back to the next lower reasoning level or, failing that, the lowest. Only an explicit `off` can turn reasoning off. An empty list means the model takes no effort setting and Swage refuses any new default. Null clears the model's default. The provider's listed default then applies where supported. A listed on/off default applies only to a switch. With no default or session choice, requests carry no effort setting."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
