@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::super::program::Program;
-use super::super::{ATTEMPT_ROUTE, process::Installed, run_turn};
+use super::super::{ATTEMPT_ROUTE, run_turn};
 use super::*;
 use crate::test_support::NamedTool;
 use swage_tool::dispatch::ToolDispatcher;
@@ -320,7 +320,7 @@ impl Scripted {
             })),
             program: Program::Codex,
             command: "codex".to_owned(),
-            launcher: Arc::new(Installed),
+            launcher: state.installed_programs.clone(),
             on_own_setup: false,
             model: "fake-codex".to_string(),
             provider_id: "test-codex".to_owned(),

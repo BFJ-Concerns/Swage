@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 /// In-memory storage for testing.
 pub(crate) struct MockStorage {
+    secret_values: swage_core::RegisteredSecretValues,
     pub(crate) db: Mutex<InMemoryDb>,
     pub(crate) activity_write: Mutex<()>,
     remove_completed_turn_on_read: AtomicBool,
@@ -986,6 +987,7 @@ impl InMemoryDb {
 impl MockStorage {
     pub(crate) fn new() -> Self {
         Self {
+            secret_values: Default::default(),
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_next_turn_read: AtomicBool::new(false),
@@ -5786,7 +5788,7 @@ fn mock_secret_record(
 #[async_trait]
 impl swage_storage::store::SecretStore for MockStorage {
     fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
-        swage_core::RegisteredSecretValues::default()
+        self.secret_values.clone()
     }
 
     async fn stored_keys_among(

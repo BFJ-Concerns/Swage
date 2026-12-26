@@ -435,7 +435,7 @@ pub(super) async fn launch_turn_runtime(
             reach,
             program,
             command: crate::installed_program::account::command(program, provider),
-            launcher: Arc::new(crate::installed_program::process::Installed),
+            launcher: state.installed_programs.clone(),
             on_own_setup: crate::installed_program::account::on_own_setup(program, provider),
             model: model_name.to_owned(),
             provider_id: provider_id.to_owned(),

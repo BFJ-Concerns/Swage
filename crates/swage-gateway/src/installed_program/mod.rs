@@ -149,6 +149,8 @@ impl ProgramTurn {
             }
             Failure::Failed(why) => format!("{name} did not finish the turn: {why}"),
         };
+        // Whoever the program calls can repeat the key it was handed.
+        let words = self.turn.safe_reply(&words);
         let error = AgentError::ProviderFailed(ProviderError::InvalidResponse(words.clone()));
         (words, error)
     }

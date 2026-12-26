@@ -554,6 +554,9 @@ async fn run_admitted(
             "Failed to register the Codex auth store as governed secrets: {error}"
         ));
     }
+    if let Err(error) = crate::installed_program::process::clear_run_files(&state.config_root) {
+        warn!(%error, "files an installed program was given in an earlier run could not be removed");
+    }
     if let Err(error) = recover_worktrees_after_crash(&state).await {
         return Err(format!("Worktree startup recovery failed: {error}"));
     }

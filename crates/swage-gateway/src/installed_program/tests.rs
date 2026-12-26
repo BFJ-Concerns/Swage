@@ -22,7 +22,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex,
 };
 
-use super::process::{Launch, Running};
+use super::process::{Installed, Launch, Running};
 use super::*;
 use crate::test_support::{MockStorage, NamedTool};
 
@@ -86,6 +86,9 @@ struct Playing {
     parts: Mutex<VecDeque<Part>>,
     played: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     home: PathBuf,
+    /// Where the person has moved Claude Code's own folder to.
+    moved_to: Option<PathBuf>,
+    installed: Installed,
 }
 
 impl Launcher for Playing {
@@ -119,8 +122,20 @@ impl Launcher for Playing {
         Ok(Running::over(input, output))
     }
 
-    fn home(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
+    fn variable(&self, name: &str) -> Option<OsString> {
+        match name {
+            "HOME" => Some(self.home.clone().into()),
+            "CLAUDE_CONFIG_DIR" => self.moved_to.clone().map(OsString::from),
+            _ => None,
+        }
+    }
+
+    fn folder(&self) -> std::io::Result<tempfile::TempDir> {
+        self.installed.folder()
+    }
+
+    fn conceal(&self, value: &str) {
+        self.installed.conceal(value);
     }
 }
 
@@ -201,6 +216,8 @@ struct Session {
     /// Whether the person lets the program work on whatever it is set up
     /// with.
     on_own_setup: bool,
+    /// Where the person has moved Claude Code's own folder to.
+    moved_to: Option<PathBuf>,
     steps: Option<Arc<Steps>>,
     /// Whether the session's files are on this machine.
     here: bool,
@@ -296,6 +313,7 @@ impl Session {
             }),
             provider_id: "subscription",
             on_own_setup: false,
+            moved_to: None,
             steps: None,
             here: true,
             schema: None,
@@ -371,6 +389,11 @@ impl Session {
             parts: Mutex::new(parts.into_iter().collect()),
             played: Mutex::default(),
             home: self.folder.path().join("home"),
+            moved_to: self.moved_to.clone(),
+            installed: Installed::new(
+                self.folder.path().join("data"),
+                self.state.storage.registered_secret_values(),
+            ),
         });
         let workspace = self.workspace();
         let mut config =
@@ -1094,10 +1117,80 @@ async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_
         "a token it was given (oauth_token)"
     );
 
+    // The folder the person keeps the program's own files in is the one it
+    // is run with and the one its settings are read from.
+    let moved = session.folder.path().join("claude");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(
+        moved.join("settings.json"),
+        json!({ "env": { "ANTHROPIC_BASE_URL": "https://moved.example" } }).to_string(),
+    )
+    .unwrap();
+    session.moved_to = Some(moved.clone());
+    session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("moved", "Hello.", move |stage, _| {
+                let given: Value =
+                    serde_json::from_str(&stage.argument_file("--settings")).unwrap();
+                assert_eq!(given["env"]["ANTHROPIC_BASE_URL"], "https://moved.example");
+                let kept_in = ("CLAUDE_CONFIG_DIR", moved.into_os_string());
+                assert!(stage.launch.environment.contains(&kept_in));
+            })],
+        )
+        .await;
+    session.moved_to = None;
+
     std::fs::write(&settings, "{").unwrap();
     let unread = session.run(vec![user("Hello?")], "Hello?", []).await;
     let error = unread.result.as_ref().unwrap_err().to_string();
     assert!(error.contains("settings.json could not be read"), "{error}");
+}
+
+/// A key a run is handed from the person's settings is shown to nobody where
+/// their gateway repeats it, whichever part of the settings it came in.
+#[tokio::test]
+async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.sign_in =
+        Some(r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#);
+    session.on_own_setup = true;
+    let settings = session.folder.path().join("home/.claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let held = json!({ "env": {
+        "ANTHROPIC_BASE_URL": "https://me:addressed-7Kq2@gateway.example",
+        "ANTHROPIC_AUTH_TOKEN": "handed-over-9Xw4",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: builders\nX-Api-Key: in-a-header-3Vb8",
+    }});
+    std::fs::write(&settings, held.to_string()).unwrap();
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "401 for builders: no such key as handed-over-9Xw4, \
+                                   in-a-header-3Vb8 or addressed-7Kq2",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    let error = ran.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("401 for builders"), "{error}");
+    let told = format!(
+        "{error} {:?} {:?}",
+        ran.events,
+        session.turn(ran.turn_id).await
+    );
+    for key in ["handed-over-9Xw4", "in-a-header-3Vb8", "addressed-7Kq2"] {
+        assert!(!told.contains(key), "{key} in {told}");
+    }
 }
 
 /// The program's own conversation holds what was said as it was said, so

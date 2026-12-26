@@ -504,6 +504,8 @@ pub struct GatewayState {
     pub pairing_codes: Arc<AsyncMutex<HashMap<String, PairingCodeRecord>>>,
     /// Canonical secret-management and resolution surface.
     pub secret_manager: Arc<SecretManager>,
+    /// What starts the makers' programs that turns can run in.
+    pub(crate) installed_programs: Arc<crate::installed_program::process::Installed>,
     /// Configured Telegram bot client, if the channel is enabled.
     pub telegram: Option<Arc<TelegramClient>>,
     /// Recently produced recovery exports available for operator download.
@@ -683,6 +685,10 @@ impl AppState {
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
         let tool_dispatcher = Arc::new(tool_dispatcher);
+        let installed_programs = Arc::new(crate::installed_program::process::Installed::new(
+            config_root.clone(),
+            storage.registered_secret_values(),
+        ));
         let codex_supervisor = AppServerSupervisor::new(codex_app_server(&config, &config_root));
         let worktree_root = config_root.join(crate::worktree::WORKTREES_DIR);
         let plugins = Arc::new(crate::plugin::PluginService::new(
@@ -771,6 +777,7 @@ impl AppState {
             agent_definition_writes: Arc::new(AsyncMutex::new(())),
             pairing_codes: Arc::new(AsyncMutex::new(HashMap::new())),
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
+            installed_programs,
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             fresh_start: None,

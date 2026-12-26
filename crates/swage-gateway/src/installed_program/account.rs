@@ -16,7 +16,7 @@ use swage_protocol::client::provider_signin::{
 };
 use swage_protocol::client::settings::DiscoveredModel;
 
-use super::process::{Installed, Launch, Launcher};
+use super::process::{Launch, Launcher};
 use super::program::{Failure, Heard, Program, Task, start};
 use super::{antigravity, claude, codex};
 use crate::state::AppState;
@@ -61,7 +61,7 @@ pub(crate) async fn sign_in_state(
         return codex::sign_in_state(state).await;
     }
     state_from(
-        &Installed,
+        state.installed_programs.as_ref(),
         program,
         &command(program, provider),
         on_own_setup(program, provider),
@@ -139,7 +139,8 @@ pub(super) async fn ensure_allowed(
 /// What a program works on.
 #[derive(Debug, PartialEq, Eq)]
 enum SignIn {
-    /// The person's own plan, with their address where the program gives it.
+    /// The person's own account, with their address where the program gives
+    /// it.
     OnPlan {
         email: Option<String>,
     },
@@ -168,6 +169,10 @@ async fn sign_in(
         Program::Codex => return Err(unclear()),
         Program::Antigravity => ["login", "--status"].map(Into::into).into(),
         Program::ClaudeCode => {
+    let environment = match program {
+        Program::ClaudeCode => claude::folder_moved(launcher),
+        Program::Antigravity | Program::Codex => Vec::new(),
+    };
             let mut args = claude::settings_read(setup.as_ref());
             args.extend(["auth", "status"].map(Into::into));
             args
@@ -178,7 +183,7 @@ async fn sign_in(
         Launch {
             command: command.to_owned(),
             args,
-            environment: Vec::new(),
+            environment,
             directory: directory.map(Path::to_owned),
         },
     )?;
@@ -192,8 +197,8 @@ async fn sign_in(
         Program::Codex => Err(unclear()),
     }?;
     // A program may end with an error to say that nobody is signed in, and
-    // not where somebody is.
-    if matches!(sign_in, SignIn::OnPlan { .. }) && !output.succeeded {
+    // not where somebody is, on whatever account.
+    if sign_in != SignIn::None && !output.succeeded {
         return Err(unclear());
     }
     Ok(sign_in)
@@ -271,10 +276,11 @@ pub(crate) async fn models(
 ) -> Result<Vec<DiscoveredModel>, String> {
     let command = command(program, provider);
     match program {
-        Program::Antigravity => answered(program, antigravity::models(&Installed, &command)).await,
+        Program::Antigravity => answered(program, antigravity::models(launcher, &command)).await,
         Program::ClaudeCode => {
             let on_own_setup = on_own_setup(program, provider);
-            answered(program, claude::models(&Installed, &command, on_own_setup)).await
+            answered(program, claude::models(launcher, &command, on_own_setup)).await
+    let launcher = state.installed_programs.as_ref();
         }
         Program::Codex => codex::models(state).await,
     }
@@ -307,6 +313,7 @@ mod tests {
 
     fn on_plan(email: Option<&str>) -> SignIn {
         SignIn::OnPlan {
+    use super::super::process::Installed;
             email: email.map(str::to_owned),
         }
     }
@@ -402,7 +409,24 @@ mod tests {
                 format!("echo 'Signed in as someone@example.com (Google OAuth).'\nexit {exit}\n");
             std::fs::write(&program, script).unwrap();
             let command = program.to_str().unwrap();
-            let state = state_from(&ThroughAShell, Program::Antigravity, command, false).await;
+            let launcher = ThroughAShell::keeping_files_in(folder.path());
+            let state = state_from(&launcher, Program::Antigravity, command, false).await;
+            assert_eq!(state.is_ok(), taken, "exit {exit}");
+        }
+    }
+
+    /// A check that fails says nothing of an account the person let the
+    /// program work on, any more than of their plan.
+    #[tokio::test]
+    async fn a_failed_check_gives_no_turn_to_a_program_on_its_own_setup() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("claude");
+        for (exit, taken) in [(0, true), (1, false)] {
+            let said = r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#;
+            std::fs::write(&program, format!("echo '{said}'\nexit {exit}\n")).unwrap();
+            let launcher = ThroughAShell::keeping_files_in(folder.path());
+            let command = program.to_str().unwrap();
+            let state = state_from(&launcher, Program::ClaudeCode, command, true).await;
             assert_eq!(state.is_ok(), taken, "exit {exit}");
         }
     }
@@ -425,7 +449,7 @@ echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty
             (true, ProviderSignInStatus::SignedIn, "settings"),
         ] {
             let state = state_from(
-                &ThroughAShell,
+                &ThroughAShell::keeping_files_in(folder.path()),
                 Program::ClaudeCode,
                 program.to_str().unwrap(),
                 on_own_setup,
@@ -442,16 +466,22 @@ echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty
     /// Runs a script as [`Installed`] would, without executing its file: one
     /// just written may be open in another test's child, and the system then
     /// refuses to run it.
-    struct ThroughAShell;
+    struct ThroughAShell(Installed);
+
+    impl ThroughAShell {
+        fn keeping_files_in(folder: &Path) -> Self {
+            Self(Installed::new(folder.to_owned(), Default::default()))
+        }
+    }
 
     impl Launcher for ThroughAShell {
         fn launch(&self, mut launch: Launch) -> std::io::Result<super::super::process::Running> {
             launch.args.insert(0, launch.command.into());
             launch.command = "sh".to_owned();
-            Installed.launch(launch)
+            self.0.launch(launch)
         }
 
-        fn home(&self) -> Option<std::path::PathBuf> {
+        fn variable(&self, _: &str) -> Option<OsString> {
             None
         }
     }
@@ -459,6 +489,14 @@ echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty
     #[test]
     fn the_command_to_sign_in_starts_the_program_the_provider_names() {
         let named = |command: Option<&str>| ProviderEndpointConfig {
+
+        fn folder(&self) -> std::io::Result<tempfile::TempDir> {
+            self.0.folder()
+        }
+
+        fn conceal(&self, value: &str) {
+            self.0.conceal(value);
+        }
             command: command.map(str::to_owned),
             ..Default::default()
         };

@@ -10,6 +10,7 @@
 //! in, calls its model and runs its agent as it always does.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -21,8 +22,28 @@ use super::link::{SERVER_NAME, ToolLink};
 use super::process::{Launch, Launcher, Running};
 use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count, start};
 
-/// What the program is told in its environment.
-fn environment() -> Vec<(&'static str, OsString)> {
+/// Where the person has moved the program's own folder to, which holds its
+/// sign-in, its settings and its conversations.
+const FOLDER_VARIABLE: &str = "CLAUDE_CONFIG_DIR";
+
+/// What has the program find its folder where the person keeps it.
+pub(super) fn folder_moved(launcher: &dyn Launcher) -> Vec<(&'static str, OsString)> {
+    launcher
+        .variable(FOLDER_VARIABLE)
+        .map(|folder| (FOLDER_VARIABLE, folder))
+        .into_iter()
+        .collect()
+}
+
+/// The environment the program answers in.
+fn environment(launcher: &dyn Launcher) -> Vec<(&'static str, OsString)> {
+    let mut environment = told();
+    environment.extend(folder_moved(launcher));
+    environment
+}
+
+/// What the program is told in its environment, whoever it works for.
+fn told() -> Vec<(&'static str, OsString)> {
     [
         // A tool may work, or wait on the person, for as long as it needs.
         ("MCP_TOOL_TIMEOUT", "100000000"),
@@ -118,7 +139,7 @@ fn setup_in(settings: &Value) -> Value {
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     variables.extend(
-        environment()
+        told()
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_string_lossy().into())),
     );
@@ -131,13 +152,74 @@ fn setup_in(settings: &Value) -> Value {
     setup
 }
 
+/// What of a variable the person's settings give the program could sign
+/// somebody in: all of it where its name says so, and of an address or a list
+/// of headers the part that does.
+fn secrets_in(variable: &str, value: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if variable == "ANTHROPIC_CUSTOM_HEADERS" {
+        for (name, value) in value.lines().filter_map(|line| line.split_once(':')) {
+            if names_a_secret(name) {
+                let value = value.trim();
+                // An `Authorization` names its scheme first.
+                let value = value.split_once(' ').map_or(value, |(_, value)| value);
+                secrets.push(value.to_owned());
+            }
+        }
+    } else if let Ok(address) = url::Url::parse(value)
+        && address.has_host()
+    {
+        secrets.extend(address.password().map(str::to_owned));
+        let parameters = address.query_pairs();
+        secrets.extend(
+            parameters
+                .filter(|(name, _)| names_a_secret(name))
+                .map(|(_, value)| value.into_owned()),
+        );
+    } else if names_a_secret(variable) {
+        secrets.push(value.to_owned());
+    }
+    // A stand-in such as `none`, and a switch, are words that turn up in any
+    // text.
+    secrets.retain(|secret| secret.trim().len() >= SHORTEST_KEY);
+    secrets
+}
+
+/// The fewest characters of what is taken for a key.
+const SHORTEST_KEY: usize = 8;
+
+fn names_a_secret(name: &str) -> bool {
+    let parts = name.trim().split(['_', '-']);
+    !name.ends_with("_MS")
+        && parts.map(str::to_ascii_uppercase).any(|part| {
+            matches!(
+                part.as_str(),
+                "KEY"
+                    | "APIKEY"
+                    | "TOKEN"
+                    | "SECRET"
+                    | "PASSWORD"
+                    | "PASSWD"
+                    | "PASS"
+                    | "PASSPHRASE"
+                    | "AUTH"
+                    | "AUTHORIZATION"
+                    | "COOKIE"
+            )
+        })
+}
+
 impl OwnSetup {
     /// What the program that `launcher` starts is set up to work on. The
     /// file may hold a key, so nobody else on the machine may read it.
     pub(super) async fn of(launcher: &dyn Launcher) -> Result<Self, Failure> {
-        let settings = match launcher.home() {
-            Some(home) => {
-                let path = home.join(".claude").join("settings.json");
+        let folder = launcher
+            .variable(FOLDER_VARIABLE)
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(launcher.variable("HOME")?).join(".claude")));
+        let settings = match folder {
+            Some(folder) => {
+                let path = folder.join("settings.json");
                 let unreadable = |error: &dyn std::fmt::Display| {
                     Failure::Failed(format!(
                         "its settings file {} could not be read: {error}",
@@ -156,14 +238,17 @@ impl OwnSetup {
             }
             None => Value::Null,
         };
-        let folder = own_folder().map_err(|error| unwritten(&error))?;
-        let file = private_file(
-            folder.path(),
-            "setup.json",
-            &setup_in(&settings).to_string(),
-        )
-        .await
-        .map_err(|error| unwritten(&error))?;
+        let setup = setup_in(&settings);
+        for (name, value) in setup["env"].as_object().into_iter().flatten() {
+            let value = value.as_str().unwrap_or_default();
+            for secret in secrets_in(name, value) {
+                launcher.conceal(&secret);
+            }
+        }
+        let folder = launcher.folder().map_err(|error| unwritten(&error))?;
+        let file = private_file(folder.path(), "setup.json", &setup.to_string())
+            .await
+            .map_err(|error| unwritten(&error))?;
         Ok(Self {
             file,
             _folder: folder,
@@ -190,10 +275,6 @@ pub(super) fn settings_read(setup: Option<&OwnSetup>) -> Vec<OsString> {
         args.extend(["--settings".into(), setup.file.clone()]);
     }
     args
-}
-
-fn own_folder() -> std::io::Result<tempfile::TempDir> {
-    tempfile::Builder::new().prefix("swage-turn-").tempdir()
 }
 
 fn unwritten(error: &std::io::Error) -> Failure {
@@ -264,7 +345,7 @@ impl Worker for ClaudeCode {
 async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(), Failure> {
     let unwritten = |error: std::io::Error| unwritten(&error);
     let setup = OwnSetup::if_allowed(task.launcher, on_own_setup).await?;
-    let files = own_folder().map_err(unwritten)?;
+    let files = task.launcher.folder().map_err(unwritten)?;
     let config = mcp_config(link).to_string();
     let config = private_file(files.path(), "tools.json", &config)
         .await
@@ -297,7 +378,7 @@ async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(),
         Launch {
             command: task.command.to_owned(),
             args,
-            environment: environment(),
+            environment: environment(task.launcher),
             directory: Some(task.directory.to_owned()),
         },
     )?;
@@ -470,7 +551,7 @@ pub(super) async fn models(
         Launch {
             command: command.to_owned(),
             args,
-            environment: environment(),
+            environment: environment(launcher),
             directory: None,
         },
     )?;
