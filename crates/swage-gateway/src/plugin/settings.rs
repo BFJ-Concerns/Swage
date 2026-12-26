@@ -467,6 +467,7 @@ mod tests {
     /// The installation has one tool and lists no voice model.
     fn offered() -> SettingsChoicesResponse {
         SettingsChoicesResponse {
+            unavailable_tool_names: None,
             catalogues: vec![OfferedCatalogue {
                 catalogue: SettingsCatalogue::Tool,
                 choices: vec![SettingsChoice::named("web_search")],

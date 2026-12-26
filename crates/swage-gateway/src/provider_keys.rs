@@ -134,6 +134,47 @@ struct Reads {
 pub(crate) struct ProviderKeys {
     secret_manager: SecretManager,
     read: Arc<Mutex<Reads>>,
+    /// For turns and model checks which can outlive their endpoint.
+    running: Option<AppState>,
+}
+
+/// A saved destination must still exist. A topic or agent can use the
+/// same credential as the installation at a different saved address.
+pub(crate) fn check_key_destination(
+    state: &AppState,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<(), ProviderError> {
+    let matches = |entry: &swage_config::ProviderEndpointConfig| {
+        crate::settings::same_endpoint(entry, provider)
+    };
+    let running = {
+        let running = state
+            .runtime_config
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let entries = &running.providers.entries;
+        if entries.values().any(matches) {
+            return Ok(());
+        }
+        running.clone()
+    };
+    if crate::settings::scope_files::scope_layers(&state.config_root)
+        .into_iter()
+        .any(|layer| {
+            swage_config::overlay_scope_configuration(
+                running.clone(),
+                &state.config_root,
+                &layer.scope,
+                layer.agent.as_deref(),
+            )
+            .is_ok_and(|scope| scope.providers.entries.values().any(matches))
+        })
+    {
+        return Ok(());
+    }
+    Err(ProviderError::InvalidConfig {
+        message: "The provider address or key has changed. Save the provider and try again.".into(),
+    })
 }
 
 impl ProviderKeys {
@@ -142,6 +183,14 @@ impl ProviderKeys {
         Self {
             secret_manager: secret_manager.clone(),
             read: Arc::default(),
+            running: None,
+        }
+    }
+
+    pub(crate) fn for_call(state: &AppState) -> Self {
+        Self {
+            running: Some(state.clone()),
+            ..Self::new(&state.secret_manager)
         }
     }
 
@@ -167,20 +216,31 @@ impl ProviderKeys {
         source: KeySource,
         provider: &swage_config::ProviderEndpointConfig,
     ) -> KeyRead {
-        if let Some(known) = read.known.get(&source) {
-            return Ok(known.key.clone());
-        }
-        let crate::startup::ProviderKeyRead {
-            key,
-            secret_changed_at,
-        } = crate::startup::read_provider_api_key(provider, &self.secret_manager).await?;
-        read.known.insert(
-            source,
-            Known {
-                key: key.clone(),
+        let key = if let Some(known) = read.known.get(&source) {
+            known.key.clone()
+        } else {
+            let crate::startup::ProviderKeyRead {
+                key,
                 secret_changed_at,
-            },
-        );
+            } = crate::startup::read_provider_api_key(provider, &self.secret_manager).await?;
+            read.known.insert(
+                source.clone(),
+                Known {
+                    key: key.clone(),
+                    secret_changed_at,
+                },
+            );
+            key
+        };
+
+        // The address may have moved in an earlier save, with the key
+        // rotated separately. Check after the read, so a rotation while
+        // reading cannot pair the new key with the earlier endpoint.
+        if let Some(state) = &self.running
+            && key.is_some()
+        {
+            check_key_destination(state, provider)?;
+        }
         Ok(key)
     }
 
@@ -840,6 +900,191 @@ mod tests {
 
     async fn save_provider_sending(state: &AppState, reference: &str) {
         save_providers(state, "http://127.0.0.1:9/v1", reference, None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_key_follows_the_saved_topic_or_agent_endpoint() {
+        let (state, home) = gateway();
+        let secret = file_secret(
+            &state.secret_manager,
+            &home.path().join("key"),
+            Some("scoped-key"),
+        )
+        .await;
+        let endpoint = provider(&secret.reference);
+        save_provider_sending(&state, &secret.reference).await;
+        let keys = ProviderKeys::for_call(&state);
+        for directory in ["topics/orchard", "topics/orchard/agents/coder"] {
+            let path = home.path().join(directory).join("config.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!(
+                "[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://provider.invalid'\napi_key_secret_ref = '{}'\n", secret.reference
+            )).unwrap();
+            assert_eq!(
+                keys.key(&endpoint).await.unwrap().as_deref(),
+                Some("scoped-key")
+            );
+            std::fs::remove_file(path).unwrap();
+            assert!(keys.key(&endpoint).await.is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_provider_can_share_an_environment_variable() {
+        let (state, home) = gateway();
+        let mut endpoint = provider("unused");
+        endpoint.api_key_secret_ref = None;
+        endpoint.api_key_env = Some("SHARED_KEY".into());
+        let mut installation = endpoint.clone();
+        installation.base_url = Some("https://installation.invalid".into());
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .providers
+            .entries
+            .insert("other".into(), installation);
+        let directory = home.path().join("topics/orchard/agents/coder");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("config.toml"),
+            "[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://provider.invalid'\napi_key_env = 'SHARED_KEY'\n").unwrap();
+        check_key_destination(&state, &endpoint).unwrap();
+        endpoint.base_url = Some("https://unsaved.invalid".into());
+        assert!(check_key_destination(&state, &endpoint).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_and_check_keep_a_replacement_key_off_the_previous_address() {
+        change_address_and_key(false, None, None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_and_check_keep_a_later_rotation_off_the_previous_address() {
+        change_address_and_key(true, None, None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_key_stays_off_the_old_route_when_its_reference_leaves() {
+        for remove in [false, true] {
+            change_address_and_key(true, Some(remove), None).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_key_leaves_the_scoped_provider_on_its_own_key() {
+        for directory in [
+            "topics/orchard",
+            "topics/orchard/agents/coder",
+            "general/agents/coder",
+        ] {
+            for remove in [true, false] {
+                change_address_and_key(true, Some(remove), Some(directory)).await;
+            }
+        }
+    }
+
+    async fn change_address_and_key(
+        separate_saves: bool,
+        remove: Option<bool>,
+        scoped: Option<&str>,
+    ) {
+        let (state, _home) = gateway();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let (base_url, seen, server) = capturing_endpoint().await;
+        let save = |url: &str, key: &str, reference: Option<String>| {
+            serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": { "protocol": "openai", "base_url": url, "api_key": key, "api_key_secret_ref": reference }},
+            "default_model": "local:m0",
+            "models": {"local:m0": {"provider_id": "local", "model_id": "m0", "aliases": []}},
+            "generation_presets": {},
+        })).unwrap()
+        };
+        let first = crate::settings::save_settings(&state, save(&base_url, "fixture-one", None))
+            .await
+            .unwrap();
+        let config = state.active_config();
+        let turn = crate::startup::selected_model_provider(&state, &config).await;
+        turn.complete(request()).await.unwrap();
+        let reference = first.providers["local"].api_key_secret_ref.clone();
+        if let Some(directory) = scoped {
+            let name = if directory.starts_with("general") {
+                "other"
+            } else {
+                "local"
+            };
+            let directory = state.config_root.join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("config.toml"), format!(
+                "[providers.entries.{name}]\nprotocol = 'openai'\nbase_url = '{base_url}'\napi_key_secret_ref = '{}'\n", reference.as_deref().unwrap()
+            )).unwrap();
+        }
+        if separate_saves {
+            save_provider_sending(&state, reference.as_deref().unwrap()).await;
+        }
+        let rotated = crate::settings::save_settings(
+            &state,
+            save("http://127.0.0.1:9/v1", "fixture-two", reference.clone()),
+        )
+        .await
+        .unwrap();
+        if scoped.is_some() {
+            assert_ne!(rotated.providers["local"].api_key_secret_ref, reference);
+        }
+        if let Some(remove) = remove {
+            let mut document = save("http://127.0.0.1:9/v1", "fixture-three", None);
+            if remove {
+                document.providers.clear();
+                document.models.clear();
+                document.default_model.clear();
+                document.default_provider.clear();
+            }
+            crate::settings::save_settings(&state, document)
+                .await
+                .unwrap();
+        }
+        let _ = turn.complete(request()).await;
+        if separate_saves && scoped.is_none() {
+            let listing = crate::settings::list_models(
+                &state,
+                &ProviderKeys::new(&state.secret_manager),
+                "local",
+                &config.providers.entries["local"],
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(listing.to_string().contains("address or key"), "{listing}");
+        }
+        let model = &config.models.entries["local:m0"];
+        let route = swage_config::ProviderRoute {
+            model_key: "local:m0",
+            provider_id: "local",
+            endpoint: &config.providers.entries["local"],
+            model,
+        };
+        if let Ok(check) = crate::startup::unretried_provider(&state, &config, route, |p| p).await {
+            let _ = check.complete(request()).await;
+        }
+        server.abort();
+        if scoped.is_some() {
+            assert_eq!(
+                ProviderKeys::for_call(&state)
+                    .key(&config.providers.entries["local"])
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("fixture-one")
+            );
+        }
+        let received = seen.lock().unwrap();
+        assert!(!received.is_empty());
+        assert!(
+            received
+                .iter()
+                .all(|key| key.as_deref() == Some("Bearer fixture-one")),
+            "unexpected authorisation in {received:?}"
+        );
     }
 
     fn running_built(state: &AppState, provider_id: &str) -> BuiltKey {

@@ -13378,6 +13378,16 @@
               "$ref": "#/components/schemas/OfferedCatalogue"
             },
             "type": "array"
+          },
+          "unavailable_tool_names": {
+            "description": "Previously declared plugin tools absent from the picker. Their\nnames still have meaning in a rule when a bundle is renamed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14706,7 +14716,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },
@@ -14812,7 +14822,7 @@
             "type": "object"
           },
           "deny": {
-            "description": "Tool names or patterns withheld even when allowed.",
+            "description": "Tool names, bundles or patterns withheld even when allowed.",
             "items": {
               "type": "string"
             },

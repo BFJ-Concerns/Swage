@@ -458,11 +458,11 @@ impl Tool for AgentDefinitionTool {
                     "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
                         "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. `*` does not stand for these tools: {named_grants}. The agent keeps one of them only where this list and the installation's {allow_rules} each name it, directly or through a bundle of their own. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
-                        "deny": string_array("Tool names withheld even when allowed."),
+                        "deny": string_array("Tool names, bundles from this definition and patterns withheld even when allowed."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for. These are the only bundles `allow` reads; an empty object when none are defined here."
+                            "description": "Bundle name to the tool names it stands for. Only these bundles apply to `allow` and `deny`. The object is empty when none are defined here."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],

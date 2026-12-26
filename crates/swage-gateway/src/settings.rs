@@ -1422,6 +1422,61 @@ async fn change_settings_adopting(
     .await
 }
 
+/// Check only changes, so a pattern kept by an older installation does
+/// not block unrelated saves. Topic and agent rules can refer to a bundle
+/// they inherit from the installation.
+fn check_tool_rules(
+    root: &std::path::Path,
+    previous: &swage_config::ResolvedConfig,
+    next: &swage_config::ToolPermissionConfig,
+) -> Result<(), ApiError> {
+    let before = &previous.runtime.tools.permissions;
+    for entry in &next.deny {
+        if !before.deny.contains(entry)
+            && entry.contains(['*', '?', '['])
+            && let Err(error) = glob::Pattern::new(entry)
+        {
+            return Err(ApiError::validation(format!(
+                "Tool deny rule '{entry}' is not a valid pattern ({error}). Use * for any text or ? for one character."
+            )));
+        }
+    }
+    if !before
+        .bundles
+        .keys()
+        .any(|name| !next.bundles.contains_key(name))
+    {
+        return Ok(());
+    }
+    crate::security_settings::protect_approval_bundles(
+        &before.bundles,
+        &next.bundles,
+        &before.require_approval,
+    )?;
+    let mut updated = previous.clone();
+    updated.runtime.tools.permissions = next.clone();
+    for layer in scope_files::scope_layers(root) {
+        let overlay = |config| {
+            swage_config::overlay_scope_configuration(
+                config,
+                root,
+                &layer.scope,
+                layer.agent.as_deref(),
+            )
+            .map(|resolved| resolved.runtime.tools.permissions)
+            .map_err(|error| ApiError::validation(error.to_string()))
+        };
+        let prior = overlay(previous.clone())?;
+        let after = overlay(updated.clone())?;
+        crate::security_settings::protect_approval_bundles(
+            &prior.bundles,
+            &after.bundles,
+            &after.require_approval,
+        )?;
+    }
+    Ok(())
+}
+
 /// The save every settings change goes through. Beside the document it
 /// keeps the record of the service addresses agents set: an address a
 /// change from an agent sets is recorded as the agent's, one the person
@@ -1747,16 +1802,33 @@ pub(super) async fn change_catalogue_on_publish(
     }
     let mut credentials = Vec::new();
     for (provider_id, provider) in &requested_providers {
-        let named_by_another = provider
-            .api_key_secret_ref
-            .as_deref()
-            .is_some_and(|reference| {
-                requested_providers.iter().any(|(other, named)| {
-                    other != provider_id && named.api_key_secret_ref.as_deref() == Some(reference)
-                })
-            });
+        // A turn or model check already under way keeps its endpoint and
+        // resolves its reference again. Rotating that reference for another
+        // address would give the old endpoint the new key.
+        let needs_own_key = |id| {
+            let shared = |other: &str, named: &swage_config::ProviderEndpointConfig| {
+                other != provider_id
+                    && named
+                        .api_key_secret_ref
+                        .as_deref()
+                        .and_then(|name| parse_secret_reference(name).ok())
+                        == Some(id)
+            };
+            !previous_config
+                .providers
+                .entries
+                .get(provider_id)
+                .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
+                || providers.iter().any(|(other, named)| shared(other, named))
+                || previous_config
+                    .providers
+                    .entries
+                    .iter()
+                    .any(|(other, named)| shared(other, named))
+                || scope_files::may_share_provider_key(&state.config_root, id)
+        };
         let Some(write) =
-            provider_credential_write(state, provider_id, provider, named_by_another).await?
+            provider_credential_write(state, provider_id, provider, needs_own_key).await?
         else {
             continue;
         };
@@ -1865,6 +1937,11 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
+            check_tool_rules(
+                &state.config_root,
+                &previous_config,
+                &runtime_config.runtime.tools.permissions,
+            )?;
             let refused =
                 scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
             if !refused.is_empty() {
@@ -2882,16 +2959,16 @@ fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String,
 }
 
 /// What a provider's pasted key asks to store: a rotation of the managed
-/// credential it names, or a new managed credential. A credential another
-/// provider names too (`named_by_another`) is left as it is and the pasted
-/// key stored as this provider's own, so that a key pasted for one provider
-/// never changes the key another sends. A key pasted over a credential read
+/// credential it names, or a new managed credential. Only rotate a key
+/// used solely by this provider at the same endpoint. A new endpoint or a
+/// shared credential needs a separate key so an earlier address cannot
+/// receive the replacement. A key pasted over a credential read
 /// from elsewhere is refused, naming where it is read from.
 async fn provider_credential_write(
     state: &AppState,
     provider_id: &str,
     provider: &SaveProviderSettings,
-    named_by_another: bool,
+    needs_own_key: impl FnOnce(uuid::Uuid) -> bool,
 ) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
@@ -2913,7 +2990,7 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
-        if !named_by_another {
+        if !needs_own_key(id) {
             crate::secret::validate_resolved_material(&existing.material_kind, value)?;
             return Ok(Some(CredentialWrite::Rotate {
                 id,
@@ -2965,10 +3042,17 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => keys
-            .key(provider)
-            .await
-            .map_err(|error| ApiError::validation(error.to_string()))?,
+        None => {
+            let key = keys
+                .key(provider)
+                .await
+                .map_err(|error| ApiError::validation(error.to_string()))?;
+            if key.is_some() && provider.api_key_secret_ref.is_some() {
+                crate::provider_keys::check_key_destination(state, provider)
+                    .map_err(|error| ApiError::validation(error.to_string()))?;
+            }
+            key
+        }
     };
     let verdict = swage_provider::PlaintextCredentialVerdict::judge(
         swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
@@ -3992,6 +4076,80 @@ mod tests {
             .await
             .expect_err("removed assembly");
         assert!(error.message().contains("missing-assembly"));
+    }
+
+    fn tool_rules_state(home: &SwageHomeGuard, text: &str) -> AppState {
+        std::fs::write(global_config_path(home.path()), text).unwrap();
+        let config = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_keep_a_bundle_named_for_approval() {
+        let home = SwageHomeGuard::new();
+        let text = "[tools]\nrequire_approval = ['review']\n[tools.bundles]\nreview = ['shell']\n";
+        let state = tool_rules_state(&home, text);
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.bundles.remove("review");
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("the approval would be lost");
+        assert!(error.message().contains("review"), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(global_config_path(home.path())).unwrap(),
+            text
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_keep_a_bundle_another_scope_names_for_approval() {
+        let home = SwageHomeGuard::new();
+        let state = tool_rules_state(&home, "[tools.bundles]\nreview = ['shell']\n");
+        let topic = home.path().join("topics/orchard");
+        std::fs::create_dir_all(&topic).unwrap();
+        std::fs::write(
+            topic.join("config.toml"),
+            "[tools]\nrequire_approval = ['review']\n",
+        )
+        .unwrap();
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.bundles.remove("review");
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("the topic's approval would be lost");
+        assert!(error.message().contains("review"), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_load_bad_patterns_but_refuse_new_ones() {
+        let home = SwageHomeGuard::new();
+        let state = tool_rules_state(&home, "[tools]\ndeny = ['[']\n");
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.deny.push("browser_**".into());
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("invalid pattern");
+        assert!(error.message().contains("browser_**"), "{error:?}");
     }
 
     fn succession_settings_request(context: Option<serde_json::Value>) -> SaveSettingsRequest {

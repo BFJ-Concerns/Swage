@@ -575,25 +575,16 @@ pub(super) fn build_permission_config(
 ) -> PermissionConfig {
     let policy = session_policy(config, install_config);
 
-    let mut deny = config.runtime.tools.permissions.deny.clone();
-    for entry in &install_config.runtime.tools.permissions.deny {
-        if !deny.contains(entry) {
-            deny.push(entry.clone());
-        }
-    }
-
+    let rules = &config.runtime.tools.permissions;
+    let deny = super::joined_denials(rules, &install_config.runtime.tools.permissions);
+    // The two sets of rules may use the same label for different tools.
+    // Once joined, every list uses concrete names, with no second expansion.
     let mut permissions = PermissionConfig {
-        allow: config.runtime.tools.permissions.allow.clone(),
-        deny,
-        bundles: config
-            .runtime
-            .tools
-            .permissions
-            .bundles
-            .clone()
+        allow: super::expanded_grants(rules.allow.clone(), &rules.bundles, tool_names)
             .into_iter()
             .collect(),
-        require_approval: Vec::new(),
+        deny,
+        ..Default::default()
     };
     if policy.reviews_calls() {
         permissions.require_approval =

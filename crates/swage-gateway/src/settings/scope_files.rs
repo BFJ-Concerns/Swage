@@ -99,6 +99,41 @@ fn files_refused_after(
     refusals
 }
 
+/// Only an explicit provider entry shares the key independently of
+/// the installation. A resolved catalogue would count inherited entries
+/// too, and miss an override with the same provider id and address.
+pub(super) fn may_share_provider_key(root: &Path, id: uuid::Uuid) -> bool {
+    scope_layers(root).into_iter().any(|layer| {
+        let (level, directory) = match layer.agent {
+            Some(agent) => (
+                swage_config::HierarchyLevel::Agent,
+                layer.scope.agent_dir(root, &agent),
+            ),
+            None => (
+                swage_config::HierarchyLevel::Topic,
+                layer.scope.data_dir(root),
+            ),
+        };
+        let path = directory.join("config.toml");
+        let Ok(partial) = swage_config::resolve::load_config_layer(&path, &level) else {
+            // A broken file may still name this key. Leave it intact.
+            return true;
+        };
+        partial
+            .and_then(|config| config.providers)
+            .and_then(|catalogue| catalogue.entries)
+            .is_some_and(|entries| {
+                entries.values().any(|provider| {
+                    provider
+                        .api_key_secret_ref
+                        .as_deref()
+                        .and_then(|reference| crate::secret::parse_secret_reference(reference).ok())
+                        == Some(id)
+                })
+            })
+    })
+}
+
 /// A scope and agent whose layers include a file of their own.
 pub(crate) struct ScopeLayers {
     pub(crate) scope: ScopeLocation,
@@ -178,6 +213,30 @@ mod tests {
     fn write(file: &std::path::Path, text: &str) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
+    }
+
+    #[test]
+    fn only_an_explicit_or_unreadable_scope_can_share_a_provider_key() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("general/config.toml");
+        let id = uuid::Uuid::new_v4();
+        write(&file, "[tools]\nallow = ['shell']\n");
+        assert!(!super::may_share_provider_key(root.path(), id));
+
+        write(
+            &file,
+            &format!(
+                "[providers.entries.other]\nprotocol = 'openai'\napi_key_secret_ref = 'secret://elsewhere/{id}'\n"
+            ),
+        );
+        assert!(super::may_share_provider_key(root.path(), id));
+        assert!(!super::may_share_provider_key(
+            root.path(),
+            uuid::Uuid::new_v4()
+        ));
+
+        write(&file, "[providers.entries.");
+        assert!(super::may_share_provider_key(root.path(), id));
     }
 
     fn two_providers() -> swage_protocol::client::settings::SaveSettingsRequest {
