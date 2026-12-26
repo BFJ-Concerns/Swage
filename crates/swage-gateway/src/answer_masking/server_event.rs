@@ -6,8 +6,8 @@ use swage_protocol::client::{
 use swage_storage::store::SecretStore;
 
 use super::{
-    confirmed_keys, mask_message, mask_optional_payload, mask_optional_text, mask_payload,
-    mask_queued_message, workflow,
+    confirmed_keys, mask_admitted_call, mask_message, mask_optional_payload, mask_optional_text,
+    mask_payload, mask_queued_message, workflow,
 };
 
 pub(crate) async fn server_event_text(
@@ -97,7 +97,13 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             mask_payload(arguments, secrets);
             mask_optional_text(summary, secrets);
         }
-        ServerEvent::ToolEnd { tool, result, .. } => {
+        ServerEvent::ToolEnd {
+            tool,
+            result,
+            admitted_as,
+            ..
+        } => {
+            mask_admitted_call(admitted_as, secrets);
             mask_record_text(tool, secrets);
             mask_payload(result, secrets);
         }
@@ -248,6 +254,39 @@ mod tests {
         WorkflowJournalEntryStatus, WorkflowJournalResult,
     };
     use uuid::Uuid;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_end_masks_the_rewritten_invocation_and_result() {
+        let store = swage_storage::SqliteStorage::in_memory().unwrap();
+        let event = ServerEvent::ToolEnd {
+            call_id: "call-1".into(),
+            parent_call_id: None,
+            tool: "original".into(),
+            admitted_as: Some(swage_protocol::client::conversation::ToolInvocation {
+                tool: "run-private-value".into(),
+                arguments: json!({"items": [{"id": "private-value"}, "safe"]}),
+            }),
+            execution: None,
+            result: json!({"output": "private-value"}),
+            status: "success".into(),
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+        };
+        store
+            .registered_secret_values()
+            .replace(vec!["private-value".into()]);
+        let frame = server_event_text(&store, event).await.unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(
+            frame["admitted_as"],
+            json!({
+                "tool": "run-[REDACTED_SECRET]",
+                "arguments": {"items": [{"id": "[REDACTED_SECRET]"}, "safe"]},
+            })
+        );
+        assert_eq!(frame["result"]["output"], "[REDACTED_SECRET]");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_model_supplied_reference_without_a_record_is_masked() {

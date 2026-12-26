@@ -17,7 +17,7 @@
       recoveryExports = (await listRecoveryExports()).exports;
       error = null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load recovery exports.";
+      error = err instanceof Error ? err.message : "Could not load recovery exports.";
     } finally {
       isLoading = false;
     }
@@ -28,10 +28,10 @@
     try {
       await captureRecoveryExport();
       await loadExports();
-      status = "Recovery export captured.";
+      status = "Recovery export created.";
       error = null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to create recovery export.";
+      error = err instanceof Error ? err.message : "Could not create recovery export.";
     } finally {
       activeExportId = null;
     }
@@ -51,7 +51,7 @@
       status = `Downloaded ${filename}.`;
       error = null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to download recovery export.";
+      error = err instanceof Error ? err.message : "Could not download recovery export.";
     } finally {
       activeExportId = null;
     }
@@ -75,18 +75,19 @@
   <div class="section-heading-row">
     <h2 class="shell-section-title">Recovery exports</h2>
     <div class="opt-row">
-      <button type="button" class="btn" onclick={loadExports} disabled={isLoading || activeExportId !== null}>{isLoading ? "Refreshing" : "Refresh"}</button>
-      <button type="button" class="btn primary" onclick={createExport} disabled={activeExportId !== null}>{activeExportId === "new" ? "Exporting" : "Export now"}</button>
+      <button type="button" class="btn" onclick={loadExports} disabled={isLoading || activeExportId !== null}>{isLoading ? "Refreshing…" : "Refresh"}</button>
+      <button type="button" class="btn primary" onclick={createExport} disabled={activeExportId !== null}>{activeExportId === "new" ? "Exporting…" : "Export now"}</button>
     </div>
   </div>
+  <p class="settings-group-lead">Exports are kept in memory only and are lost when Swage restarts. Download any export you want to keep. Exported files contain your stored secret values in plain text.</p>
   {#if recoveryExports.length === 0}
-    <p class="shell-empty">No recovery exports have been produced by this gateway process.</p>
+    <p class="shell-empty">No recovery exports yet.</p>
   {:else}
     <div class="recovery-export-list">
       {#each recoveryExports as recoveryExport (recoveryExport.id)}
         <article class="recovery-export-row">
           <div><strong>{new Date(recoveryExport.created_at).toLocaleString()}</strong><span>{countSummary(recoveryExport)}</span></div>
-          <div class="recovery-export-actions"><span>{formatSize(recoveryExport.size_bytes)}</span><button type="button" class="btn" onclick={() => downloadExport(recoveryExport.id)} disabled={activeExportId !== null}>{activeExportId === recoveryExport.id ? "Preparing" : "Download"}</button></div>
+          <div class="recovery-export-actions"><span>{formatSize(recoveryExport.size_bytes)}</span><button type="button" class="btn" onclick={() => downloadExport(recoveryExport.id)} disabled={activeExportId !== null}>{activeExportId === recoveryExport.id ? "Preparing…" : "Download"}</button></div>
         </article>
       {/each}
     </div>

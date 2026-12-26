@@ -20,6 +20,7 @@
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
   import BackgroundField from "./lib/components/BackgroundField.svelte";
+  import { fieldClearing } from "./lib/motion/hatching-field";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
@@ -620,7 +621,7 @@
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
-    if (lines.length > 0) deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
+    deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
   }
 
   // Nothing runs, waits for an answer or is followed here in a session that
@@ -1179,13 +1180,13 @@
 {#if $pairingRequired}
   <!-- Pairing reloads the page after the gateway admits the device. -->
 {:else if isInitialising}
-  <div class="splash" role="status" aria-label="Loading Swage">
+  <div class="splash reading-band" use:fieldClearing role="status" aria-label="Loading Swage">
     <p class="splash-mark">Swage</p>
     <p class="splash-note">Connecting to the gateway…</p>
   </div>
 {:else if loadError}
   <!-- Gateway unreachable at startup: say so, and offer the one thing to do. -->
-  <div class="error-screen" role="alert">
+  <div class="error-screen reading-band" use:fieldClearing role="alert">
     <h1 class="error-heading">The gateway did not answer</h1>
     <p class="error-detail">{loadError}</p>
     <button class="btn primary reactive" onclick={() => window.location.reload()}>Try again</button>
@@ -1300,6 +1301,7 @@
 <style>
   .splash,
   .error-screen {
+    position: relative;
     width: 100%;
     height: 100%;
     display: flex;
@@ -1333,7 +1335,8 @@
   }
 
   /* Notices sit at the top of the viewport so they never cover the message
-     box or its controls, including on phone screens. */
+     box or its controls, including on phone screens. Several can outgrow
+     that space together, even if each fits, so the stack scrolls. */
   .toasts {
     position: fixed;
     top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
@@ -1343,9 +1346,10 @@
     display: grid;
     gap: var(--space-2);
     width: min(34rem, calc(100vw - 2rem));
+    grid-auto-rows: max-content;
     max-height: min(40vh, 20rem);
     overflow-y: auto;
-    pointer-events: none;
+    overscroll-behavior: contain;
   }
 
   .toast {
@@ -1355,7 +1359,14 @@
     padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
     border-left: 2px solid var(--error);
     font-size: var(--font-body-sm);
-    pointer-events: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .toast .icon-btn {
+    position: sticky;
+    top: var(--space-2);
+    align-self: flex-start;
+    flex-shrink: 0;
   }
 
   .toast span,
@@ -1372,6 +1383,5 @@
   .toast-text {
     display: grid;
     gap: var(--space-1);
-    overflow-wrap: anywhere;
   }
 </style>

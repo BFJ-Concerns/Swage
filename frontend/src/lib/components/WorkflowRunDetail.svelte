@@ -155,7 +155,7 @@
 
 </script>
 
-<section class="run-detail" aria-label="Workflow run">
+<section class="page-column run-detail" aria-label="Workflow run">
   <header>
     <h2>Workers in this run</h2>
   </header>
@@ -308,7 +308,7 @@
 
 <style>
   .run-detail {
-    padding: 1rem;
+    overflow-wrap: anywhere;
     overflow-y: auto;
     font-size: 0.875rem;
   }

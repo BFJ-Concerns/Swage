@@ -92,7 +92,7 @@
         />
         <button type="button" class="btn small" disabled={kept} aria-label={`Remove the bundle ${name}`} aria-describedby={kept ? `${id}-kept-${index}` : undefined} onclick={() => remove(name)}>Remove bundle</button>
       </div>
-      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.</small>{/if}
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList
         id={`${id}-tools-${index}`}
@@ -101,13 +101,13 @@
         choices={tools}
         {known}
         allowOther
-        emptyWords="This bundle stands for no tool yet."
+        emptyWords="No tools in this bundle."
         addWords="Find a tool to add…"
         onchange={(held) => onchange({ ...bundles, [name]: held })}
       />
     </div>
   {:else}
-    <p class="setting-note">There are no bundles.</p>
+    <p class="setting-note">No bundles yet.</p>
   {/each}
   <form class="head" onsubmit={(event) => { event.preventDefault(); add(); }}>
     <input
