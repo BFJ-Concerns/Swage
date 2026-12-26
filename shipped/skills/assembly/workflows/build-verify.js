@@ -62,16 +62,21 @@ if (mergePolicy !== "direct-merge" && mergePolicy !== "pr")
 if (mergePolicy === "pr" && !integrationBranch)
   throw new Error('mergePolicy "pr" requires integrationBranch (the structural branch unit PRs target)');
 
-// What each role ran on, for whoever reads the result: a check counts as
-// cross-family only where both families are known and differ.
-const staffing = {
-  builder: { model: workerModel("builder"), family: workerFamily("builder") },
-  verifier: { model: workerModel("verifier"), family: workerFamily("verifier") },
-};
-staffing.cross_family = Boolean(staffing.builder.family && staffing.verifier.family
-  && staffing.builder.family !== staffing.verifier.family);
-if (!staffing.cross_family)
-  log("[staffing] the builder and the verifier are not known to be of different model families; name models of two families in args.models for a cross-family check");
+// The roles' models as the run starts say only how the check is set up; a
+// model that cannot answer is stood in for by another, so what the result
+// reports is read once the work is done.
+if (!(workerFamily("builder") && workerFamily("verifier") && workerFamily("builder") !== workerFamily("verifier")))
+  log("[staffing] the builder and the verifier are not set up on models of different families; name models of two families in args.models for a cross-family check");
+// What each role's work was answered by, for whoever reads the result: the
+// calls made and answered, and the models and families that answered them.
+// The check counts as cross-family only where the builder and the verifier
+// each answered, every answer on either side came from a known family, and
+// the two sides share none.
+const staffingReport = () => ({
+  builder: roleWork("builder"),
+  verifier: roleWork("verifier"),
+  cross_family: familiesDiffer("builder", "verifier"),
+});
 
 // ------------------------------------------------------- dispatch record
 // Every dispatch records on the run journal whether it continued a held
@@ -167,7 +172,7 @@ Reply with: admission ("ok"/"refused"), restatement (the brief in your own words
 // and a corrected restatement is a refinement of its own proposal. Its
 // model, effort, placement and grants are fixed here; every later turn
 // keeps them.
-const builder = await session({ cwd: worktree, label: "builder" });
+const builder = await session({ role: "builder", cwd: worktree, label: "builder" });
 let sketch = null;
 let holdDecision = null;
 // Hold-decision notes — restate and triage alike — carried forward to every
@@ -275,7 +280,7 @@ const autonomousRounds = [];
 // The verifier is a held worker of its own: opened blind to the
 // builder's session, then continued for every re-verification, so the
 // claims it derived before reading the report are what it re-examines.
-const verifierEnvelope = { model: workerModel("verifier"), effort: "medium", cwd: worktree, label: "verifier" };
+const verifierEnvelope = { role: "verifier", effort: "medium", cwd: worktree, label: "verifier" };
 let verifier = await session(verifierEnvelope);
 dispatching("verify", "re-briefed", "verification is independent by design: a fresh reader, sharing nothing with the builder's session; its re-verifications continue this worker");
 
@@ -305,7 +310,7 @@ const verifyTurn = async (label, prompt) => {
 // after reading the exhausted turns, never as a clean result.
 const verificationFailed = (label) => ({
   outcome: "verification-failed",
-  staffing,
+  staffing: staffingReport(),
   reason: `the verifier produced no schema-valid findings report at stage ${label} across two readers; their replies are in the run record under labels ${label} and ${label}:retry`,
   sketch, buildReport, verdict: null, fixReport, autonomous_rounds: autonomousRounds, landing: null,
 });
@@ -404,7 +409,7 @@ while (true) {
     },
     ["land", "fix", "park"]
   );
-  if (triage.verdict === "park") return { outcome: "parked", staffing, sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
+  if (triage.verdict === "park") return { outcome: "parked", staffing: staffingReport(), sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.
@@ -561,4 +566,4 @@ if (landing && landing.landed && landing.already_integrated === true
 const landingOutcome = !landing || !landing.landed
   ? "landing-blocked"
   : landing.already_integrated === true ? "already-integrated" : "landed";
-return { outcome: landingOutcome, staffing, sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };
+return { outcome: landingOutcome, staffing: staffingReport(), sketch, buildReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };

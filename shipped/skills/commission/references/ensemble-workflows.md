@@ -63,15 +63,17 @@ it: given one model, or two of one family, they start, finish, and return a
 result of the usual shape. Before running a move, check that `model_list`
 offers models of two families, and name one of each. After it, read
 `cross_family` in the result, with the model and family behind each side in
-`readers` (`blind-rederivation` gives a `family` on each comparison instead,
+`readers` (`blind-rederivation` gives a `family` on each comparison too,
 and `cross_family: null` when it compared nothing). It is `true` only where
-both families are known and differ, so a model whose name shows no family
-never makes it true. A `false` means you have a second independent reading
+both sides' work came back and the models that answered it were of known,
+different families, so a model whose name shows no family never makes it
+true. A `false` means you have a second independent reading
 that may share the first one's blind spots, and the move has not run as
 designed: name two families and run it again, or treat the second family as
 unreachable. `grounding` enforces the property itself, returning `keep` for
-every candidate unless its two readers were of different families, so an
-all-keep list beside `cross_family: false` says nothing about what is built.
+a candidate unless the models that answered as its finder and its verifier
+were of different families, so a `keep` beside that entry's own
+`cross_family: false` says nothing about what is built.
 
 When a family is unreachable, what may run in a
 downed move's place — and what may not — is this skill's own doctrine: the Hard

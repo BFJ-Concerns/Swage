@@ -53,16 +53,22 @@ if (mergePolicy !== "direct-merge" && mergePolicy !== "pr")
 if (mergePolicy === "pr" && !integrationBranch)
   throw new Error('mergePolicy "pr" requires integrationBranch (the structural branch unit PRs target)');
 
-// What each role ran on, for whoever reads the result: a check counts as
-// cross-family only where both families are known and differ.
-const staffing = {
-  writer: { model: workerModel("writer"), family: workerFamily("writer") },
-  verifier: { model: workerModel("verifier"), family: workerFamily("verifier") },
-};
-staffing.cross_family = Boolean(staffing.writer.family && staffing.verifier.family
-  && staffing.writer.family !== staffing.verifier.family);
-if (!staffing.cross_family)
-  log("[staffing] the writer and the verifier are not known to be of different model families; name models of two families in args.models for a cross-family check");
+// The roles' models as the run starts say only how the check is set up; a
+// model that cannot answer is stood in for by another, so what the result
+// reports is read once the work is done.
+if (!(workerFamily("writer") && workerFamily("verifier") && workerFamily("writer") !== workerFamily("verifier")))
+  log("[staffing] the writer and the verifier are not set up on models of different families; name models of two families in args.models for a cross-family check");
+// What each role's work was answered by, for whoever reads the result: the
+// calls made and answered, and the models and families that answered them.
+// The check counts as cross-family only where the writer and the verifier
+// each answered, every answer on either side came from a known family, and
+// the two sides share none.
+const staffingReport = () => ({
+  writer: roleWork("writer"),
+  verifier: roleWork("verifier"),
+  landing: roleWork("landing"),
+  cross_family: familiesDiffer("writer", "verifier"),
+});
 
 // ------------------------------------------------------- dispatch record
 // Every dispatch records on the run journal whether it continued a held
@@ -142,7 +148,7 @@ Reply with: restatement (the brief in your own words — what documentation must
 // The writer is one held worker from restatement onward: the survey it
 // makes of the covered units and the existing docs to restate the brief is
 // the context the write turn starts from.
-const writer = await session({ cwd: worktree, label: "writer" });
+const writer = await session({ role: "writer", cwd: worktree, label: "writer" });
 let sketch = null;
 let holdDecision = null;
 const rulings = [];
@@ -233,7 +239,7 @@ Reply with a single JSON value conforming to the schema. Reason first if you nee
 
 // The verifier is a held worker of its own: opened blind to the
 // writer's session, then continued for every re-verification.
-const verifier = await session({ model: workerModel("verifier"), cwd: worktree, label: "verifier" });
+const verifier = await session({ role: "verifier", cwd: worktree, label: "verifier" });
 dispatching("verify", "re-briefed", "the accuracy audit is independent by design: a fresh reader, sharing nothing with the writer's session; its re-verifications continue this worker");
 let verdict = await send(verifier, verifyPrompt(null, null), { schema: findingsSchema, label: "verify" });
 if (!verdict) throw new Error("verifier stage returned nothing usable — re-run, never read as clean");
@@ -333,7 +339,7 @@ while (true) {
     },
     ["land", "fix", "park"]
   );
-  if (triage.verdict === "park") return { outcome: "parked", staffing, sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
+  if (triage.verdict === "park") return { outcome: "parked", staffing: staffingReport(), sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds };
 
   // Validate the same disposition contract for landing and repair. A land
   // carrying fixes requests repair first; only a later decision can land it.
@@ -430,7 +436,7 @@ const landTarget =
 dispatching("land", "re-briefed", "a merge needs no memory of the writing or the audit — report.md carries what it needs, and a fresh worker cannot mistake a draft it remembers for what actually landed");
 const landing = await agent(
   `Land the finished documentation unit by direct merge — open no PR. First read ${annexeConfigPath} for push_policy. The unit branch is checked out in ${worktree}; note its head sha, then merge that head into ${landTarget}. Perform the merge in a checkout of the target branch: the repository worktree where it is already checked out, or a temporary worktree you create (git worktree add) and remove afterwards — never rewrite the target ref without a checkout. A conflicted merge is yours to resolve: keep both sides' content, then run the project's full gate on the resolved tree; the resolution stands only when it is green. Report as blocked ({landed:false, blocked_on:"conflict", detail: what contradicts what}) only a genuine contradiction the sides cannot both keep, or a resolution whose gate stays red; abort the merge before reporting. A fast-forward is a normal success. Push the target branch only if push_policy is "push-on-land"; under "hold-for-user" the merge stays local and detail says so. Reply with {landed, detail, target_head} — landed true only if the unit head is an ancestor of the target branch head (verify with git merge-base --is-ancestor). Reply with the JSON last.`,
-  { model: workerModel("landing"), schema: landingSchema, cwd: worktree, label: "land", timeoutMs: 1800000 }
+  { role: "landing", schema: landingSchema, cwd: worktree, label: "land", timeoutMs: 1800000 }
 );
 
 // Closed on the success path so the journal records intent; a run ending
@@ -440,4 +446,4 @@ await close(verifier);
 
 // issues_findings — sub-severe findings accepted by default at the land —
 // are the orchestrator's to file to the annexe issue log.
-return { outcome: landing && landing.landed ? "landed" : "landing-blocked", staffing, sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };
+return { outcome: landing && landing.landed ? "landed" : "landing-blocked", staffing: staffingReport(), sketch, writeReport, verdict, fixReport, autonomous_rounds: autonomousRounds, issues_findings: issuesFindings, landing };

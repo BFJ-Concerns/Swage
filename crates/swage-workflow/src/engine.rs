@@ -2089,6 +2089,37 @@ mod tests {
         );
     }
 
+    /// What a test's script says of one call: its reply, and the model and
+    /// family recorded as answering it. A part left out is taken from the
+    /// host's lists as usual.
+    #[derive(Default)]
+    struct Scripted {
+        output: Option<Result<Value, WorkflowHostError>>,
+        answered_by: Option<(Option<String>, Option<String>)>,
+    }
+
+    /// The model and family that answer each call asking for the model
+    /// keyed: `(Some("opus-key"), "opus", Some("claude"))` has a call for
+    /// `opus-key` answered by `opus`, of the Claude family, and a `None` key
+    /// is a call naming no model.
+    type StandIns<'a> = &'a [(Option<&'a str>, &'a str, Option<&'a str>)];
+
+    fn stood_in_for(
+        stand_ins: StandIns<'_>,
+    ) -> Box<dyn Fn(&AgentCallRequest) -> Option<(Option<String>, Option<String>)> + Send + Sync>
+    {
+        let stand_ins: BTreeMap<Option<String>, (Option<String>, Option<String>)> = stand_ins
+            .iter()
+            .map(|(asked_for, model, family)| {
+                (
+                    asked_for.map(str::to_owned),
+                    (Some((*model).to_owned()), family.map(str::to_owned)),
+                )
+            })
+            .collect();
+        Box::new(move |request: &AgentCallRequest| stand_ins.get(&request.model).cloned())
+    }
+
     struct SurfaceHost {
         agent_requests: Mutex<Vec<AgentCallRequest>>,
         resolved_working_directories: Mutex<Vec<Option<String>>>,
@@ -2103,6 +2134,10 @@ mod tests {
         /// answers, in the order those calls settle. A call past the end of
         /// the list is answered by a model the host cannot name.
         answerers: Mutex<VecDeque<(Option<String>, Option<String>)>>,
+        /// What a test says of a call by reading its request, ahead of the
+        /// two lists above. It lets calls made side by side be answered by
+        /// what they asked for, whichever reaches the host first.
+        script: Option<Box<dyn Fn(&AgentCallRequest) -> Scripted + Send + Sync>>,
         workflow_calls: Mutex<Vec<WorkflowCallRequest>>,
         workflow_output: Value,
         timer_calls: Mutex<Vec<u64>>,
@@ -2131,6 +2166,7 @@ mod tests {
                 placement_requests: Mutex::new(Vec::new()),
                 agent_outputs: Mutex::new(VecDeque::new()),
                 answerers: Mutex::new(VecDeque::new()),
+                script: None,
                 workflow_calls: Mutex::new(Vec::new()),
                 workflow_output: Value::Null,
                 timer_calls: Mutex::new(Vec::new()),
@@ -2172,6 +2208,11 @@ mod tests {
             resolved_placement: Option<crate::host::ResolvedWorkerPlacement>,
             _: CancellationToken,
         ) -> Result<AgentCallResult, WorkflowHostError> {
+            let scripted = self
+                .script
+                .as_ref()
+                .map(|script| script(&request))
+                .unwrap_or_default();
             self.agent_requests.lock().expect("requests").push(request);
             let working_directory = resolved_placement
                 .as_ref()
@@ -2183,18 +2224,24 @@ mod tests {
             if self.agent_delay_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(self.agent_delay_ms)).await;
             }
-            let output = self
-                .agent_outputs
-                .lock()
-                .expect("outputs")
-                .pop_front()
-                .unwrap_or(Ok(json!("ok")))?;
-            let (served_model, served_family) = self
-                .answerers
-                .lock()
-                .expect("answerers")
-                .pop_front()
-                .unwrap_or_default();
+            let output = match scripted.output {
+                Some(output) => output,
+                None => self
+                    .agent_outputs
+                    .lock()
+                    .expect("outputs")
+                    .pop_front()
+                    .unwrap_or(Ok(json!("ok"))),
+            }?;
+            let (served_model, served_family) = match scripted.answered_by {
+                Some(answerer) => answerer,
+                None => self
+                    .answerers
+                    .lock()
+                    .expect("answerers")
+                    .pop_front()
+                    .unwrap_or_default(),
+            };
             Ok(AgentCallResult {
                 output,
                 usage: WorkflowCallUsage::Known {
@@ -2804,7 +2851,19 @@ mod tests {
         decisions: Vec<Value>,
         repair: bool,
     ) -> (Value, Arc<SurfaceHost>) {
-        let host = Arc::new(SurfaceHost::new());
+        run_pipeline_decisions_answered(source, decisions, repair, &[]).await
+    }
+
+    /// As `run_pipeline_decisions`, with the model and family the host
+    /// records as answering each worker turn, in the order the turns are
+    /// taken.
+    async fn run_pipeline_decisions_answered(
+        source: &str,
+        decisions: Vec<Value>,
+        repair: bool,
+        answerers: &[(&str, Option<&str>)],
+    ) -> (Value, Arc<SurfaceHost>) {
+        let host = answered_by(answerers);
         let verdict = json!({
             "examined": "fixture implementation and tests",
             "findings": [{"severity": "severe", "unresolved_prior": true, "description": "unfixed defect"}],
@@ -2915,6 +2974,59 @@ mod tests {
                     EventDelivery::One { event_seq: 3 },
                 ]
             );
+        }
+    }
+
+    /// A unit's staffing is read from the turns that built and verified it.
+    /// A verifier set up on another family whose turn a model of the
+    /// builder's family answered leaves a check no second family made.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_pipelines_report_the_models_that_built_and_verified() {
+        let builder = ("opus", Some("claude"));
+        let verifier = ("sol", Some("gpt"));
+        let decisions = || {
+            vec![
+                json!({"nonce": "triage1-2", "verdict": "land", "dispositions": [{"finding": 0, "disposition": "fix"}]}),
+                json!({"nonce": "triage2-3", "verdict": "land", "dispositions": [{"finding": 0, "disposition": "accept-with-note", "note": "Explicitly accept the measured residue"}]}),
+            ]
+        };
+        for source in DECISION_PIPELINES {
+            // The turns, in order: restate, build, verify, fix, verify, fix,
+            // verify, land.
+            let (output, _) = run_pipeline_decisions_answered(
+                source,
+                decisions(),
+                true,
+                &[builder, builder, verifier, builder, verifier, builder, verifier, builder],
+            )
+            .await;
+            let staffing = &output["staffing"];
+            assert_eq!(staffing["cross_family"], true, "{staffing}");
+            assert_eq!(
+                staffing["verifier"],
+                json!({
+                    "calls": 3, "answered": 3, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt",
+                })
+            );
+            let made_by = staffing
+                .get("builder")
+                .or_else(|| staffing.get("writer"))
+                .expect("the role that made the unit");
+            assert_eq!(made_by["model"], "opus", "{staffing}");
+            assert_eq!(made_by["family"], "claude", "{staffing}");
+
+            let (output, _) = run_pipeline_decisions_answered(
+                source,
+                decisions(),
+                true,
+                &[builder, builder, verifier, builder, builder, builder, verifier, builder],
+            )
+            .await;
+            let staffing = &output["staffing"];
+            assert_eq!(staffing["cross_family"], false, "{staffing}");
+            assert_eq!(staffing["verifier"]["model"], Value::Null);
+            assert_eq!(staffing["verifier"]["families"], json!(["gpt", "claude"]));
         }
     }
 
@@ -4009,18 +4121,34 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn shipped_judgement_wave_runs_each_pass_on_its_role_and_says_what_judged() {
-        let host = Arc::new(SurfaceHost::new());
+    /// Runs the shipped judgement wave over one high-risk session, its sweep
+    /// set up on no model of its own and its deep pass on `deep-key`, with
+    /// the caller naming `driver_family` as the family that drove. The host
+    /// answers a call by `stand_ins`.
+    async fn judgement_wave_staffing(
+        driver_family: &str,
+        stand_ins: StandIns<'_>,
+    ) -> (Value, Arc<SurfaceHost>) {
+        let answered_by = stood_in_for(stand_ins);
+        let mut host = SurfaceHost::new();
+        host.script = Some(Box::new(move |request: &AgentCallRequest| Scripted {
+            output: None,
+            answered_by: answered_by(request),
+        }));
+        let host = Arc::new(host);
+        let args = json!({
+            "driverFamily": driver_family,
+            "findingsRef": "severity vocabulary",
+            "deep": {"model": "deep-alias", "effort": "high"},
+            "sessions": [{
+                "id": "session", "evidenceDir": "/evidence", "charter": "fixture",
+                "riskTier": "high", "sampleSize": 1,
+            }],
+        });
         let output = WorkflowEngine::new(EngineLimits::default())
             .execute_with_models(
                 include_str!("../../../shipped/skills/shakedown/workflows/judgement-wave.js"),
-                r#"{
-                    "driverFamily":"gpt",
-                    "findingsRef":"severity vocabulary",
-                    "deep":{"model":"deep-alias","effort":"high"},
-                    "sessions":[{"id":"session","evidenceDir":"/evidence","charter":"fixture","riskTier":"high","sampleSize":1}]
-                }"#,
+                &args.to_string(),
                 CancellationToken::new(),
                 Some(Arc::clone(&host) as Arc<dyn WorkflowHost>),
                 ScriptCapabilities::default(),
@@ -4031,6 +4159,20 @@ mod tests {
             )
             .await
             .expect("shipped judgement wave");
+        let staffing = serde_json::from_str::<Value>(&output).unwrap()["staffing"].clone();
+        (staffing, host)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_runs_each_pass_on_its_role_and_says_what_judged() {
+        let (staffing, host) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "deep-key", Some("claude")),
+            ],
+        )
+        .await;
         let requests = host.agent_requests.lock().unwrap();
         let model_for = |label| {
             requests
@@ -4040,14 +4182,351 @@ mod tests {
         };
         assert_eq!(model_for("sweep:session"), None);
         assert_eq!(model_for("deep:session"), Some("deep-key"));
-        // The sweep's family is not known, so it is not called cross-family.
+        // The sweep named no model and ran on the conversation's own, which
+        // the result names. It was of the driver's family; the deep pass was
+        // not.
         assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap()["staffing"],
+            staffing,
             json!({
-                "sweep": {"model": null, "family": null, "cross_family": null},
-                "deep": {"model": "deep-key", "family": "claude", "cross_family": true},
+                "sweep": {
+                    "calls": 1, "answered": 1, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt", "cross_family": false,
+                },
+                "deep": {
+                    "calls": 1, "answered": 1, "models": ["deep-key"], "families": ["claude"],
+                    "model": "deep-key", "family": "claude", "cross_family": true,
+                },
             })
         );
+    }
+
+    /// The deep pass is set up on a Claude model, and a model of the
+    /// driver's family answers in its place: the claim follows the answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_judges_by_the_model_that_answered_a_pass() {
+        let (staffing, _) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "sol", Some("gpt")),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["deep"]["model"], "sol");
+        assert_eq!(staffing["deep"]["cross_family"], false);
+    }
+
+    /// A word that names no family is no family to differ from, and a judge
+    /// whose family is not known differs from none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_judgement_wave_calls_no_judge_cross_family_on_an_unknown_family() {
+        let (staffing, _) = judgement_wave_staffing(
+            "unknown",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "deep-key", Some("claude")),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["sweep"]["cross_family"], Value::Null);
+        assert_eq!(staffing["deep"]["cross_family"], Value::Null);
+        assert_eq!(staffing["deep"]["family"], "claude");
+
+        let (staffing, _) = judgement_wave_staffing(
+            "gpt",
+            &[
+                (None, "sol", Some("gpt")),
+                (Some("deep-key"), "house-model", None),
+            ],
+        )
+        .await;
+        assert_eq!(staffing["deep"]["model"], "house-model");
+        assert_eq!(staffing["deep"]["family"], Value::Null);
+        assert_eq!(staffing["deep"]["cross_family"], Value::Null);
+    }
+
+    /// A GPT model answers what is asked of `sol-key` and a Claude model what
+    /// is asked of `opus-key`: two readers of two families, each answered by
+    /// the model it was set up on.
+    const TWO_FAMILIES: StandIns<'static> = &[
+        (Some("sol-key"), "sol", Some("gpt")),
+        (Some("opus-key"), "opus", Some("claude")),
+    ];
+
+    /// Readers `first` and `second` set up on `sol-key` and `opus-key`, of
+    /// the GPT and Claude families.
+    fn two_readers() -> RoleModels {
+        RoleModels {
+            families: BTreeMap::from([
+                ("first".into(), "gpt".into()),
+                ("second".into(), "claude".into()),
+            ]),
+            ..role_models(&[("first", Some("sol-key")), ("second", Some("opus-key"))])
+        }
+    }
+
+    /// Runs a shipped script on a host that answers each call as `script`
+    /// says, and returns the script's result.
+    async fn run_shipped(
+        source: &str,
+        args: Value,
+        models: &RoleModels,
+        script: impl Fn(&AgentCallRequest) -> Scripted + Send + Sync + 'static,
+    ) -> Value {
+        let mut host = SurfaceHost::new();
+        host.script = Some(Box::new(script));
+        let output = WorkflowEngine::new(EngineLimits::default())
+            .execute_with_models(
+                source,
+                &args.to_string(),
+                CancellationToken::new(),
+                Some(Arc::new(host) as Arc<dyn WorkflowHost>),
+                ScriptCapabilities::default(),
+                models,
+            )
+            .await
+            .expect("shipped workflow");
+        serde_json::from_str(&output).expect("JSON result")
+    }
+
+    fn no_valid_reply() -> Result<Value, WorkflowHostError> {
+        Err(WorkflowHostError::SchemaExhausted {
+            host_reference: None,
+            message: "SchemaExhaustedError: no valid object".into(),
+        })
+    }
+
+    /// Runs the shipped draft review over one lens with the two readers set
+    /// up on two families. A call is answered by `stand_ins`, and an attack
+    /// whose label starts with one of `lost` gets no reply that validates.
+    async fn draft_review(stand_ins: StandIns<'_>, lost: &'static [&'static str]) -> Value {
+        let answered_by = stood_in_for(stand_ins);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/draft-review.js"),
+            json!({"draft": "Notes are kept.", "lenses": ["consistency"]}),
+            &two_readers(),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if lost.iter().any(|prefix| label.starts_with(prefix)) {
+                    no_valid_reply()
+                } else if label.starts_with("attack:") {
+                    Ok(json!({"findings": [{"severity": "material", "claim": "two clauses disagree"}]}))
+                } else {
+                    Ok(json!({
+                        "material_findings": [], "reopen_prompts": [],
+                        "traceability_gaps": [], "held_findings_count": 0,
+                    }))
+                };
+                Scripted {
+                    output: Some(output),
+                    answered_by: answered_by(request),
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_names_the_models_that_read_the_draft() {
+        let output = draft_review(TWO_FAMILIES, &[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+        assert_eq!(
+            output["readers"],
+            json!({
+                "first": {
+                    "calls": 2, "answered": 2, "models": ["sol"], "families": ["gpt"],
+                    "model": "sol", "family": "gpt", "attacks": 1, "attacks_answered": 1,
+                },
+                "second": {
+                    "calls": 2, "answered": 2, "models": ["opus"], "families": ["claude"],
+                    "model": "opus", "family": "claude", "attacks": 1, "attacks_answered": 1,
+                },
+            })
+        );
+        assert_eq!(output["findings"][0]["by"], "first");
+        assert_eq!(output["findings"][0]["family"], "gpt");
+        assert_eq!(output["findings"][1]["family"], "claude");
+        assert_eq!(output["reviews"][0]["family"], "gpt");
+    }
+
+    /// One reader's attacks all fail and its merge still answers: both
+    /// readers worked, on two families, and only one of them read the draft.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_claims_no_second_family_where_one_readers_attacks_all_failed() {
+        let output = draft_review(TWO_FAMILIES, &["attack:first"]).await;
+        assert_eq!(output["cross_family"], false, "{output}");
+        let first = &output["readers"]["first"];
+        assert_eq!(first["attacks"], 1);
+        assert_eq!(first["attacks_answered"], 0);
+        assert_eq!(first["answered"], 1, "its merge answered: {first}");
+        assert_eq!(first["family"], "gpt");
+        assert_eq!(output["readers"]["second"]["attacks_answered"], 1);
+    }
+
+    /// The second reader is set up on a Claude model and a GPT model answers
+    /// in its place.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_claims_no_second_family_where_one_family_answered_for_both() {
+        let output = draft_review(
+            &[
+                (Some("sol-key"), "sol", Some("gpt")),
+                (Some("opus-key"), "sol", Some("gpt")),
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(output["cross_family"], false, "{output}");
+        assert_eq!(output["readers"]["second"]["model"], "sol");
+        assert_eq!(output["readers"]["second"]["family"], "gpt");
+    }
+
+    /// Runs the shipped grounding over two candidates, each judged built by
+    /// its finder and confirmed by its verifier. The first reader finds the
+    /// first candidate and verifies the second. A call is answered by the
+    /// model it asked for, except that `strays` names who answers a call
+    /// whose label starts with its first part.
+    async fn grounding(strays: &'static [(&'static str, &'static str, &'static str)]) -> Value {
+        let answered_by = stood_in_for(TWO_FAMILIES);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/grounding.js"),
+            json!({
+                "repo": "/repo",
+                "candidates": [
+                    {"id": "c1", "feature": "Notes are kept."},
+                    {"id": "c2", "feature": "Notes are found again."},
+                ],
+            }),
+            &two_readers(),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if label.starts_with("verify:") {
+                    json!({
+                        "confirmed_built": true, "reason": "it is there",
+                        "evidence": "src/notes.rs", "out_of_scope_concerns": "",
+                    })
+                } else {
+                    json!({
+                        "built": "built", "evidence": "src/notes.rs",
+                        "files": ["src/notes.rs"], "observed_vs_inferred": "observed",
+                    })
+                };
+                let stray = strays
+                    .iter()
+                    .find(|(prefix, _, _)| label.starts_with(prefix))
+                    .map(|(_, model, family)| {
+                        (Some((*model).to_owned()), Some((*family).to_owned()))
+                    });
+                Scripted {
+                    output: Some(Ok(output)),
+                    answered_by: stray.or_else(|| answered_by(request)),
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_sheds_what_two_families_found_and_confirmed() {
+        let output = grounding(&[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+        let list = output["cut_keep_list"].as_array().expect("cut/keep list");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["verdict"], "shed", "{output}");
+        assert_eq!(list[0]["finder"], "first");
+        assert_eq!(list[0]["finder_family"], "gpt");
+        assert_eq!(list[0]["verifier_family"], "claude");
+        assert_eq!(list[0]["cross_family"], true);
+        assert_eq!(list[1]["verdict"], "shed", "{output}");
+        assert_eq!(list[1]["finder_family"], "claude");
+        assert_eq!(list[1]["verifier_family"], "gpt");
+    }
+
+    /// The first reader's confirm of the second candidate is answered by a
+    /// model of the family that found it. That candidate is kept; the other,
+    /// found and confirmed by two families, still sheds.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_keeps_a_candidate_one_family_found_and_confirmed() {
+        let output = grounding(&[("verify:first", "opus", "claude")]).await;
+        let list = output["cut_keep_list"].as_array().expect("cut/keep list");
+        assert_eq!(list[0]["verdict"], "shed", "{output}");
+        assert_eq!(list[0]["cross_family"], true);
+        assert_eq!(list[1]["verdict"], "keep", "{output}");
+        assert_eq!(list[1]["confirmed_built"], true);
+        assert_eq!(list[1]["finder_family"], "claude");
+        assert_eq!(list[1]["verifier_family"], "claude");
+        assert_eq!(list[1]["cross_family"], false);
+        // Over the whole run the first reader answered from both families.
+        assert_eq!(output["cross_family"], false);
+        assert_eq!(output["readers"]["first"]["family"], Value::Null);
+    }
+
+    /// Runs the shipped commitment audit over one transcript and one
+    /// commitment, its readers set up on two families and its miners on the
+    /// models given.
+    async fn commitment_audit(miners: [&str; 2]) -> Value {
+        let answered_by = stood_in_for(&[
+            (Some("sol-key"), "sol", Some("gpt")),
+            (Some("opus-key"), "opus", Some("claude")),
+            (Some("light-key"), "haiku", Some("claude")),
+        ]);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/commitment-audit.js"),
+            json!({
+                "transcripts": ["transcript.jsonl"],
+                "commitments": [{"id": "C1", "text": "Notes are kept."}],
+            }),
+            &role_models(&[
+                ("miner.first", Some(miners[0])),
+                ("miner.second", Some(miners[1])),
+                ("reader.first", Some("sol-key")),
+                ("reader.second", Some("opus-key")),
+            ]),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if label.starts_with("mine:") {
+                    json!({
+                        "read_complete": true, "read_note": "",
+                        "wants": [{"want": "notes are kept", "quote": "keep my notes"}],
+                    })
+                } else if label.starts_with("diff:") {
+                    json!({"unmatched": [], "out_of_scope_concerns": ""})
+                } else {
+                    json!({
+                        "cheapest_implementation": "a file", "hollow": false,
+                        "covered_by_siblings": "", "reason": "the words force it",
+                        "out_of_scope_concerns": "",
+                    })
+                };
+                Scripted {
+                    output: Some(Ok(output)),
+                    answered_by: answered_by(request),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Two readers of two families stand over two miners of one: the audit
+    /// was read by a second family and mined by only one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_commitment_audit_claims_a_second_family_only_where_it_mined_and_read() {
+        let output = commitment_audit(["light-key", "light-key"]).await;
+        assert_eq!(output["reading_cross_family"], true, "{output}");
+        assert_eq!(output["mining_cross_family"], false, "{output}");
+        assert_eq!(output["cross_family"], false);
+        assert_eq!(
+            output["miners"]["first"],
+            json!({
+                "calls": 1, "answered": 1, "models": ["haiku"], "families": ["claude"],
+                "model": "haiku", "family": "claude",
+            })
+        );
+        assert_eq!(output["readers"]["first"]["model"], "sol");
+        assert_eq!(output["hollow_verdicts"][0]["family"], "gpt");
+
+        let output = commitment_audit(["sol-key", "opus-key"]).await;
+        assert_eq!(output["mining_cross_family"], true, "{output}");
+        assert_eq!(output["cross_family"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]

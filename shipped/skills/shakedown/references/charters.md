@@ -115,9 +115,11 @@ in `model_list`, whose entries carry the `family` they belong to:
 A model left out is the seat's own conversation model, and the wave runs all
 the same: drivers on whatever tier the seat has, judges perhaps on the
 driver's family. So read `staffing` in the judgement result before filing
-anything from it. Each judge's `cross_family` is `true` only where both
-families are known and differ, `false` where they match, and `null` where
-`driverFamily` was not given or the judge's name shows no family. Anything but
+anything from it. Each judge's `cross_family` is `true` only where the models
+that answered its legs were of known families other than the driver's,
+`false` where one of them was of the driver's family, and `null` where
+`driverFamily` was not given or names no family, no leg answered, or a model
+that answered shows no family. Anything but
 `true` is a second reading, not the cross-family judgement this stage owes.
 Where the catalogue offers only the driver's family, that judgement is
 unavailable (SKILL.md, *Quota Is Observed, Never Assumed*).

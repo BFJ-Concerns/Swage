@@ -61,6 +61,8 @@ if (typeof teardownsDir !== "string" || !teardownsDir.startsWith("/"))
   throw new Error("teardown-audit: teardownsDir is required and must be an absolute path to build/teardowns/");
 if (typeof reportPath !== "string" || !reportPath.startsWith("/"))
   throw new Error("teardown-audit: reportPath is required and must be an absolute path for the audit report");
+// The two one-line mechanical reads below run on the sweep role's model
+// and are not counted as its work: staffing reports the blind sweeps.
 const sweepModel = workerModel("sweep");
 const sweeps = Number(args.sweeps) || 3;
 
@@ -109,7 +111,7 @@ const sweepsOut = (
     Array.from({ length: sweeps }, (_, i) => () => {
       dispatching(`sweep:${i + 1}`, "re-briefed", "blind by construction: each sweeper reads only the repo and the window, never the records or another sweeper's list");
       return agent(sweepPrompt(i + 1, sweeps), {
-        model: sweepModel,
+        role: "sweep",
         schema: capabilitySchema,
         cwd: repo,
         label: `sweep:${i + 1}`,
@@ -216,7 +218,7 @@ Then write the full report as markdown to ${reportPath}: a header naming the aud
 
 Reply with a single JSON value conforming to the schema. Reason first if you need to, then give the JSON inside a single \`\`\`json fenced code block — every JSON value in your reply is checked against the schema and the LAST valid one is read, so use exactly one fence and put nothing schema-shaped after it. A reply that is the bare JSON value alone, with no prose at all, also works. Never restate the schema or show a sample answer; the only JSON value in your reply is your actual answer.`,
   {
-    model: workerModel("adjudicator"),
+    role: "adjudicator",
     effort: "medium",
     schema: adjudicationSchema,
     cwd: repo,
@@ -239,11 +241,12 @@ if (!/\bOK\b/.test(reportCheck || ""))
 
 return {
   window: `${baseCommit}..${headCommit}`,
-  // What each role ran on: whether the audit was cross-family is the seat's
-  // to judge, against its own.
+  // What answered the blind sweeps and the adjudication, counted from the
+  // calls themselves: whether the audit was cross-family is the seat's to
+  // judge, against its own.
   staffing: {
-    sweep: { model: sweepModel, family: workerFamily("sweep") },
-    adjudicator: { model: workerModel("adjudicator"), family: workerFamily("adjudicator") },
+    sweep: roleWork("sweep"),
+    adjudicator: roleWork("adjudicator"),
   },
   blind_claims: blindList.length,
   sweep_workers: sweepsOut.length,

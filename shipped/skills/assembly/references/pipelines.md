@@ -216,8 +216,9 @@ no `models` has its verifier on the builder's model. The script runs all the
 same: the verdict is then a second reading by a fresh worker, not a
 cross-family one. The run says so in a `[staffing]` line in its journal as it
 starts, before the first hold. A run that reaches its landing returns
-`staffing`: the model and family of each side, with `cross_family`, which is
-`true` only where both families are known and differ. When the catalogue has
+`staffing`: the model and family that answered each side's turns, with
+`cross_family`, which is `true` only where both sides answered, from models
+of known families that differ. When the catalogue has
 one family, the cross-family property is unavailable and SKILL.md, *Quota Is
 Observed, Never Assumed*, says what to do.
 
