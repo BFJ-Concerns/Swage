@@ -550,6 +550,8 @@ pub struct GatewayState {
     pub pairing_codes: Arc<AsyncMutex<HashMap<String, PairingCodeRecord>>>,
     /// Canonical secret-management and resolution surface.
     pub secret_manager: Arc<SecretManager>,
+    /// What starts the makers' programs that turns can run in.
+    pub(crate) installed_programs: Arc<crate::installed_program::process::Installed>,
     /// Configured Telegram bot client, if the channel is enabled.
     pub telegram: Option<Arc<TelegramClient>>,
     /// Recently produced recovery exports available for operator download.
@@ -607,6 +609,27 @@ struct AgentMessageExpiryRuntime {
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
+}
+
+/// How the Codex App Server is started: as the Codex providers of `config`
+/// say, which all have it one way.
+pub(crate) fn codex_app_server(
+    config: &ResolvedConfig,
+    config_root: &std::path::Path,
+) -> AppServerConfig {
+    let provider = config
+        .providers
+        .entries
+        .values()
+        .find(|provider| provider.protocol == swage_config::Protocol::Codex);
+    let state_dir = provider
+        .and_then(|provider| provider.state_dir.clone())
+        .unwrap_or_else(|| config_root.join("codex"));
+    let mut server = AppServerConfig::codex(state_dir);
+    if let Some(command) = provider.and_then(|provider| provider.command.clone()) {
+        server.command = command;
+    }
+    server
 }
 
 impl AppState {
@@ -710,20 +733,11 @@ impl AppState {
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
         let tool_dispatcher = Arc::new(tool_dispatcher);
-        let codex_endpoint = config
-            .providers
-            .entries
-            .values()
-            .find(|provider| provider.protocol == swage_config::Protocol::Codex);
-        let codex_state_dir = codex_endpoint
-            .and_then(|provider| provider.state_dir.clone())
-            .or_else(|| Some(config_root.join("codex")))
-            .unwrap_or_else(|| std::path::PathBuf::from(".swage/codex"));
-        let mut codex_config = AppServerConfig::codex(codex_state_dir);
-        if let Some(command) = codex_endpoint.and_then(|provider| provider.command.clone()) {
-            codex_config.command = command;
-        }
-        let codex_supervisor = AppServerSupervisor::new(codex_config);
+        let installed_programs = Arc::new(crate::installed_program::process::Installed::new(
+            config_root.clone(),
+            storage.registered_secret_values(),
+        ));
+        let codex_supervisor = AppServerSupervisor::new(codex_app_server(&config, &config_root));
         let worktree_root = config_root.join(crate::worktree::WORKTREES_DIR);
         let plugins = Arc::new(crate::plugin::PluginService::new(
             storage.clone(),
@@ -812,6 +826,7 @@ impl AppState {
             agent_definition_writes: Arc::new(AsyncMutex::new(())),
             pairing_codes: Arc::new(AsyncMutex::new(HashMap::new())),
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
+            installed_programs,
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             fresh_start: None,

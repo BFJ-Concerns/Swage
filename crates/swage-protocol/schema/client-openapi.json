@@ -8220,6 +8220,16 @@
               "null"
             ]
           },
+          "kind": {
+            "$ref": "#/components/schemas/ProviderAccountKind"
+          },
+          "named": {
+            "description": "The program's own name for what it works on, such as a workspace or\nwhere a key came from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "plan": {
             "type": [
               "string",
@@ -8227,7 +8237,22 @@
             ]
           }
         },
+        "required": [
+          "kind"
+        ],
         "type": "object"
+      },
+      "ProviderAccountKind": {
+        "description": "What the account a provider's turns run on is billed as. `account` is one\nthe person is signed in with where the program does not say whether it has\na plan or is billed by what it uses. `own_setup` is whatever an installed\nprogram is set up with beside a plan, such as a gateway or a key.",
+        "enum": [
+          "subscription",
+          "account",
+          "api_key",
+          "amazon_bedrock",
+          "google_cloud",
+          "own_setup"
+        ],
+        "type": "string"
       },
       "ProviderAttemptDestination": {
         "description": "Where a provider attempt was sent.",
@@ -8722,6 +8747,11 @@
             "default": null,
             "description": "The provider's plaintext-credential policy; `warn` when unset."
           },
+          "program_setup": {
+            "default": false,
+            "description": "Whether an installed program may work on whatever it is set up with,\nsuch as a gateway or an API key, and not only on the person's plan.",
+            "type": "boolean"
+          },
           "protocol": {
             "$ref": "#/components/schemas/ProviderProtocol"
           },
@@ -8769,7 +8799,7 @@
         "type": "object"
       },
       "ProviderSignInStatus": {
-        "description": "Where a provider's sign-in stands. `not_on_plan` is a program signed in\nwith something other than the person's plan, such as an API key, which is\ngiven no turn.",
+        "description": "Where a provider's sign-in stands. `not_on_plan` is a program signed in\nwith something other than the person's plan, such as an API key, which is\ngiven no turn until the person says it may work on that.",
         "enum": [
           "signed_out",
           "signing_in",
@@ -10115,6 +10145,14 @@
             ],
             "default": null,
             "description": "The provider's plaintext-credential policy; left out, the running\nvalue stands (`warn` for a new provider)."
+          },
+          "program_setup": {
+            "default": null,
+            "description": "Whether an installed program may work on whatever it is set up with,\nsuch as a gateway or an API key, and not only on the person's plan;\nleft out, the running value stands (`false` for a new provider).",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "protocol": {
             "$ref": "#/components/schemas/ProviderProtocol"

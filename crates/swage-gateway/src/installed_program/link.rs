@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::program::{Failure, Task};
 use super::requests::Asked;
 
 /// What the program knows the tools' server by. Its model may see the name
@@ -41,7 +42,6 @@ pub(super) struct ToolLink {
     pub(super) url: String,
     /// The value of the `Authorization` header the program sends.
     pub(super) authorization: String,
-    tools: Arc<Vec<Value>>,
     calls: Arc<Calls>,
     server: JoinHandle<()>,
 }
@@ -107,7 +107,7 @@ impl ToolLink {
             .layer(DefaultBodyLimit::max(REQUEST_LIMIT))
             .with_state(Served {
                 authorization: authorization.as_str().into(),
-                tools: Arc::clone(&tools),
+                tools,
                 calls: Arc::clone(&calls),
             });
         let server = tokio::spawn(async move {
@@ -118,15 +118,20 @@ impl ToolLink {
         Ok(Self {
             url,
             authorization,
-            tools,
             calls,
             server,
         })
     }
 
-    /// The tools served, as the program is told of them.
-    pub(super) fn tools(&self) -> &[Value] {
-        &self.tools
+    /// Serve the tools of `task` for one run of its program.
+    pub(super) async fn for_task(task: &Task<'_>) -> Result<Self, Failure> {
+        Self::open(task.tools.to_vec(), task.asks.clone())
+            .await
+            .map_err(|error| {
+                Failure::NotStarted(format!(
+                    "the session's tools could not be served to it: {error}"
+                ))
+            })
     }
 
     /// Run a call before the program makes it, and keep the result for when

@@ -1466,37 +1466,6 @@ pub trait ThreadStore: Send + Sync {
     /// `StorageError::NotFound` if `id` is unknown.
     async fn update_state(&self, id: Uuid, state: ThreadState) -> Result<(), StorageError>;
 
-    /// Harness thread associated with this Swage thread, when one exists.
-    async fn get_codex_thread_id(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(None)
-    }
-
-    /// Replace the harness thread mapping. A changed permission envelope may
-    /// deliberately start a fresh Codex thread.
-    async fn set_codex_thread_id(
-        &self,
-        _id: Uuid,
-        _codex_thread_id: Option<&str>,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::ConstraintViolation(
-            "Codex thread mapping is unsupported by this store".to_string(),
-        ))
-    }
-
-    /// What the Codex thread of `set_codex_thread_id` was started with: the
-    /// session's tools it was offered and the settings it was opened under.
-    async fn get_codex_thread_setup_json(&self, _id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(None)
-    }
-
-    async fn set_codex_thread_setup_json(
-        &self,
-        _id: Uuid,
-        _setup_json: Option<&str>,
-    ) -> Result<(), StorageError> {
-        Ok(())
-    }
-
     /// The conversation a maker's program keeps of this thread, when one
     /// does.
     async fn get_program_conversation(

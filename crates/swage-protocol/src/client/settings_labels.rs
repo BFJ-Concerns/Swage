@@ -166,7 +166,12 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("providers.*.api_key_env", "API key environment variable"),
     ("providers.*.api_key_secret_ref", "API key in use"),
     ("providers.*.has_credential", "Credential"),
+    ("providers.*.command", "Command"),
     ("providers.*.plaintext_credentials", "Plaintext credentials"),
+    (
+        "providers.*.program_setup",
+        "Use what the program is set up with",
+    ),
     ("models.*.aliases", "Name"),
     ("models.*.default_effort", "Default effort"),
     (

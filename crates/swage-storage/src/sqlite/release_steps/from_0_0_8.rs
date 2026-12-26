@@ -65,8 +65,10 @@ mod tests {
         }
     }
 
+    /// The next form keeps which Codex thread that was, and the one after
+    /// 0.3.0's does not.
     #[test]
-    fn a_carried_codex_thread_has_its_tools_and_no_settings_on_record() {
+    fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
         let (_directory, path) = made_by_release::store(
             "0.0.8",
             r#"INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
@@ -80,7 +82,7 @@ mod tests {
         drop(SqliteStorage::open_in_data_root(&path, &Empty).unwrap());
         let store = rusqlite::Connection::open(path).unwrap();
         let kept: Vec<(String, Option<String>)> = store
-            .prepare("SELECT id, codex_thread_setup_json FROM threads ORDER BY id")
+            .prepare("SELECT id, program_conversation_json FROM threads ORDER BY id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
@@ -88,13 +90,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             kept,
-            [
-                (
-                    "codex".to_owned(),
-                    Some(r#"{"tools":[{"name":"file_read"}]}"#.to_owned())
-                ),
-                ("other".to_owned(), None),
-            ]
+            [("codex".to_owned(), None), ("other".to_owned(), None)]
         );
     }
 

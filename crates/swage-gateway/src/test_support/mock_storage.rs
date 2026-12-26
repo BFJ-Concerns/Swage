@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 /// In-memory storage for testing.
 pub(crate) struct MockStorage {
+    secret_values: swage_core::RegisteredSecretValues,
     pub(crate) db: Mutex<InMemoryDb>,
     pub(crate) activity_write: Mutex<()>,
     remove_completed_turn_on_read: AtomicBool,
@@ -620,8 +621,6 @@ pub(crate) struct InMemoryDb {
     pub(crate) devices: HashMap<String, DeviceRegistration>,
     pub(crate) channel_links: HashMap<(String, String, String), ChannelLink>,
     pub(crate) threads: HashMap<Uuid, Thread>,
-    pub(crate) codex_thread_ids: HashMap<Uuid, String>,
-    pub(crate) codex_thread_setup_json: HashMap<Uuid, String>,
     pub(crate) program_conversations: HashMap<Uuid, swage_storage::model::ProgramConversation>,
     pub(crate) turns: HashMap<Uuid, Turn>,
     /// Each turn's id in the order it was written.
@@ -988,6 +987,7 @@ impl InMemoryDb {
 impl MockStorage {
     pub(crate) fn new() -> Self {
         Self {
+            secret_values: Default::default(),
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_next_turn_read: AtomicBool::new(false),
@@ -2920,54 +2920,6 @@ impl ThreadStore for MockStorage {
             Some(conversation) => conversations.insert(id, conversation.clone()),
             None => conversations.remove(&id),
         };
-        Ok(())
-    }
-
-    async fn get_codex_thread_id(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(self.db.lock().await.codex_thread_ids.get(&id).cloned())
-    }
-
-    async fn set_codex_thread_id(
-        &self,
-        id: Uuid,
-        codex_thread_id: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        match codex_thread_id {
-            Some(value) => {
-                db.codex_thread_ids.insert(id, value.to_string());
-            }
-            None => {
-                db.codex_thread_ids.remove(&id);
-            }
-        }
-        Ok(())
-    }
-
-    async fn get_codex_thread_setup_json(&self, id: Uuid) -> Result<Option<String>, StorageError> {
-        Ok(self
-            .db
-            .lock()
-            .await
-            .codex_thread_setup_json
-            .get(&id)
-            .cloned())
-    }
-
-    async fn set_codex_thread_setup_json(
-        &self,
-        id: Uuid,
-        setup_json: Option<&str>,
-    ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        match setup_json {
-            Some(value) => {
-                db.codex_thread_setup_json.insert(id, value.to_string());
-            }
-            None => {
-                db.codex_thread_setup_json.remove(&id);
-            }
-        }
         Ok(())
     }
 
@@ -5839,7 +5791,7 @@ fn mock_secret_record(
 #[async_trait]
 impl swage_storage::store::SecretStore for MockStorage {
     fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
-        swage_core::RegisteredSecretValues::default()
+        self.secret_values.clone()
     }
 
     async fn stored_keys_among(

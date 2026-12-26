@@ -269,7 +269,8 @@ Refused from an agent:
 |---|---|
 | Python `runtime_path`, browser `binary_path`, browser `allow_hosts` | Setting or clearing |
 | A provider's `api_key_env`, `api_key_secret_ref`, `command` or `state_dir` | Unless `null`. Give a key the agent has as `api_key` |
-| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or any field of the row above. Removing the provider is allowed |
+| A provider's `program_setup` (whether Claude Code may run turns on whatever it is set up with, not only the person's subscription) | Any new value: it decides what turns are billed to |
+| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or an `api_key_env`, `api_key_secret_ref`, `command` or `state_dir`. Removing the provider is allowed |
 | A provider's `base_url`, the search backend's `base_url` | Where the address resolves to a private, loopback, link-local or metadata address or one this machine holds, unless its scheme, host and port are already a provider's or the search backend's in the person's settings |
 
 Later calls to an address an agent set are held to the same rule by the peer
@@ -791,25 +792,26 @@ plugin and nested Python dispatchers:
   unattended workspace turn, and allowed and recorded as
   `reach_allowed_unanswered` under unrestricted or when questions are
   skipped.
-- The Codex harness (`codex/`) follows the preset within the grants. What
-  Codex does by itself is confined to the reach of the session's own commands
-  and to the actions whose tools (`shell`, `file_edit`, `file_write`) are
-  granted, each for itself (`codex/confinement.rs`; the table is under the
-  [Codex provider](interfaces-and-tooling.md#codex)). Read-only gives it no
-  commands and declines every file change. No preset starts it without its
-  sandbox, but a command it was given leave to run may run outside it. The
-  commands and file changes it asks to make are judged as calls of those tools
-  (`ToolDispatcher::review_action`), and raise the same questions.
-- Turns in Antigravity and Claude Code (`installed_program/`) follow the
-  preset by the same review. Claude Code is started without tools of its own,
-  so all it does is a call of the session's tools. Antigravity asks leave for
-  each action of its own, which is judged as `shell`, `file_read`,
-  `file_write` or `file_edit` (`installed_program/requests.rs`). With the
-  session's sandbox off, a command that is not confined asks only where
-  `shell` is under `require_approval`. Its command
-  counts as confined only where every root of the session is writable with
-  nothing narrower inside it (`reach::holds_whole`) and the command does not
-  ask to leave Antigravity's sandbox.
+- Turns in Codex, Antigravity and Claude Code (`installed_program/`) follow the
+  preset within the grants by one review (`installed_program/requests.rs`):
+  each action a program asks leave for is judged as a call of the session's
+  tools it amounts to (`ToolDispatcher::review_action`), `shell`,
+  `file_read`, `file_write` or `file_edit`, and raises the same questions.
+  With the session's sandbox off, a command that is not confined asks only
+  where `shell` is under `require_approval`.
+  - What **Codex** does without asking is confined to the reach of the
+    session's own commands and to the actions whose tools (`shell`,
+    `file_edit`, `file_write`) are granted, each for itself
+    (`installed_program/codex/confinement.rs`; the table is under the
+    [Codex provider](interfaces-and-tooling.md#codex)). Read-only gives it no
+    commands and declines every file change. No preset starts it without its
+    sandbox, but a command it was given leave to run may run outside it.
+  - **Claude Code** is started without tools of its own, so all it does is a
+    call of the session's tools.
+  - **Antigravity** asks leave for each action of its own. Its command counts
+    as confined only where every root of the session is writable with nothing
+    narrower inside it (`reach::holds_whole`) and the command does not ask to
+    leave Antigravity's sandbox.
 
 `GET`/`PUT /api/conversations/{id}/permission-preset` reads and switches it.
 The switch is the person's alone: no tool offers the `PUT`, and an agent
@@ -1529,8 +1531,9 @@ already written is kept: `record_turn_questions_stopped` and
 `update_approval_state` change only a pending row. Where nothing else
 wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
 write of the questions failed, which is logged and not retried), the
-agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
-before it was answered"). The question about running without the sandbox
+agent's approval gate writes `WORK_STOPPED_REASON` ("the work it was about
+was stopped before it was answered"), as it does for a question an installed
+program stopped waiting on while its turn went on. The question about running without the sandbox
 (`turn/sandbox_approval.rs`) is settled by its own gate, which reads
 `cancellation_reason` under the same slot lock: "stopped by the person"
 when the person's Stop is on that running turn, otherwise "turn
@@ -1845,7 +1848,7 @@ settles it for ordinary and delegated turns alike.
   drew on (`turn::opening::lent`), and a turn that no longer has one of them
   opens afresh. So does one whose opening, notes or new note hold a stored
   secret's value: `SentOpening::held_a_secret` says so of an opening whose
-  record is masked. Such a turn also clears the thread's Codex setup and kept
+  record is masked. Such a turn also clears the thread's kept
   program conversation, so a program that holds the conversation itself is
   handed it anew.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
@@ -2473,7 +2476,7 @@ is stored. The list reads none of an event: what it shows of a call is
 written beside the event, in the same transaction, as a row of
 `model_calls` (`AuditStore::record_model_call`), so a page and its totals
 cost the same whatever the calls were sent. A turn run in an installed
-program (`codex/`, `installed_program/`) writes no `completion` event, so
+program (`installed_program/`) writes no `completion` event, so
 its calls are not listed; `turn/runtime_launch.rs` records each such turn
 as an `installed_program_turn` event, and the response's `program_turns`
 gives, by program, how many turns the list covers and what the program
@@ -3491,18 +3494,72 @@ says by asking the model. `asking.rs` sends the requests and reads the replies,
 ## Providers that run an installed program
 
 `codex`, `antigravity` and `claude-subscription` providers take no address and no
-key: a program installed on the gateway's machine holds the sign-in and runs the
+key: a program installed on the gateway's machine (`codex`, `agy`, `claude`; the
+provider's `command` overrides the name) holds the sign-in and runs the
 turn's model loop. They serve conversation turns only. Work that asks for one
 completion, and a delegated agent, is refused on them.
 
+One path runs all three (`swage-gateway/src/installed_program/mod.rs`,
+`run_turn`). `HostedTurn` (`swage-agent/src/agent/hosted_turn.rs`) owns the
+Swage side of the turn, so its tool calls, questions, stop and stored reply
+take the paths of a native turn. A program's driver is a `Worker`
+(`program.rs`): it works on one prompt and says what it hears as `Heard`;
+everything else is shared:
+
+- **Steps.** `model_call` before-steps run once a turn, over the whole
+  context, before anything is handed over. A step that takes out all there was
+  to answer fails the turn. Where a step changed what was said before the
+  prompt, the program's kept conversation is neither resumed nor kept. An
+  after-step's text is held until the steps return; a required step that failed
+  leaves a reply neither shown nor stored.
+- **Conversation.** `threads.program_conversation_json` keeps the program's
+  conversation id, the setup it was held under (provider, command, folders and
+  what the driver's `opens_with` adds), the last turn it served, and what was
+  said and which tools were called in the thread before it began, which goes
+  with the instructions of every turn that resumes it. A turn resumes it only
+  when that is the thread's previous turn, the setup is unchanged and the
+  driver can still go on with it (`kept_conversation`, `Worker::still_has`);
+  a program that finds its conversations by folder (`keeps_by_folder`) never
+  does where the session's tools run on a paired remote device. A resume that
+  fails before anything comes of it starts over once with the whole
+  conversation. A call or an action the turn took up counts as something that
+  came of it. The model is no part of the setup: each prompt names its own.
+- **Calls.** `HostedTurn::call_tool` runs a call of the session's tools as a
+  native call, its record opened first and refused where that fails.
+  `tools.max_identical_failures` ends the turn as on a native one.
+- **Leave.** `requests.rs` reviews an action of the program's own with
+  `HostedTurn::review`, all but one on files the program keeps for itself
+  (Antigravity's notes on the conversation, the descriptions of the session's
+  tools), which is let go ahead. Requests are served one at a time in arrival
+  order. Each answer is recorded first as an `installed_program_action` audit
+  event (`request`, `reviewed_as` with each tool and its arguments, `allowed`,
+  `reason`); if the record cannot be written, the action is declined.
+- **What nobody waits for.** An action or a call the program no longer waits
+  on is stopped and settled as cancelled, and its question withdrawn, so
+  neither holds the turn open.
+- **Own actions.** What a program did itself is a tool call of the turn
+  (`HostedTurn::began_itself`, `did_itself`), and is kept as the program told
+  it in an `installed_program_item` audit event, whose summary is the tool or
+  the kind of thing. What it has begun and not ended when the turn does is
+  recorded as it then stood (`Worker::rest`) and settled as cancelled.
+- **Record.** Each prompt is a provider attempt with `route_id`
+  `installed-program`, whose `request` is what the program was handed, and
+  `works_on` in it what the program runs on where that is not the person's
+  plan. It is no model call: the program makes those out of the gateway's
+  sight, so the turn has no `completion` event, and its
+  `installed_program_turn` event says so. The usage of every model call the
+  program reports is a row of `prompt_cache_observations`, and is summed, for
+  a turn that failed or was stopped too; a completed round that reports none
+  leaves the turn without a total.
+
 ### Codex
 
-A Codex provider (`protocol = "codex"`) has the gateway spawn
-`codex app-server` and drive it over stdio (`swage-codex`;
-`swage-gateway/src/codex/`). It needs no `base_url` and no key. Codex owns the
-model loop; `HostedTurn` (`swage-agent/src/agent/hosted_turn.rs`) owns the
-Swage side of the turn, so its tool calls, questions, stop and stored reply
-take the paths of a native turn:
+Codex (`installed_program/codex/`) is one `codex app-server` process for the
+whole gateway, spoken to over stdio (`swage-codex`). A changed `command` or
+`state_dir` starts another at the next use (`AppServerSupervisor::reconfigure`)
+and leaves the former to the turns on it. `turn/start` names the model and
+carries the instructions on every turn, because `thread/resume` ignores both
+on a thread Codex has loaded. In its terms:
 
 - `item/tool/call` runs one of the session's tools as a native call does,
   questions included. Tools under `require_approval` are offered.
@@ -3513,7 +3570,7 @@ take the paths of a native turn:
   the patch amounts to, because Codex applies a patch whole: `file_edit` with
   the changes that alter an existing file's text, `file_write` with those that
   create, delete or move a file, and both for a move that also alters the
-  text. `HostedTurn::review_all` allows it only where each part is allowed,
+  text. `HostedTurn::review` allows it only where each part is allowed,
   and declines it unasked where any part is refused; otherwise each part that
   asks raises its own question. The answer to Codex is always a plain `accept`
   or `decline`: remembered answers are Swage's.
@@ -3524,25 +3581,40 @@ take the paths of a native turn:
   Codex runs without a request.
 - Declined without a question: a command whose `cwd` is outside the workspace,
   a change with any path, move target or `grantRoot` outside it or where the
-  session may not write (`confinement::may_write`, over the turn's reach
+  session may not write (`reach::may_write`, over the turn's reach
   derived at that moment, and again once the person has allowed it), a change
   whose files are unknown, network access, and
   `item/permissions/requestApproval`. Codex applies an accepted patch whatever
   its sandbox says, so this check is the only one it meets.
-- Requests are served one at a time in arrival order. Each answer is recorded
-  first as a `codex_approval` audit event (`reviewed_as` lists the tools it
-  was reviewed as, with their arguments); if the record cannot be written, the
-  answer is `decline`.
-- Only this turn's requests are served (`codex/turns.rs`): those naming a
+- Only this turn's requests are served (`installed_program/codex/turns.rs`): those naming a
   Codex turn it started, or a turn whose `rootTurnId` is one of those, which
   is how the agents Codex spawns on threads of their own are known. Any other
-  gets a JSON-RPC error and touches nothing of the turn. When the turn ends,
-  however it ends, `turn/interrupt` goes to every Codex turn still running and
-  `thread/backgroundTerminals/clean` to every thread, since an interrupted
-  turn leaves its commands running.
+  gets a JSON-RPC error and touches nothing of the turn. A request of a spawned
+  agent still waiting when the turn's own model is done is one nobody waits
+  for. When the turn ends, however it ends,
+  `turn/interrupt` goes to every Codex turn still running, and
+  `thread/backgroundTerminals/clean` to every thread in the same moment, so
+  no thread waits on another; a thread that had a turn running is sent the
+  second again once that turn is over, since an interrupted turn leaves its
+  commands running. This goes on until every thread known has been asked,
+  those of agents that start, or start and end, meanwhile included. A Stop
+  sends them before anything is recorded. A refused request
+  is sent again. What Codex still did not stop is recorded as
+  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  `may_have_started_a_turn`. A command cut off is recorded as cancelled only
+  where Codex has said that nothing of its thread goes on. Otherwise, a gateway
+  that is shutting down included, it is recorded as Codex told its end, or with
+  `completion` `unknown` and a `note` that it may still be running.
+- A `turn/start` that Codex does not answer in time fails the turn and is not
+  sent again, since Codex may be at work on it. If the answer comes within ten
+  minutes of the turn's end, the turn it names is stopped with the agents it
+  started, and what they did joins the record.
+- A Stop is heard while Codex is being started, and until the turn is recorded
+  as completed: one accepted while the end of a reply waits on Codex ends the
+  turn as cancelled, with its reply.
 
 What Codex may do without a request is `Confinement`
-(`codex/confinement.rs`), sent as `config` and a permission profile named
+(`installed_program/codex/confinement.rs`), sent as `config` and a permission profile named
 `session` when the thread starts or resumes:
 
 - The profile's filesystem is a projection of the turn's one derivation of
@@ -3581,34 +3653,42 @@ What Codex may do without a request is `Confinement`
   them; its image viewer is on only where `shell` is allowed without a
   question. Its commands get the variable names `constructed_environment`
   gives a sandboxed command.
-- Codex ignores `config` on a thread it has loaded, so a thread is resumed only
-  while `threads.codex_thread_setup_json` (tools and settings) is unchanged
-  and the app server that started it still runs
-  (`AppServerClient::has_started`); otherwise, as after a gateway restart, a
-  new one is started, and is handed the conversation's messages without the
-  output of commands Codex ran earlier. A resumed thread cannot be asked for the raw events
-  the record needs (below). A response that does not name the `session`
+- Codex ignores `config` on a thread it has loaded, so the tools and settings
+  are part of the setup (`opens_with`) and a change in them starts a new
+  thread. So does a new app server, as after a gateway restart
+  (`AppServerClient::has_started`), since a resumed thread cannot be asked for
+  the raw events the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
-  (`check_still_granted`): one that closes a place the profile leaves open to
-  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), and any
+  (`holds_too_much`): one that closes a place the profile leaves open to
+  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), between
+  two requests to Codex as during one, and any
   other change reaches its sandbox at the next turn.
 
 `require_approval` is empty by default, so by default only a request to
 leave the sandbox asks.
 
-Codex's own commands and file changes, and those of the agents it starts,
-are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
+Codex's own commands, file changes and other actions, and those of the agents
+it starts, are tool calls of the turn (`installed_program/codex/items.rs`). The usage of those
+agents is not counted, and a model call cut off partway is reported by nobody.
 Codex announces no item for a command its sandbox stopped as it started, so
 threads are started with `experimentalRawEvents`, and a call its model made
-that was answered with no item announced is recorded from those
-(`codex/work.rs`): the event's summary is the tool's name, such as
-`exec_command`, and its `item` is the call with its answer under `output`.
-What has started and not finished when the turn ends, however it ends, is
-recorded then as it was last announced: a command left running or cut off by
+that was answered with no item announced is taken from those
+(`installed_program/codex/work.rs`): a command or a patch is a failed call of the turn, with
+what Codex's model was told as its result, and any other is in the audit
+record alone. Where a Codex sends none of these events, the turn's record
+says what it lacks (`turn_record_degraded`).
+In the `installed_program_item` event of what had started and not finished
+when the turn ended, a command left running or cut off by
 Stop has `status` `inProgress`, and under `output` what Codex's model had been
 told of it.
+
+`account/read` names what Codex is signed in with, which the sign-in state
+gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
+the gateway is started with one, is used in place of Codex's sign-in. Codex
+uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
+signed in, so none is kept from it.
 
 GPT/Codex-family models are also reachable by API key through an `openai`
 provider, over whichever of OpenAI's APIs the endpoint answers. Add the upstream model ID under that provider and select it
@@ -3616,49 +3696,44 @@ with **Make default**. A Codex sign-in supplies no credential for these routes.
 
 ### Antigravity and Claude subscription
 
-An `antigravity` or `claude-subscription` provider runs each turn in the
-installed `agy` or `claude` (`swage-gateway/src/installed_program/`; the
-provider's `command` overrides the name). It needs no `base_url` and no key.
-One process per prompt: the program's agent owns the model loop and
-`HostedTurn` the Swage side, as with Codex.
+Antigravity and Claude Code are started once for each prompt:
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
   answers) at a loopback port with a bearer token, both made for one run of the
   program. The server is named `session`. Calls run one at a time, and one
   still open when the program fails is stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
-  `--strict-mcp-config` and `--setting-sources ""`. The instructions and the
-  MCP configuration are passed in files of mode 0600, removed after the run.
+  `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
+  the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
+  passed on to the program, or else `~/.claude`) that connects the program
+  to its model goes in by `--settings` (`OwnSetup`, which names the settings
+  and variables handed on; anything else in the file stays out of the turn),
+  for the turn, `auth status` and the list of models alike. That part, the
+  instructions and the MCP configuration are passed in files of mode 0600 under
+  `program-runs/` in the data root, removed after the run, or as the gateway
+  starts where it was cut off in one. A key in that part is masked like a stored
+  secret (`Launcher::conceal`), in what a sign-in check or a model listing
+  answers too: `claude::secrets_in` knows one by its name (variables, headers,
+  each cookie, query values, JSON members), by its place in an address, or by a
+  run of 16 or more letters and digits. A key that a helper command prints or a
+  wrapper script sets is not known.
 - `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
   under `--cli_dir_name swage`, whose settings
   (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every
   action. `agy` ends a tool call after three minutes but waits any length for
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`).
-- `requests.rs` reviews an action of the program's own with
-  `HostedTurn::review`, all but one on files the program keeps for itself (its
-  notes on the conversation, the descriptions of the session's tools), which
-  is let go ahead. It records each answer first as an
-  `installed_program_action` audit event (`request`, `reviewed_as`, `allowed`,
-  `reason`); if the record cannot be written, the action is declined. Actions
-  the program carried out are `installed_program_item` events, not tool calls.
-- `threads.program_conversation_json` keeps the program's conversation id, the
-  setup it was held under (the provider and the session's folders among it),
-  the last turn it served, and what was said and which tools were called in the
-  thread before it began, which goes with the instructions of every turn that
-  resumes it. A turn
-  resumes it only when that is the thread's previous turn and the setup is
-  unchanged, and never where the session's tools run on a paired remote
-  device (`kept_conversation`); a resume that fails before anything comes of it starts over once
-  with the whole conversation. A call or an action the turn took up counts as
-  something that came of it.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
-  `claude --setting-sources "" auth status`. Starting a sign-in or signing out
-  through Swage is refused.
-- Billing: every run asks the same first (`account::ensure_on_plan`) and stops
+  `claude auth status`, with the settings of a turn. Starting a sign-in or
+  signing out through Swage is refused.
+- Billing: every run asks the same first (`account::ensure_allowed`) and stops
   with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
   `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
-  sign-in state is then `not_on_plan`. A program nobody is signed in to, or
+  sign-in state is then `not_on_plan`. With `program_setup = true` on a
+  `claude-subscription` provider (a choice of the person's, refused from an
+  agent; ignored on any other protocol) the turn runs on whatever Claude Code
+  is set up with, the state is `signed_in`, `account.kind` is `own_setup` and
+  `account.named` says it as the program does. A program nobody is signed in to, or
   whose answer cannot be read, is given no turn either. The programs are started with
   `CommandPlacement::OperatorAccount`, which leaves out
   `sandbox.environment_passthrough`. A Google sign-in that pays by use through
@@ -3918,7 +3993,8 @@ audited as `accessed` and a refusal as `access_failed` with `reason`
 At startup the gateway registers `<data-root>/codex/auth.json` under the file
 backend as two records. The data root is `~/.swage` or `SWAGE_HOME`; the
 normal path is `~/.swage/codex/auth.json`, not `~/.codex/auth.json`. A Codex
-provider's `state_dir` replaces `<data-root>/codex`. The app server runs with
+provider's `state_dir` replaces `<data-root>/codex`, and one changed while the
+gateway runs is registered before Codex is next started. The app server runs with
 this directory as its `CODEX_HOME`. Registration occurs whether or not a Codex
 provider is configured, and does not sign in: sign-in is Settings → Providers,
 or `POST /api/settings/providers/{id}/sign-in`.
@@ -4999,14 +5075,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `step_message_value` names a tool result without its `id`, a
     `supplied_reasoning` that is not a string, and text that keeps
     `reasoning` beside `supplied_reasoning`. It runs every round, after the `context_program`
-    after steps. On Codex and an installed program's turn it runs once per
+    after steps. On an installed program's turn it runs once per
     turn, over the context the program is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
     `{text, tool_calls, finish_reason}` and returns the reply the turn
     keeps and the calls that run, under the session's grants and
     approvals. Call IDs must be non-empty and unique, and
     `finish_reason` must not change. The round's text is held until the
-    steps return. On Codex and an installed program's turn the reply
+    steps return. On an installed program's turn the reply
     carries no calls in or out. A failed
     or refused step leaves the reply unchanged.
   - `curator`, before: receives `CuratorInput` `{brief}` and returns the

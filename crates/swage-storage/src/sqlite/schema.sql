@@ -211,8 +211,6 @@ CREATE TABLE threads (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     agent_id   TEXT NOT NULL,
     state      TEXT NOT NULL DEFAULT 'idle',
-    codex_thread_id TEXT,
-    codex_thread_setup_json TEXT,
     -- The conversation a maker's program keeps of this thread, as a
     -- `ProgramConversation`.
     program_conversation_json TEXT,

@@ -11,7 +11,7 @@ use swage_protocol::client::settings::{
 use crate::{
     config_change::{ConfigChangeCaller, RouteCaller},
     error::{ApiError, Json, Path},
-    installed_program::program::Program,
+    installed_program::{account, codex, program::Program},
     settings::SaveProviderSettings,
     state::AppState,
 };
@@ -74,28 +74,21 @@ pub async fn describe_provider_capabilities(
     )?))
 }
 
-/// What keeps the sign-in of a provider that takes one.
-enum SignInKeeper {
-    /// Codex, which Swage can have start and end a sign-in.
-    Codex,
-    /// A maker's program the person signs in to at a terminal.
-    Program(Program, swage_config::ProviderEndpointConfig),
-}
-
-fn sign_in_keeper(state: &AppState, provider_id: &str) -> Result<SignInKeeper, ApiError> {
+/// The program that keeps the sign-in of a provider that takes one, and the
+/// provider's entry.
+fn signs_in_through(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<(Program, swage_config::ProviderEndpointConfig), ApiError> {
     let config = state.active_config();
     let provider = config
         .providers
         .entries
         .get(provider_id)
         .ok_or_else(|| ApiError::not_found_str("provider", provider_id))?;
-    if provider.protocol == swage_config::Protocol::Codex {
-        return Ok(SignInKeeper::Codex);
-    }
-    match Program::of(&provider.protocol) {
-        Some(program) => Ok(SignInKeeper::Program(program, provider.clone())),
-        None => Err(sign_in_unsupported(provider_id)),
-    }
+    let program =
+        Program::of(&provider.protocol).ok_or_else(|| sign_in_unsupported(provider_id))?;
+    Ok((program, provider.clone()))
 }
 
 fn sign_in_unsupported(provider_id: &str) -> ApiError {
@@ -104,9 +97,10 @@ fn sign_in_unsupported(provider_id: &str) -> ApiError {
 
 /// Refuse a provider whose sign-in Swage cannot start or end.
 fn ensure_sign_in_from_here(state: &AppState, provider_id: &str) -> Result<(), ApiError> {
-    match sign_in_keeper(state, provider_id)? {
-        SignInKeeper::Codex => Ok(()),
-        SignInKeeper::Program(..) => Err(sign_in_unsupported(provider_id)),
+    match signs_in_through(state, provider_id)? {
+        // The person signs in to any other at a terminal.
+        (Program::Codex, _) => Ok(()),
+        (Program::Antigravity | Program::ClaudeCode, _) => Err(sign_in_unsupported(provider_id)),
     }
 }
 
@@ -114,12 +108,8 @@ pub async fn provider_sign_in_state(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
 ) -> Result<Json<swage_protocol::client::provider_signin::ProviderSignInState>, ApiError> {
-    let read = match sign_in_keeper(&state, &provider_id)? {
-        SignInKeeper::Codex => crate::codex::sign_in_state(&state).await,
-        SignInKeeper::Program(program, provider) => {
-            crate::installed_program::account::sign_in_state(program, &provider).await
-        }
-    };
+    let (program, provider) = signs_in_through(&state, &provider_id)?;
+    let read = account::sign_in_state(&state, program, &provider).await;
     Ok(Json(read.map_err(|error| {
         ApiError::from(GatewayError::ProviderRuntimeUnavailable(error))
     })?))
@@ -131,11 +121,9 @@ pub async fn start_provider_sign_in(
     Json(request): Json<swage_protocol::client::provider_signin::StartProviderSignInRequest>,
 ) -> Result<Json<swage_protocol::client::provider_signin::StartProviderSignInResponse>, ApiError> {
     ensure_sign_in_from_here(&state, &provider_id)?;
-    Ok(Json(
-        crate::codex::start_sign_in(&state, request)
-            .await
-            .map_err(|error| ApiError::from(GatewayError::SignInFailed(error)))?,
-    ))
+    Ok(Json(codex::start_sign_in(&state, request).await.map_err(
+        |error| ApiError::from(GatewayError::SignInFailed(error)),
+    )?))
 }
 
 /// Sign the provider out and record whose change it was, the person's or
@@ -146,7 +134,7 @@ pub async fn provider_sign_out(
     Path(provider_id): Path<String>,
 ) -> Result<Json<swage_protocol::client::provider_signin::ProviderSignInState>, ApiError> {
     ensure_sign_in_from_here(&state, &provider_id)?;
-    let signed_out = crate::codex::sign_out(&state)
+    let signed_out = codex::sign_out(&state)
         .await
         .map_err(|error| ApiError::from(GatewayError::SignInFailed(error)))?;
     let (source, session_id) = caller.config_change().audit_fields();
@@ -253,6 +241,28 @@ esac
                 .await
                 .is_err()
         );
+    }
+
+    /// Whoever a program calls can repeat the key it was handed, which the
+    /// Providers page then shows no more than a turn does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_a_program_repeats_is_not_shown_where_it_gives_no_models() {
+        use crate::installed_program::process::Launcher;
+
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("program");
+        swage_sandbox::fixtures::write_executable(
+            &program,
+            "#!/bin/sh\nread -r asked\necho 'no such key as handed-over-9Xw4' >&2\nsleep 0.5\n",
+        );
+        let state = state_with(&program);
+        state.installed_programs.conceal("handed-over-9Xw4");
+        let refused = crate::settings::discover_models(&state, "subscription".into(), None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("no such key as"), "{refused}");
+        assert!(!refused.contains("handed-over-9Xw4"), "{refused}");
     }
 
     /// Listing a program's models runs it, so a program a request names and

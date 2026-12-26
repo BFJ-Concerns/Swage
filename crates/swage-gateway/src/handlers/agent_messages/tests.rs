@@ -947,6 +947,7 @@ async fn external_delegate_run_on(
                 command: None,
                 adapter: None,
                 state_dir: None,
+                program_setup: false,
                 plaintext_credentials: Default::default(),
                 api: None,
             },

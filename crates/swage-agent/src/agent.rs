@@ -1726,6 +1726,10 @@ pub(crate) struct TurnApprovalScope {
     refuses_reach: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
+    /// The question last left unanswered because what it was about was
+    /// stopped. A turn that goes on all the same takes it back from its
+    /// views.
+    interrupted: Option<Uuid>,
 }
 
 impl TurnApprovalScope {
@@ -2205,12 +2209,7 @@ impl Agent {
         // zero, so a reader can tell "spent nothing" from "cannot say".
         let mut usage_reported = false;
         let mut total_tool_calls: u32 = 0;
-        // Keyed by the tool and its arguments with every object's keys
-        // sorted, so a call whose arguments differ only in key order is the
-        // same call. Each holds how many times it failed and whether every
-        // one of those was refused without running.
-        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), (u32, bool)> =
-            Default::default();
+        let mut identical_failures = tool_call::IdenticalFailures::default();
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
         let mut incomplete_reason;
@@ -2315,40 +2314,7 @@ impl Agent {
                     tool_position += 1;
                     total_tool_calls += 1;
 
-                    // The same call failing again and again ends the turn at
-                    // the bound, saying what failed. A call refused before it
-                    // ran counts in every turn: nothing it changes can make
-                    // the same arguments pass, and a person watching cannot
-                    // tell a model correcting itself from one that will
-                    // never stop. A call that ran and failed counts only in
-                    // a turn nobody attends, since a command that fails, a
-                    // test run among them, can fairly be run again once the
-                    // work it checks has changed.
-                    let refused = settled.outcome
-                        == Some(swage_protocol::client::conversation::ToolOutcome::Refused);
-                    if settled.is_error
-                        && settled.outcome.is_some()
-                        && (refused || !self.config.approval_prompts_enabled)
-                    {
-                        let identity = (
-                            call.name.clone(),
-                            swage_core::canonical_json_bytes(&call.arguments),
-                        );
-                        let (failures, all_refused) =
-                            identical_failures.entry(identity).or_insert((0, true));
-                        *failures += 1;
-                        *all_refused &= refused;
-                        if *failures >= self.config.max_identical_tool_failures.clamp(1, 100) {
-                            return Err(AgentError::RepeatedToolFailure(
-                                repeated_tool_failure_reason(
-                                    &call.name,
-                                    *failures,
-                                    *all_refused,
-                                    &settled.content,
-                                ),
-                            ));
-                        }
-                    }
+                    identical_failures.note(call, &settled, &self.config)?;
 
                     // By the result's place: calls of a round can share an id.
                     if !settled.images.is_empty() {
@@ -3528,26 +3494,6 @@ fn tool_dispatch_result(
             result.execution = error.execution();
             Ok(result)
         }
-    }
-}
-
-/// What a turn ended by the same call failing again and again tells the
-/// person: which tool, how many times, whether none of those times ran,
-/// and the last call's result.
-fn repeated_tool_failure_reason(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
-    let times = match times {
-        1 => "once".to_owned(),
-        2 => "twice".to_owned(),
-        n => format!("{n} times"),
-    };
-    if all_refused {
-        format!(
-            "Stopped after `{tool}` was refused {times} for the same arguments without running. The last refusal: {last}"
-        )
-    } else {
-        format!(
-            "Stopped after `{tool}` failed {times} with the same arguments. The last call's result: {last}"
-        )
     }
 }
 
@@ -5190,9 +5136,10 @@ impl Agent {
                 // of timeout policy. The approval becomes stale. Whoever
                 // stopped the turn may already have recorded why (a person's
                 // Stop does); this reason is kept only where nobody did.
+                approval_scope.interrupted = Some(approval.id);
                 self.interrupt_approval_gate(
                     approval.id,
-                    crate::approval::TURN_STOPPED_REASON,
+                    crate::approval::WORK_STOPPED_REASON,
                     true,
                 )
                 .await

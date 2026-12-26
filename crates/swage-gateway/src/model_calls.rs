@@ -89,7 +89,7 @@ pub(crate) async fn record_installed_program_turn(
     session_id: Uuid,
     turn_id: Uuid,
     program: &str,
-    provider_id: Option<&str>,
+    provider_id: &str,
 ) {
     let recorded = state
         .storage
@@ -638,7 +638,7 @@ mod tests {
         )
         .await;
         let turn = Uuid::new_v4();
-        record_installed_program_turn(&state, delegated, turn, "Codex", Some("codex-plan")).await;
+        record_installed_program_turn(&state, delegated, turn, "Codex", "codex-plan").await;
         for cache_read in [Some(700), None] {
             storage
                 .record_prompt_cache_observation(PromptCacheObservation {

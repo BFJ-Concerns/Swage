@@ -15,6 +15,11 @@ api?: OpenAiApi | null, worker_staleness_threshold_ms?: bigint | null, base_url?
  */
 adapter?: string | null, state_dir?: string | null,
 /**
+ * Whether an installed program may work on whatever it is set up with,
+ * such as a gateway or an API key, and not only on the person's plan.
+ */
+program_setup?: boolean,
+/**
  * The provider's plaintext-credential policy; `warn` when unset.
  */
 plaintext_credentials?: PlaintextCredentialPolicy | null, };

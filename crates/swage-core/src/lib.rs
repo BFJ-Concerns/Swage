@@ -77,7 +77,7 @@ pub use request::{
     StreamChunk, TokenUsage, ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
 };
 pub use scope::ScopeLocation;
-pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
+pub use secret_masking::{HeldSecretValue, REDACTED_SECRET, RegisteredSecretValues};
 pub use swage_protocol::client::settings::{
     Effort, EffortCapability, EffortChoices, ReasoningReplay,
 };

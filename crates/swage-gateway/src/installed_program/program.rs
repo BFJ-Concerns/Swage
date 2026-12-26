@@ -2,41 +2,44 @@
 //!
 //! A program is handed one prompt and works on it to the end: its own agent
 //! calls its maker's model as often as it needs, on the sign-in the program
-//! holds. Each program has a driver that speaks its protocol
-//! ([`super::claude`], [`super::antigravity`]); everything else about the
-//! turn is the same whichever it is.
+//! holds. Each program has a driver, a [`Worker`] that speaks its protocol
+//! ([`super::claude`], [`super::antigravity`], [`super::codex`]); everything
+//! else about the turn is the same whichever it is.
 
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use serde_json::Value;
+use swage_agent::{AgentError, OwnCall, OwnCallEnd};
 use swage_config::Protocol;
-use swage_core::Effort;
+use swage_core::{Effort, TokenUsage};
 use tokio::sync::mpsc;
 
-use super::link::ToolLink;
 use super::process::{Launcher, Running};
 use super::requests::Asked;
-use super::{account, antigravity, claude};
+use super::{ProgramTurn, antigravity, claude, codex};
+use crate::state::AppState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Program {
     Antigravity,
     ClaudeCode,
+    Codex,
 }
 
 impl Program {
-    /// The program a provider of `protocol` runs its turns in, where this
-    /// module runs them.
+    /// The program a provider of `protocol` runs its turns in, where it has
+    /// one.
     pub(crate) fn of(protocol: &Protocol) -> Option<Self> {
         match protocol {
             Protocol::Antigravity => Some(Self::Antigravity),
             Protocol::ClaudeSubscription => Some(Self::ClaudeCode),
+            Protocol::Codex => Some(Self::Codex),
             Protocol::OpenAi
             | Protocol::OpenAiResponses
             | Protocol::Anthropic
             | Protocol::Google
             | Protocol::OpenRouter
-            | Protocol::Codex
             | Protocol::Plugin => None,
         }
     }
@@ -46,6 +49,7 @@ impl Program {
         match self {
             Self::Antigravity => "agy",
             Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
         }
     }
 
@@ -54,14 +58,17 @@ impl Program {
         match self {
             Self::Antigravity => "Antigravity",
             Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
         }
     }
 
-    /// Who the program's models are reached through, as the record names it.
+    /// Who the program's models are reached through, as the record names it
+    /// where the program does not say.
     pub(crate) fn maker(self) -> &'static str {
         match self {
             Self::Antigravity => "google",
             Self::ClaudeCode => "anthropic",
+            Self::Codex => "openai",
         }
     }
 
@@ -71,15 +78,79 @@ impl Program {
         match self {
             Self::Antigravity => "Google account",
             Self::ClaudeCode => "Claude subscription",
+            Self::Codex => "ChatGPT account",
         }
     }
 
-    pub(super) async fn run(self, task: &Task<'_>) -> Result<(), Failure> {
-        account::ensure_on_plan(self, task).await?;
+    /// Whether a person may have the program's turns run on whatever it is
+    /// set up with, in place of their plan.
+    pub(crate) fn may_use_own_setup(self) -> bool {
         match self {
-            Self::Antigravity => antigravity::run(task).await,
-            Self::ClaudeCode => claude::run(task).await,
+            Self::ClaudeCode => true,
+            Self::Antigravity | Self::Codex => false,
         }
+    }
+
+    /// What does the work of `request` in the program.
+    pub(super) async fn worker<'a>(
+        self,
+        state: &'a AppState,
+        request: &'a ProgramTurn,
+    ) -> Result<Box<dyn Worker + 'a>, AgentError> {
+        Ok(match self {
+            Self::Antigravity => Box::new(antigravity::Antigravity),
+            Self::ClaudeCode => Box::new(claude::ClaudeCode {
+                on_own_setup: request.on_own_setup,
+            }),
+            Self::Codex => Box::new(codex::Codex::of(state, request).await?),
+        })
+    }
+}
+
+/// One program at a turn's work, over every prompt the turn has for it.
+#[async_trait]
+pub(super) trait Worker: Send + Sync {
+    /// What this driver opens a conversation with that the program then
+    /// keeps, and that a later turn has to match to go on with it.
+    fn opens_with(&self) -> Value {
+        Value::Null
+    }
+
+    /// Whether the program finds a conversation it kept only from the folder
+    /// it was held in.
+    fn keeps_by_folder(&self) -> bool {
+        true
+    }
+
+    /// Whether the program can still go on with `conversation`, which it
+    /// kept, and be heard in full on it.
+    async fn still_has(&self, _conversation: &str) -> bool {
+        true
+    }
+
+    /// Work on one prompt to its end. Dropped before that, it stops. Leave
+    /// the program asked for and has not been given by its end is wanted no
+    /// more.
+    async fn run(&self, task: &Task<'_>) -> Result<(), Failure>;
+
+    /// Resolves, with the error that ends the turn, once the program holds
+    /// more than the session does and cannot be held to less.
+    async fn holds_too_much(&self) -> AgentError {
+        std::future::pending().await
+    }
+
+    /// What is left to tell of the turn's work now that the turn is ending:
+    /// what the program has said and nobody has heard yet, and what it began
+    /// and has not ended, as far as that got.
+    async fn rest(&self) -> Vec<Heard> {
+        Vec::new()
+    }
+
+    /// Stop whatever of the turn's work still goes on, now that the turn has
+    /// ended and its ending is on the record. Gives what the program did
+    /// since [`Self::rest`] was asked.
+    async fn leave(&self) -> Vec<Heard> {
+        Vec::new()
     }
 }
 
@@ -97,7 +168,10 @@ pub(super) struct Task<'a> {
     pub(super) prompt: &'a str,
     /// The program's own conversation to go on with; a new one without.
     pub(super) conversation: Option<&'a str>,
-    pub(super) link: &'a ToolLink,
+    /// The session's tools, as the turn's dispatcher defines them.
+    pub(super) tools: &'a [Value],
+    /// The shape the reply is to have, which the instructions say too.
+    pub(super) output_schema: Option<&'a Value>,
     pub(super) asks: mpsc::UnboundedSender<Asked>,
     pub(super) heard: mpsc::UnboundedSender<Heard>,
 }
@@ -113,20 +187,53 @@ impl Task<'_> {
 /// What a program says while it works.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Heard {
+    /// What the program works on, where it is not simply the person's plan,
+    /// for the record of the request.
+    WorksOn(String),
     /// The program's own conversation the work is part of.
     Conversation(String),
-    /// The model that answers from here on.
-    Model(String),
+    /// The program has taken the prompt up, so that asking again would
+    /// repeat it.
+    TookUp,
+    /// The model that answers from here on, and who it is reached through
+    /// where the program says.
+    Model {
+        model: String,
+        provider: Option<String>,
+    },
     /// The next piece of the model's message `message`.
     Text {
         message: String,
         text: String,
     },
     Reasoning(String),
-    /// One finished call of the model.
-    ModelCall(CallUsage),
-    /// Something the program did itself, for the record.
-    Did(Value),
+    /// What the model call in hand has taken so far, in place of any earlier
+    /// count of it.
+    Counting(CallUsage),
+    /// One call of the model, or none where the program made at least one
+    /// and did not say what it took.
+    ModelCall(Option<CallUsage>),
+    /// The program has begun something itself.
+    Began(OwnCall),
+    /// Something the program did itself, and `item` as the program tells it,
+    /// for the record.
+    Did {
+        call: OwnCall,
+        end: OwnCallEnd,
+        item: Value,
+    },
+    /// Something else of the program's work, for the record alone: what kind
+    /// of thing it is, and the thing as the program tells it.
+    Noted {
+        kind: String,
+        item: Value,
+    },
+    /// Something of the program's work it does not tell, so that the turn's
+    /// record lacks it: the name of what is missing, and why.
+    Untold {
+        what: &'static str,
+        why: &'static str,
+    },
 }
 
 /// The tokens one model call took, as the program reports them.
@@ -140,6 +247,34 @@ pub(super) struct CallUsage {
     /// Of `cache_write`, what is kept for the longer of the maker's two
     /// lifetimes, where the program tells the two apart.
     pub(super) cache_write_long: Option<u32>,
+}
+
+impl CallUsage {
+    /// What this call and `other` took together.
+    pub(super) fn and(self, other: Self) -> Self {
+        let both = |one: Option<u32>, other: Option<u32>| match (one, other) {
+            (None, None) => None,
+            (one, other) => Some(
+                one.unwrap_or_default()
+                    .saturating_add(other.unwrap_or_default()),
+            ),
+        };
+        Self {
+            input: self.input.saturating_add(other.input),
+            output: self.output.saturating_add(other.output),
+            cache_read: both(self.cache_read, other.cache_read),
+            cache_write: both(self.cache_write, other.cache_write),
+            cache_write_long: both(self.cache_write_long, other.cache_write_long),
+        }
+    }
+
+    pub(super) fn reported(self) -> TokenUsage {
+        TokenUsage::new(self.input, self.output).with_cache(
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_long,
+        )
+    }
 }
 
 /// Why a program did not finish the work, in words for the person.

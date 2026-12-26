@@ -949,12 +949,6 @@ async fn let_go_of_kept_conversations(
     replaced: Option<Vec<KeptElement>>,
     sent: &SentOpening,
 ) -> Result<(), swage_core::StorageError> {
-    // A Codex thread keeps the tools and the model it was started with, so a
-    // change of either has to start another.
-    state
-        .storage
-        .set_codex_thread_setup_json(thread_id, None)
-        .await?;
     let says_it_all = replaced.is_some_and(|replaced| {
         replaced.iter().eq(sent
             .elements

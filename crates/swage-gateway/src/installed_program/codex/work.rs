@@ -1,4 +1,5 @@
-//! What Codex does for a turn, gathered into pieces for the turn's record.
+//! What Codex does for a turn, gathered into pieces for the turn to show and
+//! record.
 //!
 //! Codex says what it did as items: one is announced as it starts and again
 //! once it is finished. Two kinds of work never get that far. A command its
@@ -10,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use swage_codex::ServerEvent;
 
 /// A thread, and the id of a call or item on it. An item that shows a call
@@ -24,7 +25,16 @@ fn key(params: &Value, id_path: &str) -> Option<Key> {
     ))
 }
 
-/// One thing Codex did, for the turn's record.
+/// What an event says of Codex's work.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Told {
+    /// It has begun something, by the item it announced for it.
+    Began(Value),
+    /// Something of it is over.
+    Over(Piece),
+}
+
+/// One thing Codex did.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Piece {
     /// The Codex thread and turn it was done on.
@@ -45,11 +55,30 @@ impl Piece {
         }
     }
 
+    /// The item's id, or the call's.
+    pub(super) fn id(&self) -> Option<&str> {
+        self.item["id"].as_str().or(self.item["call_id"].as_str())
+    }
+
+    /// Whether Codex's model called for it and Codex showed no item for it.
+    pub(super) fn is_bare_call(&self) -> bool {
+        self.item.get("call_id").is_some()
+    }
+
+    /// The whole of it, for the record.
+    pub(super) fn recorded(&self) -> Value {
+        json!({
+            "codex_thread_id": self.thread_id,
+            "codex_turn_id": self.turn_id,
+            "item": self.item,
+        })
+    }
+
     /// The kind of item, or the name of the tool called.
     pub(super) fn summary(&self) -> &str {
         self.item["name"]
             .as_str()
-            .filter(|_| self.item.get("call_id").is_some())
+            .filter(|_| self.is_bare_call())
             .or_else(|| self.item["type"].as_str())
             .unwrap_or("item")
     }
@@ -60,19 +89,25 @@ pub(super) struct Work {
     announced: HashSet<Key>,
     under_way: BTreeMap<Key, Piece>,
     unanswered: BTreeMap<Key, Piece>,
+    /// Whether any item has finished.
+    finished_an_item: bool,
+    /// Whether anything that passed between Codex and its model was told.
+    heard_the_model: bool,
+    /// Whether [`Self::went_unheard`] has said that nothing was.
+    said_unheard: bool,
 }
 
 impl Work {
-    /// Note what `event` says of Codex's work. Gives back a piece that is
-    /// finished with it.
-    pub(super) fn note(&mut self, event: &ServerEvent) -> Option<Piece> {
+    /// Note what `event` says of Codex's work.
+    pub(super) fn note(&mut self, event: &ServerEvent) -> Option<Told> {
         let params = &event.params;
         match event.method.as_str() {
             "item/started" | "item/updated" => {
                 let key = key(params, "/item/id")?;
-                self.announced.insert(key.clone());
-                self.under_way.insert(key, Piece::of(params));
-                None
+                self.under_way.insert(key.clone(), Piece::of(params));
+                self.announced
+                    .insert(key)
+                    .then(|| Told::Began(params["item"].clone()))
             }
             "item/fileChange/patchUpdated" => {
                 let piece = self.under_way.get_mut(&key(params, "/itemId")?)?;
@@ -80,13 +115,17 @@ impl Work {
                 None
             }
             "item/completed" => {
+                self.finished_an_item = true;
                 if let Some(key) = key(params, "/item/id") {
                     self.under_way.remove(&key);
                     self.announced.insert(key);
                 }
-                Some(Piece::of(params))
+                Some(Told::Over(Piece::of(params)))
             }
-            "rawResponseItem/completed" => self.passed(params),
+            "rawResponseItem/completed" => {
+                self.heard_the_model = true;
+                self.passed(params).map(Told::Over)
+            }
             _ => None,
         }
     }
@@ -114,6 +153,15 @@ impl Work {
         Some(call)
     }
 
+    /// Whether Codex got something done and told nothing of what passed
+    /// between it and its model, as a Codex that no longer does would. What
+    /// its sandbox stopped is then not known. Says so once.
+    pub(super) fn went_unheard(&mut self) -> bool {
+        let unheard = self.finished_an_item && !self.heard_the_model && !self.said_unheard;
+        self.said_unheard |= unheard;
+        unheard
+    }
+
     /// The item under way that a request names as `itemId`.
     pub(super) fn asked_about(&self, params: &Value) -> Option<Value> {
         let piece = self.under_way.get(&key(params, "/itemId")?)?;
@@ -136,8 +184,6 @@ impl Work {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn event(method: &str, thread: &str, item: Value) -> ServerEvent {
@@ -163,16 +209,32 @@ mod tests {
         json!({"type":"commandExecution","id":id,"status":status})
     }
 
+    /// The piece `event` says is over.
+    fn over(work: &mut Work, event: &ServerEvent) -> Option<Piece> {
+        match work.note(event)? {
+            Told::Over(piece) => Some(piece),
+            Told::Began(_) => None,
+        }
+    }
+
     #[test]
     fn a_call_is_given_back_once_answered_where_no_item_showed_it() {
         let mut work = Work::default();
         assert_eq!(work.note(&raw("one", call("a"))), None);
         assert_eq!(work.note(&raw("one", call("b"))), None);
-        work.note(&event("item/started", "one", command("a", "inProgress")));
-        let finished = work.note(&event("item/completed", "one", command("a", "completed")));
+        let started = event("item/started", "one", command("a", "inProgress"));
+        assert_eq!(
+            work.note(&started),
+            Some(Told::Began(command("a", "inProgress")))
+        );
+        // Said again as it goes on, it has begun once.
+        let updated = event("item/updated", "one", command("a", "inProgress"));
+        assert_eq!(work.note(&updated), None);
+        let completed = event("item/completed", "one", command("a", "completed"));
+        let finished = over(&mut work, &completed);
         assert_eq!(finished.unwrap().summary(), "commandExecution");
         assert_eq!(work.note(&raw("one", answer("a", "done"))), None);
-        let stopped = work.note(&raw("one", answer("b", "denied"))).unwrap();
+        let stopped = over(&mut work, &raw("one", answer("b", "denied"))).unwrap();
         assert_eq!(stopped.summary(), "exec_command");
         assert_eq!(stopped.item["output"], "denied");
 
@@ -220,5 +282,16 @@ mod tests {
             ]
         );
         assert_eq!(work.take_unfinished(), []);
+    }
+
+    #[test]
+    fn work_with_nothing_heard_of_the_model_went_unheard() {
+        let mut work = Work::default();
+        assert!(!work.went_unheard());
+        work.note(&event("item/completed", "one", command("a", "completed")));
+        assert!(work.went_unheard());
+        assert!(!work.went_unheard(), "it is said once");
+        work.note(&raw("one", call("a")));
+        assert!(!work.went_unheard());
     }
 }

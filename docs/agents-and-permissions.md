@@ -206,7 +206,8 @@ one. It cannot:
   variable in `config.toml`;
 - change where or how a provider that holds a key sends it: its address, its
   protocol, or whether the key may travel unencrypted;
-- sign a provider in or out, such as Codex;
+- sign a provider in or out, such as Codex, or choose whether Claude Code may
+  run turns on whatever it is set up with;
 - choose or clear a program the gateway runs on its own machine, such as the
   Python interpreter or the browser, or change the hosts the browser may reach
   beyond its defaults. You set these in `config.toml`;
@@ -1194,7 +1195,9 @@ the list is passed as it stands, with no exception for credentials: naming a
 provider key or the secret store's key there hands it to every command. The
 programs of an Antigravity or Claude subscription provider are the exception:
 they are given none of the list, so that a key on it is never billed for a
-turn meant to run on your subscription.
+turn meant to run on your subscription. To have Claude Code use a gateway or a
+key, see
+[Claude Code on a gateway or a key](interfaces-and-tooling.md#claude-code-on-a-gateway-or-a-key).
 
 ```toml
 [sandbox]

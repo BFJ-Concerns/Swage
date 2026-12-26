@@ -22,7 +22,7 @@
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SecretResponse } from "../../protocol/SecretResponse";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
-  import CodexProviderAuthentication from "./CodexProviderAuthentication.svelte";
+  import CodexProviderAuthentication, { type DeviceCode } from "./CodexProviderAuthentication.svelte";
   import ProgramAuthentication from "./ProgramAuthentication.svelte";
   import ProviderModelManagement from "./ProviderModelManagement.svelte";
   import type { ProviderAdapterChoice } from "./ProviderCreation.svelte";
@@ -35,7 +35,11 @@
     id: string; provider: ProviderSettings; displayName: string; kindLabel: string;
     context: SettingsResponse["context"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
-    signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
+    signInState: ProviderSignInState | undefined;
+    /** The sign-in in hand for this provider, waiting on the person; none, there is nothing to finish. */
+    signInAttempt: { deviceCode: DeviceCode | null } | undefined;
+    /** Why this provider's last check, sign-in or sign-out did not go through. */
+    signInError: string | undefined;
     selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
     startsOpen?: boolean;
@@ -50,10 +54,10 @@
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
     onquery: (id: string, query: string) => void; onrefresh: (id: string) => void;
-    onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
+    onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: (id: string) => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, signInAttempt, signInError, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -230,7 +234,13 @@
     provider.api_key = "";
   }
   const program = $derived(installedProgram(provider.protocol));
-  const signInWords = $derived(signInState?.status === "signed_in" ? "Signed in" : signInState?.status === "signing_in" ? "Sign-in pending" : signInState?.status === "expired" ? "Sign-in expired" : signInState?.status === "not_on_plan" ? "Not on a subscription" : !signInState && program?.signInArguments ? "Sign-in not checked" : "Signed out");
+  const signInWords = $derived.by(() => {
+    if (signInAttempt || signInState?.status === "signing_in") return "Sign-in pending";
+    if (!signInState) return "Sign-in not checked";
+    if (signInState.status === "signed_in") return "Signed in";
+    if (signInState.status === "expired") return "Sign-in expired";
+    return signInState.status === "not_on_plan" ? "Not on a subscription" : "Signed out";
+  });
   const offeredModels = $derived(models.filter(([, model]) => model.offered !== false).length);
   const missingSignIn = $derived(program && signInState?.status !== "signed_in" ? program.account : null);
 </script>
@@ -373,9 +383,9 @@
           </div>
         </details>
       {:else if program.signInArguments}
-        <ProgramAuthentication providerId={id} {program} command={provider.command} {saved} state={signInState} {oncheck} />
+        <ProgramAuthentication providerId={id} {program} bind:command={provider.command} bind:ownSetup={() => provider.program_setup ?? false, (chosen) => provider.program_setup = chosen} {saved} state={signInState} error={signInError} {oncheck} />
       {:else}
-        <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
+        <CodexProviderAuthentication providerId={id} {program} {saved} state={signInState} attempt={signInAttempt} error={signInError} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
       <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />

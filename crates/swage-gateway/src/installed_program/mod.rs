@@ -13,13 +13,16 @@
 //! The parts, by what they know:
 //!
 //! - This module runs the turn and knows no program.
-//! - [`program`] says what a turn asks of a program, and [`claude`] and
-//!   [`antigravity`] each speak one program's protocol.
-//! - [`process`] starts a program and passes its messages.
+//! - [`program`] says what a turn asks of a program, and [`claude`],
+//!   [`antigravity`] and [`codex`] each speak one program's protocol.
+//! - [`process`] starts a program for the length of one prompt and passes its
+//!   messages. Codex serves every turn from one process of its own, which
+//!   the `swage_codex` crate keeps.
 
 pub(crate) mod account;
 mod antigravity;
 mod claude;
+pub(crate) mod codex;
 mod link;
 pub(crate) mod process;
 pub(crate) mod program;
@@ -28,6 +31,7 @@ mod requests;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -37,9 +41,8 @@ use swage_agent::extraction::extract_json_values;
 use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::schema_contract::{output_correction, output_requirements};
 use swage_agent::{AgentError, AgentEvent, HostedTurn, OutboundMessage, ProviderRoundOutcome};
-use swage_core::{
-    ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role, TokenUsage,
-};
+use swage_core::{ChatMessage, EffortControl, FinishReason, ProviderError, ResolvedEffort, Role};
+use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
 use swage_protocol::client::runtime_settings::CachedInput;
 use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::model::{
@@ -51,11 +54,16 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::link::ToolLink;
 use self::process::Launcher;
-use self::program::{CallUsage, Failure, Heard, Program, Task};
+use self::program::{CallUsage, Failure, Heard, Program, Task, Worker};
 use self::requests::TakenUp;
 use crate::state::AppState;
+
+/// How a request handed to a program is named among a turn's attempts, where
+/// another turn's names its place in a chain of providers. The program sends
+/// what it sends to the model itself, past everything the gateway puts
+/// around its own provider calls.
+pub(crate) const ATTEMPT_ROUTE: &str = "installed-program";
 
 /// A turn for a maker's program to run.
 pub(crate) struct ProgramTurn {
@@ -70,6 +78,9 @@ pub(crate) struct ProgramTurn {
     /// path to it.
     pub(crate) command: String,
     pub(crate) launcher: Arc<dyn Launcher>,
+    /// Whether the person said the program may work on whatever it is set up
+    /// with, and not on their plan alone.
+    pub(crate) on_own_setup: bool,
     pub(crate) model: String,
     pub(crate) provider_id: String,
     pub(crate) effort: Option<ResolvedEffort>,
@@ -113,37 +124,79 @@ impl ProgramTurn {
     /// `failure` in words for the person, and as the turn's error.
     fn failed(&self, failure: Failure) -> (String, AgentError) {
         let name = self.program.name();
+        let sign_in = || account::how_to_sign_in(self.program, &self.command);
         let words = match failure {
             Failure::NotStarted(why) => format!(
                 "{name} could not be started on the computer Swage runs on: {why}. Check that it is installed there"
             ),
             Failure::SignedOut => format!(
-                "{name} is not signed in on the computer Swage runs on. Run `{}` in a terminal there, then send the message again",
-                account::sign_in_command(self.program, &self.command)
+                "{name} is not signed in on the computer Swage runs on. {}, then send the message again",
+                sign_in()
             ),
-            Failure::NotOnPlan(how) => format!(
-                "{name} would run this turn on '{how}' and not on your {plan}, so it was not run. Run `{}` in a terminal on the computer Swage runs on to sign in with your {plan}, then send the message again",
-                account::sign_in_command(self.program, &self.command),
-                plan = self.program.plan(),
-            ),
+            Failure::NotOnPlan(how) => {
+                let own = self.program.may_use_own_setup();
+                let started_by_another = if own && self.command != self.program.default_command() {
+                    format!(
+                        ". If `{}` is what sets that up, empty Command for this provider in Settings, under Providers, and Swage starts {name} itself",
+                        self.command
+                    )
+                } else {
+                    String::new()
+                };
+                let otherwise = if own {
+                    format!(
+                        ". To run turns on '{how}' instead, say so for this provider in Settings, under Providers"
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{name}, on the computer Swage runs on, would run this turn on '{how}' and not on your {plan}, so it was not run. {} with your {plan}, then send the message again{started_by_another}{otherwise}",
+                    sign_in(),
+                    plan = self.program.plan(),
+                )
+            }
             Failure::Failed(why) => format!("{name} did not finish the turn: {why}"),
         };
+        // Whoever the program calls can repeat the key it was handed.
+        let words = self.turn.safe_reply(&words);
         let error = AgentError::ProviderFailed(ProviderError::InvalidResponse(words.clone()));
         (words, error)
     }
 
     /// What a conversation the program kept has to match for this turn to
-    /// go on with it: the program keeps one by where it was held.
-    fn setup(&self) -> String {
+    /// go on with it: where it was held, and how `worker` opens one.
+    ///
+    /// The two are compared whole, so whatever is added here is left out where
+    /// it says nothing: a conversation noted before there was such a thing to
+    /// say is then the same as one noted since, and goes on after an upgrade.
+    fn setup(&self, worker: &dyn Worker) -> Value {
         let config = self.turn.config();
-        json!({
+        let mut setup = json!({
             "provider": self.provider_id,
             "program": self.program.name(),
             "command": self.command,
             "directory": config.working_directory,
             "roots": config.allowed_paths,
-        })
-        .to_string()
+        });
+        if self.on_own_setup {
+            setup["on_own_setup"] = true.into();
+        }
+        let opened_with = worker.opens_with();
+        if !opened_with.is_null() {
+            setup["opened_with"] = opened_with;
+        }
+        setup
+    }
+
+    /// Have the program stop what of the turn still goes on. The turn has
+    /// ended, so what was done meanwhile is in its record alone.
+    async fn leave(&self, state: &AppState, worker: &dyn Worker) {
+        for (kind, item) in worker.leave().await.into_iter().filter_map(kept_as) {
+            if let Err(error) = note(state, self, &kind, item).await {
+                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+            }
+        }
     }
 
     /// The program's own conversation that holds this thread as it stands:
@@ -152,10 +205,12 @@ impl ProgramTurn {
     async fn kept_conversation(
         &self,
         storage: &dyn Storage,
+        worker: &dyn Worker,
     ) -> Result<Option<ProgramConversation>, AgentError> {
         // Without the session's files here the program works in a folder of
-        // the turn's own, and finds what it kept there no more.
-        if self.reach.is_none() {
+        // the turn's own, and one that goes by the folder finds what it kept
+        // there no more.
+        if self.reach.is_none() && worker.keeps_by_folder() {
             return Ok(None);
         }
         let Some(kept) = storage.get_program_conversation(self.thread_id()).await? else {
@@ -169,7 +224,10 @@ impl ProgramTurn {
             .position(|id| *id == self.turn_id())
             .and_then(|at| at.checked_sub(1))
             .map(|at| turns[at]);
-        Ok((last == Some(kept.last_turn_id) && kept.setup == self.setup()).then_some(kept))
+        let holds_it = last == Some(kept.last_turn_id)
+            && serde_json::from_str(&kept.setup).ok() == Some(self.setup(worker))
+            && worker.still_has(&kept.id).await;
+        Ok(holds_it.then_some(kept))
     }
 }
 
@@ -182,7 +240,7 @@ struct Handed {
 
 impl Handed {
     /// Everything, for a program that knows nothing of the conversation.
-    fn whole(context: &[ChatMessage], user_message: &str) -> Self {
+    fn whole(context: &[ChatMessage]) -> Self {
         let asked: Vec<_> = context
             .iter()
             .enumerate()
@@ -191,31 +249,35 @@ impl Handed {
             .collect();
         Self {
             instructions: instructions(context, &said_before(context)),
-            prompt: if asked.is_empty() {
-                user_message.to_owned()
-            } else {
-                asked.join("\n\n")
-            },
+            prompt: asked.join("\n\n"),
         }
     }
 
     /// What is new to a program that holds the conversation up to its last
     /// reply, all but what was `said_before` it began.
-    fn since_last_reply(context: &[ChatMessage], user_message: &str, said_before: &str) -> Self {
+    fn since_last_reply(context: &[ChatMessage], said_before: &str) -> Self {
         let since = context
             .iter()
             .rposition(|message| message.role() == Role::Assistant)
             .map_or(0, |at| at + 1);
-        let prompt = texts_by(Role::User, &context[since..]).join("\n\n");
         Self {
             instructions: instructions(context, said_before),
-            prompt: if prompt.is_empty() {
-                user_message.to_owned()
-            } else {
-                prompt
-            },
+            prompt: texts_by(Role::User, &context[since..]).join("\n\n"),
         }
     }
+}
+
+/// `context` with something for the turn to answer: the person's message,
+/// where whoever put the context together left it out.
+fn asking(mut context: Vec<ChatMessage>, user_message: &str) -> Vec<ChatMessage> {
+    let asks = context
+        .iter()
+        .enumerate()
+        .any(|(at, message)| is_asked(&context, at, message));
+    if !asks {
+        context.push(ChatMessage::new(Role::User, user_message.to_owned()));
+    }
+    context
 }
 
 /// Whether `message`, at `at`, is part of what the turn is to answer: the
@@ -267,6 +329,8 @@ fn instructions(context: &[ChatMessage], said_before: &str) -> String {
 /// The reply as far as it has got.
 struct ReplySoFar<'a> {
     turn: &'a HostedTurn,
+    /// The round it is in, from 1.
+    round: usize,
     /// The safe text of attempts whose shape was refused. A turn that ends
     /// without an accepted reply keeps it; a completed one shows only the
     /// accepted attempt.
@@ -339,6 +403,7 @@ pub(crate) async fn run_turn(
     let turn = &request.turn;
     let mut reply = ReplySoFar {
         turn,
+        round: 0,
         refused: String::new(),
         current: String::new(),
         message: String::new(),
@@ -348,11 +413,33 @@ pub(crate) async fn run_turn(
     // How the turn's views are told of a failure, where the error itself
     // does not word it for them.
     let mut told = None;
-    let error = match run_model(&state, &request, &mut reply, &mut told).await {
-        Ok(sent) => return Ok(sent),
+    let mut worker = None;
+    let ran = Box::pin(run_model(
+        &state,
+        &request,
+        &mut worker,
+        &mut reply,
+        &mut told,
+    ))
+    .await;
+    let error = match ran {
+        Ok(sent) => {
+            if let Some(worker) = &worker {
+                request.leave(&state, worker.as_ref()).await;
+            }
+            return Ok(sent);
+        }
         Err(error) => error,
     };
     turn.stop();
+    // What was cut off is in the turn's record before its ending settles it.
+    if let Some(worker) = &worker {
+        for heard in worker.rest().await {
+            if let Err(error) = record_work(&state, &request, reply.round, heard).await {
+                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+            }
+        }
+    }
     let shutdown = || state.turn_interruption.get().cloned();
     let mut failed = None;
     let ending = match &error {
@@ -393,6 +480,11 @@ pub(crate) async fn run_turn(
     if let Some(failed) = failed.filter(|_| ended == Some(TurnState::Failed)) {
         turn.send(failed);
     }
+    // The ending is written before the program's answer to being stopped is
+    // waited on, which a shutdown does not do.
+    if let Some(worker) = &worker {
+        request.leave(&state, worker.as_ref()).await;
+    }
     // A Stop that came before the failure is what the turn's views are told.
     Err(if ended == Some(TurnState::Cancelled) {
         AgentError::Cancelled
@@ -401,9 +493,10 @@ pub(crate) async fn run_turn(
     })
 }
 
-async fn run_model(
-    state: &AppState,
-    request: &ProgramTurn,
+async fn run_model<'a>(
+    state: &'a AppState,
+    request: &'a ProgramTurn,
+    worker: &mut Option<Box<dyn Worker + 'a>>,
     reply: &mut ReplySoFar<'_>,
     told: &mut Option<AgentEvent>,
 ) -> Result<OutboundMessage, AgentError> {
@@ -421,15 +514,29 @@ async fn run_model(
     // The program is handed the turn's context once and makes its own model
     // calls inside it: the steps before the model call see that context
     // once, as round 1.
+    let given = asking(turn.context().to_vec(), &request.user_message);
+    let as_given = said_before(&given);
     let context = match request.model_call_steps.as_ref() {
         Some(steps) => tokio::select! {
             biased;
             () = turn.stopped() => return Err(AgentError::Cancelled),
-            context = steps.before(1, turn.context().to_vec()) => context,
+            context = steps.before(1, given) => context,
         },
-        None => turn.context().to_vec(),
+        None => given,
     };
     request.required_step_error()?;
+    // A program that goes on with its own conversation holds what was said
+    // before as it was said. Where a step changed that, the turn starts over
+    // with one that is handed all of it, and so does the turn after.
+    let history_changed = said_before(&context) != as_given;
+    // The program may have to be started to answer for either of what follows,
+    // which a Stop does not wait for.
+    let made = tokio::select! {
+        biased;
+        () = turn.stopped() => return Err(AgentError::Cancelled),
+        made = request.program.worker(state, request) => made?,
+    };
+    let worker: &dyn Worker = &**worker.insert(made);
 
     let config = turn.config();
     let requirements = config.output_schema.as_ref().map(output_requirements);
@@ -446,30 +553,46 @@ async fn run_model(
         }
         handed
     };
-    let whole = || with_requirements(Handed::whole(&context, &request.user_message));
+    let whole = || with_requirements(Handed::whole(&context));
 
-    let (mut handed, mut conversation, mut before) =
-        match request.kept_conversation(storage.as_ref()).await? {
-            Some(kept) => {
-                let new =
-                    Handed::since_last_reply(&context, &request.user_message, &kept.said_before);
-                (with_requirements(new), Some(kept.id), kept.said_before)
-            }
-            None => (whole(), None, said_before(&context)),
-        };
+    let kept = if history_changed {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            () = turn.stopped() => return Err(AgentError::Cancelled),
+            kept = request.kept_conversation(storage.as_ref(), worker) => kept?,
+        }
+    };
+    let (mut handed, mut conversation, mut before) = match kept {
+        Some(kept) => {
+            let new = Handed::since_last_reply(&context, &kept.said_before);
+            (with_requirements(new), Some(kept.id), kept.said_before)
+        }
+        None => (whole(), None, said_before(&context)),
+    };
+    // The steps' word on the request is the last one: what they took out is
+    // not put back.
+    if handed.prompt.trim().is_empty() {
+        return Err(AgentError::InvalidConfig(
+            "a step before the model call left nothing for the model to answer".to_owned(),
+        ));
+    }
     let mut work = Work {
         state,
         request,
+        worker,
         place: Place::of(request)?,
         calls: 0,
+        own_calls: HashSet::new(),
         usage: Some((0, 0)),
         cached: CachedInput::default(),
     };
-    let mut round = 0;
     let mut attempt = 0;
     let structured_output = loop {
         reply.awaits_steps = request.serves_after();
-        round += 1;
+        reply.round += 1;
+        let round = reply.round;
         let kept = conversation.is_some() && attempt == 0;
         let ended = work.round(round, &handed, &mut conversation, reply).await;
         match ended {
@@ -565,6 +688,34 @@ async fn run_model(
         });
     };
 
+    // Before the turn reads as completed: what is still going is stopped with
+    // it.
+    for heard in worker.rest().await {
+        if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
+            work.own_calls.insert(call.id.clone());
+        }
+        record_work(state, request, reply.round, heard).await?;
+    }
+    let settled = turn.settle_own_calls().await;
+    in_the_record(state, request, "tool_call", settled).await?;
+    let tool_calls = work.tool_calls();
+    // Whatever was waited for above, a Stop accepted meanwhile ends the turn
+    // as stopped. From here one is refused, since the turn has completed.
+    let stopped = turn.is_stopped();
+    let proposed = if stopped && state.turn_interruption.get().is_some() {
+        TurnState::Interrupted
+    } else {
+        TurnState::Completed
+    };
+    let ending = state
+        .turn_ownership
+        .session(turn.execution().session_id)
+        .conclude(turn_id, proposed)
+        .await;
+    if stopped || ending != TurnState::Completed {
+        return Err(AgentError::Cancelled);
+    }
+
     let response = turn.safe_reply(&reply.current);
     storage.update_response(turn_id, &response).await?;
     storage
@@ -587,10 +738,10 @@ async fn run_model(
             .update_structured_output(turn_id, structured)
             .await?;
     }
-    if let Some(id) = conversation {
+    if let Some(id) = conversation.filter(|_| !history_changed) {
         let kept = ProgramConversation {
             id,
-            setup: request.setup(),
+            setup: request.setup(worker).to_string(),
             last_turn_id: turn_id,
             said_before: before,
         };
@@ -611,7 +762,7 @@ async fn run_model(
         input_tokens: work.usage.map(|(input, _)| input),
         output_tokens: work.usage.map(|(_, output)| output),
         cached_input: work.cached,
-        tool_calls_count: work.calls,
+        tool_calls_count: tool_calls,
         structured_output: structured_output.clone(),
     });
     let (input_tokens, output_tokens) = work.usage.unwrap_or_default();
@@ -621,7 +772,7 @@ async fn run_model(
         turn_id,
         input_tokens,
         output_tokens,
-        tool_calls_count: work.calls,
+        tool_calls_count: tool_calls,
         structured_output,
     })
 }
@@ -639,9 +790,12 @@ enum Ended {
 struct Work<'a> {
     state: &'a AppState,
     request: &'a ProgramTurn,
+    worker: &'a dyn Worker,
     place: Place,
-    /// How many calls of the session's tools the program has made.
+    /// How many calls the turn has made of the session's tools.
     calls: u32,
+    /// What the program has done itself, by its own ids.
+    own_calls: HashSet<String>,
     /// The tokens every model call took together; none once a round has
     /// passed that reported no use.
     usage: Option<(u32, u32)>,
@@ -653,16 +807,111 @@ struct Work<'a> {
 /// What a round has come to while its program works.
 #[derive(Default)]
 struct Round {
+    number: usize,
+    /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
+    /// The last model anything has come of, which has served the turn.
+    served: Option<TurnServingModel>,
+    /// Whether anything of a model's has reached the turn.
+    contributed: bool,
     reasoning: String,
-    /// Whether anything has come of it: words, an action, a call of the model
-    /// or of a tool.
+    /// Whether anything has come of the round: the prompt taken up, words, an
+    /// action, a call of the model or of a tool.
     began: bool,
-    usage: Option<(u32, u32)>,
-    cached: CachedInput,
+    /// What the model calls took together, by those that said.
+    usage: Option<CallUsage>,
+    /// Whether a call was made that did not say what it took.
+    unreported: bool,
+    /// What the call in hand is known to have taken so far.
+    in_hand: Option<CallUsage>,
+    /// What the program did itself in it, by its own ids.
+    own_calls: HashSet<String>,
+}
+
+/// The request a round hands the program, as the turn's record tells what
+/// became of it.
+struct Attempt<'a> {
+    request: &'a ProgramTurn,
+    record: ProviderAttemptRecord,
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+impl<'a> Attempt<'a> {
+    fn open(request: &'a ProgramTurn, round: usize, body: Value) -> Self {
+        let attempt = Self {
+            request,
+            record: ProviderAttemptRecord {
+                id: Uuid::new_v4().to_string(),
+                round,
+                attempt: 1,
+                provider: request.program.name().to_owned(),
+                provider_id: Some(request.provider_id.clone()),
+                model_id: request.model.clone(),
+                contributed_output: false,
+                route_id: ATTEMPT_ROUTE.to_owned(),
+                destination: None,
+                request: Some(body),
+                started_at_ms: now_ms(),
+                ended_at_ms: None,
+                outcome: ProviderAttemptOutcome::Outstanding,
+                usage: None,
+                error: None,
+            },
+        };
+        attempt.tell();
+        attempt
+    }
+
+    fn tell(&self) {
+        self.request.turn.send(AgentEvent::ProviderAttempt {
+            turn_id: self.request.turn_id(),
+            record: self.record.clone(),
+        });
+    }
+
+    /// Say in the request what the program works on, which only it knows.
+    fn works_on(&mut self, what: String) {
+        if let Some(body) = &mut self.record.request {
+            body["works_on"] = what.into();
+        }
+        self.tell();
+    }
+
+    fn settle(mut self, now: &Round, outcome: &Result<(), Ended>) {
+        self.record.ended_at_ms = Some(now_ms());
+        self.record.contributed_output = now.contributed;
+        if let Some(model) = &now.served {
+            self.record.model_id.clone_from(&model.model_id);
+        }
+        self.record.usage = now.whole_usage().map(CallUsage::reported);
+        (self.record.outcome, self.record.error) = match outcome {
+            Ok(()) => (ProviderAttemptOutcome::Succeeded, None),
+            Err(Ended::Program { failure, began }) => (
+                // The program is asked who is signed in before it is handed
+                // anything.
+                if !began && !matches!(failure, Failure::Failed(_)) {
+                    ProviderAttemptOutcome::NotSent
+                } else {
+                    ProviderAttemptOutcome::Failed
+                },
+                Some(self.request.failed(failure.clone()).0),
+            ),
+            Err(Ended::Turn(_)) => (ProviderAttemptOutcome::Interrupted, None),
+        };
+        self.tell();
+    }
 }
 
 impl Work<'_> {
+    /// How many calls the turn has made, the program's own included.
+    fn tool_calls(&self) -> u32 {
+        let own = u32::try_from(self.own_calls.len()).unwrap_or(u32::MAX);
+        self.calls.saturating_add(own)
+    }
+
     /// Have the program work on one prompt to its end, serving what it asks
     /// for. `conversation` is the program's own to go on with, and becomes
     /// the one it says the work is part of.
@@ -682,30 +931,28 @@ impl Work<'_> {
             .map(ToolDispatcher::tool_definitions)
             .unwrap_or_default();
         let (asks, mut asked) = mpsc::unbounded_channel();
-        let link = ToolLink::open(tools, asks.clone()).await.map_err(|error| {
-            Ended::Turn(AgentError::InvalidConfig(format!(
-                "the session's tools could not be served: {error}"
-            )))
-        })?;
         let effort = match request.effort.as_ref().map(|effort| &effort.control) {
             Some(EffortControl::Level { level }) => Some(*level),
             // No program is given another control (`Protocol::carries_effort`).
             _ => None,
         };
+        let body = json!({
+            "program": request.program.name(),
+            "command": request.command,
+            "model": request.model,
+            "effort": effort,
+            "conversation": conversation,
+            "instructions": handed.instructions,
+            "prompt": handed.prompt,
+            "output_schema": config.output_schema,
+            "tools": tools,
+        });
         turn.send(AgentEvent::ProviderRequestPrepared {
             turn_id,
             round,
-            request: json!({
-                "program": request.program.name(),
-                "command": request.command,
-                "model": request.model,
-                "effort": effort,
-                "conversation": conversation,
-                "instructions": handed.instructions,
-                "prompt": handed.prompt,
-                "tools": link.tools(),
-            }),
+            request: body.clone(),
         });
+        let mut attempt = Attempt::open(request, round, body);
         let going_on = conversation.clone();
         let (heard, mut hearing) = mpsc::unbounded_channel();
         let task = Task {
@@ -718,11 +965,15 @@ impl Work<'_> {
             instructions: &handed.instructions,
             prompt: &handed.prompt,
             conversation: going_on.as_deref(),
-            link: &link,
+            tools: &tools,
+            output_schema: config.output_schema.as_ref(),
             asks,
             heard,
         };
-        let mut now = Round::default();
+        let mut now = Round {
+            number: round,
+            ..Round::default()
+        };
         let closing = CancellationToken::new();
         let taken_up = TakenUp::default();
         let mut serving = Box::pin(requests::serve(
@@ -737,15 +988,19 @@ impl Work<'_> {
         let mut served = false;
         let mut outcome = {
             // Dropped with this block where the turn stops first, which
-            // stops the program.
-            let mut working = Box::pin(request.program.run(&task));
+            // stops the program. What it still waited for leave to do goes
+            // with it.
+            let mut working = self.worker.run(&task);
+            let mut holds_too_much = self.worker.holds_too_much();
             loop {
                 tokio::select! {
                     biased;
                     () = turn.stopped() => break Err(Ended::Turn(AgentError::Cancelled)),
+                    error = &mut holds_too_much => break Err(Ended::Turn(error)),
                     Some(heard) = hearing.recv() => {
-                        if let Err(error) =
-                            now.hear(self.state, request, heard, conversation, reply).await
+                        if let Err(error) = now
+                            .hear(self.state, request, heard, &mut attempt, conversation, reply)
+                            .await
                         {
                             break Err(Ended::Turn(error));
                         }
@@ -763,11 +1018,22 @@ impl Work<'_> {
         };
         while let Ok(heard) = hearing.try_recv() {
             if let Err(error) = now
-                .hear(self.state, request, heard, conversation, reply)
+                .hear(
+                    self.state,
+                    request,
+                    heard,
+                    &mut attempt,
+                    conversation,
+                    reply,
+                )
                 .await
             {
                 outcome = Err(Ended::Turn(error));
             }
+        }
+        // A call cut off took what it had been counted at.
+        if let Some(usage) = now.in_hand.take() {
+            now.count(self.state, request, usage).await;
         }
         // What is still being served is seen to its end: heard out where the
         // round completed, and stopped where the turn is ending, which it is
@@ -775,7 +1041,7 @@ impl Work<'_> {
         let took_up = taken_up.any.load(Ordering::Relaxed);
         if match &outcome {
             Ok(()) => false,
-            Err(Ended::Program { .. }) => took_up,
+            Err(Ended::Program { .. }) => took_up || now.began,
             Err(Ended::Turn(_)) => true,
         } {
             turn.stop();
@@ -783,7 +1049,13 @@ impl Work<'_> {
         closing.cancel();
         let rest = if served { Ok(()) } else { serving.await };
         let calls = taken_up.calls.load(Ordering::Relaxed);
-        self.calls += calls;
+        // The program tells of no call of the session's tools.
+        if calls > 0 && !now.contributed {
+            now.credit(request);
+        }
+        self.calls = self.calls.saturating_add(calls);
+        let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
+        self.own_calls.extend(std::mem::take(&mut now.own_calls));
         let outcome = match (outcome, rest) {
             (Ok(()), Err(error)) => Err(Ended::Turn(error)),
             (Err(Ended::Program { failure, .. }), _) => Err(Ended::Program {
@@ -800,6 +1072,7 @@ impl Work<'_> {
                 details: None,
             });
         }
+        attempt.settle(&now, &outcome);
         turn.send(AgentEvent::ProviderRoundSettled {
             turn_id,
             round,
@@ -811,14 +1084,16 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
-        if outcome.is_ok() || now.usage.is_some() {
-            self.usage = self.usage.zip(now.usage).map(|(turn, round)| {
+        let whole = now.whole_usage();
+        if outcome.is_ok() || now.usage.is_some() || now.unreported {
+            self.usage = self.usage.zip(whole).map(|(turn, round)| {
                 (
-                    turn.0.saturating_add(round.0),
-                    turn.1.saturating_add(round.1),
+                    turn.0.saturating_add(round.input),
+                    turn.1.saturating_add(round.output),
                 )
             });
-            self.cached.add(now.cached);
+            let reported = now.usage.unwrap_or_default().reported();
+            self.cached.add(CachedInput::of(&reported));
         }
         // A round that failed or was stopped took its tokens all the same.
         match self.record_usage().await {
@@ -889,74 +1164,171 @@ impl Round {
         state: &AppState,
         request: &ProgramTurn,
         heard: Heard,
+        attempt: &mut Attempt<'_>,
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
     ) -> Result<(), AgentError> {
-        let turn = &request.turn;
         match heard {
+            Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),
-            Heard::Model(model_id) => {
-                let model = TurnServingModel {
-                    model_id,
-                    provider: request.program.maker().to_owned(),
+            Heard::TookUp => self.began = true,
+            Heard::Model { model, provider } => {
+                self.model = Some(TurnServingModel {
+                    model_id: model,
+                    provider: provider.unwrap_or_else(|| request.program.maker().to_owned()),
                     provider_id: Some(request.provider_id.clone()),
-                };
-                if self.model.as_ref() != Some(&model) {
-                    self.model = Some(model.clone());
-                    turn.send(AgentEvent::RuntimeModelServed {
-                        turn_id: request.turn_id(),
-                        model,
-                    });
-                }
+                });
             }
             Heard::Text { message, text } => {
-                self.began = true;
+                self.credit(request);
                 reply.push(message, &text);
             }
             Heard::Reasoning(text) => {
-                self.began = true;
+                self.credit(request);
                 self.reasoning.push_str(&text);
             }
+            Heard::Counting(usage) => self.in_hand = Some(usage),
             Heard::ModelCall(usage) => {
-                self.began = true;
-                let (input, output) = self.usage.unwrap_or_default();
-                self.usage = Some((
-                    input.saturating_add(usage.input),
-                    output.saturating_add(usage.output),
-                ));
-                self.cached.add(CachedInput {
-                    read: usage.cache_read.unwrap_or(0),
-                    written: usage.cache_write.unwrap_or(0),
-                    written_for_longer: usage.cache_write_long.unwrap_or(0),
-                });
-                record_cache_use(state, request, usage, self.model.as_ref()).await;
-            }
-            Heard::Did(item) => {
-                self.began = true;
-                let recorded = record_audit(
-                    &state.storage,
-                    turn.execution(),
-                    "installed_program_item",
-                    item["name"].as_str().unwrap_or("item"),
-                    json!({ "program": request.program.name(), "item": item }),
-                )
-                .await;
-                // The record says what it lacks, or the turn fails.
-                if let Err(error) = recorded {
-                    crate::record_durability::record_reconstruction_gap(
-                        state.storage.as_ref(),
-                        Some(turn.execution().session_id),
-                        turn.execution().turn_id,
-                        "installed_program_item",
-                        &error,
-                    )
-                    .await
-                    .map_err(|_| error)?;
+                self.credit(request);
+                self.in_hand = None;
+                match usage {
+                    Some(usage) => self.count(state, request, usage).await,
+                    None => {
+                        self.unreported = true;
+                        record_cache_use(state, request, None, self.model.as_ref()).await;
+                    }
                 }
+            }
+            heard => {
+                if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
+                    self.credit(request);
+                    self.own_calls.insert(call.id.clone());
+                }
+                record_work(state, request, self.number, heard).await?;
             }
         }
         Ok(())
     }
+
+    /// Something has come of the model at work, so it has served the turn.
+    /// One a program only names, or that was stopped before it answered, has
+    /// not.
+    fn credit(&mut self, request: &ProgramTurn) {
+        self.began = true;
+        self.contributed = true;
+        if self.model == self.served {
+            return;
+        }
+        self.served.clone_from(&self.model);
+        if let Some(model) = self.model.clone() {
+            request.turn.send(AgentEvent::RuntimeModelServed {
+                turn_id: request.turn_id(),
+                model,
+            });
+        }
+    }
+
+    /// What its model calls took together, where every one of them said: a
+    /// total that leaves a call out would read as the whole of it.
+    fn whole_usage(&self) -> Option<CallUsage> {
+        self.usage.filter(|_| !self.unreported)
+    }
+
+    /// Take in what one call of the model took.
+    async fn count(&mut self, state: &AppState, request: &ProgramTurn, usage: CallUsage) {
+        self.usage = Some(self.usage.unwrap_or_default().and(usage));
+        record_cache_use(state, request, Some(usage), self.model.as_ref()).await;
+    }
+}
+
+/// Record and show what the program did itself in `round`, where `heard` is
+/// of that.
+async fn record_work(
+    state: &AppState,
+    request: &ProgramTurn,
+    round: usize,
+    heard: Heard,
+) -> Result<(), AgentError> {
+    match heard {
+        Heard::Began(call) => {
+            let recorded = request.turn.began_itself(&call, round).await;
+            in_the_record(state, request, "tool_call", recorded).await
+        }
+        Heard::Did { call, end, item } => {
+            note(state, request, &call.tool, item).await?;
+            let recorded = request.turn.did_itself(&call, round, end).await;
+            in_the_record(state, request, "tool_call", recorded).await
+        }
+        Heard::Noted { kind, item } => note(state, request, &kind, item).await,
+        Heard::Untold { what, why } => lacks(state, request, what, &why).await.map_err(|_| {
+            AgentError::RequiredStepFailed(
+                "Nothing could be written to this turn's record, so the turn was stopped.".into(),
+            )
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The kind of thing `heard` tells the program did, and how the program tells
+/// it, where it is of that.
+fn kept_as(heard: Heard) -> Option<(String, Value)> {
+    match heard {
+        Heard::Did { call, item, .. } => Some((call.tool, item)),
+        Heard::Noted { kind, item } => Some((kind, item)),
+        _ => None,
+    }
+}
+
+/// Keep `item` of the program's work as the program tells it.
+async fn note(
+    state: &AppState,
+    request: &ProgramTurn,
+    summary: &str,
+    item: Value,
+) -> Result<(), AgentError> {
+    let recorded = record_audit(
+        &state.storage,
+        request.turn.execution(),
+        "installed_program_item",
+        summary,
+        json!({ "program": request.program.name(), "item": item }),
+    )
+    .await;
+    in_the_record(state, request, "installed_program_item", recorded).await
+}
+
+/// See to it that the turn's record says what it lacks where `recorded`
+/// failed, or that the turn fails.
+async fn in_the_record(
+    state: &AppState,
+    request: &ProgramTurn,
+    what: &'static str,
+    recorded: Result<(), swage_core::StorageError>,
+) -> Result<(), AgentError> {
+    let Err(error) = recorded else {
+        return Ok(());
+    };
+    lacks(state, request, what, &error)
+        .await
+        .map_err(|_| error.into())
+}
+
+/// Have the turn's record say that it lacks `what`, and `why`.
+async fn lacks(
+    state: &AppState,
+    request: &ProgramTurn,
+    what: &'static str,
+    why: &(dyn std::fmt::Display + Send + Sync),
+) -> Result<(), swage_core::GatewayError> {
+    let execution = request.turn.execution();
+    crate::record_durability::record_reconstruction_gap(
+        state.storage.as_ref(),
+        Some(execution.session_id),
+        execution.turn_id,
+        what,
+        why,
+    )
+    .await
 }
 
 /// Write one entry of the turn's audit record.
@@ -982,20 +1354,16 @@ async fn record_audit(
 }
 
 /// Record the prompt cache's part in one model call the program made, from
-/// the use it reported. The program sends its requests itself, so the call
+/// the use it reported, if it reported any. The program sends its requests itself, so the call
 /// is judged by its own report alone, and has no `completion` event for its
 /// record to name.
 async fn record_cache_use(
     state: &AppState,
     request: &ProgramTurn,
-    usage: CallUsage,
+    usage: Option<CallUsage>,
     serving: Option<&TurnServingModel>,
 ) {
-    let reported = TokenUsage::new(usage.input, usage.output).with_cache(
-        usage.cache_read,
-        usage.cache_write,
-        usage.cache_write_long,
-    );
+    let reported = usage.unwrap_or_default().reported();
     let observation = swage_storage::PromptCacheObservation {
         call_id: Uuid::new_v4(),
         observed_at: chrono::Utc::now(),
@@ -1003,10 +1371,10 @@ async fn record_cache_use(
         model: serving.map_or_else(|| request.model.clone(), |model| model.model_id.clone()),
         session_id: Some(request.turn.execution().session_id),
         turn_id: Some(request.turn_id()),
-        input_tokens: Some(usage.input),
-        cache_read_tokens: usage.cache_read,
-        cache_write_tokens: usage.cache_write,
-        cache_write_long_tokens: usage.cache_write_long,
+        input_tokens: usage.map(|usage| usage.input),
+        cache_read_tokens: reported.cache_read_input_tokens,
+        cache_write_tokens: reported.cache_write_input_tokens,
+        cache_write_long_tokens: reported.cache_write_long_input_tokens,
         verdict: crate::prompt_cache::Judgement::alone(&reported).verdict,
         changed_at: None,
         wait_ms: None,

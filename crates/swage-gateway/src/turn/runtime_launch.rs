@@ -226,26 +226,11 @@ fn installed_program(
     Some((&model.provider_id, provider, program))
 }
 
-/// The installed program the selected model's turns run in, as a person
-/// knows it, with the provider it is configured as: Codex, or another
-/// maker's program. `None` where the gateway makes the turn's model calls
-/// itself.
-fn program_the_turn_runs_in(
-    config: &swage_config::ResolvedConfig,
-) -> Option<(&'static str, Option<&str>)> {
-    if config.default_provider_protocol() == swage_config::Protocol::Codex {
-        let provider = config.models.default_model();
-        return Some(("Codex", provider.map(|model| model.provider_id.as_str())));
-    }
-    installed_program(config).map(|(provider_id, _, program)| (program.name(), Some(provider_id)))
-}
-
 /// What the coordinator resolved for starting the turn's runtime: borrowed
 /// where the coordinator keeps using a value afterwards, owned where the
 /// runtime takes it over.
 pub(super) struct RuntimeLaunch<'a> {
     pub(super) config: &'a swage_config::ResolvedConfig,
-    pub(super) is_codex_turn: bool,
     pub(super) session_id: Uuid,
     pub(super) thread_id: Uuid,
     pub(super) prepared_turn_id: Uuid,
@@ -283,8 +268,8 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
-/// Start the runtime the turn executes on — the Codex app-server, another
-/// maker's installed program or the native agent — with the call attempt
+/// Start the runtime the turn executes on — a maker's installed program or
+/// the native agent — with the call attempt
 /// recorded before any may execute. Each emits its `AgentEvent`s on
 /// `event_tx`; the handle resolves when the runtime finishes.
 pub(super) async fn launch_turn_runtime(
@@ -293,7 +278,6 @@ pub(super) async fn launch_turn_runtime(
 ) -> Result<JoinHandle<Result<OutboundMessage, AgentError>>, GatewayError> {
     let RuntimeLaunch {
         config,
-        is_codex_turn,
         session_id,
         thread_id,
         prepared_turn_id,
@@ -430,45 +414,17 @@ pub(super) async fn launch_turn_runtime(
         turn_id: prepared_turn_id,
         topic_id: Some(topic_id),
     };
-    // A program sends its own requests to its model, so no model call of
-    // the turn will be recorded: the record says the turn ran in one.
-    if let Some((program, provider_id)) = program_the_turn_runs_in(config) {
+    let handle = if let Some((provider_id, provider, program)) = installed_program(config) {
+        // A program sends its own requests to its model, so no model call of
+        // the turn will be recorded: the record says the turn ran in one.
         crate::model_calls::record_installed_program_turn(
             state,
             session_id,
             prepared_turn_id,
-            program,
+            program.name(),
             provider_id,
         )
         .await;
-    }
-    let handle = if is_codex_turn {
-        let codex_request = crate::codex::CodexTurnRequest {
-            turn: swage_agent::HostedTurn::new(
-                agent,
-                execution,
-                assembled_messages,
-                event_tx,
-                cancel_token,
-            ),
-            reach,
-            model: model_name.to_owned(),
-            provider_id: config
-                .models
-                .default_model()
-                .map(|model| model.provider_id.clone()),
-            effort,
-            user_message,
-            model_call_steps,
-            step_failures,
-            failure_wording: failure_wording.clone(),
-        };
-        let codex_state = state.clone();
-        tokio::spawn(async move {
-            let _admission = admission;
-            Box::pin(crate::codex::run_turn(codex_state, codex_request)).await
-        })
-    } else if let Some((provider_id, provider, program)) = installed_program(config) {
         let program_turn = crate::installed_program::ProgramTurn {
             turn: swage_agent::HostedTurn::new(
                 agent,
@@ -480,7 +436,8 @@ pub(super) async fn launch_turn_runtime(
             reach,
             program,
             command: crate::installed_program::account::command(program, provider),
-            launcher: Arc::new(crate::installed_program::process::Installed),
+            launcher: state.installed_programs.clone(),
+            on_own_setup: crate::installed_program::account::on_own_setup(program, provider),
             model: model_name.to_owned(),
             provider_id: provider_id.to_owned(),
             effort,
@@ -525,7 +482,7 @@ mod provider_route_tests;
 
 #[cfg(test)]
 mod program_tests {
-    use super::program_the_turn_runs_in;
+    use super::installed_program;
 
     fn config_on(protocol: swage_config::Protocol) -> swage_config::ResolvedConfig {
         let mut config = swage_config::ResolvedConfig::default();
@@ -540,6 +497,7 @@ mod program_tests {
                 api_key_env: None,
                 base_url: None,
                 command: None,
+                program_setup: false,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
                 api: None,
@@ -565,18 +523,20 @@ mod program_tests {
     fn a_turn_is_known_by_the_installed_program_its_provider_runs() {
         use swage_config::Protocol;
 
+        let known = |protocol| {
+            let config = config_on(protocol);
+            installed_program(&config)
+                .map(|(provider_id, _, program)| (provider_id.to_owned(), program.name()))
+        };
         for (protocol, program) in [
             (Protocol::Codex, "Codex"),
             (Protocol::Antigravity, "Antigravity"),
             (Protocol::ClaudeSubscription, "Claude Code"),
         ] {
-            assert_eq!(
-                program_the_turn_runs_in(&config_on(protocol)),
-                Some((program, Some("plan")))
-            );
+            assert_eq!(known(protocol), Some(("plan".to_owned(), program)));
         }
         for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Plugin] {
-            assert_eq!(program_the_turn_runs_in(&config_on(protocol)), None);
+            assert_eq!(known(protocol), None);
         }
     }
 }

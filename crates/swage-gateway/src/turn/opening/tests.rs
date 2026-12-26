@@ -1156,7 +1156,8 @@ async fn a_program_starts_another_conversation_where_what_it_was_sent_cannot_be_
 }
 
 /// Codex is asked for a thread to go on with, or for a new one, as the first
-/// thing in each turn.
+/// thing in each turn. It goes on through a change of model alone, since each
+/// of its turns is told the model it runs on.
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_starts_another_thread_once_a_note_it_holds_is_out_of_the_record() {
     let mut conversation = Conversation::new(Vec::new()).await;
@@ -1205,8 +1206,11 @@ async fn codex_starts_another_thread_once_a_note_it_holds_is_out_of_the_record()
         opens("thread/resume", "one"),
         replies("one", "second"),
         tidies("one"),
+        opens("thread/resume", "one"),
+        replies("one", "third"),
+        tidies("one"),
         opens("thread/start", "two"),
-        replies("two", "third"),
+        replies("two", "fourth"),
         tidies("two"),
     ]});
     let server = tokio::spawn(async move {
@@ -1226,17 +1230,34 @@ async fn codex_starts_another_thread_once_a_note_it_holds_is_out_of_the_record()
     let guidance = conversation.root().join("AGENTS.md");
     conversation.configure(on("a-model"));
     conversation.turn("First").await;
-    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
-    conversation.turn("Second").await;
-    std::fs::write(&guidance, "Release with the stored token.").unwrap();
     conversation.configure(on("another-model"));
+    conversation.turn("Second").await;
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
     conversation.turn("Third").await;
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.configure(on("a-model"));
+    conversation.turn("Fourth").await;
 
     let asked = server.await.unwrap().expect("Codex is asked as expected");
-    assert!(asked[3].to_string().contains(TOKEN));
-    assert!(!asked[6].to_string().contains(TOKEN));
-    assert_eq!(asked[6]["params"]["model"], "another-model");
-    assert_eq!(conversation.accounts().await[2]["opened_for"], "model");
+    let turns: Vec<_> = asked.chunks(3).collect();
+    let models: Vec<_> = turns
+        .iter()
+        .map(|turn| &turn[1]["params"]["model"])
+        .collect();
+    assert_eq!(
+        models,
+        ["a-model", "another-model", "another-model", "a-model"]
+    );
+    let told_the_token = |turn: &[serde_json::Value]| {
+        turn.iter()
+            .any(|request| request.to_string().contains(TOKEN))
+    };
+    assert!(told_the_token(turns[2]));
+    assert!(!told_the_token(turns[3]));
+    assert!(turns[3][1].to_string().contains("First"));
+    let accounts = conversation.accounts().await;
+    assert_eq!(accounts[1]["opened_for"], "model");
+    assert_eq!(accounts[3]["opened_for"], "model");
 }
 
 fn loads_filing(call: &str) -> Vec<StreamChunk> {

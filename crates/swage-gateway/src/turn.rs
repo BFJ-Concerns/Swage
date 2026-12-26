@@ -2114,7 +2114,6 @@ async fn coordinate_turn(
         );
     }
 
-    let is_codex_turn = config.default_provider_protocol() == swage_config::Protocol::Codex;
     let mut dispatcher = dispatcher_build.dispatcher;
     if let Some(definitions) = opened.definitions {
         dispatcher = dispatcher.with_sent_definitions(definitions);
@@ -2168,7 +2167,6 @@ async fn coordinate_turn(
             state,
             RuntimeLaunch {
                 config: &config,
-                is_codex_turn,
                 session_id,
                 thread_id,
                 prepared_turn_id,

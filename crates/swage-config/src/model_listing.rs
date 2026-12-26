@@ -119,8 +119,9 @@ pub struct CheckedModel {
 }
 
 /// What makes two provider entries reach the same listing: the same
-/// protocol, address, adapter and credential.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// protocol, address, adapter and credential, or the same installed program
+/// working on the same account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListingEndpoint {
     pub protocol: Protocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +132,46 @@ pub struct ListingEndpoint {
     pub api_key_secret_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// The installed program that gave the listing, where one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ListingProgram>,
+}
+
+/// What an installed program is started as, which decides the account whose
+/// models it lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingProgram {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub program_setup: bool,
+}
+
+impl PartialEq for ListingEndpoint {
+    /// Release 0.3.0 kept a program's listing without saying how the program
+    /// was started, and let none work on its own setup. Such a listing is
+    /// the provider's until it is next read, unless the provider's program
+    /// now works on that: a program is asked for its models only when a
+    /// person asks for them.
+    fn eq(&self, other: &Self) -> bool {
+        let reached = |endpoint: &Self| {
+            (
+                endpoint.protocol.clone(),
+                endpoint.base_url.clone(),
+                endpoint.adapter.clone(),
+                endpoint.api_key_secret_ref.clone(),
+                endpoint.api_key_env.clone(),
+            )
+        };
+        let same_program = match (&self.program, &other.program) {
+            (Some(one), Some(other)) => one == other,
+            (Some(program), None) | (None, Some(program)) => !program.program_setup,
+            (None, None) => true,
+        };
+        reached(self) == reached(other) && same_program
+    }
 }
 
 impl ListingEndpoint {
@@ -141,6 +182,14 @@ impl ListingEndpoint {
             adapter: provider.adapter.clone(),
             api_key_secret_ref: provider.api_key_secret_ref.clone(),
             api_key_env: provider.api_key_env.clone(),
+            program: provider
+                .protocol
+                .runs_installed_program()
+                .then(|| ListingProgram {
+                    command: provider.command.clone(),
+                    state_dir: provider.state_dir.clone(),
+                    program_setup: provider.program_setup,
+                }),
         }
     }
 }
@@ -228,6 +277,8 @@ impl ModelListings {
                 endpoint,
                 models: BTreeMap::new(),
             };
+        } else {
+            entry.endpoint = endpoint;
         }
         let listing: BTreeMap<String, ListedCapabilities> = listing.into_iter().collect();
         for (model_id, model) in &mut entry.models {
@@ -627,6 +678,48 @@ mod tests {
             withheld: HashMap::new(),
             listings,
         }
+    }
+
+    /// Another account may be offered other models, so what the last one was
+    /// offered goes with it.
+    #[test]
+    fn a_program_s_listing_is_of_the_account_it_works_on() {
+        let on_plan = ProviderEndpointConfig {
+            protocol: Protocol::ClaudeSubscription,
+            ..ProviderEndpointConfig::default()
+        };
+        let asked = ListingEndpoint::of(&on_plan);
+        for (changed, same) in [
+            (on_plan.clone(), true),
+            (
+                ProviderEndpointConfig {
+                    program_setup: true,
+                    ..on_plan.clone()
+                },
+                false,
+            ),
+            (
+                ProviderEndpointConfig {
+                    command: Some("another-claude".to_owned()),
+                    ..on_plan.clone()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(asked == ListingEndpoint::of(&changed), same, "{changed:?}");
+        }
+
+        // A release that let no program work on its own setup kept nothing of
+        // how it was started.
+        let mut kept = serde_json::to_value(&asked).unwrap();
+        kept.as_object_mut().unwrap().remove("program");
+        let kept: ListingEndpoint = serde_json::from_value(kept).unwrap();
+        assert_eq!(kept, asked);
+        let on_own_setup = ProviderEndpointConfig {
+            program_setup: true,
+            ..on_plan
+        };
+        assert_ne!(kept, ListingEndpoint::of(&on_own_setup));
     }
 
     fn listed(models: &[&str]) -> ModelListings {

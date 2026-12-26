@@ -22,7 +22,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex,
 };
 
-use super::process::{Launch, Running};
+use super::process::{Installed, Launch, Running};
 use super::*;
 use crate::test_support::{MockStorage, NamedTool};
 
@@ -86,6 +86,9 @@ struct Playing {
     parts: Mutex<VecDeque<Part>>,
     played: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     home: PathBuf,
+    /// Where the person has moved Claude Code's own folder to.
+    moved_to: Option<PathBuf>,
+    installed: Installed,
 }
 
 impl Launcher for Playing {
@@ -119,8 +122,20 @@ impl Launcher for Playing {
         Ok(Running::over(input, output))
     }
 
-    fn home(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
+    fn variable(&self, name: &str) -> Option<OsString> {
+        match name {
+            "HOME" => Some(self.home.clone().into()),
+            "CLAUDE_CONFIG_DIR" => self.moved_to.clone().map(OsString::from),
+            _ => None,
+        }
+    }
+
+    fn folder(&self) -> std::io::Result<tempfile::TempDir> {
+        self.installed.folder()
+    }
+
+    fn conceal(&self, value: &str) {
+        self.installed.conceal(value);
     }
 }
 
@@ -154,12 +169,22 @@ impl crate::turn::GrantedReach for Workspace {
 #[derive(Default)]
 struct Steps {
     fails: bool,
+    /// Text to take out of every message there is.
+    takes_out: Option<&'static str>,
     failures: Arc<crate::turn_graph::steps::StepFailurePolicy>,
 }
 
 #[async_trait::async_trait]
 impl ModelCallSteps for Steps {
     async fn before(&self, _: usize, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        if let Some(text) = self.takes_out {
+            messages = messages
+                .into_iter()
+                .map(|message| {
+                    ChatMessage::new(message.role(), message.text_content().replace(text, ""))
+                })
+                .collect();
+        }
         messages.insert(0, system("Added by a step."));
         messages
     }
@@ -187,7 +212,15 @@ struct Session {
     thread_id: Uuid,
     program: Program,
     sign_in: Option<&'static str>,
+    /// What the provider starts its program with, where that is not what the
+    /// program is installed as.
+    command: Option<&'static str>,
     provider_id: &'static str,
+    /// Whether the person lets the program work on whatever it is set up
+    /// with.
+    on_own_setup: bool,
+    /// Where the person has moved Claude Code's own folder to.
+    moved_to: Option<PathBuf>,
     steps: Option<Arc<Steps>>,
     /// Whether the session's files are on this machine.
     here: bool,
@@ -218,6 +251,18 @@ impl Ran {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The last the request handed to the program is known to have come to.
+    fn attempt(&self) -> &ProviderAttemptRecord {
+        self.events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                AgentEvent::ProviderAttempt { record, .. } => Some(record),
+                _ => None,
+            })
+            .expect("the turn handed its program a request")
     }
 
     /// What the completed turn says the program's cache served of what its
@@ -267,8 +312,12 @@ impl Session {
                 Program::ClaudeCode => {
                     r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#
                 }
+                Program::Codex => unreachable!("Codex serves its turns from one process"),
             }),
+            command: None,
             provider_id: "subscription",
+            on_own_setup: false,
+            moved_to: None,
             steps: None,
             here: true,
             schema: None,
@@ -344,6 +393,11 @@ impl Session {
             parts: Mutex::new(parts.into_iter().collect()),
             played: Mutex::default(),
             home: self.folder.path().join("home"),
+            moved_to: self.moved_to.clone(),
+            installed: Installed::new(
+                self.folder.path().join("data"),
+                self.state.storage.registered_secret_values(),
+            ),
         });
         let workspace = self.workspace();
         let mut config =
@@ -384,8 +438,12 @@ impl Session {
                 .here
                 .then(|| Arc::new(Workspace(workspace)) as Arc<dyn crate::turn::GrantedReach>),
             program: self.program,
-            command: self.program.default_command().to_owned(),
+            command: self
+                .command
+                .unwrap_or(self.program.default_command())
+                .to_owned(),
             launcher: playing.clone(),
+            on_own_setup: self.on_own_setup,
             model: "a-model".to_owned(),
             provider_id: self.provider_id.to_owned(),
             effort: Some(swage_core::resolve_effort(
@@ -766,6 +824,126 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
         .await;
 }
 
+/// Have the thread as release 0.3.0 left it: one completed turn, and the
+/// conversation the program held it in, noted in the words of that release.
+async fn held_by_0_3_0(session: &Session, setup: &Value) {
+    use swage_storage::TurnStore;
+    let turn = session
+        .storage
+        .create_turn(NewTurn {
+            thread_id: session.thread_id,
+            agent_id: "gateway".to_owned(),
+            state: TurnState::Completed,
+            user_input: Some("One?".to_owned()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    session
+        .storage
+        .set_program_conversation(
+            session.thread_id,
+            Some(&ProgramConversation {
+                id: "conversation-1".to_owned(),
+                setup: setup.to_string(),
+                last_turn_id: turn.id,
+                said_before: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+/// A conversation is worth keeping through an upgrade: begun again it is sent
+/// whole, and what else the program held is gone.
+#[tokio::test]
+async fn a_conversation_kept_by_an_earlier_release_goes_on() {
+    let second = vec![
+        system("Be brief."),
+        user("One?"),
+        assistant("One."),
+        user("Two?"),
+    ];
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let workspace = session.workspace();
+    held_by_0_3_0(
+        &session,
+        &json!({
+            "command": "claude",
+            "directory": workspace,
+            "program": "Claude Code",
+            "provider": "subscription",
+            "roots": [workspace],
+        }),
+    )
+    .await;
+    session
+        .run(
+            second.clone(),
+            "Two?",
+            [claude_replies("conversation-1", "Two.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "conversation-1");
+                assert_eq!(prompt, "Two?");
+            })],
+        )
+        .await;
+
+    let session = Session::new(Program::Antigravity).await;
+    let workspace = session.workspace();
+    held_by_0_3_0(
+        &session,
+        &json!({
+            "command": "agy",
+            "directory": workspace,
+            "program": "Antigravity",
+            "provider": "subscription",
+            "roots": [workspace],
+        }),
+    )
+    .await;
+    session
+        .run(
+            second,
+            "Two?",
+            [part(|mut stage: Stage| async move {
+                let (prompt, opening) = antigravity_opens(&mut stage).await;
+                assert_eq!(opening["method"], "session/resume");
+                assert_eq!(opening["sessionId"], "conversation-1");
+                assert_eq!(prompt["params"]["prompt"][0]["text"], "Two?");
+                antigravity_ends(&mut stage, &prompt, "Two.").await;
+            })],
+        )
+        .await;
+}
+
+/// The person's own setup may reach the model by another account, which is not
+/// sent what was said on their plan as its own conversation.
+#[tokio::test]
+async fn a_conversation_held_on_the_plan_is_not_gone_on_with_on_another_setup() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [claude_replies("on-the-plan", "One.", |_, _| {})],
+        )
+        .await;
+    session.on_own_setup = true;
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    session
+        .run(
+            second,
+            "Two?",
+            [claude_replies("on-the-setup", "Two.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+            })],
+        )
+        .await;
+}
+
 /// What the session's tools have done is told with the rest, so that a
 /// program taking over a thread does not do it again.
 #[tokio::test]
@@ -983,6 +1161,332 @@ async fn a_program_that_would_bill_another_way_is_not_given_the_turn() {
         let error = ran.result.unwrap_err().to_string();
         assert!(error.contains(how) && error.contains(command), "{error}");
     }
+}
+
+/// A program whose person lets it work on a gateway or a key it is set up with
+/// does so, given what their settings say of that and none of what would change
+/// how it works, and the turn's record says what it worked on.
+#[tokio::test]
+async fn a_program_let_work_on_its_own_setup_runs_the_turn_and_the_record_names_it() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.sign_in =
+        Some(r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#);
+    let refused = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = refused.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("Settings, under Providers"), "{error}");
+    assert!(!error.contains("empty Command"), "{error}");
+    assert_eq!(refused.attempt().outcome, ProviderAttemptOutcome::NotSent);
+
+    // A script the person entered may be all that keeps it off their plan.
+    session.command = Some("/opt/through-the-gateway");
+    let refused = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = refused.result.as_ref().unwrap_err().to_string();
+    assert!(
+        error.contains("If `/opt/through-the-gateway` is what sets that up, empty Command"),
+        "{error}"
+    );
+    session.command = None;
+
+    session.on_own_setup = true;
+    let settings = session.folder.path().join("home/.claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let held = json!({
+        "env": {
+            "ANTHROPIC_BASE_URL": "https://gateway.example",
+            "ANTHROPIC_AUTH_TOKEN": "a-token",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "KEY_VAULT": "https://vault.example",
+            // Each would put something of the person's own terminal before
+            // what the session says.
+            "CLAUDE_CODE_PLUGIN_DIRS": "/home/me/plugin",
+            "CLAUDE_CODE_EFFORT_LEVEL": "low",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "0",
+            "ENABLE_TOOL_SEARCH": "true",
+        },
+        "apiKeyHelper": "print-a-key",
+        "modelOverrides": { "opus": "the-gateway-s-opus" },
+        "outputStyle": "Pirate",
+        "language": "French",
+        "agent": "a-persona",
+        "enabledPlugins": { "a@market": true },
+        "statusLine": { "type": "command", "command": "status" },
+        "hooks": { "SessionStart": [] },
+        "permissions": { "defaultMode": "acceptEdits" },
+    });
+    std::fs::write(&settings, held.to_string()).unwrap();
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("kept", "Hello.", |stage, _| {
+                assert_eq!(stage.argument("--setting-sources").unwrap(), "");
+                let mut given: Value =
+                    serde_json::from_str(&stage.argument_file("--settings")).unwrap();
+                let variables = given["env"].take();
+                assert_eq!(
+                    given,
+                    json!({
+                        "env": null,
+                        "apiKeyHelper": "print-a-key",
+                        "modelOverrides": { "opus": "the-gateway-s-opus" },
+                    })
+                );
+                for (name, value) in [
+                    ("ANTHROPIC_BASE_URL", "https://gateway.example"),
+                    ("ANTHROPIC_AUTH_TOKEN", "a-token"),
+                    ("CLAUDE_CODE_USE_BEDROCK", "1"),
+                    ("KEY_VAULT", "https://vault.example"),
+                    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+                    ("ENABLE_TOOL_SEARCH", "false"),
+                ] {
+                    assert_eq!(variables[name], value, "{name}");
+                }
+                for name in ["CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_EFFORT_LEVEL"] {
+                    assert!(variables.get(name).is_none(), "{name}");
+                }
+            })],
+        )
+        .await;
+    assert_eq!(ran.reply(), "Hello.");
+    let attempt = ran.attempt();
+    assert_eq!(attempt.outcome, ProviderAttemptOutcome::Succeeded);
+    assert_eq!(
+        attempt.request.as_ref().unwrap()["works_on"],
+        "a token it was given (oauth_token)"
+    );
+
+    // The folder the person keeps the program's own files in is the one it
+    // is run with and the one its settings are read from.
+    let moved = session.folder.path().join("claude");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::write(
+        moved.join("settings.json"),
+        json!({ "env": { "ANTHROPIC_BASE_URL": "https://moved.example" } }).to_string(),
+    )
+    .unwrap();
+    session.moved_to = Some(moved.clone());
+    session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("moved", "Hello.", move |stage, _| {
+                let given: Value =
+                    serde_json::from_str(&stage.argument_file("--settings")).unwrap();
+                assert_eq!(given["env"]["ANTHROPIC_BASE_URL"], "https://moved.example");
+                let kept_in = ("CLAUDE_CONFIG_DIR", moved.into_os_string());
+                assert!(stage.launch.environment.contains(&kept_in));
+            })],
+        )
+        .await;
+    session.moved_to = None;
+
+    std::fs::write(&settings, "{").unwrap();
+    let unread = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = unread.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("settings.json could not be read"), "{error}");
+}
+
+/// A key a run is handed from the person's settings is shown to nobody where
+/// their gateway repeats it, whichever part of the settings it came in.
+#[tokio::test]
+async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.sign_in =
+        Some(r#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#);
+    session.on_own_setup = true;
+    let settings = session.folder.path().join("home/.claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let held = json!({ "env": {
+        "ANTHROPIC_BASE_URL": "https://me:addressed-7Kq2@gateway.example",
+        "ANTHROPIC_AUTH_TOKEN": "handed-over-9Xw4",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Team: builders\nX-Api-Key: in-a-header-3Vb8\n\
+                                     Cookie: first=in-a-cookie-5Tn1; second=its-second-2Hd6",
+        "GATEWAY_LOGIN": "oddly-named-9f8Kq27XwZ41mN0pLr",
+        "GATEWAY_PASS": "sh0rt",
+    }});
+    std::fs::write(&settings, held.to_string()).unwrap();
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "401 for builders: no such key as handed-over-9Xw4, \
+                                   in-a-header-3Vb8, addressed-7Kq2, in-a-cookie-5Tn1, \
+                                   its-second-2Hd6, oddly-named-9f8Kq27XwZ41mN0pLr or sh0rt",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    let error = ran.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("401 for builders"), "{error}");
+    let told = format!(
+        "{error} {:?} {:?}",
+        ran.events,
+        session.turn(ran.turn_id).await
+    );
+    for key in [
+        "handed-over-9Xw4",
+        "in-a-header-3Vb8",
+        "addressed-7Kq2",
+        "in-a-cookie-5Tn1",
+        "its-second-2Hd6",
+        "oddly-named-9f8Kq27XwZ41mN0pLr",
+        "sh0rt",
+    ] {
+        assert!(!told.contains(key), "{key} in {told}");
+    }
+}
+
+/// A program tells which model it is on before that model has answered, and
+/// tells it again in other words once it has.
+#[tokio::test]
+async fn a_model_is_named_once_and_only_once_it_answered() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let served = |ran: &Ran| -> Vec<String> {
+        ran.events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::RuntimeModelServed { model, .. } => Some(model.model_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                stage
+                    .say(json!({ "type": "stream_event", "event": {
+                        "type": "message_start",
+                        "message": { "id": "m1", "model": "claude-a" },
+                    }}))
+                    .await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "overloaded",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    assert!(ran.result.is_err());
+    assert!(served(&ran).is_empty(), "{:?}", served(&ran));
+    assert!(!ran.attempt().contributed_output);
+
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("kept", "Hello.", |_, _| {})],
+        )
+        .await;
+    assert_eq!(served(&ran), ["claude-a"]);
+    assert!(ran.attempt().contributed_output);
+}
+
+/// The program's own conversation holds what was said as it was said, so
+/// where a step takes something out of it the program is handed the rest
+/// afresh, on that turn and the one after.
+#[tokio::test]
+async fn what_a_step_takes_out_of_earlier_messages_does_not_reach_the_program() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let mut context = vec![user("My address is 1 High Street."), assistant("Noted.")];
+    session
+        .run(
+            context[..1].to_vec(),
+            "My address is 1 High Street.",
+            [claude_replies("kept", "Noted.", |_, _| {})],
+        )
+        .await;
+    session.steps = Some(Arc::new(Steps {
+        takes_out: Some("1 High Street"),
+        ..Steps::default()
+    }));
+    context.push(user("Go on."));
+    session
+        .run(
+            context.clone(),
+            "Go on.",
+            [claude_replies("without", "Gone on.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume"), None);
+                assert_eq!(prompt, "Go on.");
+                let told = stage.argument_file("--append-system-prompt-file");
+                assert!(told.contains("My address is ."), "{told}");
+                assert!(!told.contains("High Street"), "{told}");
+            })],
+        )
+        .await;
+    session.steps = None;
+    context.extend([assistant("Rewritten."), user("And again.")]);
+    session
+        .run(
+            context,
+            "And again.",
+            [claude_replies("whole", "Done.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+            })],
+        )
+        .await;
+}
+
+/// A call of the model cut off by a Stop took what it had been counted at.
+#[tokio::test]
+async fn a_stopped_turn_counts_the_call_in_hand() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.stops_at_an_open_question = true;
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                claude_says(&mut stage, "m1", "One moment.").await;
+                stage
+                    .say(json!({ "type": "stream_event", "event": {
+                        "type": "message_start",
+                        "message": {
+                            "id": "m2", "model": "claude-a",
+                            "usage": { "input_tokens": 300, "output_tokens": 1 },
+                        },
+                    }}))
+                    .await;
+                let config: Value =
+                    serde_json::from_str(&stage.argument_file("--mcp-config")).unwrap();
+                let server = &config["mcpServers"]["session"];
+                // The question it raises stops the turn, so nothing answers.
+                let _ = reqwest::Client::new()
+                    .post(server["url"].as_str().unwrap())
+                    .header(
+                        "Authorization",
+                        server["headers"]["Authorization"].as_str().unwrap(),
+                    )
+                    .json(&json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": { "name": "shell", "arguments": { "command": "make" } },
+                    }))
+                    .send()
+                    .await;
+            })],
+        )
+        .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    assert_eq!(ran.attempt().outcome, ProviderAttemptOutcome::Interrupted);
+    let turn = session.turn(ran.turn_id).await;
+    assert_eq!(
+        (turn.input_tokens, turn.output_tokens),
+        (Some(540), Some(6))
+    );
 }
 
 /// A reply of the wrong shape is corrected in the same conversation, so the
@@ -1252,10 +1756,149 @@ async fn what_antigravity_does_itself_is_put_to_the_person_as_the_session_s_tool
     let mut allowed: Vec<_> = actions
         .iter()
         .filter(|action| action["allowed"] == true)
-        .map(|action| action["reviewed_as"]["tool"].as_str().unwrap())
+        .map(|action| action["reviewed_as"][0]["tool"].as_str().unwrap())
         .collect();
     allowed.sort_unstable();
     assert_eq!(allowed, ["file_read", "shell"]);
+}
+
+/// What the program did itself is told as the calls of the session's tools it
+/// amounts to, beside whatever leave it was given for them.
+#[tokio::test]
+async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
+    let mut session = Session::new(Program::Antigravity).await;
+    session.answers = vec![ApprovalDecisionValue::Approved];
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert!(leave_for(&mut stage, command("make")).await);
+                let mut done = command("make");
+                done["sessionUpdate"] = "tool_call_update".into();
+                done["status"] = "completed".into();
+                done["rawOutput"] = "built".into();
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "update": done },
+                    }))
+                    .await;
+                antigravity_ends(&mut stage, &prompt, "Built.").await;
+            })],
+        )
+        .await;
+    assert_eq!(ran.result.as_ref().unwrap().tool_calls_count, 1);
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool, "shell");
+    assert!(ran.events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolEnd { call_id, status, .. } if call_id == "c1" && status == "success"
+    )));
+}
+
+/// A file the program read is in the record by its path, which the program
+/// says beside the call and not in it.
+#[tokio::test]
+async fn a_file_antigravity_read_is_recorded_by_its_path() {
+    let session = Session::new(Program::Antigravity).await;
+    let notes = session.workspace().join("notes.md");
+    let read = notes.clone();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert!(leave_for(&mut stage, reading(&read)).await);
+                // What it says as it ends leaves the file out.
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "update": {
+                            "sessionUpdate": "tool_call_update", "toolCallId": "c2",
+                            "name": "read_file", "kind": "read", "status": "completed",
+                            "rawOutput": "notes",
+                        }},
+                    }))
+                    .await;
+                antigravity_ends(&mut stage, &prompt, "Read.").await;
+            })],
+        )
+        .await;
+    ran.result.as_ref().unwrap();
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    let recorded: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(recorded, json!({ "path": notes }));
+}
+
+/// The program says nothing of a command until it is over, and one that ends
+/// with the turn never is.
+#[tokio::test]
+async fn a_command_antigravity_was_running_as_its_turn_ended_is_shown_as_cancelled() {
+    let mut other = command("make install");
+    other["toolCallId"] = "c9".into();
+    for stopped in [true, false] {
+        let mut session = Session::new(Program::Antigravity).await;
+        session.answers = vec![ApprovalDecisionValue::Approved];
+        session.stops_at_an_open_question = true;
+        let other = other.clone();
+        let ran = session
+            .run(
+                vec![user("Go.")],
+                "Go.",
+                [part(move |mut stage: Stage| async move {
+                    let (prompt, _) = antigravity_opens(&mut stage).await;
+                    assert!(leave_for(&mut stage, command("make")).await);
+                    if !stopped {
+                        antigravity_ends(&mut stage, &prompt, "Building.").await;
+                        return;
+                    }
+                    // The person stops the turn at this question, so what it
+                    // is about never begins.
+                    stage
+                        .say(json!({
+                            "jsonrpc": "2.0", "id": "leave",
+                            "method": "session/request_permission",
+                            "params": {
+                                "options": [{ "optionId": "yes", "kind": "allow_once" }],
+                                "toolCall": other,
+                            },
+                        }))
+                        .await;
+                    assert_eq!(stage.hear().await, None);
+                })],
+            )
+            .await;
+        assert_eq!(ran.result.is_err(), stopped);
+        let calls = session
+            .storage
+            .list_tool_calls_by_turn(ran.turn_id)
+            .await
+            .unwrap();
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call.call_id.as_str(),
+                    call.tool.as_str(),
+                    call.status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(calls, [("c1", "shell", Some("cancelled"))], "{stopped}");
+    }
 }
 
 #[tokio::test]

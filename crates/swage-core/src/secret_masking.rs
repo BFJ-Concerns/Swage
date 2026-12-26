@@ -151,6 +151,10 @@ pub struct HeldSecretValue {
 }
 
 impl HeldSecretValue {
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
     /// The value is stored as the one `secret` has now.
     pub fn stored_as(mut self, secret: Uuid) {
         self.secret = Some(secret);

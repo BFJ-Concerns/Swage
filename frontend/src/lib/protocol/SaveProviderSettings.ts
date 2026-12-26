@@ -15,6 +15,12 @@ api?: OpenAiApi | null, worker_staleness_threshold_ms?: bigint | null, base_url?
  */
 adapter?: string | null, state_dir?: string | null,
 /**
+ * Whether an installed program may work on whatever it is set up with,
+ * such as a gateway or an API key, and not only on the person's plan;
+ * left out, the running value stands (`false` for a new provider).
+ */
+program_setup?: boolean | null,
+/**
  * The provider's plaintext-credential policy; left out, the running
  * value stands (`warn` for a new provider).
  */
