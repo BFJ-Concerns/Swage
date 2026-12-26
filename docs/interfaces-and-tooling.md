@@ -1544,11 +1544,12 @@ conversation and the session's tools. The session's permissions cover both:
   no files itself, because it could only do so on the computer Swage runs on.
   The session's tools work on the device as usual.
 
-When a turn ends or you stop it, the commands and agents Codex still has
-running for it are stopped too, and a question one of those agents had put to
-you is withdrawn. If you take away access that Codex's commands
-could use while it is working, its turn is stopped, and the next one works
-within the access that is left. Access you add reaches Codex's sandbox at its
+When a turn ends or you stop it, Swage has Codex stop the commands and agents
+it still has running for the turn, and withdraws a question one of those agents
+had put to you. A command that Codex does not say it stopped is shown with
+**Call completion unconfirmed**, since it may still be running. If you take
+away access that Codex's commands could use while it is working, its turn is
+stopped, and the next one works within the access that is left. Access you add reaches Codex's sandbox at its
 next turn; a file change it asks to make is checked against the grants as they
 stand at that moment, so one in a folder you have just added goes ahead. If
 Swage says the installed Codex did not take the session's permissions, update
@@ -1556,8 +1557,10 @@ Codex.
 
 The provider's row says what Codex's turns are billed to: your ChatGPT plan,
 or an API key or cloud account where Codex is signed in with one of those.
-Codex works on its own sign-in alone. An OpenAI key in the environment Swage
-is started with is not used for its turns, whether or not Codex is signed in.
+Codex works on its own sign-in, unless Swage is started with an access token in
+the environment variable `CODEX_ACCESS_TOKEN`, which Codex uses in its place.
+An OpenAI key in that environment is not used for its turns, whether or not
+Codex is signed in.
 
 Swage runs one Codex, on one sign-in. A second Codex provider that names
 another program or sign-in folder in the configuration file is refused. When
@@ -1596,14 +1599,15 @@ bill you there. Swage therefore asks the program what it is signed in with
 before each turn, and runs the turn only on a Claude subscription, or for
 Antigravity on a Google sign-in. Otherwise the turn fails, saying what the
 program would have used, and the provider's row says **Not on a
-subscription**. For Claude Code you can choose otherwise: see
+subscription**. A check that fails gives no turn to the program either. For
+Claude Code you can choose otherwise: see
 [Claude Code on a gateway or a key](#claude-code-on-a-gateway-or-a-key).
 Variables you list in `sandbox.environment_passthrough` are
 not given to either program, nor to the commands Antigravity runs itself, so a
-key listed there for your agents' commands is never used for a turn. Swage
-does not check what a Google sign-in is billed to: if you chose to pay by use
-through a Google Cloud project when you signed in to Antigravity, its turns
-are billed to that project.
+key listed there for your agents' commands is never used for a turn.
+Antigravity does not say what a Google sign-in is billed to, so its row cannot
+either: if you chose to pay by use through a Google Cloud project when you
+signed in, its turns are billed to that project, and not to a plan.
 
 Swage starts the program for each turn and serves it the session's tools
 while the turn runs.
@@ -1667,9 +1671,16 @@ exec claude "$@"
 The `"$@"` passes on what Swage asks of Claude Code, so the script does not
 work without it.
 
-Of your `~/.claude/settings.json` a turn is given only what connects Claude
-Code to its model. Swage reads that each time it starts Claude Code, hands it
-over in a file only you can read, and deletes the file when Claude Code ends:
+If you keep Claude Code's files in a folder of your own choosing, start Swage
+with `CLAUDE_CONFIG_DIR` set to that folder. Claude Code then finds its sign-in
+there, and Swage your settings.
+
+Of that `settings.json` a turn is given only what connects Claude Code to its
+model. Swage reads it each time it starts Claude Code and hands it over in a
+file only you can read. The file is deleted when Claude Code ends, or when Swage
+next starts if Swage was cut off before that. A key or token among the `env`
+variables is masked if your gateway repeats it in an error. What is handed over
+is:
 
 - `env`, without the variables of Claude Code's own that do anything other
   than connect it or say what its model takes;
@@ -1705,11 +1716,13 @@ agent works from there, and its reply becomes the turn's reply.
 - What Codex and Antigravity do themselves, such as running a command or
   changing a file, shows in the conversation beside the session's own tool
   calls, with its result. So does what the agents Codex starts do. A command
-  still running when the turn ends is stopped with it and shows as cancelled.
+  still running when the turn ends is stopped with it and shows as cancelled,
+  or as unconfirmed where Codex does not say that it stopped.
 - The turn inspector shows the request the program was handed, what became of
   it and the model that answered.
-- A turn's tokens are those of every model call the program made and reported,
-  whether the turn finished, failed or was stopped.
+- A turn's tokens are those of every model call the program made, whether the
+  turn finished, failed or was stopped. Where the program left out what one of
+  them took, no total is shown, since it would be short.
 
 What an installed program cannot do:
 

@@ -92,9 +92,10 @@ pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, Stri
     })
 }
 
-/// What Codex's turns are billed to, from what it says of its sign-in. It
-/// works on that sign-in alone: a key in the environment it is started with
-/// is used for nothing, signed in or not.
+/// What Codex's turns are billed to, from what it says it is signed in with.
+/// An access token in `CODEX_ACCESS_TOKEN` stands in for its sign-in where the
+/// gateway is started with one, and a key such as `OPENAI_API_KEY` is used for
+/// nothing.
 fn account_billed(account: &Value) -> ProviderAccount {
     let text = |key: &str| account[key].as_str().map(str::to_owned);
     let (kind, named) = match account["type"].as_str() {
@@ -318,8 +319,8 @@ impl<'a> Codex<'a> {
             reach: request.reach.clone(),
             confinement,
             grants,
-            turns: CodexTurns::default(),
             judged,
+            turns: CodexTurns::default(),
             thread: Mutex::default(),
         })
     }
@@ -418,7 +419,6 @@ impl<'a> Codex<'a> {
         self.turns.start(&thread.client, &thread.id, params)
     }
 
-    async fn work(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
     /// The error that ends the turn, where the session has lost something
     /// Codex still holds. Dropped before it has judged a change, it leaves
     /// the change to whoever asks next.
@@ -453,6 +453,7 @@ impl<'a> Codex<'a> {
         }
     }
 
+    async fn work(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
         let stopping = self.turns.stopped_if_dropped();
         let done = self.work_to_the_end(task, thread).await;
         stopping.ended_by_itself();
@@ -636,8 +637,8 @@ impl Worker for Codex<'_> {
     async fn leave(&self) -> Vec<Heard> {
         let mut thread = self.thread.lock().await;
         let mut late = Vec::new();
-        if let Some(thread) = thread.as_mut() {
         let goes_on = self.stop_all(thread.as_mut(), &mut late).await;
+        if let Some(thread) = thread.as_mut() {
             let cut_off = thread.work.take_unfinished();
             late.extend(cut_off.iter().map(|piece| {
                 let thread = piece.thread_id.as_str();

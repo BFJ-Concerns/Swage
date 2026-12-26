@@ -269,7 +269,7 @@ Refused from an agent:
 | Python `runtime_path`, browser `binary_path`, browser `allow_hosts` | Setting or clearing |
 | A provider's `api_key_env`, `api_key_secret_ref`, `command` or `state_dir` | Unless `null`. Give a key the agent has as `api_key` |
 | A provider's `program_setup` (whether Claude Code may run turns on whatever it is set up with, not only the person's subscription) | Any new value: it decides what turns are billed to |
-| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or any field of the row above. Removing the provider is allowed |
+| A provider's `base_url`, `protocol`, `adapter` or `plaintext_credentials`, to a new value | Where the provider holds a key or an `api_key_env`, `api_key_secret_ref`, `command` or `state_dir`. Removing the provider is allowed |
 | A provider's `base_url`, the search backend's `base_url` | Where the address resolves to a private, loopback, link-local or metadata address or one this machine holds, unless its scheme, host and port are already a provider's or the search backend's in the person's settings |
 
 Later calls to an address an agent set are held to the same rule by the peer

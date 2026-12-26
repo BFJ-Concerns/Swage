@@ -1400,10 +1400,16 @@ on a thread Codex has loaded. In its terms:
   for. When the turn ends, however it ends,
   `turn/interrupt` goes to every Codex turn still running, one Codex was still
   starting included, and `thread/backgroundTerminals/clean` to every thread,
-  since an interrupted turn leaves its commands running. A Stop sends both at
-  once, before anything is recorded. A refused interrupt
-  is sent again; a turn Codex still will not stop is recorded as
-  `installed_program_not_stopped`.
+  since an interrupted turn leaves its commands running. This goes on until
+  Codex has started no further agent. A Stop sends both at
+  once, before anything is recorded. A refused request
+  is sent again. What Codex still did not stop is recorded as
+  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  `may_have_started_a_turn`, and a command on such a thread is recorded with
+  `completion` `unknown` and a `note` that it may still be running.
+- A `turn/start` that Codex does not answer in time fails the turn and is not
+  sent again, since Codex may be at work on it. If the answer comes later, the
+  turn it names is stopped.
 
 What Codex may do without a request is `Confinement`
 (`installed_program/codex/confinement.rs`), sent as `config` and a permission profile named
@@ -1453,8 +1459,9 @@ What Codex may do without a request is `Confinement`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
-  (`check_still_granted`): one that closes a place the profile leaves open to
-  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), and any
+  (`holds_too_much`): one that closes a place the profile leaves open to
+  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), between
+  two requests to Codex as during one, and any
   other change reaches its sandbox at the next turn.
 
 `require_approval` is empty by default, so by default only a request to
@@ -1476,8 +1483,10 @@ Stop has `status` `inProgress`, and under `output` what Codex's model had been
 told of it.
 
 `account/read` names what Codex is signed in with, which the sign-in state
-gives as `account.kind`. Codex uses no key from its environment, whether or
-not it is signed in, so none is kept from it.
+gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
+the gateway is started with one, is used in place of Codex's sign-in. Codex
+uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
+signed in, so none is kept from it.
 
 GPT/Codex-family models are also reachable by API key through an `openai`
 provider, over whichever of OpenAI's APIs the endpoint answers. Add the upstream model ID under that provider and select it
@@ -1493,12 +1502,15 @@ Antigravity and Claude Code are started once for each prompt:
   still open when the program fails is stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
   `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
-  the part of the person's `~/.claude/settings.json` that connects the program
+  the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
+  passed on to the program, or else `~/.claude`) that connects the program
   to its model goes in by `--settings` (`OwnSetup`, which names the settings
   and variables handed on; anything else in the file stays out of the turn),
   for the turn, `auth status` and the list of models alike. That part, the
-  instructions and the MCP configuration are passed in files of mode 0600,
-  removed after the run.
+  instructions and the MCP configuration are passed in files of mode 0600 under
+  `program-runs/` in the data root, removed after the run, or as the gateway
+  starts where it was cut off in one. A key among the variables handed on is
+  masked like a stored secret (`Launcher::conceal`).
 - `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
   under `--cli_dir_name swage`, whose settings
   (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every
