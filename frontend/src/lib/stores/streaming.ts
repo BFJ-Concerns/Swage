@@ -201,8 +201,8 @@ export interface StreamingStore {
    * gateway's record of it: those it recorded or holds stop waiting, and
    * when the thread is idle, sends missing from the record that were
    * pending before the read are marked unconfirmed. One that the gateway may
-   * still be taking in, by `onTheWay`, is left as it is; returns whether
-   * there is any such, for the record to be read again.
+   * still be taking in, by `onTheWay`, is left as it is. Returns whether
+   * arrival or a running turn prevented a decision and needs another read.
    */
   reconcileWaitingSends?(
     conversationId: string,
@@ -685,7 +685,9 @@ export function createStreamingStore(
     for (const row of queued ?? []) if (row.client_id) held.push({ clientId: row.client_id });
     for (const row of messages) {
       if (!row.client_id) continue;
-      if (row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id, turnId: row.turn_id });
+      // A snapshot can show a provisional row just before a veto. Only
+      // the live queue events let us follow that input through admission.
+      if (row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
       else told.push(row.client_id);
     }
     ledger.heldByGateway(conversationId, held);
@@ -1033,6 +1035,7 @@ export function createStreamingStore(
             break;
 
           case "attached":
+            if (ownerId) ledger.attached(ownerId);
             // A new socket: a replay the last one did not finish is void.
             stream.replay = null;
             // If this tab held an unrecorded request whose turn is no longer
@@ -1329,7 +1332,7 @@ export function createStreamingStore(
             // Its turn has begun, and has still to admit it.
             if (event.message.client_id) {
               ledger.heldByGateway(event.session_id, [
-                { clientId: event.message.client_id, turnId: event.message.turn_id ?? undefined },
+                { clientId: event.message.client_id, turnId: stream.replay ? undefined : event.message.turn_id ?? undefined },
               ]);
             }
             options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, event.queued_id);
@@ -1567,16 +1570,14 @@ export function createStreamingStore(
         !recorded.has(send.client_id) &&
         // The message that began the turn here is settled with that turn.
         (request?.queued || send.client_id !== request?.message.client_id));
-      const coming = missing.filter((send) => ledger.stillComing(send, onTheWay));
-      // An active thread may still queue or run a send the record lacks.
-      // An idle record can mark an earlier send unconfirmed.
-      if (!runningStates.has(messages.at(-1)?.turn_state ?? "")) {
-        const lost = missing.filter((send) => !coming.includes(send)).map((send) => send.client_id);
-        ledger.markUnconfirmed(
-          conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
-        );
-      }
-      return coming.length > 0;
+      // A running thread can still take a missing send. Check again even
+      // if its ending and the session update both pass before we connect.
+      if (runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
+      const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
+      ledger.markUnconfirmed(
+        conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
+      );
+      return lost.length < missing.length;
     },
 
     takeRefusedSend(conversationId, clientId): void {

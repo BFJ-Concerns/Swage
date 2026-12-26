@@ -2809,6 +2809,26 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(store.streamFor("conv-1").refusedSends).toEqual([]);
   });
 
+  it.each(["live drain", "record read"] as const)(
+    "does not take a neighbour's replayed answer as admission after a %s", (seen) => {
+      const { store, clientId, kept, drain } = heldFollowUp();
+      if (seen === "live drain") drain();
+      store.connectionReplaced("conv-1", new Set());
+      store.handleServerEvent({
+        type: "attached", channels: [], running_turn_id: "turn-2",
+        heartbeat_interval_ms: 5_000, silence_limit_ms: 15_000,
+      }, "conv-1");
+      if (seen === "record read") store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], []);
+      store.handleServerEvent({ type: "turn_replay_started", turn_id: "turn-2" }, "conv-1");
+      store.handleServerEvent({ type: "token", content: "Only the surviving input" }, "conv-1");
+      store.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "conv-1");
+      expect(kept.get(clientId)?.attachments).toEqual([image]);
+      store.reconcileWaitingSends("conv-1", null, [recordedRow("other", "completed")], [],
+        store.sendsLookedFor("conv-1", null));
+      expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+    },
+  );
+
   it("is held again, and not given back, where a stop returns it to the queue", () => {
     const { store, kept, clientId, drain } = heldFollowUp();
     drain();
@@ -2909,7 +2929,7 @@ describe("a sent message, until the gateway answers for it", () => {
 
     store.connectionReplaced("conv-1", new Set([written]));
     expect(store.adriftSends("conv-1")).toEqual([
-      { conversationId: "conv-1", clientId: lost, threadId: null, held: false },
+      { conversationId: "conv-1", clientId: lost, threadId: null },
     ]);
   });
 

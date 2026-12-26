@@ -1413,6 +1413,50 @@ describe("ambient channel control path", () => {
       expect(document.body.textContent).toContain("a plugin refused it");
     });
 
+    it.each(["turn ending", "session update", "no further event"])(
+      "checks a missed refusal again after the rest of its batch runs, with %s", async (ending) => {
+        const signal = mockSessionSignal();
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+        const other = openPage("sender");
+        const picture = { kind: "image_url", url: "data:image/png;base64,aGVsbG8=" };
+        let running = true;
+        const read = vi.mocked(getConversation).mockImplementation(async (id: string) => ({
+          ...detail(id),
+          messages: [...detail(id).messages, {
+            id: "kept", role: "user" as const, content: "Run this one", thread_id: "root-1",
+            turn_id: "batch", client_id: "admitted", timestamp: sent.timestamp,
+            turn_state: running ? "processing" as const : "completed" as const,
+          }],
+        }));
+        onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+        const held = { ...sent, conversation_id: "conv-1", state: "held", page: "sender" };
+        const shelf = await mountWith({
+          "sent:refused": { ...held, client_id: "refused", content: "The other one", attachments: [picture] },
+          "sent:admitted": { ...held, client_id: "admitted", content: "Run this one" },
+        });
+        wsClient.onStatusChange.mock.lastCall![0]("connected");
+        await tick();
+        read.mockClear();
+        other.close();
+        await vi.waitFor(() => expect(read).toHaveBeenCalledWith("conv-1"));
+        await tick();
+        expect(button("Send again")).toBeUndefined();
+        running = false;
+        if (ending === "turn ending") wsClient.onEvent.mock.lastCall![0]({ type: "turn_complete", turn_id: "batch" });
+        if (ending === "session update") signal({ type: "session_updated", session_id: "conv-1" });
+
+        const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+        await vi.waitFor(() => expect(waiting()?.textContent).toContain("The other one"), {
+          timeout: ending === "no further event" ? 4_000 : 1_000,
+        });
+        expect(waiting()?.textContent).toContain("a plugin refused it");
+        expect(waiting()?.querySelector("img")?.getAttribute("src")).toBe(picture.url);
+        expect(shelf.kept.has("sent:admitted")).toBe(false);
+        expect(button("Send again")).toBeDefined();
+      },
+    );
+
     it("warns that a silent tab may still send and leaves its waiting message alone", async () => {
       const shelf = await mountWith({
         "sent:silent": {

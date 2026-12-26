@@ -135,8 +135,6 @@ export interface AdriftSend {
   readonly conversationId: string;
   readonly clientId: string;
   readonly threadId: string | null;
-  /** Whether the gateway holds it, as against it being on its way there. */
-  readonly held: boolean;
 }
 
 /** A message the gateway says it holds, and the turn it holds it on, if any. */
@@ -171,7 +169,8 @@ export interface TrackedSend {
   /** Written to a connection now gone, or left without a word when its turn
    *  ended: only the conversation's record can say whether it arrived. */
   readonly adrift?: boolean;
-  /** The turn the gateway began with it, while it may still be refused. */
+  /** A turn we have watched continuously since this input left the queue.
+   *  Only then does its answer prove we did not miss a refusal. */
   readonly turn_id?: string;
   /** What was last known of it before the record proved to lack it. */
   readonly was?: "written" | "held";
@@ -219,6 +218,9 @@ export interface KeptSendsLedger {
    * only those named in `stillWritten` are on the one that took its place.
    */
   connectionLost(conversationId: string, stillWritten: ReadonlySet<string>): void;
+  /** On a new socket even an answer from the same turn may be for a
+   *  different member of a batch. Check each held message by client id. */
+  attached(conversationId: string): void;
   /**
    * The gateway holds these messages, in its queue or on a turn that has not
    * answered. Each stays kept, for the gateway may still refuse it. One the
@@ -445,7 +447,6 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         conversationId: send.conversation_id,
         clientId: send.client_id,
         threadId: send.thread_id,
-        held: send.state === "held",
       }));
     },
 
@@ -489,6 +490,14 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       // finds the connection gone in any case.
       updateConversation(conversationId, (current) => current.map((send) =>
         send.state === "written" && !stillWritten.has(send.client_id) ? { ...send, adrift: true } : send));
+    },
+
+    attached(conversationId) {
+      changeSends(conversationId, (send) => {
+        if (send.state !== "held" || !send.turn_id) return send;
+        const { turn_id: _turn, ...held } = send;
+        return held;
+      });
     },
 
     heldByGateway(conversationId, held) {

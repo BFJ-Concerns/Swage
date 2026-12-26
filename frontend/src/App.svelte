@@ -272,9 +272,9 @@
     // record says that a message sent before a reconnect did not arrive.
     const turnEnded = event.type === "turn_complete" || event.type === "output_schema_failed" ||
       event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
-    // Nor does anything else say what became of one whose own turn ended
-    // before the gateway said that it holds the message.
-    if (turnEnded && streamingStore.adriftSends(conversationId).some((send) => !send.held)) {
+    // A reply to one member of a batch says nothing about a neighbour
+    // refused while this page was away. Check every send still unsettled.
+    if (turnEnded && streamingStore.adriftSends(conversationId).length > 0) {
       lookForWhatIsKept(conversationId);
     }
     if (recordedEnding && endedUnheld(conversationId).some((id) => !endedBefore.has(id))) {
@@ -386,14 +386,9 @@
   // conversation still working when the page reloaded, say, once its turn
   // ends), and whether a conversation out of view that holds a message given
   // back, or words in its message box, still exists.
-  function lookForWhatIsKept(conversationId?: string, fromSignal = false): void {
-    // A routine update need not duplicate what the open socket tells us.
-    // On takeover the refusal may predate that socket, so check even here.
-    const watching = fromSignal && conversationId === conversationStore.activeConversation?.id &&
-      connectionStore.status === "connected";
-    const adrift = streamingStore.adriftSends(conversationId)
-      .filter((send) => !(send.held && watching))
-      .map((send) => send.conversationId);
+  function lookForWhatIsKept(conversationId?: string): void {
+    // Even a connected page can have missed a refusal before it attached.
+    const adrift = streamingStore.adriftSends(conversationId).map((send) => send.conversationId);
     const heldOffScreen = [
       ...streamingStore.givenBackIn.map((place) => place.conversationId),
       ...draftConversationIds(),
@@ -1131,7 +1126,7 @@
       }
       if (event.type === "session_updated") {
         refreshUnseenRecovery(event.session_id);
-        lookForWhatIsKept(event.session_id, true);
+        lookForWhatIsKept(event.session_id);
       }
       if (event.type === "lagged") {
         refreshUnseenRecoveries();
