@@ -13,11 +13,12 @@ use uuid::Uuid;
 use swage_core::StorageError;
 use swage_protocol::client::question::QuestionSubject;
 use swage_protocol::client::resource::ResourceItem;
+use swage_protocol::hosting::{SecretProblem, SecretProblemKind};
 
 use crate::model::{
-    AGENT_OWNER, KeptUntil, LoginDetails, LoginRequest, LoginRequestState, NewLoginRequest,
-    NewSecretRecord, PERSON_OWNER, SecretChangeMaker, SecretRecord, SecretRotation,
-    StoredRememberedAnswer,
+    AGENT_OWNER, KeptUntil, LoginAnswer, LoginDetails, LoginRequest, LoginRequestState,
+    NewAuditEvent, NewLoginRequest, NewSecretRecord, PERSON_OWNER, SecretChangeMaker, SecretRecord,
+    SecretRotation, StoredRememberedAnswer,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::SecretStore;
@@ -412,6 +413,7 @@ fn store_details(
     id: Uuid,
     name: &str,
     details: &LoginDetails,
+    changed_at: DateTime<Utc>,
 ) -> rusqlite::Result<()> {
     let agents = details
         .agents
@@ -425,7 +427,7 @@ fn store_details(
          SET name = ?2, purpose = ?3, username = ?4, agents_json = ?5, waits_for_yes = ?6,
              times_marked = times_marked + (?6 AND NOT waits_for_yes),
              ended_at = CASE WHEN kept_until_kind IS ?7 AND kept_until IS ?8 THEN ended_at END,
-             kept_until_kind = ?7, kept_until = ?8
+             kept_until_kind = ?7, kept_until = ?8, updated_at = ?9
          WHERE id = ?1",
         params![
             id.to_string(),
@@ -436,6 +438,7 @@ fn store_details(
             details.waits_for_yes,
             kept_until_kind,
             kept_until,
+            changed_at.to_rfc3339(),
         ],
     )?;
     if conn.changes() == 0 {
@@ -562,7 +565,7 @@ fn create_secret_record(
         ],
     )?;
 
-    store_details(conn, secret.id, &secret.name, &secret.details)?;
+    store_details(conn, secret.id, &secret.name, &secret.details, now)?;
     if let Some(value) = secret.value.as_deref() {
         store_managed_secret_value(conn, secret.id, value, &now_str)?;
     }
@@ -598,6 +601,63 @@ fn login_request(conn: &Connection, id: Uuid) -> rusqlite::Result<Option<LoginRe
     .optional()
 }
 
+/// Keep the answer, its audit record and the work still to queue together.
+/// The caller commits the login or grant only if this answer won.
+fn answer(
+    conn: &Connection,
+    id: Uuid,
+    login: Option<&SecretRecord>,
+    grant: Option<NewAuditEvent>,
+) -> rusqlite::Result<Option<LoginRequest>> {
+    let Some(mut request) =
+        login_request(conn, id)?.filter(|request| request.state == LoginRequestState::Waiting)
+    else {
+        return Ok(None);
+    };
+    let now = Utc::now();
+    let name = if let Some(login) = login {
+        keep_ends_reached(conn, now)?;
+        if !conn
+            .prepare(
+                "SELECT 1 FROM secrets WHERE id = ?1 AND updated_at = ?2
+             AND status = 'active' AND ended_at IS NULL",
+            )?
+            .exists(params![login.id.to_string(), login.updated_at.to_rfc3339()])?
+        {
+            return Ok(None);
+        }
+        let mut details = login.details.clone();
+        if let Some(agents) = &mut details.agents
+            && !agents.contains(&request.agent_id)
+        {
+            let Some(event) = grant else { return Ok(None) };
+            agents.push(request.agent_id.clone());
+            store_details(conn, login.id, &login.name, &details, now)?;
+            super::audit::insert_audit_event(conn, event)?;
+        }
+        request.state = LoginRequestState::Stored;
+        request.secret_id = Some(login.id);
+        &login.name
+    } else {
+        request.state = LoginRequestState::Declined;
+        &request.name
+    };
+    request.settled_at = Some(now);
+    conn.execute(
+        "UPDATE login_requests SET state = ?2, secret_id = ?3, settled_at = ?4,
+         pending_name = ?5 WHERE id = ?1",
+        params![
+            id.to_string(),
+            request.state.as_str(),
+            request.secret_id.map(|secret| secret.to_string()),
+            now.to_rfc3339(),
+            name,
+        ],
+    )?;
+    super::audit::insert_audit_event(conn, NewAuditEvent::login_request(&request, Some(name)))?;
+    Ok(Some(request))
+}
+
 /// Record an agent's secret as the person's, who has just given it a value,
 /// and take back each grant an agent made of it.
 fn make_the_persons(
@@ -615,8 +675,73 @@ fn make_the_persons(
     Ok(())
 }
 
+// Publishing the pointer and changing the owner and grants are one write.
+// A failed write leaves only the proposed entry detached. A committed one
+// detaches the previous entry, even if the gateway stops before cleanup.
+const DETACHED: &str = "NOT EXISTS (
+    SELECT 1 FROM secrets
+    WHERE secrets.id = password_store_notices.secret_id
+      AND json_extract(metadata_json, '$.kept_with.notice_id') = password_store_notices.id
+)";
+
 #[async_trait]
 impl SecretStore for SqliteStorage {
+    async fn record_password_store_notice(
+        &self,
+        login: Uuid,
+        notice: SecretProblem,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO password_store_notices (id, secret_id, name, detail)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    notice.secret_id.to_string(),
+                    login.to_string(),
+                    notice.name,
+                    notice.detail,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn password_store_notices(&self) -> Result<Vec<(Uuid, SecretProblem)>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT secret_id, id, name, detail FROM password_store_notices WHERE {DETACHED}"
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    parse_uuid(&row.get::<_, String>(0)?)?,
+                    SecretProblem {
+                        secret_id: parse_uuid(&row.get::<_, String>(1)?)?,
+                        name: row.get(2)?,
+                        kind: SecretProblemKind::LeftInOwnStore,
+                        detail: row.get(3)?,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn clear_password_store_notice(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                &format!("DELETE FROM password_store_notices WHERE id = ?1 AND {DETACHED}"),
+                params![id.to_string()],
+            )?;
+            if conn.changes() == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
         self.secret_values.clone()
     }
@@ -637,20 +762,31 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
-    async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError> {
+    async fn create_secret_answering(
+        &self,
+        secret: NewSecretRecord,
+        request: LoginAnswer,
+    ) -> Result<Option<SecretRecord>, StorageError> {
         self.with_conn(move |conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let result = create_secret_record(conn, secret);
-            match result {
-                Ok(record) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(record)
-                }
-                Err(error) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(error)
+            let tx = conn.unchecked_transaction()?;
+            if request == LoginAnswer::Separate {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {LOGIN_REQUEST_COLUMNS} FROM login_requests WHERE state = 'waiting'"
+                ))?;
+                for waiting in stmt.query_map([], row_to_login_request)? {
+                    if secret.would_answer(&waiting?) {
+                        return Ok(None);
+                    }
                 }
             }
+            let record = create_secret_record(&tx, secret)?;
+            if let LoginAnswer::Requested(id) = request
+                && answer(&tx, id, Some(&record), None)?.is_none()
+            {
+                return Ok(None);
+            }
+            tx.commit()?;
+            Ok(Some(record))
         })
         .await
     }
@@ -691,47 +827,34 @@ impl SecretStore for SqliteStorage {
             let now_str = now.to_rfc3339();
             let metadata_json = serde_json::to_string(&rotation.metadata)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let result = (|| -> Result<SecretRecord, rusqlite::Error> {
-                conn.execute(
-                    "UPDATE secrets
-                     SET external_reference = ?2, metadata_json = ?3, updated_at = ?4
-                     WHERE id = ?1",
-                    params![
-                        id.to_string(),
-                        rotation.external_reference,
-                        metadata_json,
-                        now_str,
-                    ],
-                )?;
-                if conn.changes() == 0 {
-                    return Err(rusqlite::Error::QueryReturnedNoRows);
-                }
-
-                if let Some(value) = rotation.value.as_deref() {
-                    store_managed_secret_value(conn, id, value, &now_str)?;
-                }
-                if (rotation.value.is_some() || rotation.value_replaced_elsewhere)
-                    && !maker.by_agent
-                {
-                    make_the_persons(conn, id, maker)?;
-                }
-
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {SECRET_COLUMNS} FROM secrets WHERE id = ?1"
-                ))?;
-                stmt.query_row(params![id.to_string()], row_to_secret)
-            })();
-            match result {
-                Ok(record) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(record)
-                }
-                Err(error) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(error)
-                }
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute(
+                "UPDATE secrets
+                 SET external_reference = ?2, metadata_json = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    rotation.external_reference,
+                    metadata_json,
+                    now_str,
+                ],
+            )?;
+            if transaction.changes() == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            if let Some(value) = rotation.value.as_deref() {
+                store_managed_secret_value(&transaction, id, value, &now_str)?;
+            }
+            if (rotation.value.is_some() || rotation.value_replaced_elsewhere) && !maker.by_agent {
+                make_the_persons(&transaction, id, maker)?;
+            }
+            let record = transaction.query_row(
+                &format!("SELECT {SECRET_COLUMNS} FROM secrets WHERE id = ?1"),
+                params![id.to_string()],
+                row_to_secret,
+            )?;
+            transaction.commit()?;
+            Ok(record)
         })
         .await
     }
@@ -796,7 +919,7 @@ impl SecretStore for SqliteStorage {
                 )
             };
             let before = secret(&transaction)?;
-            store_details(&transaction, id, &name, &details)?;
+            store_details(&transaction, id, &name, &details, Utc::now())?;
             let after = secret(&transaction)?;
             if after.times_marked != before.times_marked {
                 forget_answers_about(&transaction, id, maker.source)?;
@@ -868,12 +991,25 @@ impl SecretStore for SqliteStorage {
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
+        replaces: Option<Uuid>,
     ) -> Result<LoginRequest, StorageError> {
         let id = Uuid::new_v4();
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if let Some(previous) = replaces {
+                tx.execute(
+                    "DELETE FROM login_requests WHERE id = ?1 AND state = 'waiting'
+                     AND session_id = ?2 AND agent_id = ?3",
+                    params![
+                        previous.to_string(),
+                        request.session_id.to_string(),
+                        request.agent_id
+                    ],
+                )?;
+            }
             let schedule_ids = serde_json::to_string(&request.schedule_ids)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            conn.execute(
+            tx.execute(
                 "INSERT INTO login_requests (
                     id, session_id, turn_id, agent_id, name, purpose, material_kind, username,
                     site, schedule_ids_json, state, created_at
@@ -892,7 +1028,9 @@ impl SecretStore for SqliteStorage {
                     Utc::now().to_rfc3339(),
                 ],
             )?;
-            login_request(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            let saved = login_request(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            tx.commit()?;
+            Ok(saved)
         })
         .await
     }
@@ -939,28 +1077,39 @@ impl SecretStore for SqliteStorage {
     async fn settle_login_request(
         &self,
         id: Uuid,
-        secret_id: Option<Uuid>,
+        login: Option<&SecretRecord>,
+        grant: Option<NewAuditEvent>,
     ) -> Result<Option<LoginRequest>, StorageError> {
         self.with_conn(move |conn| {
-            let state = if secret_id.is_some() {
-                LoginRequestState::Stored
-            } else {
-                LoginRequestState::Declined
-            };
+            let tx = conn.unchecked_transaction()?;
+            let settled = answer(&tx, id, login, grant)?;
+            tx.commit()?;
+            Ok(settled)
+        })
+        .await
+    }
+
+    async fn pending_login_answers(&self) -> Result<Vec<(LoginRequest, String)>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {LOGIN_REQUEST_COLUMNS}, pending_name FROM login_requests
+                 WHERE pending_name IS NOT NULL ORDER BY settled_at, id"
+            ))?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row_to_login_request(row)?, row.get("pending_name")?))
+            })?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn finish_login_answer(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE login_requests SET state = ?2, secret_id = ?3, settled_at = ?4
-                 WHERE id = ?1 AND state = 'waiting'",
-                params![
-                    id.to_string(),
-                    state.as_str(),
-                    secret_id.map(|secret| secret.to_string()),
-                    Utc::now().to_rfc3339(),
-                ],
+                "UPDATE login_requests SET pending_name = NULL WHERE id = ?1",
+                [id.to_string()],
             )?;
-            if conn.changes() == 0 {
-                return Ok(None);
-            }
-            login_request(conn, id)
+            Ok(())
         })
         .await
     }
@@ -1512,9 +1661,25 @@ mod tests {
             site: None,
             schedule_ids: Vec::new(),
         };
-        let mail = storage.create_login_request(ask("mail")).await.unwrap();
-        let bank = storage.create_login_request(ask("bank")).await.unwrap();
+        let mail = storage
+            .create_login_request(ask("mail"), None)
+            .await
+            .unwrap();
+        let bank = storage
+            .create_login_request(ask("bank"), None)
+            .await
+            .unwrap();
         assert_eq!(mail.state, LoginRequestState::Waiting);
+        let separate = login("MAIL", LoginDetails::default());
+        let id = separate.id;
+        assert!(
+            storage
+                .create_secret_answering(separate, LoginAnswer::Separate)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.get_secret(id).await.unwrap().is_none());
         assert_eq!(
             storage
                 .waiting_login_requests(Some(session.id))
@@ -1535,7 +1700,7 @@ mod tests {
             .await
             .unwrap();
         let settled = storage
-            .settle_login_request(mail.id, Some(stored.id))
+            .settle_login_request(mail.id, Some(&stored), None)
             .await
             .unwrap()
             .unwrap();
@@ -1543,16 +1708,35 @@ mod tests {
         assert_eq!(settled.secret_id, Some(stored.id));
         assert!(settled.settled_at.is_some());
         assert_eq!(
-            storage.settle_login_request(mail.id, None).await.unwrap(),
+            storage
+                .settle_login_request(mail.id, None, None)
+                .await
+                .unwrap(),
             None,
             "a second answer changes nothing"
         );
         let declined = storage
-            .settle_login_request(bank.id, None)
+            .settle_login_request(bank.id, None, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(declined.state, LoginRequestState::Declined);
+        let late = login("another", LoginDetails::default());
+        let id = late.id;
+        assert!(
+            storage
+                .create_secret_answering(late, LoginAnswer::Requested(bank.id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.get_secret(id).await.unwrap().is_none());
+        assert_eq!(storage.pending_login_answers().await.unwrap().len(), 2);
+        storage.finish_login_answer(mail.id).await.unwrap();
+        assert_eq!(
+            storage.pending_login_answers().await.unwrap(),
+            [(declined, String::from("bank"))]
+        );
         assert!(
             storage
                 .waiting_login_requests(None)

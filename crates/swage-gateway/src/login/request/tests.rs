@@ -564,3 +564,332 @@ async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_
         assert_eq!(targets[0]["conversation"], "reports");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_again_after_stop_gets_an_answer_in_the_new_turn() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let mut wanted = mail(session_id);
+    wanted.turn_id = Some(
+        asking_turn(
+            &state,
+            session_id,
+            swage_storage::TurnState::Cancelled,
+            true,
+        )
+        .await,
+    );
+    let first = ask(&state, wanted.clone()).await.unwrap();
+    wanted.turn_id = Some(
+        asking_turn(
+            &state,
+            session_id,
+            swage_storage::TurnState::Completed,
+            true,
+        )
+        .await,
+    );
+    let next = ask(&state, wanted).await.unwrap();
+    assert_ne!(next.id, first.id);
+    let boxes = waiting_with(&state).await;
+    assert_eq!(boxes.as_array().unwrap().len(), 1);
+    assert_eq!(boxes[0]["id"], next.id.to_string());
+    let uri = format!("/api/login-requests/{}/store", next.id);
+    let (status, settled) = call(
+        &state,
+        "POST",
+        &uri,
+        json!({
+            "name": "mail", "value": VALUE, "material_kind": "password",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    let heard = told(&state, session_id).await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("login:mail"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_cannot_be_answered_with_swages_own_key() {
+    let (state, session_id) = make_state_with_session(Vec::new()).await;
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    let uri = format!("/api/login-requests/{}/store", request.id);
+    let (status, _) = call(
+        &state,
+        "POST",
+        &uri,
+        json!({
+            "name": "mail", "value": VALUE, "material_kind": " provider_key ",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(state.storage.list_secrets().await.unwrap().is_empty());
+    assert_eq!(waiting_with(&state).await[0]["id"], request.id.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_grants_survive_each_other_and_an_older_edit() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let login = stored(&state, "mail", json!({ "agents": [] })).await;
+    let first = ask(&state, mail(session_id)).await.unwrap();
+    let mut other = mail(session_id);
+    other.agent_id = "diary".into();
+    let second = ask(&state, other).await.unwrap();
+    let grant = async |id: Uuid| {
+        let uri = format!("/api/login-requests/{id}/allow");
+        let (status, response) =
+            call(&state, "POST", &uri, json!({ "secret_id": login["id"] })).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    };
+    tokio::join!(grant(first.id), grant(second.id));
+
+    let saved = Request::builder()
+        .method("PUT")
+        .uri(format!(
+            "/api/secrets/{}/details",
+            login["id"].as_str().unwrap()
+        ))
+        .header("content-type", "application/json")
+        .header(
+            "X-Swage-Secret-Version",
+            login["updated_at"].as_str().unwrap(),
+        )
+        .body(Body::from(
+            json!({"name": "work", "details": {"agents": []}}).to_string(),
+        ))
+        .unwrap();
+    let response = crate::server::build_router(state.clone())
+        .oneshot(saved)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let logins = state.storage.list_secrets().await.unwrap();
+    assert_eq!(logins[0].name, "mail");
+    let agents = logins[0].details.agents.as_ref().unwrap();
+    assert!(agents.iter().any(|agent| agent == ASKER));
+    assert!(agents.iter().any(|agent| agent == "diary"));
+    assert_eq!(told(&state, session_id).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_prepared_before_a_refusal_gives_nothing() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let login = stored(&state, "mail", json!({ "agents": [] })).await;
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    let uri = format!("/api/login-requests/{}/decline", request.id);
+    let (status, _) = call(&state, "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = login["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        state
+            .secret_manager
+            .grant_for_request(&request, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let login = state.storage.get_secret(id).await.unwrap().unwrap();
+    assert!(!admits(&login, ASKER));
+    assert_eq!(told(&state, session_id).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_survives_a_failed_queue_write_and_is_delivered_once() {
+    use std::sync::Arc;
+    use swage_storage::{SessionStore, TopicStore};
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session_id = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_queue BEFORE INSERT ON turn_queue
+         BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let uri = format!("/api/login-requests/{}/decline", request.id);
+    let (status, _) = call(&state, "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state.storage.pending_login_answers().await.unwrap().len(),
+        1
+    );
+    assert!(told(&state, session_id).await.is_empty());
+    storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_queue"))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(recover(&state), recover(&state));
+    a.unwrap();
+    b.unwrap();
+    recover(&state).await.unwrap();
+    assert!(
+        state
+            .storage
+            .pending_login_answers()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let heard = told(&state, session_id).await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains("chose not to give you"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_during_an_unlock_leaves_no_login_or_grant() {
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let at = root.path().display();
+    state.runtime_config.write().unwrap().runtime.logins =
+        swage_protocol::client::runtime_settings::LoginsConfig {
+            save_command: format!(
+                "cat > '{at}/saved' && until [ -e '{at}/go' ]; do sleep 0.01; done"
+            ),
+            read_command: format!("cat '{at}/saved'"),
+            remove_command: format!("rm '{at}/saved'"),
+        };
+
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    let store = format!("/api/login-requests/{}/store", request.id);
+    let entered = json!({ "name": "mail", "value": VALUE, "material_kind": "password" });
+    let refuse = async {
+        crate::test_support::observe_until(async || {
+            root.path().join("saved").exists().then_some(())
+        })
+        .await
+        .expect("the store was asked");
+        let uri = format!("/api/login-requests/{}/decline", request.id);
+        let (status, _) = call(&state, "POST", &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        std::fs::write(root.path().join("go"), "").unwrap();
+    };
+    let ((status, _), ()) = tokio::join!(call(&state, "POST", &store, entered), refuse);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!root.path().join("saved").exists());
+    assert!(state.storage.list_secrets().await.unwrap().is_empty());
+    assert!(
+        state
+            .storage
+            .password_store_notices()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let heard = told(&state, session_id).await;
+    assert_eq!(heard.len(), 1);
+    assert!(heard[0].contains("chose not to give you"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_becomes_visible_with_its_answer_even_if_the_caller_goes_away() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .occupy_session(session_id, CancellationToken::new())
+        .await;
+    let request = ask(&state, mail(session_id)).await.unwrap();
+    let login = state
+        .secret_manager
+        .create_for_request(
+            request.id,
+            CreateSecretRequest {
+                name: "mail".into(),
+                material_kind: "password".into(),
+                owner_kind: PERSON_OWNER.into(),
+                backend_kind: MANAGED_BACKEND.into(),
+                scope_kind: GLOBAL_SCOPE.into(),
+                scope_id: None,
+                metadata: None,
+                value: Some(VALUE.into()),
+                external_reference: None,
+                details: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // A save in another window scans for matching requests before the
+    // answering route has told the conversation anything.
+    stored(&state, "other", json!({})).await;
+    assert!(told(&state, session_id).await.is_empty());
+    let saved = state
+        .storage
+        .get_login_request(request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.secret_id, Some(login.id));
+    recover(&state).await.unwrap();
+    assert_eq!(
+        state
+            .secret_manager
+            .resolve(&login.reference)
+            .await
+            .unwrap()
+            .value,
+        VALUE
+    );
+    assert_eq!(told(&state, session_id).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_separate_addition_cannot_answer_a_request_that_just_arrived() {
+    let (state, session_id) = make_state_with_session(vec![]).await;
+    let waiting = ask(&state, mail(session_id)).await.unwrap();
+    let request = Request::post("/api/secrets")
+        .header("content-type", "application/json")
+        .header("x-swage-separate-login", "1")
+        .body(Body::from(
+            json!({
+                "name": "MAIL", "material_kind": "password", "owner_kind": "operator",
+                "backend_kind": "managed", "scope_kind": "global", "value": VALUE
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = crate::server::build_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(state.storage.list_secrets().await.unwrap().is_empty());
+    assert_eq!(
+        state.storage.waiting_login_requests(None).await.unwrap(),
+        [waiting]
+    );
+}

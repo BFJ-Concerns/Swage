@@ -73,12 +73,39 @@ pub(crate) async fn remove_ended(
     state: AppState,
     stopping: CancellationToken,
 ) -> Result<(), swage_core::GatewayError> {
-    let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED);
-    if secrets.remove_ended().await? {
-        let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
-        crate::provider_keys::follow_key_changes(&state, &keys, &stopping).await;
+    let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED)
+        .stopping_on(stopping.clone());
+    let ended = state.storage.ended_secrets(chrono::Utc::now()).await?;
+    if ended.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let sweep = secrets.remove_ended_among(ended.clone());
+    tokio::pin!(sweep);
+    // Follow keys before the first unlock and keep checking at the usual
+    // interval while a succession of unlocks holds this sweep up.
+    let mut check = ended;
+    let mut finished = false;
+    loop {
+        if check
+            .iter()
+            .any(|record| record.material_kind == "provider_key")
+        {
+            let keys = crate::provider_keys::ProviderKeys::new(&secrets);
+            crate::provider_keys::follow_key_changes(&state, &keys, &stopping).await;
+        }
+        if finished {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => return Ok(()),
+            () = &mut sweep => finished = true,
+            () = tokio::time::sleep(REMOVAL_INTERVAL) => {}
+        }
+        // A key may have expired just as an unlock finished. Do not add
+        // the time spent waiting to the next interval.
+        check = state.storage.ended_secrets(chrono::Utc::now()).await?;
+    }
 }
 
 /// `record` as an agent names it and the person is asked about it.

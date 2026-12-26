@@ -33,8 +33,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use swage_core::secret_masking::{
@@ -43,7 +45,7 @@ use swage_core::secret_masking::{
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
-    model::{KeptUntil, LoginDetails, SecretRotation},
+    model::{KeptUntil, LoginAnswer, LoginDetails, SecretRotation},
     store::Storage,
 };
 
@@ -137,6 +139,7 @@ pub struct SecretManager {
     /// The password store that keeps the logins somebody stores, where the
     /// person has named one of their own ([`SecretManager::storing_in`]).
     store: LoginsConfig,
+    stopping: CancellationToken,
     /// Shared by every manager made from this one, so that a login is never
     /// removed at its end while a change gives it a later one.
     retention: Arc<OneAtATime<Uuid>>,
@@ -296,6 +299,7 @@ impl SecretManager {
             storage,
             caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
             store: LoginsConfig::default(),
+            stopping: CancellationToken::new(),
             retention: Arc::default(),
             names: Arc::default(),
         }
@@ -307,6 +311,7 @@ impl SecretManager {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
             store: self.store.clone(),
+            stopping: self.stopping.clone(),
             retention: Arc::clone(&self.retention),
             names: Arc::clone(&self.names),
         }
@@ -322,6 +327,10 @@ impl SecretManager {
             .secret_manager
             .made_for(caller)
             .storing_in(&state.active_config().runtime.logins)
+    }
+
+    pub(crate) fn stopping_on(self, stopping: CancellationToken) -> Self {
+        Self { stopping, ..self }
     }
 
     /// This manager keeping the logins it stores in the person's own password
@@ -394,11 +403,22 @@ impl SecretManager {
         &self,
         secret: NewSecretRecord,
     ) -> Result<SecretRecord, GatewayError> {
+        self.save_record(secret, LoginAnswer::ByName).await
+    }
+
+    async fn save_record(
+        &self,
+        secret: NewSecretRecord,
+        request: LoginAnswer,
+    ) -> Result<SecretRecord, GatewayError> {
         self.store_value(secret.id, secret.value.clone(), async {
             self.storage
-                .create_secret(secret)
-                .await
-                .map_err(GatewayError::Storage)
+                .create_secret_answering(secret, request)
+                .await?
+                .ok_or_else(|| GatewayError::ValidationError(match request {
+                    LoginAnswer::Separate => "An agent is waiting for a login with that name. Give this login a different name or answer the request.".into(),
+                    _ => "This request was already answered or the login expired while it was being saved. Check Logins.".into(),
+                }))
         })
         .await
     }
@@ -407,25 +427,25 @@ impl SecretManager {
     /// which is read from there.
     async fn store_in_the_persons_store(
         &self,
-        login: NewSecretRecord,
+        mut login: NewSecretRecord,
         value: &str,
+        request: LoginAnswer,
     ) -> Result<SecretRecord, GatewayError> {
         let (id, name) = (login.id, login.name.clone());
-        self.store_value(id, Some(value.to_owned()), async {
-            other_store::save(&self.store, id, &name, value).await?;
-            match self.storage.create_secret(login).await {
-                Ok(record) => {
-                    self.storage.registered_secret_values().keep_read(id, value);
-                    Ok(record)
-                }
-                Err(error) => {
-                    if let Err(left) = other_store::remove(&self.store, id, &name).await {
-                        tracing::warn!(%left, "a login that was not listed is still in the person's password store");
-                    }
-                    Err(GatewayError::Storage(error))
-                }
-            }
-        })
+        let _turn = self.retention.take_turn(id).await;
+        let notice = other_store::note_keeping(&self.store, &mut login.metadata, id);
+        self.store_value(
+            id,
+            Some(value.to_owned()),
+            self.publish_entry(
+                id,
+                &name,
+                id,
+                notice,
+                value,
+                self.save_record(login, request),
+            ),
+        )
         .await
     }
 
@@ -442,10 +462,51 @@ impl SecretManager {
             .await
     }
 
+    /// Add from a form opened independently of any waiting question.
+    pub(crate) async fn add_separate_login(
+        &self,
+        request: CreateSecretRequest,
+    ) -> Result<SecretResponse, GatewayError> {
+        if self.caller.caller().made_by_an_agent() {
+            return Err(GatewayError::ValidationError(
+                "Only the person can add a separate login here.".into(),
+            ));
+        }
+        refuse_an_agents_name(&request.owner_kind)?;
+        self.save_prepared(prepare_secret_creation(request)?, LoginAnswer::Separate)
+            .await
+    }
+
+    /// The login and the answer become visible in the same local write.
+    pub(crate) async fn create_for_request(
+        &self,
+        id: Uuid,
+        request: CreateSecretRequest,
+    ) -> Result<SecretResponse, GatewayError> {
+        if self.caller.caller().made_by_an_agent() {
+            return Err(GatewayError::ValidationError(
+                "Only the person can store a login for this request.".into(),
+            ));
+        }
+        self.save_prepared(
+            prepare_secret_creation(request)?,
+            LoginAnswer::Requested(id),
+        )
+        .await
+    }
+
     /// Create a secret prepared by [`prepare_secret_creation`] and record it.
     pub(crate) async fn create_prepared(
         &self,
+        prepared: NewSecretRecord,
+    ) -> Result<SecretResponse, GatewayError> {
+        self.save_prepared(prepared, LoginAnswer::ByName).await
+    }
+
+    async fn save_prepared(
+        &self,
         mut prepared: NewSecretRecord,
+        request: LoginAnswer,
     ) -> Result<SecretResponse, GatewayError> {
         let value = prepared.value.clone();
         let is_login = presented_by_swage(&prepared.material_kind).is_none();
@@ -464,10 +525,13 @@ impl SecretManager {
         let record = if elsewhere && let Some(value) = prepared.value.take() {
             prepared.backend_kind = COMMAND_BACKEND.into();
             prepared.external_reference = Some(self.store.read_command.clone());
-            other_store::note_keeping(&self.store, &mut prepared.metadata);
-            self.store_in_the_persons_store(prepared, &value).await?
+            self.store_in_the_persons_store(prepared, &value, request)
+                .await?
         } else {
-            self.store_secret(prepared).await?
+            if prepared.backend_kind == COMMAND_BACKEND {
+                other_store::strip_keeping(&mut prepared.metadata);
+            }
+            self.save_record(prepared, request).await?
         };
         self.storage
             .create_audit_event(self.management_event(
@@ -527,8 +591,23 @@ impl SecretManager {
         id: Uuid,
         request: ChangeSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
+        self.change_if_current(id, request, None).await
+    }
+
+    pub(crate) async fn change_if_current(
+        &self,
+        id: Uuid,
+        request: ChangeSecretRequest,
+        version: Option<DateTime<Utc>>,
+    ) -> Result<SecretResponse, GatewayError> {
         let _turn = self.retention.take_turn(id).await;
         let existing = self.required_secret(id).await?;
+        if version.is_some_and(|version| version != existing.updated_at) {
+            return Err(GatewayError::ValidationError(
+                "This login changed while you were editing it. Check the latest details and try again."
+                    .into(),
+            ));
+        }
         let name = request.name.trim().to_owned();
         if name.is_empty() {
             return Err(GatewayError::ValidationError(
@@ -585,9 +664,69 @@ impl SecretManager {
         Ok(self.shown(changed))
     }
 
+    /// Give the asking agent access and settle its request together. Read
+    /// the list of agents inside the same lock as a change from Settings,
+    /// so another grant made while this window was open is kept.
+    pub(crate) async fn grant_for_request(
+        &self,
+        request: &swage_storage::LoginRequest,
+        id: Uuid,
+    ) -> Result<Option<(swage_storage::LoginRequest, String)>, GatewayError> {
+        let _turn = self.retention.take_turn(id).await;
+        let Some(login) = self.usable_logins().await?.into_iter().find(|login| {
+            login.id == id
+                && [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str())
+                && same_login_name(&login.name, &request.name)
+        }) else {
+            return Ok(None);
+        };
+        let mut details = login.details.clone();
+        let mut grant = None;
+        if let Some(agents) = &mut details.agents
+            && !agents.contains(&request.agent_id)
+        {
+            if self.caller.caller().made_by_an_agent() {
+                return Err(GatewayError::ValidationError(
+                    "Only the person can change which agents may use a login.".into(),
+                ));
+            }
+            agents.push(request.agent_id.clone());
+            let mut event = self.management_event(
+                SecretAuditSubject::from(&login),
+                "changed",
+                "changed what is kept with a secret",
+            );
+            event.metadata["previous"] = json!({ "name": login.name, "details": login.details });
+            event.metadata["current"] = json!({ "name": login.name, "details": details });
+            grant = Some(event);
+        }
+        Ok(self
+            .storage
+            .settle_login_request(request.id, Some(&login), grant)
+            .await?
+            .map(|settled| (settled, login.name)))
+    }
+
     /// Remove a secret and its value for good. An agent removes only what an
     /// agent stored: a value the person gave cannot be brought back.
     pub async fn remove_secret(&self, id: Uuid) -> Result<SecretRemovalResponse, GatewayError> {
+        let _turn = self.retention.take_turn(id).await;
+        if !self.caller.caller().made_by_an_agent()
+            && let Some((login, notice)) = self
+                .storage
+                .password_store_notices()
+                .await?
+                .into_iter()
+                .find(|(_, notice)| notice.secret_id == id)
+        {
+            let _login = self.retention.take_turn(login).await;
+            self.storage.clear_password_store_notice(id).await?;
+            return Ok(SecretRemovalResponse {
+                id,
+                name: notice.name,
+                value_left_in: Some("your password store if you have not removed it there".into()),
+            });
+        }
         let record = self.required_secret(id).await?;
         if self.caller.caller().made_by_an_agent() && record.owner_kind != AGENT_OWNER {
             return Err(GatewayError::ValidationError(format!(
@@ -597,11 +736,11 @@ impl SecretManager {
                 record.name
             )));
         }
-        self.remove(&record, "removed by hand").await?;
+        let value_left_in = self.remove(&record, "removed by hand").await?;
         self.refresh_registered_values().await;
         Ok(SecretRemovalResponse {
             id,
-            value_left_in: self.outlives_removal(&record),
+            value_left_in,
             name: record.name,
         })
     }
@@ -613,7 +752,7 @@ impl SecretManager {
         match record.backend_kind.as_str() {
             ENV_BACKEND => Some(format!("the environment variable {from}")),
             FILE_BACKEND => Some(format!("the file {from}")),
-            COMMAND_BACKEND if !other_store::keeps(&self.store, record) => Some(format!(
+            COMMAND_BACKEND => Some(format!(
                 "your password store, where this command reads it: {}",
                 other_store::read_by_hand(record)
             )),
@@ -627,34 +766,30 @@ impl SecretManager {
         record.backend_kind == COMMAND_BACKEND && !other_store::keeps(&self.store, record)
     }
 
-    /// Remove each login whose date has come or whose conversation or schedule
-    /// has ended. One that cannot be removed stays, unusable, for the next
-    /// attempt ([`Self::active_secret`]). So does one whose value would be left
-    /// in the person's password store, where nobody would be told of it: it is
-    /// listed as needing attention until they remove it. Returns whether any
-    /// that has ended is a credential Swage presents for itself, which a
-    /// running part of it may still hold.
-    pub(crate) async fn remove_ended(&self) -> Result<bool, GatewayError> {
-        let ended = self
-            .storage
-            .ended_secrets(Utc::now())
-            .await
-            .map_err(GatewayError::Storage)?;
-        let presented = ended.iter().any(|record| !is_login(record));
-        let ended: Vec<_> = ended
-            .into_iter()
-            .filter(|record| !self.is_stranded(record))
-            .collect();
+    #[cfg(test)]
+    pub(crate) async fn remove_ended(&self) -> Result<(), GatewayError> {
+        let ended = self.storage.ended_secrets(Utc::now()).await?;
+        self.remove_ended_among(ended).await;
+        Ok(())
+    }
+
+    /// A local failure leaves the expired login for the next sweep. A
+    /// failed external removal leaves a notice and is never retried.
+    pub(crate) async fn remove_ended_among(&self, ended: Vec<SecretRecord>) {
         if ended.is_empty() {
-            return Ok(presented);
+            return;
         }
-        for record in &ended {
-            if let Err(error) = self.remove_if_ended(record.id).await {
-                tracing::warn!(secret = %record.id, %error, "a login that has reached its end could not be removed; it is not used and is tried again");
+        for record in ended {
+            if self.stopping.is_cancelled() {
+                break;
+            }
+            if !self.is_stranded(&record)
+                && let Err(error) = self.remove_if_ended(record.id).await
+            {
+                tracing::warn!(secret = %record.id, %error, "could not finish removing an expired login");
             }
         }
         self.refresh_registered_values().await;
-        Ok(presented)
     }
 
     /// Remove the login `id`, unless it was given a later end or removed since
@@ -667,15 +802,16 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         match record.filter(|record| record.ended_at.is_some()) {
-            Some(record) => self.remove(&record, "kept only until now").await,
+            Some(record) => self.remove(&record, "kept only until now").await.map(drop),
             None => Ok(()),
         }
     }
 
-    async fn remove(&self, record: &SecretRecord, why: &str) -> Result<(), GatewayError> {
-        if other_store::keeps(&self.store, record) {
-            other_store::remove(&self.store, record.id, &record.name).await?;
-        }
+    async fn remove(
+        &self,
+        record: &SecretRecord,
+        why: &str,
+    ) -> Result<Option<String>, GatewayError> {
         self.storage
             .remove_secret(record.id, self.caller.caller().secret_change_maker())
             .await
@@ -691,7 +827,10 @@ impl SecretManager {
             .create_audit_event(event)
             .await
             .map_err(GatewayError::Storage)?;
-        Ok(())
+        if other_store::keeps(&self.store, record) && self.discard_previous(record).await {
+            return Ok(None);
+        }
+        Ok(self.outlives_removal(record))
     }
 
     /// Take `name` for the login `id`, or refuse one another login has: a
@@ -769,6 +908,21 @@ impl SecretManager {
                 ),
             });
         }
+        for (login, notice) in self.storage.password_store_notices().await? {
+            // A save waiting for an unlock has no local pointer yet.
+            let Some(_turn) = self.retention.take_turn(login).now_or_never() else {
+                continue;
+            };
+            // The save might have committed between the query and our turn.
+            if !self
+                .storage
+                .get_secret(login)
+                .await?
+                .is_some_and(|record| other_store::notice_id(&record) == Some(notice.secret_id))
+            {
+                problems.push(notice);
+            }
+        }
         Ok(SecretListResponse {
             secrets: records
                 .into_iter()
@@ -799,6 +953,7 @@ impl SecretManager {
         id: Uuid,
         request: RotateSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
+        let _turn = self.retention.take_turn(id).await;
         let existing = self.required_secret(id).await?;
         let elsewhere = other_store::keeps(&self.store, &existing);
         if self.caller.caller().made_by_an_agent()
@@ -806,44 +961,64 @@ impl SecretManager {
                 || request.external_reference.is_some())
         {
             return Err(GatewayError::ValidationError(
-                "An agent rotates only a managed secret, and only by giving its new `value`. \
-                 Where an environment or file secret is read from is the person's to change."
+                "An agent replaces a value only for a secret stored by Swage, including one \
+                 saved in the person's password store, by giving its new `value`. Where a secret \
+                 is read from is the person's to change."
                     .into(),
             ));
         }
         let mut metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
-        if elsewhere {
-            other_store::note_keeping(&self.store, &mut metadata);
+        if other_store::saved(&existing) && !elsewhere {
+            return Err(GatewayError::ValidationError(
+                "The password store commands have changed. Restore all three to replace this login."
+                    .into(),
+            ));
         }
-        let mut rotation = SecretRotation {
-            value: request.value.clone(),
-            value_replaced_elsewhere: false,
+        let proposed = if elsewhere {
+            if request.external_reference.is_some() {
+                return Err(GatewayError::ValidationError(
+                    "A replacement stays in the same password store.".into(),
+                ));
+            }
+            let value = request.value.as_deref().ok_or_else(|| {
+                GatewayError::ValidationError("Replacing a login requires a value.".into())
+            })?;
+            validate_resolved_material(&existing.material_kind, value)?;
+            let entry = Uuid::new_v4();
+            let notice = other_store::note_keeping(&self.store, &mut metadata, entry);
+            Some((entry, notice, value))
+        } else {
+            if existing.backend_kind == COMMAND_BACKEND {
+                other_store::strip_keeping(&mut metadata);
+            }
+            None
+        };
+        let rotation = SecretRotation {
+            value: request.value.clone().filter(|_| !elsewhere),
+            value_replaced_elsewhere: elsewhere,
             external_reference: request
                 .external_reference
                 .or_else(|| existing.external_reference.clone()),
             metadata,
         };
-        let saved_elsewhere = match rotation.value.take_if(|_| elsewhere) {
-            Some(value) => {
-                validate_resolved_material(&existing.material_kind, &value)?;
-                rotation.value_replaced_elsewhere = true;
-                Some(value)
-            }
-            None => None,
-        };
         validate_rotation(&existing, &rotation)?;
+        let publish = async {
+            self.storage
+                .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
+                .await
+                .map_err(GatewayError::Storage)
+        };
         let rotated = self
             .store_value(id, request.value.clone(), async {
-                if let Some(value) = &saved_elsewhere {
-                    other_store::save(&self.store, id, &existing.name, value).await?;
-                    self.storage.registered_secret_values().keep_read(id, value);
+                match proposed {
+                    Some((entry, notice, value)) => {
+                        self.publish_entry(id, &existing.name, entry, notice, value, publish)
+                            .await
+                    }
+                    None => publish.await,
                 }
-                self.storage
-                    .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
-                    .await
-                    .map_err(GatewayError::Storage)
             })
             .await?;
         self.storage
@@ -855,6 +1030,9 @@ impl SecretManager {
             .await
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
+        if elsewhere {
+            self.discard_previous(&existing).await;
+        }
         Ok(self.answer_with(rotated, request.value))
     }
 
@@ -1060,15 +1238,7 @@ impl SecretManager {
                 record.name
             )));
         }
-        if record.details.kept_until.is_some()
-            && self
-                .storage
-                .ended_secrets(Utc::now())
-                .await
-                .map_err(GatewayError::Storage)?
-                .iter()
-                .any(|ended| ended.id == record.id)
-        {
+        if self.has_ended(&record).await? {
             self.audit_secret_event_for_session(
                 &record,
                 session_id,
@@ -1208,7 +1378,7 @@ impl SecretManager {
             .iter()
             .filter(|record| record.status == "active" && record.backend_kind == COMMAND_BACKEND)
         {
-            if !self.read_from_its_store(record).await {
+            if self.stopping.is_cancelled() || !self.read_from_its_store(record).await {
                 break;
             }
         }
@@ -1225,7 +1395,7 @@ impl SecretManager {
                 true
             }
             Err(error) => {
-                tracing::warn!(secret = %record.id, %error, "a login in the person's password store could not be read, so it is not masked until it is used");
+                tracing::warn!(secret = %record.id, %error, "could not read a login in the person's password store, retaining any previous masking");
                 false
             }
         }
@@ -1415,7 +1585,13 @@ impl SecretManager {
             }
             FILE_BACKEND => read_file_backend(record).await,
             COMMAND_BACKEND => {
-                let read = other_store::read(record).await;
+                let read = tokio::select! {
+                    biased;
+                    () = self.stopping.cancelled() => {
+                        return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
+                    }
+                    read = other_store::read(record) => read,
+                };
                 if read.is_err() {
                     self.storage
                         .registered_secret_values()
@@ -1432,11 +1608,28 @@ impl SecretManager {
         }
     }
 
-    /// When the secret with `id` last changed: its value rotated, or it
-    /// was revoked or restored. Read from the secret's record alone, so the
-    /// value is not accessed and no access is audited.
+    async fn has_ended(&self, record: &SecretRecord) -> Result<bool, GatewayError> {
+        Ok(record.ended_at.is_some()
+            || (record.details.kept_until.is_some()
+                && self
+                    .storage
+                    .ended_secrets(Utc::now())
+                    .await?
+                    .iter()
+                    .any(|ended| ended.id == record.id)))
+    }
+
+    /// When the secret last changed. An expired key cannot be reused even
+    /// if its record is still present and its timestamp has not changed.
     pub(crate) async fn last_changed(&self, id: Uuid) -> Result<DateTime<Utc>, GatewayError> {
-        Ok(self.required_secret(id).await?.updated_at)
+        let record = self.required_secret(id).await?;
+        if self.has_ended(&record).await? {
+            return Err(GatewayError::ValidationError(format!(
+                "\"{}\" has expired.",
+                record.name
+            )));
+        }
+        Ok(record.updated_at)
     }
 
     async fn required_secret(&self, id: Uuid) -> Result<SecretRecord, GatewayError> {
@@ -2833,7 +3026,7 @@ pub(crate) mod tests {
             "it is blanked from records like any other"
         );
 
-        manager
+        let rotated = manager
             .rotate_secret(
                 mail.id,
                 RotateSecretRequest {
@@ -2844,7 +3037,15 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        assert!(!kept.exists());
+        let entry = rotated.metadata["kept_with"]["entry_id"].as_str().unwrap();
+        let kept = root.path().join(entry);
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "another-value");
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "another-value"
+        );
+        assert!(manager.list_secrets().await.unwrap().problems.is_empty());
         let removed = manager.remove_secret(mail.id).await.unwrap();
         assert_eq!(removed.value_left_in, None);
         assert!(!kept.exists());
@@ -2895,6 +3096,12 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         assert_eq!(read.stdout, b"the-value", "{left}");
+
+        let notices = second.list_secrets().await.unwrap().problems;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].detail.contains(&mail.id.to_string()));
+        second.remove_secret(notices[0].secret_id).await.unwrap();
+        assert!(root.path().join("first").join(mail.id.to_string()).exists());
 
         // The other comes to its end with nobody there to be told.
         storage
@@ -3069,6 +3276,15 @@ pub(crate) mod tests {
         assert!(before.list_secrets().await.unwrap().problems.is_empty());
         assert_eq!(reads(), 0);
 
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        before
+            .clone()
+            .stopping_on(stopping)
+            .read_other_stores()
+            .await;
+        assert_eq!(reads(), 0, "shutdown starts no unlocks");
+
         // A gateway starting knows no value yet.
         let masked = storage.registered_secret_values();
         masked.replace(Vec::new());
@@ -3130,7 +3346,191 @@ pub(crate) mod tests {
 
         std::fs::rename(root.path().join("away"), &kept).unwrap();
         manager.resolve(&mail.reference).await.unwrap();
-        assert_eq!(problems().await, [short]);
+        assert_eq!(problems().await, std::slice::from_ref(&short));
+
+        std::fs::write(&kept, "\r\n").unwrap();
+        manager.read_other_stores().await;
+        manager.refresh_registered_values().await;
+        assert!(
+            manager
+                .storage
+                .registered_secret_values()
+                .holds_any("the-value")
+        );
+        assert!(manager.resolve(&mail.reference).await.is_err());
+        assert_eq!(
+            problems().await,
+            [("mail".to_owned(), SecretProblemKind::Unreadable), short]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_local_write_failure_never_discards_the_live_password_store_entry() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let file = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone()).storing_in(&LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("cat {file}"),
+            remove_command: format!("rm {file}"),
+        });
+        let agent = for_an_agent(&storage, &manager).await;
+        let mail = agent
+            .create_secret(CreateSecretRequest {
+                owner_kind: AGENT_OWNER.into(),
+                ..login("mail")
+            })
+            .await
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_create BEFORE INSERT ON secrets
+                     BEGIN SELECT RAISE(ABORT, 'write failed'); END;
+                     CREATE TEMP TRIGGER refuse_transfer BEFORE UPDATE OF owner_kind ON secrets
+                     BEGIN SELECT RAISE(ABORT, 'write failed'); END;
+                     CREATE TEMP TRIGGER refuse_removal BEFORE DELETE ON secrets
+                     BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(manager.create_secret(login("bank")).await.is_err());
+        let replacement = RotateSecretRequest {
+            value: Some("persons-value".into()),
+            external_reference: None,
+            metadata: None,
+        };
+        assert!(manager.rotate_secret(mail.id, replacement).await.is_err());
+        assert!(manager.remove_secret(mail.id).await.is_err());
+        let current = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(current.value, "the-value");
+        assert_eq!(current.record.owner_kind, AGENT_OWNER);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(manager.list_secrets().await.unwrap().problems.is_empty());
+    }
+
+    /// A save can write its input and then fail. A removal can fail even
+    /// when the entry is already gone, as with a missing pass entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_replacement_keeps_the_previous_value_and_owner() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let store = LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID && test ! -e '{at}/fail'"),
+            read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
+            remove_command: format!("echo attempt >> '{at}/attempts'; exit 1"),
+        };
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone()).storing_in(&store);
+        let agent = for_an_agent(&storage, &manager).await;
+        let mail = agent
+            .create_secret(CreateSecretRequest {
+                owner_kind: AGENT_OWNER.into(),
+                ..login("mail")
+            })
+            .await
+            .unwrap();
+        let replace = |value: Option<&str>| RotateSecretRequest {
+            value: value.map(str::to_owned),
+            external_reference: None,
+            metadata: None,
+        };
+        assert!(manager.rotate_secret(mail.id, replace(None)).await.is_err());
+        assert!(!root.path().join("attempts").exists());
+
+        std::fs::write(root.path().join("fail"), "").unwrap();
+        assert!(
+            manager
+                .rotate_secret(mail.id, replace(Some("new-value")))
+                .await
+                .is_err()
+        );
+        let old = manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(old.record.owner_kind, AGENT_OWNER);
+        assert_eq!(old.value, "the-value");
+        let restarted = SecretManager::new(storage.clone()).storing_in(&store);
+        let notices = restarted.list_secrets().await.unwrap().problems;
+        assert_eq!(notices.len(), 1);
+        let notice = &notices[0];
+        assert_ne!(notice.secret_id, mail.id);
+        assert_eq!(notice.kind, SecretProblemKind::LeftInOwnStore);
+        assert!(!notice.detail.contains("new-value"));
+        assert!(agent.remove_secret(notice.secret_id).await.is_err());
+        restarted.remove_secret(notice.secret_id).await.unwrap();
+
+        std::fs::remove_file(root.path().join("fail")).unwrap();
+        let changed = restarted
+            .rotate_secret(mail.id, replace(Some("persons-value")))
+            .await
+            .unwrap();
+        assert_eq!(changed.owner_kind, PERSON_OWNER);
+        assert_eq!(
+            restarted.resolve(&mail.reference).await.unwrap().value,
+            "persons-value"
+        );
+        assert!(agent.remove_secret(mail.id).await.is_err());
+        let notices = restarted.list_secrets().await.unwrap().problems;
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].detail.contains(&mail.id.to_string()));
+        restarted.remove_secret(notices[0].secret_id).await.unwrap();
+        let entry = changed.metadata["kept_with"]["entry_id"].as_str().unwrap();
+        std::fs::remove_file(root.path().join(entry)).unwrap();
+        let removed = restarted.remove_secret(mail.id).await.unwrap();
+        assert!(removed.value_left_in.unwrap().contains(entry));
+        assert!(storage.get_secret(mail.id).await.unwrap().is_none());
+        restarted.remove_ended().await.unwrap();
+        assert_eq!(restarted.list_secrets().await.unwrap().problems.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("attempts"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expiry_releases_a_missing_entry_once_and_leaves_its_address() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let store = LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
+            remove_command: format!("echo attempt >> '{at}/attempts'; rm '{at}/'$SWAGE_LOGIN_ID"),
+        };
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone()).storing_in(&store);
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        std::fs::remove_file(root.path().join(mail.id.to_string())).unwrap();
+        storage
+            .set_secret_details(
+                mail.id,
+                "mail".into(),
+                LoginDetails {
+                    kept_until: Some(KeptUntil::Date {
+                        at: Utc::now() - chrono::Duration::hours(1),
+                    }),
+                    ..Default::default()
+                },
+                ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            manager.remove_ended().await.unwrap();
+            let list = manager.list_secrets().await.unwrap();
+            assert!(list.secrets.is_empty());
+            assert_eq!(list.problems.len(), 1);
+            assert!(list.problems[0].detail.contains(&mail.id.to_string()));
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("attempts")).unwrap(),
+            "attempt\n"
+        );
     }
 
     /// The command that reads can stay as it was while the others go to
@@ -3165,7 +3565,11 @@ pub(crate) mod tests {
         let started = root.path().join("started");
         let manager = SecretManager::new(Arc::new(SqliteStorage::in_memory().unwrap())).storing_in(
             &LoginsConfig {
-                save_command: format!("sleep 60 & echo $! > '{}'; wait", started.display()),
+                save_command: format!(
+                    "cat > '{}/'$SWAGE_LOGIN_ID; sleep 60 & echo $! > '{}'; wait",
+                    root.path().display(),
+                    started.display()
+                ),
                 read_command: "true".into(),
                 remove_command: "true".into(),
             },
@@ -3184,6 +3588,11 @@ pub(crate) mod tests {
                 }
             }
         };
+        let restarted = SecretManager::new(manager.storage.clone());
+        let list = restarted.list_secrets().await.unwrap();
+        assert!(list.secrets.is_empty());
+        assert_eq!(list.problems.len(), 1);
+        assert_eq!(list.problems[0].kind, SecretProblemKind::LeftInOwnStore);
         let running = || {
             // One that has ended and that nobody has waited for is still listed.
             std::fs::read_to_string(format!("/proc/{child}/stat"))

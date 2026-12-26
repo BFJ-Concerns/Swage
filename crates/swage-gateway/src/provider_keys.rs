@@ -286,7 +286,7 @@ async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale:
 /// rebuild run on a task of their own, so a request dropped while they run
 /// does not leave a committed change unfollowed; and the rebuild follows a
 /// change that committed whatever `change` then returned, such as a failed
-/// audit write after the secret was written. Held under
+/// audit write after the secret was written. Provider key changes hold
 /// `state.config_updates`, so a catalogue change already building waits out
 /// the change or is followed by this rebuild.
 pub(crate) async fn rebuild_for_secret<T, F>(
@@ -300,16 +300,21 @@ where
 {
     let state = state.clone();
     let task = async move {
+        // Only provider keys participate in a catalogue build. Waiting for
+        // somebody to unlock a login must not delay an unrelated key expiry.
+        let manager = state
+            .secret_manager
+            .as_ref()
+            .clone()
+            .storing_in(&state.active_config().runtime.logins);
+        if let Some(secret) = state.storage.get_secret(id).await?
+            && secret.material_kind != "provider_key"
+        {
+            return change(manager).await;
+        }
         let _config_update = Arc::clone(&state.config_updates).lock_owned().await;
         let before = state.secret_manager.last_changed(id).await.ok();
-        let changed = change(
-            state
-                .secret_manager
-                .as_ref()
-                .clone()
-                .storing_in(&state.active_config().runtime.logins),
-        )
-        .await;
+        let changed = change(manager).await;
         let after = state.secret_manager.last_changed(id).await.ok();
         if before.is_none() || after.is_none() || before != after {
             follow_secret_change(&state, id).await;
@@ -964,10 +969,60 @@ mod tests {
             )
             .await
             .unwrap();
-        crate::login::remove_ended(state.clone(), CancellationToken::new())
-            .await
-            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let store = swage_protocol::client::runtime_settings::LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
+            remove_command: format!("echo attempt >> '{at}/attempts'; sleep 60"),
+        };
+        state.runtime_config.write().unwrap().runtime.logins = store.clone();
+        let manager = state.secret_manager.as_ref().clone().storing_in(&store);
+        for name in ["mail", "bank"] {
+            let login = manager
+                .create_secret(crate::secret::CreateSecretRequest {
+                    name: name.into(),
+                    material_kind: "password".into(),
+                    owner_kind: "operator".into(),
+                    backend_kind: "managed".into(),
+                    scope_kind: "global".into(),
+                    scope_id: None,
+                    metadata: None,
+                    value: Some("another-value".into()),
+                    external_reference: None,
+                    details: until(1),
+                })
+                .await
+                .unwrap();
+            state
+                .storage
+                .set_secret_details(
+                    login.id,
+                    name.into(),
+                    until(-1),
+                    crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+                )
+                .await
+                .unwrap();
+        }
+        let stopping = CancellationToken::new();
+        let sweep = crate::login::remove_ended(state.clone(), stopping.clone());
+        tokio::pin!(sweep);
+        let attempts = root.path().join("attempts");
+        tokio::select! {
+            result = &mut sweep => panic!("expected a pending unlock: {result:?}"),
+            () = async {
+                while std::fs::read_to_string(&attempts).unwrap_or_default().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("no unlock"),
+        }
         assert_eq!(running_built(&state, "local"), BuiltKey::Unread);
+        stopping.cancel();
+        sweep.await.unwrap();
+        assert_eq!(std::fs::read_to_string(attempts).unwrap(), "attempt\n");
+        assert_eq!(manager.list_secrets().await.unwrap().problems.len(), 1);
     }
 
     /// A change that commits and then fails, as one whose audit write fails

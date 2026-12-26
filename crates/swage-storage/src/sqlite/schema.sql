@@ -1000,6 +1000,16 @@ CREATE INDEX idx_secrets_material_kind
 CREATE INDEX idx_secrets_status
         ON secrets(status, created_at);
 
+-- The address of a possible value, recorded before the save command starts.
+-- A login points to the notice for its current entry in its metadata. The
+-- others survive cancellation, replacement and deletion until accounted for.
+CREATE TABLE password_store_notices (
+    id          TEXT NOT NULL PRIMARY KEY,
+    secret_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    detail      TEXT NOT NULL
+);
+
 CREATE TABLE managed_secret_values (
     secret_id       TEXT NOT NULL PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
     algorithm       TEXT NOT NULL,
@@ -1018,6 +1028,8 @@ CREATE TABLE login_requests (
     -- A missing helper turn must remain distinguishable from a request
     -- made outside a turn. The requesting conversation owns this row.
     turn_id       TEXT,
+    -- The name at settlement, until the answer has reached the queue.
+    pending_name  TEXT,
     agent_id      TEXT NOT NULL,
     name          TEXT NOT NULL,
     purpose       TEXT NOT NULL,
@@ -1032,6 +1044,9 @@ CREATE TABLE login_requests (
     created_at    TEXT NOT NULL,
     settled_at    TEXT
 );
+
+CREATE INDEX idx_login_answers_pending
+        ON login_requests(settled_at) WHERE pending_name IS NOT NULL;
 
 CREATE INDEX idx_login_requests_session
         ON login_requests(session_id, state, created_at);

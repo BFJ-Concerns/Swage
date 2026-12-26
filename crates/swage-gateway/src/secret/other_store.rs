@@ -27,6 +27,8 @@ use swage_storage::SecretRecord;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use super::{SecretManager, SecretProblem, SecretProblemKind};
+
 /// How long a store's command may take. It is long enough for a person to
 /// unlock the store when it asks.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -40,29 +42,56 @@ pub(super) fn is_set(store: &LoginsConfig) -> bool {
 /// remove it in the store it was saved in.
 const KEPT_WITH: &str = "kept_with";
 
-/// Say in a login's `metadata` that `store` is the one that keeps it.
-pub(super) fn note_keeping(store: &LoginsConfig, metadata: &mut Value) {
+/// A direct command registration has no right to change entries in the
+/// configured store, even if somebody copied another login's metadata.
+pub(super) fn strip_keeping(metadata: &mut Value) {
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove(KEPT_WITH);
+    }
+}
+
+pub(super) fn saved(record: &SecretRecord) -> bool {
+    record.backend_kind == super::COMMAND_BACKEND && record.metadata.get(KEPT_WITH).is_some()
+}
+
+/// The first save uses the login id. Every replacement gets a fresh address
+/// so an interrupted save can never change what the current owner can read.
+pub(super) fn note_keeping(store: &LoginsConfig, metadata: &mut Value, entry: Uuid) -> Uuid {
+    let notice = Uuid::new_v4();
     if !metadata.is_object() {
         *metadata = json!({});
     }
-    metadata[KEPT_WITH] = kept_with(store);
-}
-
-fn kept_with(store: &LoginsConfig) -> Value {
-    json!({
+    metadata[KEPT_WITH] = json!({
         "save_command": store.save_command,
         "remove_command": store.remove_command,
-    })
+        "entry_id": entry,
+        "notice_id": notice,
+    });
+    notice
 }
 
-/// Whether `record` is a login the `[logins]` store keeps, so that Swage may
-/// replace and remove it there. One saved before any of the three commands was
-/// changed may be in another store.
+pub(super) fn notice_id(record: &SecretRecord) -> Option<Uuid> {
+    record.metadata[KEPT_WITH]["notice_id"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+fn entry_id(record: &SecretRecord) -> Uuid {
+    record.metadata[KEPT_WITH]["entry_id"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(record.id)
+}
+
+/// Only the same three commands can be assumed to reach the saved entry.
 pub(super) fn keeps(store: &LoginsConfig, record: &SecretRecord) -> bool {
+    let kept = &record.metadata[KEPT_WITH];
     is_set(store)
-        && record.backend_kind == super::COMMAND_BACKEND
+        && saved(record)
         && record.external_reference.as_deref() == Some(store.read_command.as_str())
-        && record.metadata.get(KEPT_WITH) == Some(&kept_with(store))
+        && kept["save_command"] == store.save_command
+        && kept["remove_command"] == store.remove_command
 }
 
 /// Read a command-backed secret: what its command prints, without the line
@@ -79,35 +108,123 @@ pub(super) async fn read(record: &SecretRecord) -> Result<String, GatewayError> 
                 record.name
             ))
         })?;
-    let value = run(command, record.id, &record.name, None, "read").await?;
-    Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+    let value = run(command, entry_id(record), &record.name, None, "read").await?;
+    let value = value.trim_end_matches(['\r', '\n']);
+    if value.trim().is_empty() {
+        return Err(GatewayError::ValidationError(format!(
+            "Your password store returned an empty value for \"{}\".",
+            record.name
+        )));
+    }
+    Ok(value.to_owned())
 }
 
 /// The command that reads `record`, as the person can run it themselves: the
-/// login's id stands where the command names the variable that holds it.
+/// entry's id stands where the command names the variable that holds it.
 pub(super) fn read_by_hand(record: &SecretRecord) -> String {
-    let id = record.id.to_string();
-    let command = record.external_reference.as_deref().unwrap_or_default();
+    command_for(
+        record.external_reference.as_deref().unwrap_or_default(),
+        entry_id(record),
+    )
+}
+
+fn command_for(command: &str, entry: Uuid) -> String {
+    let id = entry.to_string();
     command
         .replace("${SWAGE_LOGIN_ID}", &id)
         .replace("$SWAGE_LOGIN_ID", &id)
 }
 
-/// Save a login's value in the store, replacing the one it has.
-pub(super) async fn save(
-    store: &LoginsConfig,
-    id: Uuid,
-    name: &str,
-    value: &str,
-) -> Result<(), GatewayError> {
-    run(&store.save_command, id, name, Some(value), "save").await?;
-    Ok(())
-}
+impl SecretManager {
+    /// Keep the address before starting the command. Only the local commit
+    /// makes it current. Dropping this future at any await leaves a notice
+    /// for every entry whose removal is uncertain, without a value on disk.
+    pub(super) async fn publish_entry(
+        &self,
+        login: Uuid,
+        name: &str,
+        entry: Uuid,
+        notice: Uuid,
+        value: &str,
+        publish: impl Future<Output = Result<SecretRecord, GatewayError>>,
+    ) -> Result<SecretRecord, GatewayError> {
+        if self.stopping.is_cancelled() {
+            return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
+        }
+        let command = command_for(&self.store.read_command, entry);
+        self.storage
+            .record_password_store_notice(
+                login,
+                SecretProblem {
+                    secret_id: notice,
+                    name: format!("{name} (unused entry)"),
+                    kind: SecretProblemKind::LeftInOwnStore,
+                    detail: format!(
+                        "Swage does not use this entry. It may still be in your password store. \
+                         Check entry {entry} and remove it there if present. Removing it here \
+                         clears only this notice. Its read command is {command}"
+                    ),
+                },
+            )
+            .await
+            .map_err(GatewayError::Storage)?;
+        let result = async {
+            tokio::select! {
+                biased;
+                () = self.stopping.cancelled() => {
+                    return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
+                }
+                result = run(&self.store.save_command, entry, name, Some(value), "save") => result?,
+            }
+            publish.await
+        }
+        .await;
+        match result {
+            Ok(record) => {
+                self.storage
+                    .registered_secret_values()
+                    .keep_read(login, value);
+                Ok(record)
+            }
+            Err(error) => {
+                // If the commit could not be confirmed, never erase an entry
+                // without first establishing that nothing points to it.
+                let detached = self.storage.password_store_notices().await;
+                if detached.is_ok_and(|all| all.iter().any(|(_, n)| n.secret_id == notice))
+                    && self.discard_entry(entry, name, notice).await
+                {
+                    return Err(error);
+                }
+                self.storage.registered_secret_values().keep_given(value);
+                Err(GatewayError::RuntimeError(format!(
+                    "{error}. Check Logins for the current login and any unused entry in your password store."
+                )))
+            }
+        }
+    }
 
-/// Remove a login from the store.
-pub(super) async fn remove(store: &LoginsConfig, id: Uuid, name: &str) -> Result<(), GatewayError> {
-    run(&store.remove_command, id, name, None, "remove").await?;
-    Ok(())
+    /// Called only after the switch or deletion has committed.
+    pub(super) async fn discard_previous(&self, record: &SecretRecord) -> bool {
+        let Some(notice) = notice_id(record) else {
+            return false;
+        };
+        self.discard_entry(entry_id(record), &record.name, notice)
+            .await
+    }
+
+    async fn discard_entry(&self, entry: Uuid, name: &str, notice: Uuid) -> bool {
+        if self.stopping.is_cancelled() {
+            return false;
+        }
+        if let Err(error) = run(&self.store.remove_command, entry, name, None, "remove").await {
+            tracing::warn!(%entry, %error, "could not confirm removal from the password store");
+            return false;
+        }
+        if let Err(error) = self.storage.clear_password_store_notice(notice).await {
+            tracing::warn!(%entry, %error, "the password store entry was removed but its notice remains");
+        }
+        true
+    }
 }
 
 /// A command's process group, stopped whole when this is dropped with the
@@ -165,15 +282,14 @@ async fn run(
     let stdin = child.stdin.take();
     let written = async {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            // A command that does not read its input still says by its exit
-            // whether it did its work.
-            let _ = stdin.write_all(input.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+            stdin.write_all(input.as_bytes()).await?;
+            stdin.shutdown().await?;
         }
+        Ok::<(), std::io::Error>(())
     };
     let finished = async {
-        let ((), output) = tokio::join!(written, child.wait_with_output());
-        output
+        let (written, output) = tokio::join!(written, child.wait_with_output());
+        written.and(output)
     };
     tokio::pin!(finished);
     // Goes before the command itself does, while the id is still the group's.

@@ -11,7 +11,7 @@
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use uuid::Uuid;
 
@@ -53,9 +53,14 @@ async fn settle_requests_met_by(state: &AppState, secret: &SecretResponse) -> Re
 pub async fn create_secret(
     State(state): State<AppState>,
     caller: RouteCaller,
+    headers: HeaderMap,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
+    if headers.contains_key("x-swage-separate-login") {
+        let created = secrets.add_separate_login(req).await?;
+        return Ok((StatusCode::CREATED, Json(created)));
+    }
     let created = secrets.create_secret(req).await?;
     settle_requests_met_by(&state, &created).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -89,10 +94,25 @@ pub async fn change_secret(
     State(state): State<AppState>,
     caller: RouteCaller,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Json(req): Json<ChangeSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
     let secrets = SecretManager::for_changes(&state, caller.config_change());
-    let changed = secrets.change_secret(id, req).await?;
+    let version = headers
+        .get("x-swage-secret-version")
+        .map(|header| {
+            header
+                .to_str()
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| {
+                    swage_core::GatewayError::ValidationError(
+                        "The login version is missing or invalid. Open the login again.".into(),
+                    )
+                })
+        })
+        .transpose()?;
+    let changed = secrets.change_if_current(id, req, version).await?;
     settle_requests_met_by(&state, &changed).await?;
     Ok(Json(changed))
 }

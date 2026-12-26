@@ -11,17 +11,16 @@
 //! restart until somebody settles it.
 //!
 //! A request is met by a stored login of its name that the asking agent may
-//! use, however that login came to be there. The person may have one of that
-//! name that leaves the agent out. The agent is not told of it, and the box
-//! shows it to the person, who can let the agent use it ([`allow`]) or enter
-//! another.
+//! use. A separate addition that would answer it is refused. The person may
+//! have one of that name that leaves the agent out. The agent is not told of
+//! it, and the box shows it to the person, who can let the agent use it
+//! ([`allow`]) or enter another.
 
 use uuid::Uuid;
 
 use swage_core::GatewayError;
 use swage_protocol::hosting::{
-    ChangeSecretRequest, CreateSecretRequest, LoginRequest, StoreRequestedLoginRequest,
-    WaitingLoginRequest,
+    CreateSecretRequest, LoginRequest, StoreRequestedLoginRequest, WaitingLoginRequest,
 };
 use swage_storage::{NewAuditEvent, NewLoginRequest, SecretRecord};
 
@@ -58,6 +57,7 @@ pub(crate) async fn ask(
     if wanted.name.is_empty() {
         return invalid("the login needs a name".into());
     }
+    wanted.material_kind = wanted.material_kind.trim().to_owned();
     if let Some(what) = presented_by_swage(&wanted.material_kind) {
         return invalid(format!(
             "a `{}` is {what}, which Swage uses itself and gives to no agent",
@@ -96,15 +96,26 @@ pub(crate) async fn ask(
         .storage
         .waiting_login_requests(Some(wanted.session_id))
         .await?;
-    if let Some(waiting) = waiting.into_iter().find(|request| {
-        request.agent_id == wanted.agent_id && same_login_name(&request.name, &wanted.name)
-    }) {
-        return Ok(waiting);
+    let mut replaces = None;
+    for request in waiting {
+        if request.agent_id == wanted.agent_id && same_login_name(&request.name, &wanted.name) {
+            if request.turn_id == wanted.turn_id
+                || !crate::resumption::stopped(state, request.session_id, request.turn_id).await?
+            {
+                return Ok(request);
+            }
+            // Keep only one box. A stale window must never be able to
+            // answer for different work under the old question's id.
+            replaces = Some(request.id);
+        }
     }
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
-    let request = state.storage.create_login_request(wanted).await?;
-    record(state, &request, "asked", None).await?;
+    let request = state.storage.create_login_request(wanted, replaces).await?;
+    state
+        .storage
+        .create_audit_event(NewAuditEvent::login_request(&request, None))
+        .await?;
     announce_session_updated(&state.broadcast, request.session_id);
     Ok(request)
 }
@@ -140,6 +151,11 @@ pub(crate) async fn store(
     entered: StoreRequestedLoginRequest,
 ) -> Result<LoginRequest, GatewayError> {
     let request = waiting(state, id).await?;
+    if presented_by_swage(entered.material_kind.trim()).is_some() {
+        return Err(GatewayError::ValidationError(
+            "Swage uses that kind of credential itself. Choose a login the agent can use.".into(),
+        ));
+    }
     let mut details = entered.details;
     // The person is answering this agent, so the login is one it may use.
     if let Some(agents) = &mut details.agents
@@ -153,28 +169,25 @@ pub(crate) async fn store(
     };
     let secrets = SecretManager::for_changes(state, caller);
     let login = secrets
-        .create_secret(CreateSecretRequest {
-            name: entered.name,
-            material_kind: entered.material_kind,
-            owner_kind: PERSON_OWNER.into(),
-            backend_kind: MANAGED_BACKEND.into(),
-            scope_kind: scope_kind.into(),
-            scope_id,
-            metadata: None,
-            value: Some(entered.value),
-            external_reference: None,
-            details,
-        })
+        .create_for_request(
+            id,
+            CreateSecretRequest {
+                name: entered.name,
+                material_kind: entered.material_kind,
+                owner_kind: PERSON_OWNER.into(),
+                backend_kind: MANAGED_BACKEND.into(),
+                scope_kind: scope_kind.into(),
+                scope_id,
+                metadata: None,
+                value: Some(entered.value),
+                external_reference: None,
+                details,
+            },
+        )
         .await?;
-    let Some(settled) = state
-        .storage
-        .settle_login_request(id, Some(login.id))
-        .await?
-    else {
-        // Somebody settled it from another window meanwhile.
-        secrets.remove_secret(login.id).await?;
-        return Err(GatewayError::ValidationError(ALREADY_SETTLED.into()));
-    };
+    let settled = state.storage.get_login_request(id).await?.ok_or_else(|| {
+        GatewayError::ValidationError("The conversation that asked for this login is gone.".into())
+    })?;
     carry_on(state, &settled, &login.name).await;
     // Another conversation may be waiting for the same login.
     settle_met(state).await?;
@@ -190,38 +203,17 @@ pub(crate) async fn allow(
     login_id: Uuid,
 ) -> Result<LoginRequest, GatewayError> {
     let request = waiting(state, id).await?;
-    let usable = state.secret_manager.usable_logins().await?;
-    let login = openable(&usable, &request.name)
-        .filter(|login| login.id == login_id)
-        .ok_or_else(|| {
-            GatewayError::ValidationError(format!(
-                "The login called \"{}\" has changed since you were shown it. Nothing was changed. \
-                 Look at it again in Settings, under Logins.",
-                request.name
-            ))
-        })?;
-    if !admits(login, &request.agent_id) {
-        let mut details = login.details.clone();
-        details
-            .agents
-            .get_or_insert_default()
-            .push(request.agent_id.clone());
-        SecretManager::for_changes(state, caller)
-            .change_secret(
-                login.id,
-                ChangeSecretRequest {
-                    name: login.name.clone(),
-                    details,
-                },
-            )
-            .await?;
-    }
-    settle_met(state).await?;
-    Ok(state
-        .storage
-        .get_login_request(id)
+    let (settled, name) = SecretManager::for_changes(state, caller)
+        .grant_for_request(&request, login_id)
         .await?
-        .unwrap_or(request))
+        .ok_or_else(|| {
+            GatewayError::ValidationError(
+                "The request or login has changed. Check it again in Settings under Logins.".into(),
+            )
+        })?;
+    carry_on(state, &settled, &name).await;
+    settle_met(state).await?;
+    Ok(settled)
 }
 
 /// Decline to give an agent the login it asked for.
@@ -229,7 +221,7 @@ pub(crate) async fn decline(state: &AppState, id: Uuid) -> Result<LoginRequest, 
     waiting(state, id).await?;
     let declined = state
         .storage
-        .settle_login_request(id, None)
+        .settle_login_request(id, None, None)
         .await?
         .ok_or_else(|| GatewayError::ValidationError(ALREADY_SETTLED.into()))?;
     carry_on(state, &declined, &declined.name).await;
@@ -250,7 +242,7 @@ pub(crate) async fn settle_met(state: &AppState) -> Result<(), GatewayError> {
             && admits(login, &request.agent_id)
             && let Some(settled) = state
                 .storage
-                .settle_login_request(request.id, Some(login.id))
+                .settle_login_request(request.id, Some(login), None)
                 .await?
         {
             carry_on(state, &settled, &login.name).await;
@@ -272,26 +264,35 @@ async fn waiting(state: &AppState, id: Uuid) -> Result<LoginRequest, GatewayErro
     Ok(request)
 }
 
-/// Tell the conversation that asked how its request was settled. What the
-/// person did stands whether or not this succeeds: asked again, they would
-/// find the login already stored.
+/// Called at startup and periodically. A failed write or a caller going
+/// away leaves the answer pending. Enqueuing is idempotent by request id.
+pub(crate) async fn recover(state: &AppState) -> Result<(), GatewayError> {
+    for (request, name) in state.storage.pending_login_answers().await? {
+        carry_on(state, &request, &name).await;
+    }
+    settle_met(state).await
+}
+
+/// The answer itself stands even when delivery needs another attempt.
 async fn carry_on(state: &AppState, request: &LoginRequest, name: &str) {
     if let Err(error) = tell(state, request, name).await {
         tracing::warn!(request = %request.id, %error, "a conversation was not told how its request for a login was settled");
     }
 }
 
-/// Record how a request was settled and queue the word of it, from which the
+/// Queue the word of how a request was settled, from which the
 /// agent goes on. `name` is what the login was stored as, which the person may
 /// have changed.
 async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<(), GatewayError> {
-    record(state, request, request.state.as_str(), Some(name)).await?;
     announce_session_updated(&state.broadcast, request.session_id);
     let conversation = state.storage.get_session(request.session_id).await?;
     // A helper's request is taken up by the agent that gave it its work.
     let own = conversation.is_none_or(|session| session.agent_id == request.agent_id);
     let (asked_as, agent) = (&request.name, &request.agent_id);
-    let told = match (request.secret_id.is_some(), own) {
+    let told = match (
+        request.state == swage_storage::LoginRequestState::Stored,
+        own,
+    ) {
         (true, true) => format!(
             "The login you asked for as \"{asked_as}\" is now stored in Swage as `login:{name}`. \
              `list` in the `login` tool shows how you may use it. Carry on with what you needed it \
@@ -322,36 +323,8 @@ async fn tell(state: &AppState, request: &LoginRequest, name: &str) -> Result<()
         &told,
         request.id,
     )
-    .await
-}
-
-async fn record(
-    state: &AppState,
-    request: &LoginRequest,
-    what: &str,
-    stored_as: Option<&str>,
-) -> Result<(), GatewayError> {
-    state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: format!("login-request-{}", Uuid::new_v4()),
-            session_id: Some(request.session_id),
-            entity_kind: "login_request".into(),
-            entity_id: request.id.to_string(),
-            event_kind: format!("login_request_{what}"),
-            summary: format!("login request {what}"),
-            metadata: serde_json::json!({
-                "name": request.name,
-                "stored_as": stored_as,
-                "purpose": request.purpose,
-                "material_kind": request.material_kind,
-                "site": request.site,
-                "agent_id": request.agent_id,
-                "turn_id": request.turn_id,
-                "secret_id": request.secret_id,
-            }),
-        })
-        .await?;
+    .await?;
+    state.storage.finish_login_answer(request.id).await?;
     Ok(())
 }
 

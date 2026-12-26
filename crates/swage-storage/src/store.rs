@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use swage_core::StorageError;
 use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
+use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
     ActingAgent, ActiveSkillRecord, AgentDefinition, AgentMessage, AppendMessage, ApprovalRequest,
@@ -11,8 +12,8 @@ use crate::model::{
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
     InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
-    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginDetails,
-    LoginRequest, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
+    LibraryEntryChange, LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, LoginAnswer,
+    LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
     ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
     NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
     NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
@@ -767,7 +768,30 @@ pub trait OrientationCardStore: Send + Sync {
 
 #[async_trait]
 pub trait SecretStore: AuditStore + Send + Sync {
-    async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError>;
+    /// Record how to find an external entry before trying to save it. The
+    /// notice has its own id so dismissing it cannot delete a live login.
+    async fn record_password_store_notice(
+        &self,
+        login: Uuid,
+        notice: SecretProblem,
+    ) -> Result<(), StorageError>;
+    /// Entries no login points to, with the login each was saved for.
+    async fn password_store_notices(&self) -> Result<Vec<(Uuid, SecretProblem)>, StorageError>;
+    /// Forget a notice after removal or acknowledgement, only if detached.
+    async fn clear_password_store_notice(&self, id: Uuid) -> Result<(), StorageError>;
+    async fn create_secret(&self, secret: NewSecretRecord) -> Result<SecretRecord, StorageError> {
+        self.create_secret_answering(secret, LoginAnswer::ByName)
+            .await?
+            .ok_or_else(|| StorageError::QueryFailed("secret was not saved".into()))
+    }
+    /// When answering, create and settle together or do neither. None means
+    /// the request changed, the login expired, or a separate addition
+    /// would answer a waiting question.
+    async fn create_secret_answering(
+        &self,
+        secret: NewSecretRecord,
+        request: LoginAnswer,
+    ) -> Result<Option<SecretRecord>, StorageError>;
     async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError>;
     async fn get_secret(&self, id: Uuid) -> Result<Option<SecretRecord>, StorageError>;
     /// Replace a secret's value, where it is read from and its metadata.
@@ -816,6 +840,7 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
+        replaces: Option<Uuid>,
     ) -> Result<LoginRequest, StorageError>;
     async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
     /// The schedules whose run made the request.
@@ -826,13 +851,18 @@ pub trait SecretStore: AuditStore + Send + Sync {
         &self,
         session_id: Option<Uuid>,
     ) -> Result<Vec<LoginRequest>, StorageError>;
-    /// Settle a request that is still waiting, as stored under `secret_id` or,
-    /// with none, as declined. `None` where it was already settled.
+    /// Settle against the login as read, or decline with none. Only an
+    /// explicit grant may add the asking agent, in the same write. Return
+    /// None if the request or login changed first.
     async fn settle_login_request(
         &self,
         id: Uuid,
-        secret_id: Option<Uuid>,
+        login: Option<&SecretRecord>,
+        grant: Option<NewAuditEvent>,
     ) -> Result<Option<LoginRequest>, StorageError>;
+    /// Settled answers still to be given to the conversation.
+    async fn pending_login_answers(&self) -> Result<Vec<(LoginRequest, String)>, StorageError>;
+    async fn finish_login_answer(&self, id: Uuid) -> Result<(), StorageError>;
     async fn get_managed_secret_value(&self, id: Uuid) -> Result<Option<String>, StorageError>;
     /// The registered secret values this store masks out of the conversation
     /// records it writes — turn input and replies, messages, tool calls, queued
@@ -3485,6 +3515,19 @@ mod tests {
 
     #[async_trait]
     impl SecretStore for StubStorage {
+        async fn record_password_store_notice(
+            &self,
+            _: Uuid,
+            _: SecretProblem,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn password_store_notices(&self) -> Result<Vec<(Uuid, SecretProblem)>, StorageError> {
+            unimplemented!()
+        }
+        async fn clear_password_store_notice(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         fn registered_secret_values(&self) -> swage_core::RegisteredSecretValues {
             swage_core::RegisteredSecretValues::default()
         }
@@ -3496,7 +3539,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn create_secret(&self, _: NewSecretRecord) -> Result<SecretRecord, StorageError> {
+        async fn create_secret_answering(
+            &self,
+            _: NewSecretRecord,
+            _: LoginAnswer,
+        ) -> Result<Option<SecretRecord>, StorageError> {
             unimplemented!()
         }
         async fn list_secrets(&self) -> Result<Vec<SecretRecord>, StorageError> {
@@ -3547,6 +3594,7 @@ mod tests {
         async fn create_login_request(
             &self,
             _: NewLoginRequest,
+            _: Option<Uuid>,
         ) -> Result<LoginRequest, StorageError> {
             unimplemented!()
         }
@@ -3562,10 +3610,17 @@ mod tests {
         ) -> Result<Vec<LoginRequest>, StorageError> {
             unimplemented!()
         }
+        async fn pending_login_answers(&self) -> Result<Vec<(LoginRequest, String)>, StorageError> {
+            unimplemented!()
+        }
+        async fn finish_login_answer(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
         async fn settle_login_request(
             &self,
             _: Uuid,
-            _: Option<Uuid>,
+            _: Option<&SecretRecord>,
+            _: Option<NewAuditEvent>,
         ) -> Result<Option<LoginRequest>, StorageError> {
             unimplemented!()
         }

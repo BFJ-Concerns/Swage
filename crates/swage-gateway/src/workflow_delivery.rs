@@ -60,9 +60,15 @@ pub(crate) async fn capability_from_grant(
             "DeliveryNotGrantedError: requested delivery target is not granted".to_string()
         })?;
     match target.get("kind").and_then(Value::as_str) {
-        Some("webhook") => Ok(Arc::new(
-            WebhookDeliveryCapability::from_grant(storage, target).await?,
-        )),
+        Some("webhook") => {
+            // Use the gateway's shutdown signal for password store reads.
+            let secrets = state
+                .map(|state| Arc::clone(&state.secret_manager))
+                .unwrap_or_else(|| Arc::new(SecretManager::new(storage)));
+            Ok(Arc::new(
+                WebhookDeliveryCapability::from_grant(&secrets, target).await?,
+            ))
+        }
         Some("surface") => Ok(Arc::new(
             SurfaceDeliveryCapability::from_grant(
                 state.ok_or_else(|| "surface delivery needs gateway state".to_string())?,
@@ -210,7 +216,7 @@ struct WebhookDeliveryCapability {
 }
 
 impl WebhookDeliveryCapability {
-    async fn from_grant(storage: Arc<dyn Storage>, target: &Value) -> Result<Self, String> {
+    async fn from_grant(secrets: &SecretManager, target: &Value) -> Result<Self, String> {
         let url = target
             .get("url")
             .and_then(Value::as_str)
@@ -218,12 +224,9 @@ impl WebhookDeliveryCapability {
             .to_string();
         let authorization = match target.get("secret_ref").and_then(Value::as_str) {
             Some(reference) => {
-                let secret = SecretManager::new(storage)
-                    .resolve(reference)
-                    .await
-                    .map_err(|error| {
-                        format!("webhook auth secret could not be resolved: {error}")
-                    })?;
+                let secret = secrets.resolve(reference).await.map_err(|error| {
+                    format!("webhook auth secret could not be resolved: {error}")
+                })?;
                 Some(
                     HeaderValue::from_str(&format!("Bearer {}", secret.value)).map_err(|_| {
                         "webhook auth secret is not a valid header value".to_string()

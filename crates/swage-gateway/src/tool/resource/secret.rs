@@ -22,9 +22,10 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         from the gateway's environment, from a file on its host or from what a command prints \
         there, which `external_reference` names), \
         whose it is (`owner_kind`) and what it is for (`scope_kind` and `scope_id`).\n\n\
-        A secret you store is a managed one owned by \"agent\", so give `owner_kind` \"agent\", \
+        A secret you store is owned by \"agent\", so give `owner_kind` \"agent\", \
         which only an agent's own call can write. `create_secret` stores the `value` you give, \
-        with `backend_kind` \"managed\". `material_kind` says what the credential is, such as \
+        with `backend_kind` \"managed\", which can become `command` for a login saved in the \
+        person's password store. `material_kind` says what the credential is, such as \
         `provider_key`, `token`, `password` or `plugin_secret`, and the scope says what it is \
         for: `scope_kind` `global` for anything in the installation, `plugin` or `provider` with \
         `scope_id` naming the one plugin or provider, or `site` with `scope_id` giving the \
@@ -54,10 +55,12 @@ pub(super) const SECRET: ResourceRoutes = ResourceRoutes {
         person's yes (`waits_for_yes`) and how long it is kept (`kept_until`) can be given as you \
         store it. After that they are the person's to change, in Settings under Logins, and a \
         change you make to them is refused. Programs that fetch a login by its old name stop \
-        finding it once it is renamed. `remove_secret` deletes a secret and its value for good, \
+        finding it once it is renamed. `remove_secret` deletes a secret from Swage, reports where \
+        a value may remain, \
         and works only on one whose `owner_kind` is `agent`. One of the person's own can be \
         revoked instead.\n\n\
-        `rotate_secret` replaces a managed secret's value with the `value` you give, and \
+        `rotate_secret` replaces the value of a managed secret or a login with `in_own_store` \
+        true with the `value` you give, and \
         whatever uses the secret reads the new value from then on. The `value` must suit the \
         secret's kind: with none, an empty one or a malformed one the call is refused and the \
         stored value stays. Where an `env`, `file` or `command` secret is read from is the person's to \

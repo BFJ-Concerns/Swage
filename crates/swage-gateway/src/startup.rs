@@ -288,9 +288,12 @@ async fn run_admitted(
     let io_root = held.io_root();
     // Every record written from here on is masked against the registered
     // values, so they are read before the start records anything.
+    let background_shutdown = stop.child_token();
+    let _cancel_on_exit = background_shutdown.clone().drop_guard();
     let startup_secret_manager = crate::secret::SecretManager::new(
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
-    );
+    )
+    .stopping_on(background_shutdown.clone());
     startup_secret_manager
         .read_registered_values_at_start()
         .await
@@ -364,6 +367,7 @@ async fn run_admitted(
         placement_file,
     );
     state.replace_voice_provider(voice_provider);
+    state.secret_manager = Arc::new(startup_secret_manager);
     state.telegram = create_telegram_client(&state);
     state.fresh_start = Some(Arc::new(fresh_start));
     // The wrappers are served from the plugins this state holds, loaded
@@ -660,7 +664,6 @@ async fn run_admitted(
     })?;
     state.start_agent_message_expiry();
     let router = crate::server::build_router(state.clone());
-    let background_shutdown = stop.child_token();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
         state.clone(),
         background_shutdown.clone(),
@@ -678,6 +681,18 @@ async fn run_admitted(
     let archive_handle = crate::session_archive::spawn_archive_loop_until_cancelled(
         state.clone(),
         background_shutdown.clone(),
+    );
+    let login_answer_handle = crate::background_loop::spawn_periodic_loop(
+        std::time::Duration::from_secs(30),
+        background_shutdown.clone(),
+        "could not deliver outstanding login answers",
+        {
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                async move { crate::login::request::recover(&state).await }
+            }
+        },
     );
     let login_removal_handle = crate::login::spawn_removal_loop_until_cancelled(
         state.clone(),
@@ -825,6 +840,7 @@ async fn run_admitted(
             ("workflow wake", workflow_wake_handle),
             ("attachment ingestion", attachment_handle),
             ("session archive", archive_handle),
+            ("login answers", login_answer_handle),
             ("login removal", login_removal_handle),
             ("memory curation", curation_handle),
             ("channel queue", queue_handle),

@@ -673,6 +673,27 @@ pub struct SecretRecord {
 
 pub use swage_protocol::hosting::{KeptUntil, LoginDetails, LoginRequest, LoginRequestState};
 
+/// Whether a creation is an answer, can meet a request by name, or must
+/// leave every waiting question alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAnswer {
+    Requested(Uuid),
+    ByName,
+    Separate,
+}
+
+impl NewSecretRecord {
+    pub fn would_answer(&self, request: &LoginRequest) -> bool {
+        request.state == LoginRequestState::Waiting
+            && request.name.trim().to_lowercase() == self.name.trim().to_lowercase()
+            && self
+                .details
+                .agents
+                .as_ref()
+                .is_none_or(|agents| agents.contains(&request.agent_id))
+    }
+}
+
 /// Input for recording a login an agent asks the person to store.
 #[derive(Debug, Clone)]
 pub struct NewLoginRequest {
@@ -1496,6 +1517,34 @@ pub struct NewAuditEvent {
     pub event_kind: String,
     pub summary: String,
     pub metadata: serde_json::Value,
+}
+
+impl NewAuditEvent {
+    /// The question or the answer, without the login's value.
+    pub fn login_request(request: &LoginRequest, stored_as: Option<&str>) -> Self {
+        let what = match request.state {
+            LoginRequestState::Waiting => "asked",
+            state => state.as_str(),
+        };
+        Self {
+            id: format!("login-request-{}", Uuid::new_v4()),
+            session_id: Some(request.session_id),
+            entity_kind: "login_request".into(),
+            entity_id: request.id.to_string(),
+            event_kind: format!("login_request_{what}"),
+            summary: format!("login request {what}"),
+            metadata: serde_json::json!({
+                "name": request.name,
+                "stored_as": stored_as,
+                "purpose": request.purpose,
+                "material_kind": request.material_kind,
+                "site": request.site,
+                "agent_id": request.agent_id,
+                "turn_id": request.turn_id,
+                "secret_id": request.secret_id,
+            }),
+        }
+    }
 }
 
 /// The agent that did something, as the audit record of it names it.
