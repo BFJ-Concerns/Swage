@@ -1862,7 +1862,12 @@ The web UI shows the catalogue on the **Library** page, reachable from the
 surfaces pane of any session and at `/library`.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
-to add an entry as a surface. A save or removal — from any session, by the
+to add an entry as a surface. **Edit** on an entry changes its name, its
+description and its tags. The entry stays the one it was, with the content
+it saved, and surfaces already started from it are not changed; an agent
+makes the same change through the `surface` tool when asked to. The audit
+trail records a `surface_library_entry_updated` event holding what the
+entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
 
 ### Annotations

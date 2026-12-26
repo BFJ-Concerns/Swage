@@ -9,29 +9,30 @@ use crate::model::{
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
-    NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard,
-    NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord, NewSession,
-    NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition,
-    NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent,
-    NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection,
-    NewWorkflowScript, NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle,
-    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
-    PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
-    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
-    SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
-    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
+    LibraryEntryModule, LibrarySeeding, Material, MaterialTitle, Message, MessageHistory,
+    ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
+    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
+    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage,
+    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord,
+    NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule,
+    NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision,
+    NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold,
+    NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment, OrientationCard,
+    OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord,
+    PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
+    ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
+    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
+    TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -2567,6 +2568,17 @@ pub trait SurfaceStore: Send + Sync {
         &self,
         entry_id: Uuid,
     ) -> Result<Vec<LibraryEntryModule>, StorageError>;
+    /// Change a library entry's name, description or tags, and record the
+    /// change, in one transaction. The name, description and tags the entry
+    /// had are written to `audit.metadata["prior"]` before the event is
+    /// inserted. Returns the entry as it now stands, or `None` when there
+    /// is no such entry, and then nothing is recorded.
+    async fn update_library_entry(
+        &self,
+        id: Uuid,
+        change: LibraryEntryChange,
+        audit: NewAuditEvent,
+    ) -> Result<Option<LibraryEntry>, StorageError>;
     /// Delete a library entry and its modules. Surfaces seeded from it keep
     /// their rows and their recorded origin. Returns true if it existed.
     async fn delete_library_entry(&self, id: Uuid) -> Result<bool, StorageError>;
@@ -3728,6 +3740,14 @@ mod tests {
             &self,
             _: Uuid,
         ) -> Result<Vec<LibraryEntryModule>, StorageError> {
+            unimplemented!()
+        }
+        async fn update_library_entry(
+            &self,
+            _: Uuid,
+            _: LibraryEntryChange,
+            _: NewAuditEvent,
+        ) -> Result<Option<LibraryEntry>, StorageError> {
             unimplemented!()
         }
         async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {

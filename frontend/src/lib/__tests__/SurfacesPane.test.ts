@@ -16,10 +16,12 @@ import { componentStyles, renderedStyles } from "./rendered-styles";
 import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
+import * as surfacesApi from "../api/surfaces";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { ReadState, SurfacesStore } from "../stores/surfaces";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
+import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -850,6 +852,84 @@ describe("what the library page says of a catalogue it could not read", () => {
     await settled();
     expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Plan", "saved");
     expect(onSurfaceAdded).not.toHaveBeenCalled();
+  });
+});
+
+describe("changing a library entry from the library page", () => {
+  let component: ReturnType<typeof mount> | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  function showEntry() {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: ["ops"], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    button("Edit").click();
+    flushSync();
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Edit Plan"]')!;
+    const field = (label: string) => form.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
+    const type = (label: string, value: string) => {
+      field(label).value = value;
+      field(label).dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    return { store, form, field, type };
+  }
+
+  it("changes an entry's tags on the entry itself, sending only what the person altered", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { store, form, field, type } = showEntry();
+    expect(field("Entry name").value).toBe("Plan");
+    expect(field("Entry description").value).toBe("A plan");
+    expect(field("Entry tags").value).toBe("ops");
+
+    type("Entry tags", "ops, planning");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["ops", "planning"] });
+    // The catalogue is read again, after its read as the page opened.
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+    expect(store.saveToLibrary).not.toHaveBeenCalled();
+    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
+  });
+
+  it("renames and redescribes an entry, and will not save one without a name or a description", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry();
+    type("Entry name", "  ");
+    expect(button("Save", form).disabled).toBe(true);
+    type("Entry name", "Morning plan");
+    type("Entry description", "");
+    expect(button("Save", form).disabled).toBe(true);
+    type("Entry description", "For the morning call");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: "For the morning call", tags: undefined });
+  });
+
+  it("keeps the edit open and says why when the change is refused", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("no library entry with id saved"));
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Entry tags", "planning");
+    button("Save", form).click();
+    await settled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
+    expect(form.isConnected).toBe(true);
+    expect(field("Entry tags").value).toBe("planning");
+  });
+
+  it("closes the edit without saving on Cancel", () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry");
+    onTestFinished(() => update.mockRestore());
+    const { form } = showEntry();
+    button("Cancel", form).click();
+    flushSync();
+    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
   });
 });
 

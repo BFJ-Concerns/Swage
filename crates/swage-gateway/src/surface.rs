@@ -27,14 +27,14 @@ use swage_protocol::client::surface::{
     DeleteSurfaceModuleResponse, LibraryEntryModuleView, LibraryEntryResponse, LibraryEntrySummary,
     LibraryListResponse, ModuleDelivery, MoveSurfaceModuleRequest, RenameSurfaceRequest,
     SaveSurfaceToLibraryRequest, SurfaceAnnotationView, SurfaceListResponse, SurfaceModuleView,
-    SurfaceResponse, SurfaceSummary, TopicDefaultSurfaceRequest, UpdateSurfaceAnnotationRequest,
-    WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+    SurfaceResponse, SurfaceSummary, TopicDefaultSurfaceRequest, UpdateLibraryEntryRequest,
+    UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
 };
 use swage_protocol::client::websocket::ServerEvent;
 use swage_storage::{
-    LibraryEntry, LibrarySeeding, ModuleSourceReplacement, NewAuditEvent, NewLibraryEntry,
-    NewLibraryEntryModule, NewSurface, NewSurfaceAnnotation, Session, Surface, SurfaceAnnotation,
-    SurfaceModule,
+    LibraryEntry, LibraryEntryChange, LibrarySeeding, ModuleSourceReplacement, NewAuditEvent,
+    NewLibraryEntry, NewLibraryEntryModule, NewSurface, NewSurfaceAnnotation, Session, Surface,
+    SurfaceAnnotation, SurfaceModule,
 };
 
 use crate::config_change::{AgentCaller, RouteCaller};
@@ -407,6 +407,76 @@ pub async fn library_entry_response(
             })
             .collect(),
     })
+}
+
+/// Change how a library entry is catalogued: its name, its description or
+/// its tags. A part the request leaves out stays as it is. The modules the
+/// entry saved are not changed, and neither is any surface started from it.
+/// The change and its record are written together; a request that asks for
+/// what the entry already has writes and records nothing.
+pub async fn update_library_entry(
+    state: &AppState,
+    entry_id: Uuid,
+    request: UpdateLibraryEntryRequest,
+    author: impl Into<Author<'_>>,
+) -> Result<LibraryEntryResponse, GatewayError> {
+    let author = author.into();
+    let entry = entry_or_invalid(state.storage.as_ref(), entry_id).await?;
+    let name = request.name.as_deref().map(str::trim);
+    if name.is_some_and(str::is_empty) {
+        return Err(GatewayError::ValidationError(
+            "a library entry needs a non-empty name".into(),
+        ));
+    }
+    let description = request.description.as_deref().map(str::trim);
+    if description.is_some_and(str::is_empty) {
+        return Err(GatewayError::ValidationError(
+            "a library entry needs a description of what the surface does and when to use it"
+                .into(),
+        ));
+    }
+    let tags = request.tags.as_deref().map(normalised_tags);
+    let change = LibraryEntryChange {
+        name: name.filter(|name| *name != entry.name).map(str::to_owned),
+        description: description
+            .filter(|description| *description != entry.description)
+            .map(str::to_owned),
+        tags: tags.filter(|tags| *tags != entry.tags),
+    };
+    if change == LibraryEntryChange::default() {
+        return library_entry_response(state, entry.id).await;
+    }
+
+    let audit = NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "surface_library_entry".into(),
+        entity_id: entry.id.to_string(),
+        event_kind: "surface_library_entry_updated".into(),
+        summary: format!("library entry changed: {}", entry.name),
+        // The entry as it now stands; the store adds what it had as `prior`.
+        metadata: author.signed(json!({
+            "name": change.name.as_ref().unwrap_or(&entry.name),
+            "description": change.description.as_ref().unwrap_or(&entry.description),
+            "tags": change.tags.as_ref().unwrap_or(&entry.tags),
+        })),
+    };
+    if state
+        .storage
+        .update_library_entry(entry.id, change, audit)
+        .await?
+        .is_none()
+    {
+        return Err(GatewayError::Storage(StorageError::NotFound {
+            entity: "surface library entry".into(),
+            id: entry_id.to_string(),
+        }));
+    }
+    let _ = state
+        .broadcast
+        .send(ServerEvent::LibraryUpdated { entry_id: entry.id });
+
+    library_entry_response(state, entry.id).await
 }
 
 pub async fn delete_library_entry(
@@ -1384,6 +1454,17 @@ pub async fn get_library_entry_handler(
     Path(entry_id): Path<Uuid>,
 ) -> Result<Json<LibraryEntryResponse>, ApiError> {
     Ok(Json(library_entry_response(&state, entry_id).await?))
+}
+
+pub async fn update_library_entry_handler(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(entry_id): Path<Uuid>,
+    Json(request): Json<UpdateLibraryEntryRequest>,
+) -> Result<Json<LibraryEntryResponse>, ApiError> {
+    Ok(Json(
+        update_library_entry(&state, entry_id, request, &caller).await?,
+    ))
 }
 
 pub async fn delete_library_entry_handler(

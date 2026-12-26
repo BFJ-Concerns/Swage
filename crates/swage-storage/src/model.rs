@@ -1807,6 +1807,16 @@ pub struct NewLibraryEntry {
     pub saved_from_surface_id: Option<Uuid>,
 }
 
+/// What to change of a library entry's place in the catalogue. Each part
+/// that is `Some` replaces the entry's, and a part left `None` stays as it
+/// is. The entry's modules are no part of this: what was saved stays saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryEntryChange {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
 /// A module's shape and content as the library keeps it.
 #[derive(Debug, Clone)]
 pub struct NewLibraryEntryModule {

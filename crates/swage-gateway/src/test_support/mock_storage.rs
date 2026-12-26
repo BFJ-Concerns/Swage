@@ -3220,6 +3220,14 @@ impl swage_storage::SurfaceStore for MockStorage {
     ) -> Result<Vec<swage_storage::LibraryEntryModule>, StorageError> {
         unimplemented!()
     }
+    async fn update_library_entry(
+        &self,
+        _: Uuid,
+        _: swage_storage::LibraryEntryChange,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<Option<swage_storage::LibraryEntry>, StorageError> {
+        Ok(None)
+    }
     async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {
         Ok(false)
     }

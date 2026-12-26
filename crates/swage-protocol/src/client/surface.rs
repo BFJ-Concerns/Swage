@@ -33,6 +33,22 @@ pub struct SaveSurfaceToLibraryRequest {
     pub tags: Vec<String>,
 }
 
+/// Change how a library entry is catalogued: its name, its description or
+/// its tags. A field left out stays as it is. The modules the entry saved
+/// are not changed, and neither is any surface already started from it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct UpdateLibraryEntryRequest {
+    /// The entry's new name.
+    pub name: Option<String>,
+    /// The entry's new description of what the surface does and when to
+    /// use it.
+    pub description: Option<String>,
+    /// Replace the entry's tags. Absent leaves them as they are; an empty
+    /// list clears them.
+    pub tags: Option<Vec<String>>,
+}
+
 /// A library entry as the catalogue shows it: what it is, what it is for and
 /// how it is labelled. Module content is not part of the catalogue.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

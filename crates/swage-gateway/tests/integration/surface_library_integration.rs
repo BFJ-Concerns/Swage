@@ -668,6 +668,186 @@ async fn automated_sessions_do_not_open_topic_defaults() {
     );
 }
 
+/// An entry's tags, name and description are changed in place: the entry
+/// keeps its id, what it saved and where it was saved from, the catalogue
+/// shows the change to every open page, and the record says who made it
+/// and what the entry had before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_is_retagged_and_renamed_in_place_and_the_record_keeps_what_it_had() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(StubProvider),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let broadcast = state.broadcast.clone();
+    let router = build_router(state);
+    let topic_id = make_topic(&router, "Retag").await;
+    let session = make_session(&router, Some(&topic_id)).await;
+    let surface_id = make_populated_surface(&router, &session).await;
+    let entry_id = save(&router, &surface_id, &["standup"]).await;
+    let uri = format!("/api/surface-library/{entry_id}");
+    let mut signals = broadcast.subscribe();
+
+    let (status, retagged) = http_json(
+        &router,
+        "PUT",
+        &uri,
+        Some(json!({ "tags": ["  Ops ", "ops", "Daily"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "retag: {retagged}");
+    assert_eq!(retagged["id"], entry_id, "the entry is changed, not copied");
+    assert_eq!(
+        retagged["tags"],
+        json!(["ops", "daily"]),
+        "tags take the one canonical form"
+    );
+    assert_eq!(retagged["name"], "Standup", "a field left out stays");
+    assert_eq!(
+        retagged["modules"].as_array().unwrap().len(),
+        2,
+        "what was saved stays saved"
+    );
+    assert!(
+        std::iter::from_fn(|| signals.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::LibraryUpdated { entry_id: changed } if changed.to_string() == entry_id
+        )),
+        "open catalogues are told to read again"
+    );
+    let (_, catalogue) = http_json(&router, "GET", "/api/surface-library", None).await;
+    let entries = catalogue["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "no second entry was made");
+    assert_eq!(entries[0]["tags"], json!(["ops", "daily"]));
+    let (_, by_tag) = http_json(&router, "GET", "/api/surface-library?tag=standup", None).await;
+    assert_eq!(
+        by_tag["entries"],
+        json!([]),
+        "the old tag no longer finds it"
+    );
+
+    let (status, renamed) = http_json(
+        &router,
+        "PUT",
+        &uri,
+        Some(json!({ "name": " Morning standup ", "description": "Notes for the morning call." })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rename: {renamed}");
+    assert_eq!(renamed["name"], "Morning standup");
+    assert_eq!(renamed["description"], "Notes for the morning call.");
+    assert_eq!(renamed["tags"], json!(["ops", "daily"]));
+
+    let events = storage.list_audit_events().await.unwrap();
+    let changes: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "surface_library_entry_updated")
+        .collect();
+    assert_eq!(changes.len(), 2);
+    let retag = changes
+        .iter()
+        .find(|event| event.metadata["prior"]["tags"] == json!(["standup"]))
+        .expect("the retag records the tags the entry had");
+    assert_eq!(retag.entity_id, entry_id);
+    assert_eq!(retag.metadata["author"], "user");
+    assert_eq!(retag.metadata["tags"], json!(["ops", "daily"]));
+    let rename = changes
+        .iter()
+        .find(|event| {
+            event.metadata["prior"]["name"] == "Standup"
+                && event.metadata["name"] == "Morning standup"
+        })
+        .expect("the rename records the name the entry had");
+    assert_eq!(
+        rename.metadata["description"],
+        "Notes for the morning call."
+    );
+
+    // Asking for what the entry already has changes and records nothing.
+    let (status, same) = http_json(
+        &router,
+        "PUT",
+        &uri,
+        Some(json!({ "tags": ["OPS", "daily"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same["updated_at"], renamed["updated_at"]);
+    let after = storage.list_audit_events().await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|event| event.event_kind == "surface_library_entry_updated")
+            .count(),
+        2
+    );
+
+    for (body, what) in [
+        (json!({ "name": "   " }), "a name"),
+        (json!({ "description": "" }), "a description"),
+    ] {
+        let (status, _) = http_json(&router, "PUT", &uri, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "an entry keeps {what}"
+        );
+    }
+    let (status, _) = http_json(
+        &router,
+        "PUT",
+        &format!("/api/surface-library/{}", uuid::Uuid::new_v4()),
+        Some(json!({ "tags": ["ops"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "no such entry");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_an_entry_that_cannot_be_recorded_is_not_made() {
+    let (router, storage) = make_test_router();
+    let topic_id = make_topic(&router, "Atomic change").await;
+    let session = make_session(&router, Some(&topic_id)).await;
+    let surface_id = make_populated_surface(&router, &session).await;
+    let entry_id = save(&router, &surface_id, &["standup"]).await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_change_audit BEFORE INSERT ON audit_events
+         WHEN NEW.event_kind = 'surface_library_entry_updated'
+         BEGIN SELECT RAISE(ABORT, 'forced audit failure'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+    let (status, _) = http_json(
+        &router,
+        "PUT",
+        &format!("/api/surface-library/{entry_id}"),
+        Some(json!({ "tags": ["ops"] })),
+    )
+    .await;
+    assert!(
+        !status.is_success(),
+        "the audit insert must fail the change"
+    );
+    let entry = storage
+        .get_library_entry(entry_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        entry.tags,
+        vec!["standup"],
+        "the tags roll back with their rejected audit event"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_library_entry_leaves_the_surfaces_added_from_it() {
     let (router, _storage) = make_test_router();

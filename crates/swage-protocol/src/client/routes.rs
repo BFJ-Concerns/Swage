@@ -76,7 +76,8 @@ use super::{
         DeleteSurfaceModuleResponse, LibraryEntryResponse, LibraryListResponse,
         MoveSurfaceModuleRequest, RenameSurfaceRequest, SaveSurfaceToLibraryRequest,
         SurfaceAnnotationView, SurfaceListResponse, SurfaceResponse, TopicDefaultSurfaceRequest,
-        UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+        UpdateLibraryEntryRequest, UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest,
+        WriteSurfaceModuleResponse,
     },
     topic::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
@@ -1666,6 +1667,24 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LibraryEntryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_library_entry",
+            method: Method::Put,
+            path: "/api/surface-library/{entry_id}",
+            path_parameters: vec![Parameter {
+                name: "entry_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change a library entry's name, description or tags. What it saved, and surfaces seeded from it, are untouched.",
+            request_optional: false,
+
+            request: schema::<UpdateLibraryEntryRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<LibraryEntryResponse>(),

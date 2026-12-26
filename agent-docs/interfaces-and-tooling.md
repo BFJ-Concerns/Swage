@@ -1624,7 +1624,15 @@ The description is required — it is what an agent chooses by.
 `GET /api/surface-library?tag=` is the catalogue (`LibraryListResponse`:
 names, descriptions, tags, origin; no module content);
 `GET /api/surface-library/{entry_id}` reads an entry with its module rows;
-`DELETE` removes it, leaving surfaces added from it untouched.
+`PUT` (`UpdateLibraryEntryRequest`: `name`, `description`, `tags`, each
+optional) changes how the entry is catalogued and leaves a field it does not
+name as it is; `DELETE` removes the entry. Neither touches the surfaces added
+from it, and `PUT` leaves the entry's saved modules as they are. A change
+and its `surface_library_entry_updated` audit event are written in one
+transaction (`SurfaceStore::update_library_entry`); the event's metadata
+holds the entry's name, description and tags as they now stand and, under
+`prior`, as they were. A request that asks for what the entry already has
+writes and records nothing.
 
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
@@ -1652,7 +1660,7 @@ catalogue marks the origin as deleted (`origin_topic_deleted: true`), and a
 surface seeded from such an entry carries its shape only, because the
 entry's content travels to no session once its origin topic is gone.
 
-A save or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
+A save, change or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
 the work-surface channel (`/api/work-surface/ws`), delivered like
 `surface_updated`: identity only, no content. The frontend's surfaces store
 answers it by refetching the catalogue, so the library page
@@ -1660,6 +1668,8 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+**Edit** on an entry changes its name, description and tags through the
+`PUT` route, sending only the fields the person altered.
 
 ### Annotations
 
