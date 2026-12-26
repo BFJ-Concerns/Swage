@@ -25,6 +25,9 @@ members = [
     "crates/swage-device",
     "crates/swage-outbound-tls",
 ]
+# Other people's packages, built as they are and not held to this workspace's
+# formatting and lints.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.2.0"
