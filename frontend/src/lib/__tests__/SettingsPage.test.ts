@@ -1258,6 +1258,23 @@ describe("SettingsPage", () => {
     expect([...saved.options].map((option) => option.textContent)).toContain("Homelab proxy API key — stored on this machine");
   });
 
+  it("distinguishes saved keys with the same display name", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("none"));
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({
+      secrets: ["first", "second"].map(id => ({
+        id, name: "Proxy API key", reference: `secret:${id}`, material_kind: "provider_key", owner_kind: "provider",
+        backend_kind: "managed", scope_kind: "global", metadata: { provider_id: id }, status: "active",
+        created_at: "2026-01-01", updated_at: "2026-01-01",
+      })), problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    for (const id of ["first", "second"]) {
+      expect(document.querySelector(`option[value="secret:${id}"]`)?.textContent).toContain(id);
+    }
+  });
+
   it("keeps a plugin provider's adapter through a save and model discovery", async () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };

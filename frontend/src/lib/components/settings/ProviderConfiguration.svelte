@@ -128,6 +128,11 @@
     provider.base_url = value || null;
   }
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
+  function keyLabel(secret: SecretResponse): string {
+    if (!secrets.some(other => other.id !== secret.id && other.name === secret.name)) return secret.name;
+    const owner = (secret.metadata as { provider_id?: string } | null)?.provider_id;
+    return `${secret.name} (${owner ? owner + " · " : ""}${secret.id})`;
+  }
   /** Whether a saved key is one this provider's own pasted key became, which a newly pasted key replaces. */
   function storedFor(secret: SecretResponse | undefined): boolean {
     return secret?.backend_kind === "managed" && (secret.metadata as { provider_id?: unknown } | null)?.provider_id === id;
@@ -152,8 +157,8 @@
     if (provider.api_key_secret_ref) {
       if (!selectedSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
       const shared = keySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(keySharedWith)} ${keySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
-      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${selectedSecret.name}” and is never shown again.${shared}`;
-      return `This provider uses the saved key “${selectedSecret.name}”, ${whereKept(selectedSecret)}.${shared}`;
+      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${keyLabel(selectedSecret)}” and is never shown again.${shared}`;
+      return `This provider uses the saved key “${keyLabel(selectedSecret)}”, ${whereKept(selectedSecret)}.${shared}`;
     }
     if (provider.api_key_env) return `This provider's key is read from the environment variable ${provider.api_key_env}.`;
     return "This provider has no key yet.";
@@ -320,7 +325,7 @@
                 {#if otherSecrets.length > 0}
                   <select class="input" aria-label={`Use another saved key for ${displayName}`} onchange={useSavedKey}>
                     <option value="">Use another saved key…</option>
-                    {#each otherSecrets as secret (secret.id)}<option value={secret.reference}>{secret.name} — {whereKept(secret)}</option>{/each}
+                    {#each otherSecrets as secret (secret.id)}<option value={secret.reference}>{keyLabel(secret)} — {whereKept(secret)}</option>{/each}
                   </select>
                 {/if}
                 {#if hasKeyChoice}<button type="button" class="btn small quiet" aria-label={`Use no key for ${displayName}`} onclick={removeKey}>Use no key</button>{/if}
