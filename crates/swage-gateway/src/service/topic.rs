@@ -125,25 +125,44 @@ impl TopicService {
             )));
         }
 
-        let mut slug = validate_topic_slug(&slugify(&req.name))?;
-        if self.topic_store.get_by_slug(slug.as_str()).await?.is_some() {
-            slug = validate_topic_slug(&format!("topic-{}", Uuid::new_v4().simple()))?;
-        }
-
-        // Create the topic directory under the canonical Swage root — the
-        // scope's own location, never a path assembled by hand.
-        let memory_dir = swage_core::ScopeLocation::topic(slug.as_str())
-            .data_dir(&self.config_root)
-            .join("memory");
-        // Non-fatal: best-effort directory creation.
-        if let Err(error) = std::fs::create_dir_all(&memory_dir) {
-            tracing::warn!(
-            %slug,
-                path = %memory_dir.display(),
-                %error,
-                "failed to create topic memory directory"
-            );
-        }
+        // The store forgets a deleted topic, but its settings and memory
+        // stay on disk. Reserve the directory exclusively before loading
+        // anything from the new scope, even for two concurrent creations.
+        let mut candidate = validate_topic_slug(&slugify(&req.name))?;
+        let slug = loop {
+            let scope = swage_core::ScopeLocation::topic(candidate.as_str());
+            let directory = scope.data_dir(&self.config_root);
+            let cannot_create = |error| {
+                GatewayError::RuntimeError(format!(
+                    "Could not make a new topic folder at {} ({error})",
+                    directory.display()
+                ))
+            };
+            let scratch_exists = match scope.scratch_dir(&self.config_root).symlink_metadata() {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(cannot_create(error)),
+            };
+            if self
+                .topic_store
+                .get_by_slug(candidate.as_str())
+                .await?
+                .is_none()
+                && !scratch_exists
+            {
+                std::fs::create_dir_all(directory.parent().expect("topics directory"))
+                    .map_err(cannot_create)?;
+                match std::fs::create_dir(&directory) {
+                    Ok(()) => {
+                        std::fs::create_dir(directory.join("memory")).map_err(cannot_create)?;
+                        break candidate;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(cannot_create(error)),
+                }
+            }
+            candidate = validate_topic_slug(&format!("topic-{}", Uuid::new_v4().simple()))?;
+        };
 
         let topic = self
             .topic_store

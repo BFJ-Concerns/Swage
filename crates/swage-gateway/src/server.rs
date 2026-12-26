@@ -388,6 +388,10 @@ fn api_routes() -> Router<AppState> {
                 .put(handlers::plugins::save_plugin_settings_section),
         )
         .route(
+            "/api/conversations/{id}/web-actions",
+            post(handlers::plugins::select_web_actions),
+        )
+        .route(
             "/api/conversations/{id}/reply-controls",
             get(handlers::plugins::list_reply_controls),
         )

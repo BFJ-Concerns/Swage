@@ -72,7 +72,7 @@ describe("SkillsPanel", () => {
       ["Tools", "file_write"],
       ["Applies to", "Every topic"],
       ["When it loads", "When you send /notes or the agent activates it"],
-      ["Where it comes from", "Added on this install"],
+      ["Where it comes from", "Added on this installation"],
     ]));
     // The one control is the skill's switch; nothing changes until it is used.
     expect(Array.from(detail?.querySelectorAll("button, input, select, textarea") ?? []))
@@ -82,11 +82,12 @@ describe("SkillsPanel", () => {
   });
 
   it.each([
-    { topicId: "topic-1", message: "No skills are available for this topic." },
-    { topicId: null, message: "No skills are available for the default topic." },
-  ])("shows an empty result without a selected detail ($message)", async ({ topicId, message }) => {
+    { topicId: "topic-1", generalName: undefined, message: "No skills for this topic." },
+    { topicId: null, generalName: undefined, message: "No skills for General." },
+    { topicId: null, generalName: "Everyday", message: "No skills for Everyday." },
+  ])("shows an empty result without a selected detail ($message)", async ({ topicId, generalName, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(SkillsPanel, { target: document.body, props: { topicId } });
+    component = mount(SkillsPanel, { target: document.body, props: { topicId, ...(generalName ? { generalName } : {}) } });
     const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
     await vi.waitFor(() => expect(catalogue?.textContent?.trim()).toBe(message));
 
@@ -137,7 +138,7 @@ describe("SkillsPanel", () => {
     expect(String(path)).toBe("/api/skills/research/switch");
     expect(init?.method).toBe("PUT");
     expect(JSON.parse(String(init?.body))).toEqual({ switched_on: false });
-    expect(detailFacts(detail)).toEqual(expect.arrayContaining([["When it loads", "Never, while it is switched off"]]));
+    expect(detailFacts(detail)).toEqual(expect.arrayContaining([["When it loads", "Off"]]));
     expect(document.querySelector('section[aria-label="Resolved skills"] button')?.textContent).toContain("Switched off");
   });
 });

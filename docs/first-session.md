@@ -78,6 +78,13 @@ choose the topic. You can edit its name and description, choose a starting
 agent, manage folders, default surfaces and tags, browse its sessions and
 adjust its security settings. Renaming a topic keeps its files in place.
 
+Deleting a topic leaves your attached folders alone. Its settings, local
+agents and memory stay under `topics/<slug>` in the Swage data folder.
+The slug is the **Name in addresses** in the topic’s settings. Swage lists
+the folders it kept, including files from schedules or earlier work under
+`scratch/topics/<slug>/sessions`. Creating another topic with the same
+name gives it a fresh folder.
+
 ## Attach a workspace
 
 For the default topic, open **Settings → Topics → General → Folders**.
