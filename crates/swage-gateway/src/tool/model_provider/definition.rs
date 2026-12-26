@@ -171,6 +171,8 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "effort_change_costs_cache",
         "reads_images",
         "supports_tools",
+        "several_tool_calls",
+        "effort",
         "make_default",
         "make_light_work",
     ],
@@ -223,6 +225,28 @@ pub(super) fn parameters() -> Value {
                 "type": ["boolean", "null"],
                 "description": "For update: whether the model takes tools. True offers it the tools its agent has. False offers it none: its turns run without tools, and the turn's record says they were withheld and why. Null clears the model's own answer, so that what its provider's listing declares applies, else what a check of the model found, else true. Give false where the person says the model's endpoint refuses requests that offer tools or the model cannot call them; no protocol refuses this argument."
             },
+            "several_tool_calls": {
+                "type": ["boolean", "null"],
+                "description": SEVERAL_TOOL_CALLS_DESCRIPTION
+            },
+            "effort": {
+                "description": EFFORT_DESCRIPTION,
+                "oneOf": [
+                    {"type": "null"},
+                    {"type": "object", "properties": {"control": {"enum": ["none", "switch"]}},
+                     "required": ["control"], "additionalProperties": false},
+                    {"type": "object", "properties": {
+                        "control": {"const": "levels"}, "can_disable": {"type": "boolean"},
+                        "levels": {"type": "array", "minItems": 1, "uniqueItems": true,
+                           "items": {"enum": ["minimal", "low", "medium", "high", "xhigh", "max"]}}
+                     }, "required": ["control", "levels", "can_disable"], "additionalProperties": false},
+                    {"type": "object", "properties": {
+                        "control": {"const": "budget"}, "can_disable": {"type": "boolean"},
+                        "min_tokens": {"type": "integer", "minimum": 0},
+                        "max_tokens": {"type": "integer", "minimum": 0}
+                     }, "required": ["control", "min_tokens", "max_tokens", "can_disable"], "additionalProperties": false}
+                ]
+            },
             "make_default": {
                 "const": true,
                 "description": "For update: makes the model the installation's default model, so that a new conversation opens on it unless the person or its agent's definition picks another, and work that belongs to no conversation runs on it, served by its provider, except in a topic whose own configuration names a model. A conversation already open keeps the model it is on, and so does the work it sets going. The model that was the default stops being it. To move the default, call update on the model that should become it. It is refused, with nothing else in the call applied, for a model whose `offered` is false in list: a switched-off model cannot be the default until the person switches it back on in Settings."
@@ -247,6 +271,8 @@ pub(super) fn parameters() -> Value {
                     { "required": ["effort_change_costs_cache"] },
                     { "required": ["reads_images"] },
                     { "required": ["supports_tools"] },
+                    { "required": ["several_tool_calls"] },
+                    { "required": ["effort"] },
                     { "required": ["make_default"] },
                     { "required": ["make_light_work"] }
                 ]

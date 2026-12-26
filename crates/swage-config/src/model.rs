@@ -1004,6 +1004,54 @@ impl ModelEndpointConfig {
         )
     }
 
+    /// The control a request carries and the source that decided it. A
+    /// listing that only mentions reasoning yields to documented levels.
+    pub fn effort_answer(
+        &self,
+        protocol: &Protocol,
+    ) -> Option<ModelAnswer<swage_core::EffortCapability>> {
+        let route = self.served_over(protocol);
+        let documented = route.documented_effort_capability(&self.model_id);
+        let (source, why) = if self.capabilities.effort.is_some() {
+            (CapabilitySource::Model, "You set the effort control.")
+        } else if self.listed.effort.is_some()
+            && !(documented.is_some() && self.listing_says_only_that_it_reasons())
+        {
+            (
+                CapabilitySource::Listing,
+                "The provider lists the effort control.",
+            )
+        } else {
+            documented?;
+            (
+                CapabilitySource::ProtocolDefault,
+                "The provider documents the effort control for this model.",
+            )
+        };
+        let answer = self.served_effort(protocol);
+        Some(ModelAnswer {
+            answer,
+            source,
+            why: why.into(),
+        })
+    }
+
+    /// Capability only. It does not change how many calls a turn permits.
+    pub fn several_tool_calls(&self) -> Option<ModelAnswer> {
+        let own = self.capabilities.several_tool_calls;
+        let listed = self.listed.several_tool_calls;
+        let checked = self.checked.several_tool_calls;
+        (own.is_some() || listed.is_some() || checked.is_some()).then(|| {
+            settled(
+                own,
+                listed,
+                checked,
+                (false, "Swage requests one call at a time"),
+            )
+            .into()
+        })
+    }
+
     /// What the model does when `protocol` serves it, each answer as it
     /// stands with its source: what the Settings page states on the
     /// model's row.
@@ -1014,15 +1062,9 @@ impl ModelEndpointConfig {
             drops_earlier_reasoning: self.drops_earlier_reasoning(protocol).into(),
             reads_images: self.reads_images(protocol),
             supports_tools: self.supports_tools(protocol),
-            several_tool_calls: self.checked.several_tool_calls.map(|checked| {
-                settled(
-                    None,
-                    None,
-                    Some(checked),
-                    (false, "a turn asks for one tool call at a time"),
-                )
-                .into()
-            }),
+            several_tool_calls: self.several_tool_calls(),
+            effort: self.effort_answer(protocol),
+            effort_change_costs_cache: self.effort_change_costs_cache(protocol).into(),
         }
     }
 

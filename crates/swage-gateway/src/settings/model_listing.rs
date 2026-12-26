@@ -230,6 +230,12 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         reads_images: input_modalities
             .as_ref()
             .map(|modalities| modalities.iter().any(|m| m == "image")),
+        several_tool_calls: parameters.as_ref().and_then(|names| {
+            names
+                .iter()
+                .any(|name| name == "parallel_tool_calls")
+                .then_some(true)
+        }),
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
         // Reasoning can be switched off unless the listing says it is
         // mandatory.
@@ -427,6 +433,7 @@ mod tests {
                 output_limit: Some(32768),
                 reads_images: Some(true),
                 supports_tools: Some(false),
+                several_tool_calls: None,
                 effort: Some(EffortCapability::Levels {
                     levels: vec![Effort::Low, Effort::Medium, Effort::Xhigh],
                     can_disable: true,
@@ -722,7 +729,7 @@ mod tests {
             "id": "vendor/model", "name": "Vendor: Model", "context_length": 128_000,
             "architecture": {"input_modalities": ["text", "image", "file"], "output_modalities": ["text"]},
             "top_provider": {"context_length": 64000, "max_completion_tokens": 16384},
-            "supported_parameters": ["max_tokens", "tools", "tool_choice", "reasoning"],
+            "supported_parameters": ["max_tokens", "tools", "tool_choice", "parallel_tool_calls", "reasoning"],
             "reasoning": {"mandatory": false, "supported_efforts": ["low", "high"], "default_effort": "high"}
         }]}));
         assert_eq!(
@@ -734,6 +741,7 @@ mod tests {
                 output_limit: Some(16384),
                 reads_images: Some(true),
                 supports_tools: Some(true),
+                several_tool_calls: Some(true),
                 effort: Some(EffortCapability::Levels {
                     levels: vec![Effort::Low, Effort::High],
                     can_disable: true,

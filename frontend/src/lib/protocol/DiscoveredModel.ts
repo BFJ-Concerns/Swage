@@ -22,6 +22,11 @@ context_window?: number | null,
  */
 output_limit?: number | null, reads_images?: boolean | null, supports_tools?: boolean | null,
 /**
+ * Whether the model can make several tool calls in a reply when allowed.
+ * This declaration does not grant permission to make them.
+ */
+several_tool_calls?: boolean | null,
+/**
  * The model's reasoning control: its levels and whether it can be
  * switched off.
  */

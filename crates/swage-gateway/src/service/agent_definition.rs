@@ -463,9 +463,15 @@ fn require_configured_model(state: &AppState, model_id: Option<&str>) -> Result<
         return Ok(());
     };
     let catalogue = state.active_config().models;
-    if catalogue.lookup(model_id).map_err(|_| GatewayError::ValidationError(
-        format!("Several models are named '{model_id}'. Use the model key instead.")
-    ))?.is_some() {
+    if catalogue
+        .lookup(model_id)
+        .map_err(|_| {
+            GatewayError::ValidationError(format!(
+                "Several models are named '{model_id}'. Use the model key instead."
+            ))
+        })?
+        .is_some()
+    {
         return Ok(());
     }
     let mut configured: Vec<&str> = catalogue.entries.keys().map(String::as_str).collect();
@@ -576,7 +582,9 @@ mod validation_tests {
 
         let mut named = definition("named");
         named.model_id = Some("Quick".into());
-        upsert_agent_definition(&state, named, "test", None).await.expect("a unique alias is accepted");
+        upsert_agent_definition(&state, named, "test", None)
+            .await
+            .expect("a unique alias is accepted");
         let mut configured = definition("roamer");
         configured.model_id = Some("local-small".into());
         upsert_agent_definition(&state, configured, "test", None)

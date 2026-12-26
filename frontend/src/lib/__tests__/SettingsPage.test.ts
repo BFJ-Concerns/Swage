@@ -72,7 +72,7 @@ function answersOf(given: Partial<ModelAnswers>): ModelAnswers {
   const byDefault: ModelAnswer = { answer: true, source: "protocol_default", why: "The default for its provider's protocol." };
   return {
     accepts_supplied_reasoning: byDefault, drops_earlier_reasoning: byDefault,
-    reads_images: byDefault, supports_tools: byDefault, ...given,
+    reads_images: byDefault, supports_tools: byDefault, effort_change_costs_cache: byDefault, ...given,
   };
 }
 
@@ -573,7 +573,7 @@ describe("SettingsPage", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Homelab proxy"]')!.click());
     await flushUi();
     const titles = [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .filter((button) => button.textContent?.trim() === "Read listing")
+      .filter((button) => button.textContent?.trim() === "Refresh models")
       .map((button) => [button.closest("[data-provider-id]")?.getAttribute("data-provider-id"), button.title]);
     expect(Object.fromEntries(titles)).toEqual({
       codex: "Ask the provider for its list of models now. For this provider Swage asks only when you do.",
@@ -584,7 +584,7 @@ describe("SettingsPage", () => {
   it("offers the model's reported effort levels and saves the selected level", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
-    settings.model_effort_choices[model] = { levels: ["low", "high", "xhigh"] };
+    settings.model_effort_choices[model] = { levels: ["low", "high", "xhigh"], served_default: "xhigh" };
     settings.models[model].default_effort = "max";
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -592,8 +592,9 @@ describe("SettingsPage", () => {
     await openProvider();
     const select = modelSetting(model, "Default effort");
     expect(Array.from(select.options).filter(option => !option.disabled).map(option => option.textContent))
-      .toEqual(["No effort", "Low", "High", "Extra high"]);
+      .toEqual(["Model default", "Low", "High", "Extra high"]);
     expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
+    expect(select.parentElement?.textContent).toContain("Swage sends Extra high instead.");
     choose(select, "xhigh");
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
@@ -649,7 +650,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = () => modelSetting(model, "Default effort");
-    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["Model default", "Off", "On"]);
     choose(select(), "medium");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model].default_effort).toBe("medium");
@@ -665,7 +666,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = modelSetting(model, "Default effort");
-    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["Model default", "Off", "On"]);
     expect(select.value).toBe("high");
     expect(select.selectedOptions[0].textContent).toBe("On");
   });
@@ -680,7 +681,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = () => modelSetting(model, "Default effort");
-    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["From listing (On)", "Off", "On"]);
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["Model default (On from listing)", "Off", "On"]);
     unmount(component);
     document.body.innerHTML = "";
     settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium", listed_default: "off" };
@@ -688,7 +689,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(select().options[0].textContent).toBe("From listing (Off)");
+    expect(select().options[0].textContent).toBe("Model default (Off from listing)");
   });
 
   it("shows no listed default where the listing's switch gives way to named levels", async () => {
@@ -703,7 +704,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = modelSetting(model, "Default effort");
-    expect(select.options[0].textContent).toBe("No effort");
+    expect(select.options[0].textContent).toBe("Model default");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
@@ -724,6 +725,41 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
+  it("shows sourced facts before opening settings and saves capability overrides without a default", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    const model = settings.models[key];
+    settings.providers.proxy.protocol = "anthropic";
+    model.answers = model.found = answersOf({
+      reads_images: { answer: false, source: "listing", why: "Text only" },
+      several_tool_calls: { answer: false, source: "not_known", why: "Inconclusive" },
+      effort: { answer: { control: "levels", levels: ["high"], can_disable: false }, source: "listing", why: "Listed" },
+    });
+    settings.model_effort_choices[key] = { levels: ["high"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const facts = document.querySelector(".model-facts")!;
+    expect(facts.textContent).toContain("Images No (From listing)");
+    expect(facts.textContent).toContain("Multiple calls per reply Unknown");
+    expect(facts.textContent).toContain("High · Cannot switch off (From listing)");
+    expect(document.querySelector(".model-settings")).toBeNull();
+    const effort = modelSetting(key, "Default effort");
+    expect([...effort.options].map(option => option.textContent)).toEqual(["Model default", "High"]);
+    choose(modelSetting(key, "Multiple tool calls per reply"), "true");
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    await flushUi();
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.several_tool_calls).toBe(true);
+    expect(saved.capabilities?.effort).toEqual({ control: "levels", levels: ["low", "high"], can_disable: false });
+    expect(saved.default_effort).toBeFalsy();
   });
 
   it("states an answer the gateway found for a model with where it came from", async () => {
@@ -765,7 +801,7 @@ describe("SettingsPage", () => {
     openModelSettings("proxy:MixedCase-Model");
     await flushUi();
     expect(document.body.textContent).toContain("Uses OpenAI's Responses API. Swage asked the model, and this API answered.");
-    expect(document.body.textContent).toContain("Makes several tool calls in one reply when it is let.");
+    expect(document.body.textContent).toContain("Multiple calls per reply Yes (Found by a check)");
 
     const again = () => document.querySelector<HTMLButtonElement>('button[aria-label="Check proxy:MixedCase-Model again"]')!;
     let answer!: (checked: ModelCheckResponse) => void;
@@ -1214,7 +1250,7 @@ describe("SettingsPage", () => {
     flushSync(() => buttonNamed("Add model").click());
     await vi.waitFor(() => {
       const select = modelSetting("proxy:added-model", "Default effort") as HTMLSelectElement | null;
-      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["No effort", "Low", "Extra high"]);
+      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["Model default", "Low", "Extra high"]);
     });
     const asked = vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0];
     expect(asked.protocol).toBe("openai");
@@ -1342,7 +1378,7 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(sent.protocol).toBe("plugin");
     expect(sent.adapter).toBe("catalogue-provider/catalogue");
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
     expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", undefined, expect.objectContaining({
       protocol: "plugin",
@@ -1381,7 +1417,7 @@ describe("SettingsPage", () => {
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     });
-    buttonNamed("Read listing").click(); await flushUi();
+    buttonNamed("Refresh models").click(); await flushUi();
     expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", undefined, expect.objectContaining({
       protocol: "plugin",
       adapter: "providers.archive",
@@ -1808,7 +1844,7 @@ describe("SettingsPage", () => {
     const destination = "https://new-endpoint.example/v1";
     type(baseUrl, destination);
     await waitForSaveCall();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();
 
@@ -2557,7 +2593,7 @@ describe("SettingsPage", () => {
     policy.value = "refuse";
     policy.dispatchEvent(new Event("change", { bubbles: true }));
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({
@@ -3090,7 +3126,7 @@ describe("SettingsPage", () => {
     await flushUi();
     buttonContaining("Add this provider").click();
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -3117,7 +3153,7 @@ describe("SettingsPage", () => {
     await flushUi();
     buttonContaining("Use the Anthropic Messages API.").click();
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();

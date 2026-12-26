@@ -3005,6 +3005,7 @@ offered = false
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    several_tool_calls: None,
                     short_replies: None,
                     effort_change_costs_cache: None,
                 },

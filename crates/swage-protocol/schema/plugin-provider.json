@@ -222,6 +222,13 @@
             "null"
           ]
         },
+        "several_tool_calls": {
+          "description": "Whether the model can make several tool calls in a reply when allowed.\nThis declaration does not grant permission to make them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supports_tools": {
           "type": [
             "boolean",

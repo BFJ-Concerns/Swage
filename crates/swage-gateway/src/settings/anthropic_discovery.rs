@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::DiscoveredModel;
 use crate::error::ApiError;
-use swage_protocol::client::settings::ListedCapabilities;
+use swage_protocol::client::settings::{Effort, EffortCapability, ListedCapabilities};
 
 #[derive(Deserialize)]
 struct Page {
@@ -19,6 +19,58 @@ struct Model {
     swage: Option<serde_json::Value>,
     id: String,
     display_name: String,
+    #[serde(default)]
+    capabilities: serde_json::Value,
+}
+
+impl Model {
+    fn listed(&self) -> ListedCapabilities {
+        let supported = |path: &str| {
+            self.capabilities
+                .pointer(path)
+                .and_then(serde_json::Value::as_bool)
+        };
+        // Anthropic lists each level separately. Absence of the optional
+        // xhigh field is not permission to offer it.
+        let effort = match supported("/effort/supported") {
+            Some(false) => Some(EffortCapability::None),
+            Some(true) => {
+                let levels: Vec<_> = Effort::ALL
+                    .into_iter()
+                    .filter(|level| {
+                        *level != Effort::Off
+                            && supported(&format!("/effort/{}/supported", level.as_str()))
+                                == Some(true)
+                    })
+                    .collect();
+                (!levels.is_empty()).then(|| EffortCapability::Levels {
+                    levels,
+                    can_disable: supported("/thinking/types/disabled/supported").unwrap_or_else(
+                        || {
+                            matches!(
+                                swage_config::effort_control::anthropic_effort_capability(&self.id),
+                                Some(EffortCapability::Levels {
+                                    can_disable: true,
+                                    ..
+                                })
+                            )
+                        },
+                    ),
+                })
+            }
+            None => None,
+        };
+        super::model_listing::read_swage_block(
+            self.swage.as_ref(),
+            [ListedCapabilities {
+                name: super::model_listing::string_value(&self.display_name),
+                reads_images: supported("/image_input/supported"),
+                reasons: supported("/thinking/supported"),
+                effort,
+                ..ListedCapabilities::default()
+            }],
+        )
+    }
 }
 
 pub(super) async fn discover_models(
@@ -52,14 +104,8 @@ pub(super) async fn discover_models(
             .await
             .map_err(|error| call.unreadable(error))?;
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
+            listed: model.listed(),
             id: model.id,
-            listed: super::model_listing::read_swage_block(
-                model.swage.as_ref(),
-                [ListedCapabilities {
-                    name: super::model_listing::string_value(&model.display_name),
-                    ..ListedCapabilities::default()
-                }],
-            ),
         }));
         if !page.has_more {
             return Ok(models);
@@ -72,4 +118,32 @@ pub(super) async fn discover_models(
                 })?,
         );
     }
+}
+
+#[test]
+fn anthropic_lists_each_level_and_thinking_off_separately() {
+    let mut model: Model = serde_json::from_value(serde_json::json!({
+        "id": "claude-opus-4-6", "display_name": "Opus",
+        "capabilities": {
+            "image_input": {"supported":true},
+            "thinking":{"supported":true,"types":{"disabled":{"supported":false}}},
+            "effort":{"supported":true,"high":{"supported":true},"max":{"supported":false}}
+        }
+    }))
+    .unwrap();
+    let listed = model.listed();
+    assert_eq!(listed.reads_images, Some(true));
+    assert_eq!(
+        listed.effort.unwrap().levels_served_as_asked(),
+        [Effort::High]
+    );
+    model.capabilities["thinking"]["types"]["disabled"]["supported"] = true.into();
+    assert_eq!(
+        model.listed().effort.unwrap().levels_served_as_asked(),
+        [Effort::Off, Effort::High]
+    );
+    model.capabilities["effort"]["supported"] = false.into();
+    assert_eq!(model.listed().effort, Some(EffortCapability::None));
+    model.capabilities = serde_json::Value::Null;
+    assert!(model.listed().effort.is_none());
 }

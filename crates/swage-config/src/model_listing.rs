@@ -429,7 +429,10 @@ impl ModelCatalogConfig {
             .map(|(_, row)| (row.provider_id.clone(), row.model_id.clone()))
             .collect();
         // A new listing key must not take over a name already used in an agent or workflow.
-        let aliases: HashSet<_> = rows.iter().flat_map(|(_, row)| row.aliases.iter().cloned()).collect();
+        let aliases: HashSet<_> = rows
+            .iter()
+            .flat_map(|(_, row)| row.aliases.iter().cloned())
+            .collect();
         let mut entries = HashMap::new();
         let mut withheld = HashMap::new();
         for (key, mut row) in rows {

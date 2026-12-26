@@ -95,7 +95,17 @@
       .then((answer) => { if (ask === capabilityAsk) capabilities = { request, answer }; })
       .catch((err) => console.error("Failed to read the provider's model capabilities:", err));
   });
-  const effortChoices = $derived({ ...modelEffortChoices, ...capabilities?.answer.effort_choices });
+  // The draft endpoint resolves the available choices. Only the saved
+  // catalogue also knows how a saved, unavailable default was adjusted.
+  const effortChoices = $derived.by(() => {
+    const choices = { ...modelEffortChoices };
+    for (const [key, draft] of Object.entries(capabilities?.answer.effort_choices ?? {})) {
+      const saved = modelEffortChoices[key];
+      const sameLevels = saved?.switch_on === draft.switch_on && saved?.levels.join() === draft.levels.join();
+      choices[key] = sameLevels ? { ...draft, served_default: saved.served_default } : draft;
+    }
+    return choices;
+  });
   const sendsEarlierReasoning = $derived(capabilities?.answer.sends_earlier_reasoning ?? false);
   // A provider that cannot be sent earlier reasoning has no setting for it:
   // one its rows carried from another protocol is dropped, not saved.
@@ -384,7 +394,7 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement protocol={provider.protocol} {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

@@ -2708,11 +2708,9 @@ fn refuse_a_name_two_models_would_share(
     keys.sort_unstable();
     for key in &keys {
         let held = prior.get(*key).map_or(&[][..], |model| &model.aliases);
-        for name in next[*key]
-            .aliases
-            .iter()
-            .filter(|name| !held.contains(name) || (next.contains_key(*name) && !prior.contains_key(*name)))
-        {
+        for name in next[*key].aliases.iter().filter(|name| {
+            !held.contains(name) || (next.contains_key(*name) && !prior.contains_key(*name))
+        }) {
             if name.trim().is_empty() {
                 return Err(ApiError::validation(format!(
                     "models.{key}.aliases: a model's name cannot be empty. Leave it out and the \
@@ -4173,7 +4171,13 @@ mod tests {
         let mut extra = shadow.models["kept"].clone();
         extra.model_id = "new-wire".into();
         shadow.models.insert("Workhorse".into(), extra);
-        assert!(save_settings(&state, shadow).await.unwrap_err().message().contains("key of another model"));
+        assert!(
+            save_settings(&state, shadow)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("key of another model")
+        );
         let shared = save_settings(&state, naming(&["Workhorse"]))
             .await
             .unwrap_err();
@@ -5582,6 +5586,7 @@ mod tests {
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    several_tool_calls: None,
                     short_replies: None,
                     effort_change_costs_cache: None,
                 },
@@ -5650,6 +5655,7 @@ mod tests {
                         reads_images: None,
                         effort_parameters: None,
                         supports_tools: None,
+                        several_tool_calls: None,
                         short_replies: None,
                         effort_change_costs_cache: None,
                     },
@@ -6665,6 +6671,7 @@ mod tests {
                 reads_images: None,
                 effort_parameters: None,
                 supports_tools: None,
+                several_tool_calls: None,
                 short_replies: None,
                 effort_change_costs_cache: None,
             },

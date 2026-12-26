@@ -397,6 +397,11 @@ pub struct ListedCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub supports_tools: Option<bool>,
+    /// Whether the model can make several tool calls in a reply when allowed.
+    /// This declaration does not grant permission to make them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<bool>,
     /// The model's reasoning control: its levels and whether it can be
     /// switched off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +451,7 @@ impl ListedCapabilities {
             output_limit,
             reads_images,
             supports_tools,
+            several_tool_calls,
             effort,
             default_effort,
             effort_parameters,
@@ -459,6 +465,7 @@ impl ListedCapabilities {
         self.output_limit = self.output_limit.or(output_limit);
         self.reads_images = self.reads_images.or(reads_images);
         self.supports_tools = self.supports_tools.or(supports_tools);
+        self.several_tool_calls = self.several_tool_calls.or(several_tool_calls);
         self.effort = self.effort.take().or(effort);
         self.default_effort = self.default_effort.or(default_effort);
         self.effort_parameters = self.effort_parameters.take().or(effort_parameters);
@@ -754,9 +761,12 @@ pub struct ModelAnswers {
     pub drops_earlier_reasoning: ModelAnswer,
     pub reads_images: ModelAnswer,
     pub supports_tools: ModelAnswer,
-    /// Whether the model makes several tool calls in one reply when it is
-    /// let; unset until a check has asked. A turn asks for one at a time
-    /// whatever this says.
+    /// The effort control a request can carry, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub effort: Option<ModelAnswer<EffortCapability>>,
+    pub effort_change_costs_cache: ModelAnswer,
+    /// Whether the model can make several tool calls when allowed, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub several_tool_calls: Option<ModelAnswer>,
@@ -917,6 +927,11 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub supports_tools: Option<bool>,
+    /// Whether the model can make several tool calls in a reply when allowed.
+    /// This declaration does not grant permission to make them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<bool>,
     /// Where a request puts the model's effort level and its on/off
     /// switch; absent, what the provider's model listing declares applies,
     /// else the adapter's own field. Only Chat Completions adapters (the

@@ -6,6 +6,9 @@
   together: all the provider has, or all a search found.
 -->
 <script lang="ts">
+  import ModelEffortOverride from "./ModelEffortOverride.svelte";
+  import type { ProviderProtocol } from "../../protocol/ProviderProtocol";
+  import type { EffortChoices } from "../../protocol/EffortChoices";
   import Icon from "../Icon.svelte";
   import { checkProviderModel } from "../../api/settings";
   import { settingsLabels } from "../../protocol/settings-labels";
@@ -14,12 +17,13 @@
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
   import type { ModelAnswer as SettledAnswer } from "../../protocol/ModelAnswer";
-  import { statedAnswer } from "../../model-answer-words";
+  import { statedAnswer, answerSourceWords } from "../../model-answer-words";
   import type { ModelSettings, SettingsResponse } from "../../types";
   import { ownName } from "../../model-names";
 
   interface Props {
     context: SettingsResponse["context"];
+    protocol: ProviderProtocol;
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
@@ -58,7 +62,7 @@
     nameRefusal: (modelKey: string, name: string) => string | null;
   }
 
-  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
+  let { context, protocol, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
   let query = $state("");
@@ -217,14 +221,52 @@
   const readsImagesLabel = settingsLabels["models.*.capabilities.reads_images"];
   const supportsToolsLabel = settingsLabels["models.*.capabilities.supports_tools"];
   const effortCacheLabel = settingsLabels["models.*.capabilities.effort_change_costs_cache"];
-  type ModelAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning" | "reads_images" | "supports_tools" | "effort_change_costs_cache";
+  type ModelAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning" | "reads_images" | "supports_tools" | "several_tool_calls" | "effort_change_costs_cache";
   const answerWords: Record<ModelAnswer, { yes: string; no: string }> = {
     accepts_supplied_reasoning: { yes: "Accepted", no: "Not accepted" },
     drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
     reads_images: { yes: "Reads images", no: "Text only" },
+    several_tool_calls: { yes: "Yes", no: "No" },
     supports_tools: { yes: "Takes tools", no: "No tools" },
     effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
+
+  const factLabels: Record<ModelAnswer, string> = {
+    reads_images: "Images", supports_tools: "Tools", several_tool_calls: "Multiple calls per reply",
+    accepts_supplied_reasoning: "Supplied reasoning", drops_earlier_reasoning: "Earlier reasoning",
+    effort_change_costs_cache: "Prompt cache after changing effort",
+  };
+  const factFields = Object.keys(factLabels) as ModelAnswer[];
+
+  function fact(model: ModelSettings, field: ModelAnswer): string {
+    const own = model.capabilities?.[field];
+    const found = model.found?.[field] ?? model.answers?.[field];
+    if (own == null && (!found || found.source === "not_known")) return "Unknown";
+    const answer = own ?? found?.answer;
+    const words = answerWords[field];
+    const source = own != null ? "Your setting" : answerSourceWords[found!.source];
+    const value = field === "reads_images" || field === "supports_tools"
+      ? (answer ? "Yes" : "No") : (answer ? words.yes : words.no);
+    return `${value} (${source})`;
+  }
+
+  function effortFact(model: ModelSettings, choices: EffortChoices): string {
+    const found = model.found?.effort ?? model.answers?.effort;
+    const source = model.capabilities?.effort ? "Your setting" : found ? answerSourceWords[found.source] : null;
+    if (!source) return "Unknown";
+    const levels = choices.levels.filter(level => level !== "off").map(level => effortLabels[level]);
+    const control = choices.switch_on ? "On or off" : levels.length
+      ? `${levels.join(", ")} · ${choices.levels.includes("off") ? "Can switch off" : "Cannot switch off"}`
+      : "No effort setting";
+    return `${control} (${source})`;
+  }
+
+  function defaultLabel(choices: EffortChoices): string {
+    const level = choices.listed_default;
+    if (!level || (!choices.switch_on && !choices.levels.includes(level))) return "Model default";
+    const label = choices.switch_on && level !== "off" ? "On" : effortLabels[level];
+    return `Model default (${label} from listing)`;
+  }
 
   /**
    * The option that clears a row's own answer, naming the answer it then
@@ -235,7 +277,7 @@
   function inheritedLabel(field: ModelAnswer, listed: boolean | null | undefined, answer: ProtocolDefault | null, found?: SettledAnswer | null): string {
     if (found) return statedAnswer(found, answerWords[field]);
     if (listed != null) return `From listing (${listed ? answerWords[field].yes : answerWords[field].no})`;
-    if (!answer) return "Protocol default";
+    if (!answer) return field === "several_tool_calls" ? "Automatic (unknown)" : "Protocol default";
     return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
   }
 
@@ -309,7 +351,7 @@
       disabled={isPersisting || !!missingSignIn}
       onclick={() => onrefresh(providerId)}
       title={listingReadOnItsOwn ? "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour." : "Ask the provider for its list of models now. For this provider Swage asks only when you do."}
-    ><Icon name="retry" /><span>Read listing</span></button>
+    ><Icon name="retry" /><span>Refresh models</span></button>
   </div>
   <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
   {#if missingSignIn}<p class="sign-in-guidance warning">These models cannot be used until the {missingSignIn} is signed in.</p>{/if}
@@ -391,6 +433,14 @@
             onclick={() => (openModel = open ? null : modelKey)}
           ><Icon name="chevron-down" /></button>
         </div>
+        {#if model.answers || model.found}
+          <dl class="model-facts">
+            {#each factFields as field (field)}
+              <div><dt>{factLabels[field]}</dt> <dd>{fact(model, field)}</dd></div>
+            {/each}
+            <div><dt>Effort</dt> <dd>{effortFact(model, choices)}</dd></div>
+          </dl>
+        {/if}
         {#if open}
           {@const refusedName = model.aliases.map((name) => nameRefusal(modelKey, name)).find((reason) => reason) ?? null}
           {@const others = otherNames(modelKey, model)}
@@ -430,11 +480,10 @@
             {/if}
             {#if canBeChecked && model.answers}
               {@const check = checks[modelKey]}
-              {@const { api, several_tool_calls: severalCalls } = model.answers}
+              {@const { api } = model.answers}
               <div class="found">
                 {#if api}<p>Uses OpenAI's {apiWords[api.answer]} API. {api.why}</p>{/if}
                 {#if model.checked?.through?.length}<p>Checked through {model.checked.through.join(", ")}.</p>{/if}
-                {#if severalCalls && severalCalls.source === "check"}<p>{severalCalls.answer ? "Makes several tool calls in one reply when it is let." : "Makes one tool call in a reply."} Swage asks for one at a time.</p>{/if}
                 <div class="check-line">
                   <button type="button" class="btn small" disabled={check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
                   <small>Sends the model a few small requests to find out what it does here. They are listed with your other model calls. What you set below still wins.</small>
@@ -446,7 +495,7 @@
               <div class="detail">
                 <label for={`${modelKey}-effort`}>{effortLabel}</label>
                 <select id={`${modelKey}-effort`} class="input" aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
-                  <option value={undefined}>{choices.listed_default ? `From listing (${choices.switch_on ? (choices.listed_default === "off" ? "Off" : "On") : effortLabels[choices.listed_default]})` : "No effort"}</option>
+                  <option value={undefined}>{defaultLabel(choices)}</option>
                   {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
                     <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
                   {/if}
@@ -456,11 +505,21 @@
                   <!-- A switch takes no level: any level but off switches it on, so a saved level is kept as on. -->
                   {#if switchOn}<option value={switchOn}>On</option>{/if}
                 </select>
-                <small>How hard the model reasons when a session does not say.</small>
+                <small>
+                  {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
+                    {@const served = modelEffortChoices[modelKey]?.served_default}
+                    {served ? `Swage sends ${effortLabels[served]} instead.` : efforts.length ? "Swage uses the nearest supported effort." : "Swage sends no effort setting."}
+                  {:else if !model.default_effort && !choices.listed_default}
+                    Swage sends no effort setting. The model chooses how much to reason.
+                  {:else}
+                    Used unless the conversation sets its own effort.
+                  {/if}
+                </small>
               </div>
             {/if}
-            {#if efforts.length || switchOn}
-              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null)}
+            <ModelEffortOverride {model} {modelKey} {protocol} labels={effortLabels} />
+            {#if efforts.length || switchOn || model.capabilities?.effort_change_costs_cache != null}
+              {@render answerSetting(modelKey, model, "effort_change_costs_cache", effortCacheLabel, "Whether a request at another effort than the one before loses the provider's prompt cache, so the next request pays for the whole conversation again. Where it is lost, changing a session's effort asks first.", model.listed?.effort_change_costs_cache, effortChangeCostsCache?.[modelKey] ?? null, model.found?.effort_change_costs_cache)}
             {/if}
             {#if supportsReasoningReplay}
               <div class="detail">
@@ -480,6 +539,7 @@
               {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages, model.found?.reads_images)}
             {/if}
             {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools, model.found?.supports_tools)}
+            {@render answerSetting(modelKey, model, "several_tool_calls", "Multiple tool calls per reply", "Records what the model supports. This does not change how many calls Swage allows.", model.listed?.several_tool_calls, null, model.found?.several_tool_calls)}
             {#if !model.from_listing}
               <div class="detail remove">
                 <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
@@ -638,6 +698,23 @@
 
   .disclose[aria-expanded="true"] :global(svg) {
     rotate: 180deg;
+  }
+
+  .model-facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-4);
+    margin: 0 0 var(--space-3) calc(2.25rem + var(--space-3));
+    font-size: var(--font-label-md);
+  }
+
+  .model-facts dt, .model-facts dd {
+    display: inline;
+    margin: 0;
+  }
+
+  .model-facts dd {
+    color: var(--ink-soft);
   }
 
   .model-settings {
