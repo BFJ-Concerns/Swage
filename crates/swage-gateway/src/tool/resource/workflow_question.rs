@@ -22,9 +22,10 @@ pub(super) const WORKFLOW_QUESTION: ResourceRoutes = ResourceRoutes {
         which operation answers it:\n\
         - An entry in the run's `holds` whose `state` is `open` is a decision: `content` is \
         the question and `verdicts` the only answers it takes. Answer it with \
-        `answer_workflow_run_hold`, giving the entry's `id` as `hold_id` and one of its \
-        verdicts. Any other answer is refused and kept on the run's record, and the run goes \
-        on waiting.\n\
+        `answer_workflow_run_hold`. In `body`, give the entry's `id` as `hold_id` and one of \
+        its `verdicts` as `verdict`. An optional string `note` goes to the script alongside \
+        the verdict. Blank counts as absent. Only the verdict decides acceptance. A verdict \
+        outside the set is recorded and refused, leaving the hold open.\n\
         - A `journal` entry of kind `await_event` whose `status` is `started` is a script \
         waiting for an event of one of the `kinds` its `request` names. Send it with \
         `post_workflow_run_event`, giving one of those kinds and the `payload` the script \

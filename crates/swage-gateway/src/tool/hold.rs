@@ -36,18 +36,18 @@ impl Tool for WorkflowHoldTool {
     }
 
     fn description(&self) -> &str {
-        "Read and answer the decision holds workflow runs in this session's topic are waiting on; \
-         `workflow_question` answers one in another topic in the person's place, when they ask. Use action=list to see \
-         every open hold with its question and the verdicts it accepts, and action=answer with a \
-         hold and one of that hold's verdicts to release the waiting run. An answer outside the \
-         hold's accepted set is refused with feedback and the hold keeps waiting."
+        "List and answer open decisions (holds) on workflow runs in this session's topic. \
+         You answer as yourself. To answer in the person's place at their request, use \
+         `workflow_question`. Use action=list to see each hold's `id`, question (`content`) \
+         and `verdicts`. With action=answer, give `hold_id`, `verdict` and optionally a \
+         `note`. An accepted verdict settles the hold and lets the script continue. Any \
+         other verdict is recorded and refused with feedback, leaving the hold open."
     }
 
     fn about_other_tools(&self) -> &[AboutOtherTools] {
         &[AboutOtherTools {
             tools: &["workflow_question"],
-            text: "; `workflow_question` answers one in another topic in the person's place, \
-                   when they ask",
+            text: " To answer in the person's place at their request, use `workflow_question`.",
         }]
     }
 
@@ -56,10 +56,14 @@ impl Tool for WorkflowHoldTool {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "answer"]},
-                "hold_id": {"type": "string", "description": "The hold to answer (action=answer)."},
+                "hold_id": {"type": "string", "description": "For action=answer, the UUID from holds[].id."},
                 "verdict": {
                     "type": "string",
-                    "description": "One of the hold's accepted verdicts (action=answer)."
+                    "description": "For action=answer, one of this hold's verdicts."
+                },
+                "note": {
+                    "type": "string",
+                    "description": "For action=answer, optional text the script receives beside the verdict. Blank counts as absent. Only the verdict decides acceptance."
                 }
             },
             "required": ["action"]
