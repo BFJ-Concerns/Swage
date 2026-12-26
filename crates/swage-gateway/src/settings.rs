@@ -2675,6 +2675,22 @@ pub async fn restart_gateway(
             ))
         })?;
     let answer = restart_status(state).await?;
+    // The turn that asked, where one did, for it to end as completed.
+    let requester = match caller.and_then(|agent| Some((agent.session_id, agent.turn_id?))) {
+        Some((session_id, turn_id)) => match state.storage.get_turn(turn_id).await {
+            Ok(turn) => turn.map(|turn| crate::state::RestartRequester {
+                session_id,
+                thread_id: turn.thread_id,
+                turn_id,
+                agent_id: turn.agent_id,
+            }),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read the turn that asked for a restart");
+                None
+            }
+        },
+        None => None,
+    };
     // Nothing is waited for from here on, or a stop asked for meanwhile
     // would be turned into a restart.
     if state.shutdown_signal.is_cancelled() {
@@ -2682,16 +2698,8 @@ pub async fn restart_gateway(
             "the gateway is already stopping".to_owned(),
         ));
     }
-    if let Some(agent) = caller
-        && let Some(turn_id) = agent.turn_id
-        && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
-    {
-        state.set_restart_requester(crate::state::RestartRequester {
-            session_id: agent.session_id,
-            thread_id: turn.thread_id,
-            turn_id,
-            agent_id: turn.agent_id,
-        });
+    if let Some(requester) = requester {
+        state.set_restart_requester(requester);
     }
     state.begin_restart();
     Ok(answer)

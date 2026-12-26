@@ -2728,6 +2728,53 @@ mod tests {
         refused("no longer leads to");
     }
 
+    /// A stop asked for while a restart an agent wants is still being
+    /// prepared stands: the gateway stops, and does not start again.
+    #[tokio::test]
+    async fn a_stop_asked_for_while_a_restart_is_prepared_stays_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let mut state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all([]),
+            None,
+            root.clone(),
+        );
+        state.fresh_start = Some(Arc::new(FreshStart {
+            program: std::env::current_exe().unwrap(),
+            port: None,
+            host: None,
+            named_root: root.clone(),
+            root_identity: directory_identity(&root),
+            key_from_environment: true,
+        }));
+        let agent = crate::config_change::AgentCaller {
+            tool: "settings",
+            session_id: uuid::Uuid::new_v4(),
+            agent_id: "default".into(),
+            policy: None,
+            turn_id: Some(uuid::Uuid::new_v4()),
+        };
+
+        // The store is busy, so the restart waits to read the turn that asked.
+        let busy = storage.db.lock().await;
+        let restarting = tokio::spawn({
+            let state = state.clone();
+            async move { crate::settings::restart_gateway(&state, Some(&agent)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!restarting.is_finished());
+        state.end_run("the gateway is stopping".to_owned(), false);
+        drop(busy);
+
+        assert!(restarting.await.unwrap().is_err());
+        assert!(!state.restart_asked());
+    }
+
     /// A 0.0.7 store names a skill's directory beneath the data root as
     /// its path read; start reaches the root through the directory it
     /// holds. The answer for an unchanged skill is carried through that
