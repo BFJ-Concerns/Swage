@@ -182,6 +182,7 @@ impl Drop for ThreadEvents {
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>>>;
+type Answer = oneshot::Receiver<Result<Value, ClientError>>;
 
 /// Multiplexed line-delimited JSON-RPC client.
 #[derive(Clone)]
@@ -281,7 +282,37 @@ impl AppServerClient {
         self.closed.cancelled().await;
     }
 
+    /// How long the server is given to answer a request.
+    pub fn time_limit(&self) -> Duration {
+        self.timeout
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let (id, answer) = self.ask(method, params).await?;
+        tokio::select! {
+            biased;
+            answered = self.answer_to(id, answer) => answered,
+            () = tokio::time::sleep(self.timeout) => {
+                self.pending.lock().await.remove(&id);
+                Err(ClientError::Timeout {
+                    method: method.to_string(),
+                })
+            }
+        }
+    }
+
+    /// [`Self::request`], waiting for the answer for as long as the server
+    /// runs: for a request whose late answer still says something has begun.
+    pub async fn request_until_answered(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ClientError> {
+        let (id, answer) = self.ask(method, params).await?;
+        self.answer_to(id, answer).await
+    }
+
+    async fn ask(&self, method: &str, params: Value) -> Result<(u64, Answer), ClientError> {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -293,18 +324,16 @@ impl AppServerClient {
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
+        Ok((id, rx))
+    }
+
+    async fn answer_to(&self, id: u64, answer: Answer) -> Result<Value, ClientError> {
         tokio::select! {
             biased;
-            answered = rx => answered.unwrap_or(Err(ClientError::Closed)),
+            answered = answer => answered.unwrap_or(Err(ClientError::Closed)),
             () = self.closed.cancelled() => {
                 self.pending.lock().await.remove(&id);
                 Err(ClientError::Closed)
-            }
-            () = tokio::time::sleep(self.timeout) => {
-                self.pending.lock().await.remove(&id);
-                Err(ClientError::Timeout {
-                    method: method.to_string(),
-                })
             }
         }
     }

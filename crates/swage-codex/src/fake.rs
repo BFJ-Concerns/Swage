@@ -49,6 +49,9 @@ impl Opened {
 /// A scenario that keeps the server open goes on answering, with an empty
 /// result, whatever it is asked after the last step.
 ///
+/// A `wait_ms` among the frames to send holds back the ones after it for that
+/// long.
+///
 /// A thread opened under a named permission profile is reported to run under
 /// it, as the real server reports it, unless the scenario says otherwise.
 pub async fn run_scenario<R, W>(
@@ -114,6 +117,11 @@ where
                     .write_all(b"\n")
                     .await
                     .map_err(|error| error.to_string())?;
+                continue;
+            }
+            if let Some(wait) = scripted.get("wait_ms").and_then(Value::as_u64) {
+                output.flush().await.map_err(|error| error.to_string())?;
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                 continue;
             }
             let mut frame = scripted.clone();

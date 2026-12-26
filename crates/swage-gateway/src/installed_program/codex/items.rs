@@ -7,7 +7,9 @@
 
 use serde_json::{Value, json};
 use swage_agent::{OwnCall, OwnCallEnd};
-use swage_protocol::client::conversation::ToolExecution;
+use swage_protocol::client::conversation::{
+    ToolCompletion, ToolExecution, ToolExecutionStage, ToolOutcome,
+};
 
 use super::super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
 use super::requests::writes_a_file;
@@ -42,15 +44,40 @@ fn noted(piece: &Piece) -> Heard {
     }
 }
 
-/// `piece` of Codex's work, which had not ended when the turn did. What its
+/// `piece` of Codex's work, which had not ended when the turn did and was
+/// told to stop with it. `ended` is what Codex has said of its end since, and
+/// `stopped` whether Codex says that nothing of its thread goes on. What its
 /// model had only called for was never begun.
-pub(super) fn cut_off(piece: &Piece) -> Heard {
+pub(super) fn cut_off(piece: &Piece, ended: Option<Heard>, stopped: bool) -> Heard {
     if piece.is_bare_call() {
-        noted(piece)
-    } else {
-        over(piece)
+        return noted(piece);
     }
+    let said = ended.is_some();
+    let mut told = ended.unwrap_or_else(|| over(piece));
+    if let Heard::Did { end, .. } = &mut told {
+        if said && end.execution.outcome != ToolOutcome::Failed {
+            // It was done, or declined, before it could be stopped.
+        } else if said || stopped {
+            end.execution = ToolExecution::cancelled(true);
+        } else {
+            end.execution = NOT_KNOWN;
+            if let Value::Object(result) = &mut end.result {
+                result.insert("note".to_owned(), MAY_GO_ON.into());
+            }
+        }
+    }
+    told
 }
+
+/// How something ended that Codex did not say it had stopped.
+const NOT_KNOWN: ToolExecution = ToolExecution {
+    outcome: ToolOutcome::Failed,
+    stage: ToolExecutionStage::Unknown,
+    completion: ToolCompletion::Unknown,
+};
+
+const MAY_GO_ON: &str =
+    "Codex did not confirm that this was stopped with its turn, so it may still be running.";
 
 /// `item` of Codex's work as something it does itself, where it is that. A
 /// call of the session's own tool is in the turn's record already, and what
@@ -172,16 +199,14 @@ fn bare_call(item: &Value) -> Option<OwnCall> {
 }
 
 /// Whether `item`, just begun, already says what it does. Codex begins some
-/// before it knows, and those are told once they are done.
+/// before it knows, and a patch while its model still adds to it, and those
+/// are told once they are done.
 fn is_told_whole(item: &Value) -> bool {
     match item["type"].as_str() {
-        Some("fileChange") => item["changes"]
-            .as_array()
-            .is_some_and(|all| !all.is_empty()),
         Some("webSearch") => item["query"]
             .as_str()
             .is_some_and(|query| !query.is_empty()),
-        Some("imageGeneration") => false,
+        Some("fileChange" | "imageGeneration") => false,
         _ => true,
     }
 }

@@ -55,6 +55,11 @@ impl Piece {
         }
     }
 
+    /// The item's id, or the call's.
+    pub(super) fn id(&self) -> Option<&str> {
+        self.item["id"].as_str().or(self.item["call_id"].as_str())
+    }
+
     /// Whether Codex's model called for it and Codex showed no item for it.
     pub(super) fn is_bare_call(&self) -> bool {
         self.item.get("call_id").is_some()

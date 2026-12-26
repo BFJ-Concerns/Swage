@@ -24,6 +24,7 @@ use super::super::program::Program;
 use super::super::{ATTEMPT_ROUTE, run_turn};
 use super::*;
 use crate::test_support::NamedTool;
+use swage_protocol::client::conversation::{ToolCompletion, ToolOutcome};
 use swage_tool::dispatch::ToolDispatcher;
 
 fn permissions(allow: &[&str], approval: &[&str]) -> PermissionConfig {
@@ -93,6 +94,10 @@ fn workspace_reach() -> swage_sandbox::SandboxConfig {
 struct Granted {
     reach: swage_sandbox::SandboxConfig,
     once_asked: Option<swage_sandbox::SandboxConfig>,
+    /// How long the record takes to say what it grants by then, the first
+    /// time it is asked.
+    takes_once_asked: std::time::Duration,
+    has_said: std::sync::atomic::AtomicBool,
     asked: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -100,6 +105,13 @@ struct Granted {
 impl crate::turn::GrantedReach for Granted {
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let asked = self.asked.load(std::sync::atomic::Ordering::SeqCst);
+        if asked
+            && !self
+                .has_said
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(self.takes_once_asked).await;
+        }
         let once_asked = self.once_asked.as_ref().filter(|_| asked);
         Ok(once_asked.unwrap_or(&self.reach).clone())
     }
@@ -112,6 +124,7 @@ struct Scripted {
     config: AgentConfig,
     reach: swage_sandbox::SandboxConfig,
     reach_once_asked: Option<swage_sandbox::SandboxConfig>,
+    reach_takes_once_asked: std::time::Duration,
     effort: Option<ResolvedEffort>,
     fail_audit_writes: bool,
     cancellation: CancellationToken,
@@ -208,6 +221,7 @@ impl Scripted {
             config: workspace_config(),
             reach: workspace_reach(),
             reach_once_asked: None,
+            reach_takes_once_asked: std::time::Duration::ZERO,
             effort: None,
             fail_audit_writes: false,
             cancellation: CancellationToken::new(),
@@ -316,6 +330,8 @@ impl Scripted {
             reach: Some(Arc::new(Granted {
                 reach: self.reach,
                 once_asked: self.reach_once_asked,
+                takes_once_asked: self.reach_takes_once_asked,
+                has_said: Default::default(),
                 asked: Arc::clone(&asked),
             })),
             program: Program::Codex,
@@ -2196,6 +2212,14 @@ fn answered(id: &str, decision: &str, then: Vec<Value>) -> Value {
     })
 }
 
+/// Codex stops the commands left running on `thread`.
+fn commands_stopped(thread: &str) -> Value {
+    json!({
+        "receive":{"method":"thread/backgroundTerminals/clean","params":{"threadId":thread}},
+        "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+    })
+}
+
 fn interrupted() -> Value {
     json!({
         "receive":{"method":"turn/interrupt","params":{"threadId":"fake-thread","turnId":"fake-turn"}},
@@ -2604,6 +2628,123 @@ async fn a_grant_withdrawn_mid_turn_stops_codex() {
     .run()
     .await;
     assert_eq!(ran.result.expect("the turn completes").response, "done");
+}
+
+/// A grant withdrawn just as a reply that has to be asked for again ends
+/// still stops the turn: the thread it would go on in is as open as it
+/// started.
+#[tokio::test]
+async fn a_grant_withdrawn_as_a_round_ends_stops_the_next_one() {
+    let mut refused = vec![
+        json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"not json"}}),
+    ];
+    refused.push(json!({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed"}}}));
+    let ran = Scripted {
+        config: schema_config(),
+        dispatcher: attended_workspace(asked_about()),
+        grants_change_at_a_question: true,
+        answers: vec![(ApprovalDecisionValue::Approved, AnswerScope::Once)],
+        reach_once_asked: Some(swage_sandbox::SandboxConfig {
+            read_only_paths: vec!["/work/kept".into()],
+            ..workspace_reach()
+        }),
+        reach_takes_once_asked: std::time::Duration::from_millis(200),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([command_request("command", "make")]),
+            answered("command", "accept", refused),
+            commands_stopped("fake-thread"),
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+}
+
+/// Codex may be at work on a request it is slow to say it has taken, so a
+/// kept conversation is not given up for a new one that is asked again. What
+/// it says late that it began is stopped.
+#[tokio::test]
+async fn a_start_codex_answers_late_is_stopped_and_not_sent_again() {
+    let probe =
+        Scripted::new(json!({"steps":[opening(), turn_sending(successful_turn_notifications())]}))
+            .run()
+            .await;
+    let db = probe.storage.db.lock().await;
+    let kept = db.program_conversations.values().next().cloned().unwrap();
+    drop(db);
+    let ran = Scripted {
+        kept_thread: Some((kept.id, kept.setup)),
+        ..Scripted::new(json!({"steps":[
+            {
+                "receive":{"method":"thread/resume"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"wait_ms":2500},
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}}
+                ]
+            },
+            interrupted(),
+            commands_stopped("fake-thread"),
+        ]}))
+    }
+    .run()
+    .await;
+    let error = ran.result.as_ref().expect_err("the turn fails").to_string();
+    assert!(error.contains("did not say in time"), "{error}");
+    let interrupts = ran
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "turn/interrupt");
+    assert_eq!(interrupts.count(), 1, "{:?}", ran.frames);
+}
+
+/// An agent Codex starts while it is being stopped is stopped with the rest,
+/// whether the person stopped the turn or it had finished.
+#[tokio::test]
+async fn an_agent_codex_starts_as_it_is_stopped_is_stopped_too() {
+    let started = |thread: &str, turn: Value| json!({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":thread,"turn":turn}});
+    for finished in [true, false] {
+        let mut events = vec![started("fake-thread", json!({"id":"fake-turn"}))];
+        let mut first = if finished {
+            events.extend(successful_turn_notifications());
+            commands_stopped("fake-thread")
+        } else {
+            events.push(command_request("command", "make"));
+            interrupted()
+        };
+        first["send"].as_array_mut().unwrap().insert(
+            0,
+            started(
+                "agent-thread",
+                json!({"id":"agent-turn","rootTurnId":"fake-turn"}),
+            ),
+        );
+        let mut steps = vec![opening(), turn_sending(events), first];
+        if !finished {
+            steps.push(commands_stopped("fake-thread"));
+        }
+        steps.extend([
+            json!({
+                "receive":{"method":"turn/interrupt","params":{"threadId":"agent-thread","turnId":"agent-turn"}},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }),
+            commands_stopped("agent-thread"),
+        ]);
+        let steps_asked = steps.len();
+        let ran = Scripted {
+            dispatcher: attended_workspace(asked_about()),
+            stops_at_an_open_question: true,
+            ..Scripted::new(json!({"steps":steps}))
+        }
+        .run()
+        .await;
+        assert_eq!(ran.result.is_ok(), finished);
+        assert_eq!(ran.frames.len(), steps_asked, "{:?}", ran.frames);
+    }
 }
 
 /// A turn Codex did not stop when it was asked to is asked again as the
@@ -3560,9 +3701,13 @@ async fn a_command_left_running_is_cancelled_with_a_completed_turn() {
         raw(json!({"type":"function_call_output","call_id":"make serve","output":"still running"})),
     ];
     events.extend(successful_turn_notifications());
-    let ran = Scripted::new(json!({"steps":[opening(), turn_sending(events)]}))
-        .run()
-        .await;
+    let ran = Scripted::new(json!({"steps":[
+        opening(),
+        turn_sending(events),
+        commands_stopped("fake-thread"),
+    ]}))
+    .run()
+    .await;
     let sent = ran.result.as_ref().expect("the turn completes");
     assert_eq!(sent.tool_calls_count, 1);
     let (call, item) = one_command(&ran).await;
@@ -3591,6 +3736,95 @@ async fn a_command_cut_off_with_its_turn_is_in_the_turn_s_record() {
     one_command(&ran).await;
 
     let ran = Scripted {
+/// A command that Codex does not say it stopped may still be running, and is
+/// not shown as though it were not.
+#[tokio::test]
+async fn a_command_codex_would_not_stop_is_shown_as_one_that_may_go_on() {
+    let mut events = vec![started_command("make serve")];
+    events.extend(successful_turn_notifications());
+    let mut steps = vec![opening(), turn_sending(events)];
+    steps.extend(vec![
+        json!({
+            "receive":{"method":"thread/backgroundTerminals/clean"},
+            "send":[{"jsonrpc":"2.0","id":"$request_id","error":{"code":-32603,"message":"busy"}}]
+        });
+        4
+    ]);
+    let ran = Scripted::new(json!({"steps":steps})).run().await;
+    ran.result.as_ref().expect("the turn completes");
+    let (call, _) = one_command(&ran).await;
+    let execution = call.execution.unwrap();
+    assert_eq!(execution.outcome, ToolOutcome::Failed);
+    assert_eq!(execution.completion, ToolCompletion::Unknown);
+    let result = call.result.unwrap();
+    assert!(result.contains("may still be running"), "{result}");
+    let kept = ran.recorded("installed_program_not_stopped").await;
+    assert_eq!(kept[0]["commands_on_threads"], json!(["fake-thread"]));
+}
+
+/// Work cut off with its turn was not done, whatever kind it is: Codex gives
+/// some of it no status to say so.
+#[tokio::test]
+async fn a_search_cut_off_with_its_turn_is_not_shown_as_done() {
+    let mut events = vec![json!({"jsonrpc":"2.0","method":"item/started","params":{
+        "item":{"id":"s","type":"webSearch","query":"make"}
+    }})];
+    events.extend(successful_turn_notifications());
+    let ran = Scripted::new(json!({"steps":[
+        opening(),
+        turn_sending(events),
+        commands_stopped("fake-thread"),
+    ]}))
+    .run()
+    .await;
+    ran.result.as_ref().expect("the turn completes");
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+}
+
+/// Codex tells of a patch while its model still adds to it, and the record
+/// has all that it changed.
+#[tokio::test]
+async fn a_patch_that_grew_is_recorded_as_it_ended() {
+    let change = |path: &str| json!({"path":path,"kind":{"type":"update"},"diff":"@@"});
+    let patch = |method: &str, changes: Value| {
+        json!({"jsonrpc":"2.0","method":method,"params":{"item":{
+            "id":"patch","type":"fileChange","status":"completed","changes":changes
+        }}})
+    };
+    let mut events = vec![
+        patch("item/started", json!([change("/work/a")])),
+        patch(
+            "item/completed",
+            json!([change("/work/a"), change("/work/b")]),
+        ),
+    ];
+    events.extend(successful_turn_notifications());
+    let ran = Scripted::new(json!({"keepOpen":true,"steps":[opening(), turn_sending(events)]}))
+        .run()
+        .await;
+    ran.result.as_ref().expect("the turn completes");
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    let recorded: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(
+        recorded["changes"],
+        json!([change("/work/a"), change("/work/b")])
+    );
+}
+
         dispatcher: attended_workspace(asked_about()),
         stops_at_an_open_question: true,
         ..Scripted::new(json!({"steps":[

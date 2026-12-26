@@ -13,8 +13,10 @@ mod requests;
 mod turns;
 mod work;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -30,12 +32,16 @@ use swage_protocol::client::settings::{DiscoveredModel, ListedCapabilities};
 use tokio::sync::{Mutex, watch};
 
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
-use self::turns::{CodexTurns, why};
+use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
 use super::program::{CallUsage, Failure, Heard, Task, Worker, count};
 use super::{ProgramTurn, record_audit};
 use crate::state::{AppState, codex_app_server};
 use crate::turn::GrantedReach;
+
+/// How long a turn that is ending waits to be told that what it cut off has
+/// stopped. What Codex has not said by then is recorded as not known.
+const STOP_HEARD: Duration = Duration::from_secs(2);
 
 /// The process that serves Codex's turns, started as the provider says now. A
 /// command or folder changed since the last one was started takes effect
@@ -206,9 +212,9 @@ pub(super) struct Codex<'a> {
     /// What Codex may do by itself, settled as the turn began: its sandbox
     /// cannot be changed while one of its turns runs.
     confinement: Confinement,
-    /// Listened to since before the grants were read, so that no change is
-    /// missed.
-    grants: Mutex<watch::Receiver<u64>>,
+    grants: watch::Receiver<u64>,
+    /// The change of the grants the confinement was last found to allow for.
+    judged: AtomicU64,
     turns: CodexTurns,
     /// The thread the turn works on, once one is open.
     thread: Mutex<Option<Thread>>,
@@ -302,7 +308,9 @@ impl<'a> Codex<'a> {
         state: &'a AppState,
         request: &'a ProgramTurn,
     ) -> Result<Self, AgentError> {
-        let grants = Mutex::new(state.sandbox_grants.changes());
+        // Read before the grants are, so that no change is missed.
+        let grants = state.sandbox_grants.changes();
+        let judged = AtomicU64::new(*grants.borrow());
         let confinement = confinement(&request.turn, request.reach.as_deref()).await?;
         Ok(Self {
             state,
@@ -311,6 +319,7 @@ impl<'a> Codex<'a> {
             confinement,
             grants,
             turns: CodexTurns::default(),
+            judged,
             thread: Mutex::default(),
         })
     }
@@ -410,6 +419,40 @@ impl<'a> Codex<'a> {
     }
 
     async fn work(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
+    /// The error that ends the turn, where the session has lost something
+    /// Codex still holds. Dropped before it has judged a change, it leaves
+    /// the change to whoever asks next.
+    async fn lost_access(&self) -> Option<AgentError> {
+        let change = *self.grants.borrow();
+        if self.judged.load(Ordering::SeqCst) == change {
+            return None;
+        }
+        match confinement(self.turn, self.reach.as_deref()).await {
+            Ok(now) if !self.confinement.opens_more_than(&now) => {
+                self.judged.store(change, Ordering::SeqCst);
+                None
+            }
+            Ok(_) => Some(AgentError::AccessWithdrawn),
+            Err(error) => Some(error),
+        }
+    }
+
+    /// Stop what goes on of the turn, with whatever Codex starts meanwhile.
+    /// Gives what goes on all the same, and adds what Codex told by then to
+    /// `told`.
+    async fn stop_all(&self, thread: Option<&mut Thread>, told: &mut Vec<Heard>) -> GoesOn {
+        let Some(thread) = thread else {
+            return self.turns.stop().await;
+        };
+        loop {
+            let goes_on = self.turns.stop().await;
+            told.extend(thread.catch_up(&self.turns));
+            if !self.turns.any_running() {
+                return goes_on;
+            }
+        }
+    }
+
         let stopping = self.turns.stopped_if_dropped();
         let done = self.work_to_the_end(task, thread).await;
         stopping.ended_by_itself();
@@ -417,7 +460,20 @@ impl<'a> Codex<'a> {
     }
 
     async fn work_to_the_end(&self, task: &Task<'_>, thread: &mut Thread) -> Result<(), Failure> {
-        let turn_id = self.begin(task, thread).await.map_err(failure)?;
+        let begun = tokio::time::timeout(thread.client.time_limit(), self.begin(task, thread));
+        let turn_id = match begun.await.unwrap_or_else(|_| {
+            Err(NotStarted::Unsure(
+                "it did not say in time whether it had begun".to_owned(),
+            ))
+        }) {
+            Ok(turn_id) => turn_id,
+            Err(NotStarted::Refused(why)) => return Err(failure(why)),
+            Err(NotStarted::Unsure(why)) => {
+                // Codex may be at work on it, so it is not to be asked again.
+                task.hear(Heard::TookUp);
+                return Err(Failure::Failed(why));
+            }
+        };
         task.hear(Heard::TookUp);
         let mut said = Said::on(thread, turn_id);
         // Dropped with the rest once the turn's own model is done: an agent
@@ -503,24 +559,32 @@ impl Worker for Codex<'_> {
         };
         task.hear(Heard::Conversation(current.id.clone()));
         let current = thread.insert(current);
-        self.work(task, current).await
+        // The thread is as open as it was started. Whoever waits beside this
+        // for what the session has lost ends the turn ([`Self::holds_too_much`]).
+        if self.lost_access().await.is_some() {
+            std::future::pending::<()>().await;
+        }
+        let done = self.work(task, current).await;
+        // Stopped for that, Codex says only that it was interrupted.
+        if done.is_err() && self.lost_access().await.is_some() {
+            std::future::pending::<()>().await;
+        }
+        done
     }
 
     async fn holds_too_much(&self) -> AgentError {
-        let mut grants = self.grants.lock().await;
+        let mut grants = self.grants.clone();
         loop {
-            if grants.changed().await.is_err() {
+            if let Some(lost) = self.lost_access().await {
+                // Before anything else of the turn is seen to: Codex is still
+                // acting on what was withdrawn.
+                self.turns.stop().await;
+                return lost;
+            }
+            let judged = self.judged.load(Ordering::SeqCst);
+            if grants.wait_for(|change| *change != judged).await.is_err() {
                 std::future::pending::<()>().await;
             }
-            let withdrawn = match confinement(self.turn, self.reach.as_deref()).await {
-                Ok(now) if !self.confinement.opens_more_than(&now) => continue,
-                Ok(_) => AgentError::AccessWithdrawn,
-                Err(error) => error,
-            };
-            // Before anything else of the turn is seen to: Codex is still
-            // acting on what was withdrawn.
-            self.turns.stop().await;
-            return withdrawn;
         }
     }
 
@@ -530,7 +594,36 @@ impl Worker for Codex<'_> {
             return Vec::new();
         };
         let mut rest = thread.catch_up(&self.turns);
-        rest.extend(thread.work.take_unfinished().iter().map(items::cut_off));
+        let cut_off = thread.work.take_unfinished();
+        if !cut_off.is_empty() {
+            // A gateway that is shutting down stops Codex itself, and waits
+            // for nothing it says.
+            let shutting_down = self.state.turn_interruption.get().is_some();
+            let mut told = Vec::new();
+            if !shutting_down {
+                let stopping = self.stop_all(Some(&mut *thread), &mut told);
+                let _ = tokio::time::timeout(STOP_HEARD, stopping).await;
+            }
+            let mut ended = HashMap::new();
+            for heard in told {
+                match heard {
+                    Heard::Did { call, end, item } => {
+                        ended.insert(call.id.clone(), Heard::Did { call, end, item });
+                    }
+                    heard => rest.push(heard),
+                }
+            }
+            rest.extend(cut_off.iter().map(|piece| {
+                let stopped = shutting_down
+                    || piece
+                        .thread_id
+                        .as_str()
+                        .is_some_and(|thread| self.turns.are_stopped_on(thread));
+                let ended = piece.id().and_then(|id| ended.remove(id));
+                items::cut_off(piece, ended, stopped)
+            }));
+            rest.extend(ended.into_values());
+        }
         if thread.work.went_unheard() {
             rest.push(Heard::Untold {
                 what: "commands_codex_s_sandbox_stopped",
@@ -544,14 +637,15 @@ impl Worker for Codex<'_> {
         let mut thread = self.thread.lock().await;
         let mut late = Vec::new();
         if let Some(thread) = thread.as_mut() {
-            late.extend(thread.catch_up(&self.turns));
+        let goes_on = self.stop_all(thread.as_mut(), &mut late).await;
+            let cut_off = thread.work.take_unfinished();
+            late.extend(cut_off.iter().map(|piece| {
+                let thread = piece.thread_id.as_str();
+                let stopped = thread.is_some_and(|thread| self.turns.are_stopped_on(thread));
+                items::cut_off(piece, None, stopped)
+            }));
         }
-        let going_on = self.turns.stop().await;
-        if let Some(thread) = thread.as_mut() {
-            late.extend(thread.catch_up(&self.turns));
-            late.extend(thread.work.take_unfinished().iter().map(items::cut_off));
-        }
-        if going_on.is_empty() {
+        if goes_on.is_empty() {
             return late;
         }
         // Nothing more can be done from here, so the record says what may
@@ -561,7 +655,12 @@ impl Worker for Codex<'_> {
             self.turn.execution(),
             "installed_program_not_stopped",
             "Codex did not stop work it was asked to stop",
-            json!({ "program": "Codex", "turns": going_on }),
+            json!({
+                "program": "Codex",
+                "turns": goes_on.turns,
+                "commands_on_threads": goes_on.commands_on,
+                "may_have_started_a_turn": goes_on.may_have_started,
+            }),
         )
         .await;
         if let Err(error) = recorded {
