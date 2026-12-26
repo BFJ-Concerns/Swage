@@ -1589,10 +1589,11 @@ refused.
 
 Installed plugins add their own locations, named by what they share:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>` (see
 [plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
 the plugins that share the function and, for a slot, the filler the turn graph
-names. The same `enabled` and
+names. A web action also has the built-in choice `built_in`, which serves
+when the location is absent. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set

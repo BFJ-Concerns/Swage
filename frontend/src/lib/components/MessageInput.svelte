@@ -24,6 +24,8 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
+  import CopyMessage from "./CopyMessage.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -32,6 +34,7 @@
   interface Props {
     // Injected by App.svelte once all stores are wired.
     store?: StreamingStore;
+    actions?: WebActions;
     selectedModelId?: string | null;
     modelOptions?: string[];
     /** What each model is called in place of its catalogue key: the person's own name for it, else its listing's. A model without one is shown by its key. */
@@ -67,6 +70,7 @@
 
   let {
     store,
+    actions = unscopedWebActions,
     selectedModelId = null,
     modelOptions = [],
     modelNames = {},
@@ -155,12 +159,12 @@
   let listingFailure = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
-  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
+  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string; text: string } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
-    refusal = { sessionId, threadId, reason: send.reason };
+    refusal = { sessionId, threadId, reason: send.reason, text: send.content };
     writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
     addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
@@ -893,13 +897,21 @@
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
     {#if refusal && refusal.sessionId === sessionId && refusal.threadId === threadId}
-      <p class="feedback bad model-guidance configuration-error" role="alert">{refusal.reason}</p>
+      <div class="feedback bad model-guidance configuration-error">
+        <p role="alert">{refusal.reason}</p>
+        {#if content && content === refusal.text}
+          <CopyMessage {actions} text={content} />
+        {/if}
+      </div>
     {/if}
     {#each refusedHere as refused (refused.client_id)}
       <div class="feedback bad model-guidance configuration-error">
         <p role="alert">{refused.reason}</p>
         <p>{refused.content || "Message with attachments"}</p>
-        <button type="button" class="text-btn" disabled={sending} onclick={() => restoreSend(refused)}>Add to draft</button>
+        <div class="refused-actions">
+          {#if refused.content}<CopyMessage {actions} text={refused.content} />{/if}
+          <button type="button" class="text-btn" disabled={sending} onclick={() => restoreSend(refused)}>Add to draft</button>
+        </div>
       </div>
     {/each}
     {#if topicConfigurationError !== null}
@@ -1101,6 +1113,13 @@
     color: var(--ink-mute);
     font-size: var(--font-label-md);
     white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+
+  .refused-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
   .feedback.bad {

@@ -148,6 +148,7 @@ pub struct ClientSurface {
     plugin_settings_query: plugin::PluginSettingsQuery,
     save_plugin_settings_section: plugin::SavePluginSettingsSection,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,
+    web_action_modules: plugin::WebActionModules,
     reply_control_offers: plugin::ReplyControlOffers,
     invoke_offered_reply_control: plugin::InvokeOfferedReplyControlRequest,
     invoke_reply_control: plugin::InvokeReplyControlRequest,

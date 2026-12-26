@@ -5112,6 +5112,12 @@ impl swage_storage::store::AuditStore for MockStorage {
             })
             .filter(|event| {
                 filter
+                    .entity_id_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| event.entity_id.starts_with(prefix))
+            })
+            .filter(|event| {
+                filter
                     .event_kind
                     .as_deref()
                     .is_none_or(|kind| event.event_kind == kind)

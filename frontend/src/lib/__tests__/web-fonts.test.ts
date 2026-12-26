@@ -1,8 +1,5 @@
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { readFileSync } from "node:fs";
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { resolve } from "node:path";
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { cwd } from "node:process";
 import { expect, it } from "vitest";
 import page from "../../../index.html?raw";

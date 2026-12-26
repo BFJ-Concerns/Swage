@@ -128,6 +128,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   accessStatus: vi.fn(async () => ({ gated: false, mode: "token", admitted: true })),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
+  selectWebActions: vi.fn(async () => ({ modules: {} })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
 // Most journeys drive the page through the stand-in above. One about the

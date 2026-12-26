@@ -27,6 +27,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = undefined;
   document.body.replaceChildren();
+  vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
 
@@ -61,6 +62,33 @@ function announced() {
 }
 
 describe("a message that waits for its connection", () => {
+  it("copies the text alone before dispatch, while sending and after a missing delivery", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const { streaming, connection, lastSent } = await openConversation(true);
+    flushSync(() => streaming.startTurn("First message"));
+    flushSync(() => streaming.handleServerEvent({
+      type: "turn_started", turn_id: "turn-1", thread_id: "root-of-conv-1", client_id: lastSent(),
+    }, "conv-1"));
+    connection.sendMessage.mockReturnValue(false);
+    const text = "**Follow-up**\nNext line";
+    flushSync(() => streaming.startTurn(text));
+    const id = lastSent();
+    function copy(expected: string) {
+      const [row] = rows("Waiting message");
+      expect(heading(row)).toBe(expected);
+      const button = [...row.querySelectorAll("button")].find(b => b.textContent === "Copy message");
+      button!.click();
+    }
+    copy("You not sent yet");
+    flushSync(() => streaming.messagesWritten("conv-1", [id]));
+    copy("You sending");
+    flushSync(() => streaming.reconcileWaitingSends("conv-1", null, [], [], new Set([id])));
+    copy("You not sent");
+    expect(writeText.mock.calls).toEqual([[text], [text], [text]]);
+    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
   it("says the message has not gone, and prepares no reply until it has", async () => {
     const { streaming, lastSent } = await openConversation(false);
     flushSync(() => streaming.startTurn("First message"));
@@ -130,7 +158,7 @@ describe("a message that did not arrive", () => {
     expect(heading(unsent)).toBe("You not sent");
     expect(unsent.textContent).toContain("Lost on the way");
     expect(unsent.querySelector(".waiting-note")?.textContent).toBe("This message did not arrive: Swage has no record of it.");
-    expect(Array.from(unsent.querySelectorAll("button"), (button) => button.textContent?.trim())).toEqual(["Send again", "Clear"]);
+    expect(Array.from(unsent.querySelectorAll("button"), (button) => button.textContent?.trim())).toEqual(["Copy message", "Send again", "Clear"]);
     expect(document.body.textContent).not.toContain("The request failed");
     expect(document.body.textContent).not.toContain("Provider settings");
     expect(document.body.textContent).not.toContain("Preparing reply");

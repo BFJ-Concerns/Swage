@@ -57,7 +57,7 @@ use super::{
         PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
         PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
         ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding,
+        SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1520,6 +1520,23 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginSettingsSectionValues>(),
+            },
+        },
+        Route {
+            operation_id: "select_web_actions",
+            method: Method::Post,
+            path: "/api/conversations/{id}/web-actions",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Select and record web action replacements for this conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WebActionModules>(),
             },
         },
         Route {

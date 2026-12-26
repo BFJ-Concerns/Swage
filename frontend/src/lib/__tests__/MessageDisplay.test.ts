@@ -1976,6 +1976,13 @@ describe("branching from a message", () => {
     vi.advanceTimersByTime(1000);
     flushSync();
     expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    for (const row of document.querySelectorAll('[aria-label="Queued message"]')) {
+      [...row.querySelectorAll("button")].find(button => button.textContent === "Copy message")!.click();
+    }
+    expect(writeText.mock.calls).toEqual(contents.map(text => [text]));
   });
 
   it("leaves the held messages without that note while a turn runs ahead of them", () => {
@@ -2335,4 +2342,28 @@ describe("message link navigation", () => {
     expect(onNavigate).not.toHaveBeenCalled();
     expect(intercepted).toBe(false);
   });
+});
+
+it("copies each message as written, including a partial reply, without tool or reasoning text", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const store = makeConversationStore([
+    { role: "user", content: "My question\n", timestamp: "2026-03-20T09:00:00Z" },
+    makeAssistantMessage("**Answer**", [makeToolCall()]),
+  ]);
+  const streamingStore = makeStreamingStore([], true, null, "Part", [
+    { type: "reasoning", text: "Thinking" }, { type: "text", text: "Part" },
+  ]);
+  component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+  flushSync();
+  const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+  expect(buttons).toHaveLength(3);
+  for (const button of buttons) button.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Copied"));
+  expect(writeText.mock.calls).toEqual([["My question\n"], ["**Answer**"], ["Part"]]);
+
+  writeText.mockRejectedValueOnce(new Error("Permission denied"));
+  buttons[0].click();
+  await vi.waitFor(() => expect(buttons[0].parentElement?.textContent).toContain("Could not copy"));
 });

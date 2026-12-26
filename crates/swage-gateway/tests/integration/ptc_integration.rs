@@ -1066,7 +1066,7 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
     use swage_protocol::client::turn_graph::{
         HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
     };
-    use swage_storage::store::AuditStore;
+    use swage_storage::store::{AuditStore, SecretStore};
 
     let provider = MultiRoundProvider::new(vec![
         vec![
@@ -1145,7 +1145,7 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
         RevisionActivation::Active,
         "{revision:?}"
     );
-    let (_, addr, storage, _workspace) = serve_ptc_state(state, storage, workspace).await;
+    let (router, addr, storage, _workspace) = serve_ptc_state(state, storage, workspace).await;
 
     let body: Value = reqwest::Client::new()
         .post(format!("http://{addr}/api/conversations"))
@@ -1204,4 +1204,39 @@ async fn ptc_nested_call_meets_the_turns_tool_call_hook() {
     .await
     .expect("the nested call's rewrite is recorded");
     assert_eq!(nested_rewrites().await, 1, "the rewrite is recorded once");
+
+    // History and transcript downloads must use today's secrets, even for
+    // an invocation recorded before its arguments were sensitive.
+    storage
+        .registered_secret_values()
+        .replace(vec!["rewritten".into(), "from-script".into()]);
+    let conversation = format!("/api/conversations/{}", body["id"].as_str().unwrap());
+    let (status, history) = http(&router, "GET", &conversation).await;
+    assert_eq!(status, StatusCode::OK);
+    let thread = format!(
+        "/api/threads/{}",
+        history["root_thread_id"].as_str().unwrap()
+    );
+    let (status, branch) = http(&router, "GET", &thread).await;
+    assert_eq!(status, StatusCode::OK);
+    for detail in [history, branch] {
+        let messages: Vec<swage_protocol::client::conversation::MessageView> =
+            serde_json::from_value(detail["messages"].clone()).unwrap();
+        let call = messages
+            .iter()
+            .flat_map(|message| message.tool_calls())
+            .find(|call| call.call_id == nested_call_id)
+            .unwrap();
+        assert_eq!(
+            call.admitted_as.as_ref().unwrap().arguments["command"],
+            "echo [REDACTED_SECRET]"
+        );
+        assert_eq!(call.arguments["command"], "echo [REDACTED_SECRET]");
+        assert_eq!(
+            call.result.as_ref().unwrap()["output"],
+            "[REDACTED_SECRET]\n"
+        );
+        assert!(!detail.to_string().contains("rewritten"));
+        assert!(!detail.to_string().contains("from-script"));
+    }
 }

@@ -18,6 +18,7 @@
     folder: "M1.5 3.5h4l1.5 1.5h5.5v6.5h-11z",
     branch: "M4 2v10M4 8c4 0 6-1 6-4M8.5 1.5h3v3h-3z",
     external: "M5 3h6v6M11 3L4 10",
+    download: "M7 1.5v7M4 6l3 3 3-3M2 9v3h10V9",
     stop: "M3.5 3.5h7v7h-7z",
     send: "M2 7h9M7.5 3L11.5 7l-4 4",
     back: "M12 7H3M6.5 3L2.5 7l4 4",
