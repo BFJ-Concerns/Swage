@@ -584,7 +584,7 @@ export async function getLibraryEntry(entryId: string): Promise<LibraryEntryResp
   return request<LibraryEntryResponse>("GET", `/api/surface-library/${encodeURIComponent(entryId)}`);
 }
 
-/** Change a library entry's name, description or tags. What it saved, and surfaces seeded from it, are untouched. */
+/** Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched. */
 export async function updateLibraryEntry(entryId: string, body: UpdateLibraryEntryRequest): Promise<LibraryEntryResponse> {
   return request<LibraryEntryResponse>("PUT", `/api/surface-library/${encodeURIComponent(entryId)}`, body);
 }
