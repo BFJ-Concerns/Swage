@@ -1825,6 +1825,7 @@ pub(super) async fn change_catalogue_on_publish(
                     .entries
                     .iter()
                     .any(|(other, named)| shared(other, named))
+                || scope_files::may_share_provider_key(&state.config_root, id)
         };
         let Some(write) =
             provider_credential_write(state, provider_id, provider, needs_own_key).await?

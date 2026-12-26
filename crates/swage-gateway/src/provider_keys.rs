@@ -933,22 +933,39 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_and_check_keep_a_replacement_key_off_the_previous_address() {
-        change_address_and_key(false, None).await;
+        change_address_and_key(false, None, None).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_and_check_keep_a_later_rotation_off_the_previous_address() {
-        change_address_and_key(true, None).await;
+        change_address_and_key(true, None, None).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rotated_key_stays_off_the_old_route_when_its_reference_leaves() {
         for remove in [false, true] {
-            change_address_and_key(true, Some(remove)).await;
+            change_address_and_key(true, Some(remove), None).await;
         }
     }
 
-    async fn change_address_and_key(separate_saves: bool, remove: Option<bool>) {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_key_leaves_the_scoped_provider_on_its_own_key() {
+        for directory in [
+            "topics/orchard",
+            "topics/orchard/agents/coder",
+            "general/agents/coder",
+        ] {
+            for remove in [true, false] {
+                change_address_and_key(true, Some(remove), Some(directory)).await;
+            }
+        }
+    }
+
+    async fn change_address_and_key(
+        separate_saves: bool,
+        remove: Option<bool>,
+        scoped: Option<&str>,
+    ) {
         let (state, _home) = gateway();
         let _key = crate::secret::tests::with_secret_env().await;
         let (base_url, seen, server) = capturing_endpoint().await;
@@ -968,15 +985,30 @@ mod tests {
         let turn = crate::startup::selected_model_provider(&state, &config).await;
         turn.complete(request()).await.unwrap();
         let reference = first.providers["local"].api_key_secret_ref.clone();
+        if let Some(directory) = scoped {
+            let name = if directory.starts_with("general") {
+                "other"
+            } else {
+                "local"
+            };
+            let directory = state.config_root.join(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("config.toml"), format!(
+                "[providers.entries.{name}]\nprotocol = 'openai'\nbase_url = '{base_url}'\napi_key_secret_ref = '{}'\n", reference.as_deref().unwrap()
+            )).unwrap();
+        }
         if separate_saves {
             save_provider_sending(&state, reference.as_deref().unwrap()).await;
         }
-        crate::settings::save_settings(
+        let rotated = crate::settings::save_settings(
             &state,
-            save("http://127.0.0.1:9/v1", "fixture-two", reference),
+            save("http://127.0.0.1:9/v1", "fixture-two", reference.clone()),
         )
         .await
         .unwrap();
+        if scoped.is_some() {
+            assert_ne!(rotated.providers["local"].api_key_secret_ref, reference);
+        }
         if let Some(remove) = remove {
             let mut document = save("http://127.0.0.1:9/v1", "fixture-three", None);
             if remove {
@@ -990,7 +1022,7 @@ mod tests {
                 .unwrap();
         }
         let _ = turn.complete(request()).await;
-        if separate_saves {
+        if separate_saves && scoped.is_none() {
             let listing = crate::settings::list_models(
                 &state,
                 &ProviderKeys::new(&state.secret_manager),
@@ -1013,6 +1045,16 @@ mod tests {
             let _ = check.complete(request()).await;
         }
         server.abort();
+        if scoped.is_some() {
+            assert_eq!(
+                ProviderKeys::for_call(&state)
+                    .key(&config.providers.entries["local"])
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("fixture-one")
+            );
+        }
         let received = seen.lock().unwrap();
         assert!(!received.is_empty());
         assert!(
