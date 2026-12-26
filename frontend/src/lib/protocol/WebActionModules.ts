@@ -2,7 +2,8 @@
 
 /**
  * Replacements selected for this conversation, by web action name.
- * Each value is a base64 WebAssembly module. An absent name uses the
- * built-in action. Action inputs and results stay in the browser.
+ * An absent name uses the built-in. A string is the selected base64
+ * WebAssembly module. A null entry means the action is unavailable.
+ * Action inputs and results stay in the browser.
  */
-export type WebActionModules = { modules: { [key in string]: string }, };
+export type WebActionModules = { modules: { [key in string]: string | null }, };

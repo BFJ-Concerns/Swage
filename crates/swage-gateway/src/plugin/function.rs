@@ -132,6 +132,24 @@ impl PluginService {
     }
 }
 
+/// Only an explicit built-in choice authorises a caller to use its own
+/// implementation. Losing a plugin never changes the session's choice.
+pub(crate) enum FunctionSelection {
+    BuiltIn,
+    Plugin(FunctionBinding),
+    Unavailable,
+}
+
+impl FunctionSelection {
+    /// For functions served exclusively by plugins.
+    pub(super) fn into_plugin(self) -> Option<FunctionBinding> {
+        match self {
+            Self::Plugin(binding) => Some(binding),
+            Self::BuiltIn | Self::Unavailable => None,
+        }
+    }
+}
+
 impl ScopedFunctions {
     pub(crate) fn functions(&self) -> impl Iterator<Item = &Function> {
         self.by_function.keys()
@@ -147,26 +165,29 @@ impl ScopedFunctions {
         function: &Function,
         session_id: Option<Uuid>,
         turn_id: Option<Uuid>,
-    ) -> Result<Option<FunctionBinding>, PluginServiceError> {
-        let Some(candidates) = self.by_function.get(function) else {
-            return Ok(None);
-        };
+    ) -> Result<FunctionSelection, PluginServiceError> {
+        // The underscore keeps this id outside the plugin namespace.
+        const BUILT_IN: &str = "built_in";
+        let web_action = function.kind == FunctionKind::WebAction;
+        let empty = BTreeMap::new();
+        let candidates = self.by_function.get(function).unwrap_or(&empty);
         let owner = match &function.private_to {
             Some(owner) => owner.clone(),
             None => {
-                let names: Vec<_> = candidates.keys().map(String::as_str).collect();
                 let location = function.kind.location(&function.name);
-                let default = if function.kind == FunctionKind::WebAction {
-                    // Installing a candidate alone never replaces a built-in.
-                    // An underscore keeps this id outside the plugin namespace.
-                    if !config.locations.contains_key(&location) {
-                        return Ok(None);
-                    }
-                    "built_in"
+                // A removed opt-in still admits the session's recorded owner,
+                // but never draws a new replacement.
+                let names: Vec<_> = if web_action && !config.locations.contains_key(&location) {
+                    Vec::new()
+                } else {
+                    candidates.keys().map(String::as_str).collect()
+                };
+                let default = if web_action {
+                    BUILT_IN
                 } else if let Some(&first) = names.first() {
                     first
                 } else {
-                    return Ok(None);
+                    return Ok(FunctionSelection::Unavailable);
                 };
                 let unavailable = || {
                     PluginServiceError::Refused(format!(
@@ -176,15 +197,18 @@ impl ScopedFunctions {
                 };
                 if let Some(session_id) = session_id {
                     let _drawing = plugins.function_selection.lock().await;
-                    select_stored_session_variant(
+                    let decision = select_stored_session_variant(
                         storage, config, &location, &names, default, session_id, turn_id,
                     )
                     .await
                     .map_err(|error| {
                         tracing::warn!(%error, "plugin function selection refused");
                         unavailable()
-                    })?
-                    .variant
+                    })?;
+                    if web_action && decision.reason == SelectionReason::RecordUnavailable {
+                        return Ok(FunctionSelection::Unavailable);
+                    }
+                    decision.variant
                 } else {
                     // Install-wide use has no session to draw for. The
                     // configured pin can still choose which adapter lists models.
@@ -193,14 +217,20 @@ impl ScopedFunctions {
                         .then(|| config.forced_variant_for(&location))
                         .flatten()
                         .unwrap_or(default);
-                    if !candidates.contains_key(chosen) {
+                    if chosen != default && !candidates.contains_key(chosen) {
                         return Err(unavailable());
                     }
                     chosen.to_owned()
                 }
             }
         };
-        Ok(candidates.get(&owner).map(|&revision| FunctionBinding {
+        if web_action && owner == BUILT_IN {
+            return Ok(FunctionSelection::BuiltIn);
+        }
+        let Some(&revision) = candidates.get(&owner) else {
+            return Ok(FunctionSelection::Unavailable);
+        };
+        Ok(FunctionSelection::Plugin(FunctionBinding {
             function: function.clone(),
             owner,
             revision,
@@ -317,7 +347,7 @@ impl PluginService {
             if registry.get(&function.name).is_some() {
                 continue;
             }
-            if let Ok(Some(binding)) = scoped
+            if let Ok(FunctionSelection::Plugin(binding)) = scoped
                 .select(
                     self,
                     storage,

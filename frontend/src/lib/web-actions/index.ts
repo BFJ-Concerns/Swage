@@ -8,6 +8,16 @@ export type WebActions =
 /** A draft before its first session has no session choice to look up. */
 export const unscopedWebActions: WebActions = { status: "ready", modules: {} };
 
+function selectedModule({ modules }: WebActionModules, name: string) {
+  return Object.hasOwn(modules, name) ? modules[name] : undefined;
+}
+
+/** A ready snapshot can still contain an unavailable individual action. */
+export function webActionStatus(actions: WebActions, name: string) {
+  if (actions.status !== "ready") return actions.status;
+  return selectedModule(actions, name) === null ? "unavailable" : "ready";
+}
+
 /**
  * Define one built-in action and the data its replacement may see and return.
  * Project just the chosen content in input(), including any masking and
@@ -16,7 +26,8 @@ export const unscopedWebActions: WebActions = { status: "ready", modules: {} };
  *
  * Example — copying a heading. In the conversation component, load once with
  * const actions = webActionsFor(() => store.activeConversation). Enable the
- * button when actions().status === "ready" and report a failed lookup.
+ * button when webActionStatus(actions(), "heading") === "ready" and report
+ * a failed lookup or an unavailable action beside that button.
  * On a press, give heading(actions(), title) to the clipboard writer.
  *
  *     const heading = webAction({
@@ -38,8 +49,10 @@ export function webAction<Input, Result>(action: {
   return (actions: WebActions, value: Input): Result | Promise<Result> => {
     if (actions.status === "pending") throw new Error("This action is still loading.");
     if (actions.status === "failed") throw new Error("This action could not be loaded.");
-    if (!Object.hasOwn(actions.modules, action.name)) return action.builtIn(value);
-    return runModule(actions.modules[action.name], action.input(value)).then(action.result);
+    const module = selectedModule(actions, action.name);
+    if (module === undefined) return action.builtIn(value);
+    if (module === null) throw new Error("This action is unavailable.");
+    return runModule(module, action.input(value)).then(action.result);
   };
 }
 

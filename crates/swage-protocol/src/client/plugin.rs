@@ -18,11 +18,12 @@ pub struct ProvidedTool {
 }
 
 /// Replacements selected for this conversation, by web action name.
-/// Each value is a base64 WebAssembly module. An absent name uses the
-/// built-in action. Action inputs and results stay in the browser.
+/// An absent name uses the built-in. A string is the selected base64
+/// WebAssembly module. A null entry means the action is unavailable.
+/// Action inputs and results stay in the browser.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 pub struct WebActionModules {
-    pub modules: BTreeMap<String, String>,
+    pub modules: BTreeMap<String, Option<String>>,
 }
 
 /// A control the client can draw on an assistant reply. Its name identifies
