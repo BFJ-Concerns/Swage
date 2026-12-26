@@ -112,6 +112,12 @@ pub(crate) fn is_login(record: &SecretRecord) -> bool {
     presented_by_swage(&record.material_kind).is_none()
 }
 
+/// Whether what uses `record` is given a code made from its value and not the
+/// value itself.
+pub(crate) fn gives_one_time_codes(record: &SecretRecord) -> bool {
+    record.material_kind == ONE_TIME_CODES
+}
+
 pub use swage_protocol::hosting::{
     ChangeSecretRequest, CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest,
     SecretListResponse, SecretProblem, SecretProblemKind, SecretRemovalResponse, SecretResponse,
@@ -867,8 +873,10 @@ impl SecretManager {
         }
     }
 
+    /// The value of a secret Swage uses itself.
     pub async fn resolve(&self, reference: &str) -> Result<ResolvedSecret, GatewayError> {
-        self.resolve_for_session(reference, None).await
+        let record = self.active_secret(reference, None).await?;
+        self.access(record, None, json!({})).await
     }
 
     /// Resolve a reference on a session's behalf, for a plugin the person
@@ -881,7 +889,11 @@ impl SecretManager {
         session_id: Option<Uuid>,
     ) -> Result<ResolvedSecret, GatewayError> {
         let record = self.active_secret(reference, session_id).await?;
-        self.access(record, session_id, json!({})).await
+        let resolved = self.access(record, session_id, json!({})).await?;
+        self.storage
+            .registered_secret_values()
+            .keep_given(&resolved.value);
+        Ok(resolved)
     }
 
     /// The secret a tool call names by reference, where it may be handed to
@@ -920,7 +932,7 @@ impl SecretManager {
         let record = self.secret_for_site(reference, session_id, site).await?;
         self.access(record, session_id, json!({"site": site}))
             .await?
-            .into_entered(&self.storage.registered_secret_values())
+            .given_out(&self.storage.registered_secret_values())
     }
 
     /// The value of a login as whatever signs in with it takes it, for a
@@ -936,7 +948,7 @@ impl SecretManager {
         let record = self.active_secret(&reference, session_id).await?;
         self.access(record, session_id, used)
             .await?
-            .into_entered(&self.storage.registered_secret_values())
+            .given_out(&self.storage.registered_secret_values())
     }
 
     /// Record that the user name kept with a login was given to a program of
@@ -1425,12 +1437,14 @@ impl SecretManager {
 }
 
 impl ResolvedSecret {
-    /// The value as it is entered to sign in: for one-time codes, the code
-    /// that holds now in place of the key it is made from. The code is in
-    /// `masked` before anything is given it, and for as long as it could be of
-    /// use.
-    fn into_entered(mut self, masked: &RegisteredSecretValues) -> Result<Self, GatewayError> {
-        if self.record.material_kind == ONE_TIME_CODES {
+    /// The value as a program or a page is about to be given it: for one-time
+    /// codes, the code that holds now in place of the key it is made
+    /// from. It is in `masked` before anything is given it. A code stays there
+    /// for as long as it could be of use, and any other value until the gateway
+    /// stops, since what was given it may print it after its secret is revoked,
+    /// removed or replaced.
+    fn given_out(mut self, masked: &RegisteredSecretValues) -> Result<Self, GatewayError> {
+        if gives_one_time_codes(&self.record) {
             let codes = one_time_codes(&self.value)?;
             let now = Utc::now();
             self.value = codes.at(now);
@@ -1440,6 +1454,8 @@ impl ResolvedSecret {
                 tokio::time::sleep(masked_for).await;
                 drop(held);
             });
+        } else {
+            masked.keep_given(&self.value);
         }
         Ok(self)
     }

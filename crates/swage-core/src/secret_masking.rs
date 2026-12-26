@@ -49,6 +49,12 @@ struct RegisteredSet {
     last_read: HashMap<Uuid, ReadValue>,
     /// Values announced by a change that no reading has yet caught up with.
     held: Vec<HeldValue>,
+    /// Values a program or a page has been given. What was given one can go
+    /// on printing it whatever has become of the secret since.
+    given: HashSet<String>,
+    /// The secrets whose value could not be read when it was last asked for
+    /// on its own.
+    unread: HashSet<Uuid>,
     /// Counts the readings begun and the changes settled, to order them.
     clock: u64,
     /// When the newest finished reading began.
@@ -135,6 +141,7 @@ impl SecretValuesRead {
                 .values()
                 .map(|last| &last.value)
                 .chain(set.held.iter().map(|held| &held.value))
+                .chain(&set.given)
                 .cloned()
                 .collect()
         };
@@ -203,6 +210,8 @@ impl RegisteredSecretValues {
         let mut set = self.write();
         set.last_read.clear();
         set.held.clear();
+        set.given.clear();
+        set.unread.clear();
         set.current = Arc::new(masked_values(values));
     }
 
@@ -227,9 +236,36 @@ impl RegisteredSecretValues {
             began: set.clock,
         };
         set.last_read.insert(secret, read);
+        set.unread.remove(&secret);
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
         set.current = Arc::new(masked_values(values));
+    }
+
+    /// Mask `value` from now until this process ends: it is about to be given
+    /// to something that can print it later, when its secret may have been
+    /// revoked, removed or given another value.
+    pub fn keep_given(&self, value: &str) {
+        let mut set = self.write();
+        set.given.insert(value.to_owned());
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Take note that `secret` could not be read just now, until it is
+    /// ([`Self::keep_read`]). What was last read for it stays masked.
+    pub fn note_unread(&self, secret: Uuid) {
+        self.write().unread.insert(secret);
+    }
+
+    /// Whether the last reading of `secret` on its own failed.
+    pub fn is_unread(&self, secret: Uuid) -> bool {
+        self.set
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .unread
+            .contains(&secret)
     }
 
     /// The value last read for `secret`, where one has been.

@@ -4170,10 +4170,11 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .await
         .expect("rotate the secret to a shorter value");
     assert!(
-        !storage
+        storage
             .registered_secret_values()
             .current()
-            .contains(&"resolved-fixture-password".to_owned())
+            .contains(&"resolved-fixture-password".to_owned()),
+        "the page has the old value, which is hidden for as long as it can show it"
     );
 
     // The page still holds the old value, so the scroll writes no screenshot.
