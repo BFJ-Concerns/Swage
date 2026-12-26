@@ -40,7 +40,7 @@
   function presence(device: OperatorDeviceSummary): string {
     if (device.state === "connected") return "Connected now";
     if (device.last_seen_at) return `Last seen ${relativeTime(device.last_seen_at)}`;
-    return "Never connected";
+    return "Not connected since Swage restarted";
   }
 </script>
 
@@ -75,8 +75,8 @@
 <section class="settings-group">
   <h2>Attach a device</h2>
   <p class="settings-group-lead">
-    Attach a device from the command line: issue a one-time pairing code on the gateway, redeem it on the device,
-    then run <code>swage device connect</code>. Once connected, it appears above.
+    Attach a device from the command line: issue a one-time pairing code on the gateway and redeem it on the device,
+    then run <code>swage device connect</code>. It appears above once registered.
   </p>
   <p class="settings-group-lead">
     The steps are in the documentation under “Devices”, in “Registration and pairing”.

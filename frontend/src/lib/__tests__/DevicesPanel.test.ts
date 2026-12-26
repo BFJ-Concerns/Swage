@@ -110,7 +110,7 @@ describe("Devices settings", () => {
     expect(workshop).toHaveTextContent("Last seen 5m ago");
     expect(spare).toHaveTextContent("Spare machine");
     expect(spare).toHaveTextContent("Not connected");
-    expect(spare).toHaveTextContent("Never connected");
+    expect(spare).toHaveTextContent("Not connected since Swage restarted");
     expect(spare).toHaveTextContent("Unknown until connected");
   });
 
