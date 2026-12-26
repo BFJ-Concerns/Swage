@@ -7,7 +7,10 @@ import messageInputSource from "../components/MessageInput.svelte?raw";
 
 import MessageInput from "../components/MessageInput.svelte";
 import { forgetSessionEffort } from "../stores/session-effort";
-import { createStreamingStore } from "../stores/streaming";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { openShelf } from "../kept-in-browser";
+import { appendToDraft, keepDrafts, UNSTARTED_SESSION, type DraftPicture } from "../stores/drafts";
+import { createStreamingStore, withConversationAutoCreate } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
@@ -57,7 +60,7 @@ function makeStreamingStore(isStreaming = false): StreamingStore {
       return false;
     },
     handleServerEvent: vi.fn(),
-    startTurn: vi.fn(),
+    startTurn: vi.fn<StreamingStore["startTurn"]>((_prompt, _model, _agent, _effort, _pictures, onSent) => onSent?.()),
     cancelTurn: vi.fn(async () => {}),
     clearConnectionError: () => {},
     awaitQuestionReplay: () => {},
@@ -426,7 +429,7 @@ describe("MessageInput", () => {
       );
     });
 
-    expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null, undefined, expect.any(Function));
   });
 
   it("sends a message as typed, its indentation and line breaks included", () => {
@@ -435,7 +438,7 @@ describe("MessageInput", () => {
     flushSync(() => {
       textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     });
-    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null, undefined, expect.any(Function));
   });
 
   it("does not send on Shift+Enter", () => {
@@ -525,6 +528,8 @@ describe("MessageInput", () => {
       "provider/model-b",
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -547,7 +552,7 @@ describe("MessageInput", () => {
       picker.dispatchEvent(new Event("change", { bubbles: true }));
       button("Send")!.click();
     });
-    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null, undefined, expect.any(Function));
   });
 
   it("keeps an explicit choice of the displayed default after the default changes", () => {
@@ -570,7 +575,7 @@ describe("MessageInput", () => {
       input.$set({ selectedModelId: "other" });
       flushSync();
       flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
     }
@@ -609,7 +614,7 @@ describe("MessageInput", () => {
     });
     expect(document.querySelector('[role="alert"]')).toBeNull();
     flushSync(() => send.click());
-    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null, undefined, expect.any(Function));
   });
 
   it("names the effort and model menus beside each, so neither is taken for the other", () => {
@@ -670,6 +675,8 @@ describe("MessageInput", () => {
       null,
       null,
       "max",
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -705,6 +712,8 @@ describe("MessageInput", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     input.$destroy();
   });
@@ -835,7 +844,7 @@ describe("MessageInput", () => {
       expect(effortMenu()!.value).toBe("");
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, null, undefined, expect.any(Function));
     });
 
     it("changes the effort of a session under way at once, from the menu the session shows", async () => {
@@ -993,7 +1002,7 @@ describe("MessageInput", () => {
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("Maximum (not offered by this model)");
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, "max");
+      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, "max", undefined, expect.any(Function));
 
       vi.mocked(conversationsApi.setConversationEffort).mockResolvedValue(null);
       choose(effortMenu()!, "");
@@ -1100,7 +1109,7 @@ describe("MessageInput", () => {
       expect(store.startTurn).not.toHaveBeenCalled();
       expect(effortMenu()!.value).toBe("high");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high");
+      expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high", undefined, expect.any(Function));
     });
 
     it("keeps the draft and sends nothing when the change is refused", async () => {
@@ -1194,7 +1203,7 @@ describe("MessageInput", () => {
       flushSync();
       setTextareaValue("Carry on");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
       expect(picker.value).toBe("b");
     } finally {
       input.$destroy();
@@ -1228,7 +1237,7 @@ describe("MessageInput", () => {
       picker.dispatchEvent(new Event("change", { bubbles: true }));
       flushSync();
       send.click();
-      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
     }
@@ -1257,9 +1266,69 @@ describe("MessageInput", () => {
       expect(picker.value).toBe("global");
       setTextareaValue("New default");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
+    }
+  });
+
+  it.each([
+    ["Send", true, true],
+    ["Queue", true, false],
+    ["Send", false, true],
+  ] as const)("preserves a saved picture when storage refuses %s (open session = %s, connected = %s)", async (action, open, connected) => {
+    localStorage.clear();
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const shelf = (await openShelf("this install"))!;
+    const source = open ? "conv-1" : UNSTARTED_SESSION;
+    const url = "data:image/png;base64," + "B".repeat(5_500_000);
+    await keepDrafts(shelf);
+    appendToDraft(source, "Look at this", [{ name: "map.png", url }]);
+    expect(await shelf.get("draft-pictures:" + source)).toHaveLength(1);
+    let active = open ? "conv-1" : null;
+    const sendMessage = vi.fn(() => connected);
+    const base = createStreamingStore({
+      conversationStore: {
+        get activeConversation() { return active ? { id: active, messages: [] } : null; },
+        appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
+      },
+      connectionStore: { sendMessage },
+      keptSends: {
+        put: (send) => shelf.put("sent:" + send.client_id, send, ["attachments"]),
+        remove: (id) => shelf.remove("sent:" + id),
+      },
+    });
+    const store = withConversationAutoCreate(base, {
+      activeConversationId: () => active,
+      createConversation: async () => {
+        active = "conv-1";
+        return { status: "created", id: active };
+      },
+    });
+    if (action === "Queue") base.handleServerEvent({ type: "turn_started", turn_id: "earlier", thread_id: "root" }, "conv-1");
+    mountComponent(store, { sessionId: active, modelOptions: ["model-a"], modelCatalogueReady: true });
+    flushSync();
+    // Exceed localStorage and abort IndexedDB puts while deletions still work.
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore) {
+      this.transaction.abort();
+      return {} as IDBRequest;
+    });
+    try {
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      const again = (await openShelf("this install"))!;
+      const records = await again.entries();
+      const pictures = records.get("draft-pictures:" + source) as DraftPicture[] | undefined;
+      expect(pictures?.[0]?.url === url).toBe(true);
+      expect(records.get("draft-text:" + source)).toBe("Look at this");
+      expect([...records.keys()].some((key) => key.startsWith("sent:"))).toBe(false);
+    } finally {
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
     }
   });
 
@@ -1302,7 +1371,7 @@ describe("MessageInput", () => {
     setTextareaValue("   Follow up after this turn   ");
     flushSync(() => button("Queue")!.click());
 
-    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null, undefined, expect.any(Function));
     expect(store.cancelTurn).not.toHaveBeenCalled();
     expect(textarea().value).toBe("");
     expect(button("Queue")).toBeUndefined();
@@ -1382,6 +1451,8 @@ describe("MessageInput", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -1449,6 +1520,8 @@ describe("MessageInput", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 

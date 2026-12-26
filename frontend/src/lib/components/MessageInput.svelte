@@ -696,14 +696,12 @@
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
     const target = sessionId;
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => {
+    return (text: TurnPrompt, attachments?: MessageAttachment[], onSent?: () => void) => {
       // A send prepared ahead of its use, as a branch's is while the branch
       // opens, is refused if a change of the session's effort has begun
       // since, and has not yet landed.
       if (target && get(sessionEfforts).get(target)?.changing) throw new Error(EFFORT_CHANGING);
-      return attachments?.length
-        ? store?.startTurn(text, model, agent, effort, attachments)
-        : store?.startTurn(text, model, agent, effort);
+      return store?.startTurn(text, model, agent, effort, attachments?.length ? attachments : undefined, onSent);
     };
   }
 
@@ -736,20 +734,16 @@
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
     if (!sessionId) creatingSession = true;
-    const result = sendRequest(prompt, attachments);
+    const result = prepareSendRequest()(prompt, attachments, clearSentDraft);
     stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
-        // Clear the sent draft immediately before yielding to a tick so an
-        // immediate reload cannot find the sent text still in the box.
-        if (sentTo) clearSentDraft();
         await tick();
         settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
       creatingSession = false;
-      clearSentDraft();
     }
   }
 

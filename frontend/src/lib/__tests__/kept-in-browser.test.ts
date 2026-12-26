@@ -174,6 +174,40 @@ describe("what the browser keeps for a person", () => {
     expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...words, left_out: ["attachments"] });
   });
 
+  it("keeps the only pending picture when a refusal leaves no room for the whole message", async () => {
+    const shelf = (await openShelf("this install"))!;
+    const waiting = { ...oversized, attachments: [{ kind: "image_url", url: "data:image/png;base64,AAAA" }] };
+    await withNoRoom(() => shelf.put("sent:big", waiting, ["attachments"]));
+    const refused = { ...waiting, state: "returned", reason: "The plugin refused this picture" };
+    const write = Storage.prototype.setItem;
+    const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.includes("image_url")) throw new DOMException("Full", "QuotaExceededError");
+      write.call(this, key, value);
+    });
+    try {
+      await withNoRoom(() => shelf.put("sent:big", refused, ["attachments"]));
+    } finally {
+      quota.mockRestore();
+    }
+    const reopened = (await openShelf("this install"))!;
+    expect(await reopened.get("sent:big")).toMatchObject({ attachments: waiting.attachments });
+  });
+
+  it("retains the complete source if a send would leave just the later picture in the draft", async () => {
+    const shelf = (await openShelf("this install"))!;
+    const later = { kind: "image_url", url: "data:image/png;base64,AAAA" };
+    const original = [...oversized.attachments, later];
+    shelf.put("draft-pictures:conv-1", original);
+    expect(await shelf.get("draft-pictures:conv-1")).toHaveLength(2);
+    await withNoRoom(() => shelf.together!(() => {
+      shelf.put("sent:big", oversized, ["attachments"]);
+      shelf.put("draft-pictures:conv-1", [later]);
+    }));
+    const records = await (await openShelf("this install"))!.entries();
+    expect(records.get("draft-pictures:conv-1")).toHaveLength(2);
+    expect(records.has("sent:big")).toBe(false);
+  });
+
   it("keeps the picture too where only the last change to its message was cut off", async () => {
     const shelf = await openShelf("this install");
     shelf!.put("sent:big", oversized, ["attachments"]);

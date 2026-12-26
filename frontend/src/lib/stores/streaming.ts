@@ -8,6 +8,7 @@
 
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
+import { keepTogether } from "./drafts";
 import { randomUuid } from "../random-uuid";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { Effort } from "../protocol/Effort";
@@ -177,6 +178,8 @@ export interface StreamingStore {
     agentId?: string | null,
     effort?: Effort | null,
     attachments?: MessageAttachment[],
+    /** Relinquish the draft in the same browser write that keeps the send. */
+    onSent?: () => void,
   ): void | Promise<string | null>;
   /** Resolve or create the session needed to register composer files. */
   ensureConversation?(
@@ -1645,6 +1648,7 @@ export function createStreamingStore(
       _agentId?: string | null,
       _effort?: Effort | null,
       attachments?: MessageAttachment[],
+      onSent?: () => void,
     ): void {
       const conversationId = currentConversationId();
       const stream = streamStateFor(conversationId);
@@ -1653,6 +1657,28 @@ export function createStreamingStore(
       const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const timestamp = new Date().toISOString();
+      // Queue and Send transfer the same draft, including when the
+      // composer had to wait for a new session before dispatching.
+      const dispatch = () => {
+        if (!conversationId) return;
+        keepTogether(() => {
+          if (!ledger.record({
+            client_id: clientId,
+            conversation_id: conversationId,
+            thread_id: threadId,
+            content,
+            ...(attachments?.length ? { attachments } : {}),
+            ...(retryOf ? { retry_of: retryOf } : {}),
+            timestamp,
+            state: "waiting",
+          })) return;
+          const written = options?.connectionStore?.sendMessage(
+            conversationId, prompt, selectedModelId, attachments, threadId, clientId,
+          );
+          if (written !== false) ledger.markWritten(conversationId, [clientId]);
+          onSent?.();
+        });
+      };
       const hasWaitingOnThread = conversationId !== null && ledger.snapshotFor(conversationId).some(
         (send) => send.thread_id === threadId && (send.state === "waiting" || send.state === "written"),
       );
@@ -1664,22 +1690,7 @@ export function createStreamingStore(
       ) {
         // A turn is running, or earlier messages wait ahead of this one:
         // keep this message behind them rather than ahead of the queue.
-        if (conversationId) {
-          ledger.record({
-            client_id: clientId,
-            conversation_id: conversationId,
-            thread_id: threadId,
-            content,
-            ...(attachments?.length ? { attachments } : {}),
-            ...(retryOf ? { retry_of: retryOf } : {}),
-            timestamp,
-            state: "waiting",
-          });
-          const written = options?.connectionStore?.sendMessage(
-            conversationId, prompt, selectedModelId, attachments, threadId, clientId,
-          );
-          if (written !== false) ledger.markWritten(conversationId, [clientId]);
-        }
+        dispatch();
         return;
       }
       // Clear state from any previous turn.
@@ -1709,22 +1720,7 @@ export function createStreamingStore(
       }
       options?.conversationStore?.appendOptimisticUserMessage(message);
 
-      if (conversationId) {
-        ledger.record({
-          client_id: clientId,
-          conversation_id: conversationId,
-          thread_id: threadId,
-          content,
-          ...(attachments?.length ? { attachments } : {}),
-          ...(retryOf ? { retry_of: retryOf } : {}),
-          timestamp,
-          state: "waiting",
-        });
-        const written = options?.connectionStore?.sendMessage(
-          conversationId, prompt, selectedModelId, attachments, threadId, clientId,
-        );
-        if (written !== false) ledger.markWritten(conversationId, [clientId]);
-      }
+      dispatch();
     },
 
     async cancelTurn(): Promise<void> {
@@ -1884,11 +1880,12 @@ export function withConversationAutoCreate(
       agentId?: string | null,
       effort?: Effort | null,
       attachments?: MessageAttachment[],
+      onSent?: () => void,
     ): void | Promise<string | null> {
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
       if (options.activeConversationId() !== null) {
-        base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
+        base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, onSent);
         return;
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
@@ -1897,7 +1894,7 @@ export function withConversationAutoCreate(
         const creation = await createConversation(selectedModelId, agentId, effort);
         if (creation.status === "created") {
           if (options.activeConversationId() !== creation.id) return null;
-          base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
+          base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, onSent);
           return creation.id;
         }
         if (creation.status === "superseded" || options.activeConversationId() !== null) return null;

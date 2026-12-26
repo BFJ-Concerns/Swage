@@ -272,10 +272,10 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       };
       const puts = ops.filter((op) => op.type === "put");
       const removals = ops.filter((op) => op.type === "remove");
-      if (puts.length > 0 && removals.length > 0) {
-        // One record takes what another gives up. Pending in part, the page
-        // opened next would find it in neither or in both, so where there is
-        // no room for the whole move, none of it is pending.
+      if (puts.length > 0 && ops.length > 1) {
+        // A move can also replace the source with what was typed or
+        // attached since Send. If the whole move will not fit, leave
+        // the original records pending until IndexedDB accepts it.
         const whole = puts.every((op) => set(op.key, { op: "put", value: op.value })) &&
           removals.every((op) => set(op.key, { op: "remove" }));
         if (!whole) {
@@ -292,8 +292,12 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         if (op.type === "remove") {
           set(op.key, { op: "remove" });
         } else if (!set(op.key, { op: "put", value: op.value })) {
-          const partial = withoutLarge(op);
-          if (partial) set(op.key, { op: "put_partly", ...partial });
+          // A previous pending write can hold a picture that IndexedDB
+          // never took. A longer status or reason must not displace it.
+          if (before.get(op.key)?.op !== "put") {
+            const partial = withoutLarge(op);
+            if (partial) set(op.key, { op: "put_partly", ...partial });
+          }
         }
       }
       return settles;
