@@ -751,6 +751,7 @@ struct StreamingChunk {
 /// An error frame read for its reason alone, whatever the rest of it holds.
 #[derive(Deserialize)]
 struct ErrorFrame {
+    model: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<serde_json::Value>,
     #[serde(default)]
@@ -1459,12 +1460,18 @@ impl OpenAiProvider {
                 // a choice without a `delta` or a `usage` with one count.
                 if let Ok(ErrorFrame {
                     error: Some(reason),
+                    model,
                     usage,
                 }) = serde_json::from_str(&event.data)
                     && !reason.is_null()
                 {
                     let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    return Err(error_frame_chunks(&reason, usage.as_ref()));
+                    return Ok(StreamingChunk {
+                        model: model.and_then(|value| value.as_str().map(str::to_owned)),
+                        choices: Vec::new(),
+                        usage,
+                        error: Some(reason),
+                    });
                 }
                 if late {
                     return Err(Vec::new());
@@ -1474,12 +1481,6 @@ impl OpenAiProvider {
                 }]);
             }
         };
-
-        // An error frame ends the stream with the provider's reason, whatever
-        // else it carries: a choice beside it finishes as an error, not a reply.
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return Err(error_frame_chunks(error, chunk.usage.as_ref()));
-        }
 
         Ok(chunk)
     }
@@ -1515,7 +1516,10 @@ impl OpenAiProvider {
         inline: &mut InlineThinking,
     ) -> Vec<StreamChunk> {
         match Self::decode_event(event, false) {
-            Ok(chunk) => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
+            Ok(chunk) => match &chunk.error {
+                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
+            },
             Err(chunks) => chunks,
         }
     }
@@ -1958,6 +1962,7 @@ impl LlmProvider for OpenAiProvider {
         // The endpoint's words are kept as the stream's reason; any echo of
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
+        let model_key = api_key.clone();
         let without_key = move |chunk: StreamChunk| match chunk {
             StreamChunk::Error { message } => StreamChunk::Error {
                 message: crate::provider::without_key(&message, api_key.as_deref()),
@@ -2032,7 +2037,10 @@ impl LlmProvider for OpenAiProvider {
                                 chunk.model.take().filter(|name| !name.trim().is_empty())
                                 && serving_model.as_ref() != Some(&model)
                             {
-                                serving_model = Some(model);
+                                serving_model = Some(crate::provider::without_key(
+                                    &model,
+                                    model_key.as_deref(),
+                                ));
                                 let witness = swage_core::ProviderResponseWitness {
                                     model: serving_model.clone(),
                                     http_status: metadata.status,
@@ -2046,7 +2054,9 @@ impl LlmProvider for OpenAiProvider {
                                     return;
                                 }
                             }
-                            if finish.is_some() {
+                            if let Some(error) = &chunk.error {
+                                error_frame_chunks(error, chunk.usage.as_ref())
+                            } else if finish.is_some() {
                                 OpenAiProvider::parse_late_event_chunks(
                                     chunk,
                                     &mut reasoning,
@@ -2336,6 +2346,20 @@ mod tests {
         assert_eq!(models, ["router", "served"]);
         assert_eq!(reply_of(&chunks), "hello");
         assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn failed_chat_calls_keep_the_model_before_usage_and_error() {
+        for choices in ["[]", "[{}]"] {
+            let chunks = streamed(&[format!(
+                "data: {{\"model\":\"served-test-key\",\"choices\":{choices},\"error\":{{\"message\":\"failed\"}},\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}}}\n\n"
+            )]).await;
+            assert!(
+                matches!(&chunks[..], [.., StreamChunk::ProviderResponseWitness(witness), StreamChunk::Usage(usage), StreamChunk::Error { .. }]
+                if witness.model.as_deref() == Some("served-REDACTED") && usage.input_tokens == 5 && usage.output_tokens == 1),
+                "{chunks:?}"
+            );
+        }
     }
 
     fn reply_of(chunks: &[StreamChunk]) -> String {
