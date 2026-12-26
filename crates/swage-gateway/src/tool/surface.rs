@@ -30,6 +30,7 @@ use swage_protocol::client::surface::{
 };
 use swage_storage::Session;
 use swage_tool::context::ToolContext;
+use swage_tool::tool::AboutOtherTools;
 use swage_tool::validation::validate_tool_schema;
 
 use crate::state::AppState;
@@ -769,7 +770,14 @@ impl Tool for SurfaceLibraryTool {
     }
 
     fn description(&self) -> &str {
-        "Find a reusable surface in the shared library, or add one to this session. Without arguments, returns every entry in the library — each entry's name, its description of what it does and when to use it, and its tags; no module content is loaded. Entries carrying one of this session's topic tags come first, each marked carries_topic_tag; topic_tags gives those tags. Pass tag to list only the entries carrying that tag; entries_not_shown is then the number of entries left out. Choose by reading the descriptions; a tag match is a hint, not a choice. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app."
+        "Find a saved surface to reuse in the shared library, and add it to this session. Without arguments, lists every entry in the library: its id, its name, its description of what the surface does and when to use it, and its tags, without the surface's content. Entries carrying one of the tags of this session's topic come first, with carries_topic_tag true; topic_tags gives the topic's tags. With tag, lists only the entries carrying that tag, and entries_not_shown says how many others the library holds. Choose by the descriptions: tags only order or narrow the list, and the entry that fits may carry none. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app. This tool cannot change an entry. The user can change one's name, description or tags with Edit on the app's Library page, and so can you with the `surface` tool's update_library_entry operation; saving the surface again leaves that entry as it was and adds a second."
+    }
+
+    fn about_other_tools(&self) -> &[AboutOtherTools] {
+        &[AboutOtherTools {
+            tools: &["surface"],
+            text: ", and so can you with the `surface` tool's update_library_entry operation",
+        }]
     }
 
     fn parameters(&self) -> Value {
@@ -778,7 +786,7 @@ impl Tool for SurfaceLibraryTool {
             "properties": {
                 "tag": {
                     "type": "string",
-                    "description": "List only the entries carrying this tag."
+                    "description": "List only the entries carrying this tag, matched whole and in any letter case. Omit to list the whole library."
                 },
                 "add": {
                     "type": "string",

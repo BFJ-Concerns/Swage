@@ -1682,7 +1682,7 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Change a library entry's name, description or tags. What it saved, and surfaces seeded from it, are untouched.",
+            summary: "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched.",
             request_optional: false,
 
             request: schema::<UpdateLibraryEntryRequest>(),
