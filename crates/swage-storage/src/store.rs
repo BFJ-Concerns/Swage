@@ -10,16 +10,16 @@ use crate::model::{
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, LoginDetails, LoginRequest, Material, MaterialTitle, Message, MessageHistory,
-    ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
-    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
-    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
-    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewLoginRequest, NewMaterial,
-    NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun,
-    NewSecretRecord, NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation,
-    NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn,
-    NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
+    InboundAudit, KeptUntil, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry,
+    LibraryEntryModule, LibrarySeeding, LoginDetails, LoginRequest, Material, MaterialTitle,
+    Message, MessageHistory, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition,
+    NewAgentMessage, NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob,
+    NewChannelInboundMessage, NewChannelLink, NewCurationAssertion, NewDeliveryRecord,
+    NewDeviceRegistration, NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule,
+    NewLoginRequest, NewMaterial, NewMessage, NewOrientationCard, NewPluginRevision, NewSchedule,
+    NewScheduleRun, NewSecretRecord, NewSession, NewSourceObservation, NewSurface,
+    NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition, NewThread, NewToolCall, NewTopic,
+    NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment,
     OrientationCard, OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord,
     PluginRevisionRecord, PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange,
@@ -775,23 +775,29 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn revoke_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     async fn restore_secret(&self, id: Uuid) -> Result<SecretRecord, StorageError>;
     /// Change what a secret is listed as and replace what is kept with it.
+    /// Marking it to wait for the person's yes ends each yes to it remembered
+    /// until now, in the same write.
     async fn set_secret_details(
         &self,
         id: Uuid,
         name: String,
         details: LoginDetails,
+        maker: SecretChangeMaker<'_>,
     ) -> Result<SecretRecord, StorageError>;
     /// Delete a secret and its value, taking back every grant of it to a
-    /// plugin and recording each.
+    /// plugin, forgetting every remembered yes to it, and recording each.
     async fn remove_secret(
         &self,
         id: Uuid,
         maker: SecretChangeMaker<'_>,
     ) -> Result<(), StorageError>;
-    /// The secrets kept only until something that is now over: a date at or
-    /// before `now`, a conversation that is archived or gone, or a schedule
-    /// that has made its last run or is gone.
+    /// The secrets that have reached their end: a date at or before `now`, a
+    /// conversation that is archived or gone, or a schedule that has made its
+    /// last run or is gone. One that has stays ended though its conversation is
+    /// reopened or its schedule runs again, until it is given another end.
     async fn ended_secrets(&self, now: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError>;
+    /// Whether `end` has come by `now`, as [`Self::ended_secrets`] takes it.
+    async fn is_over(&self, end: KeptUntil, now: DateTime<Utc>) -> Result<bool, StorageError>;
     /// Keep `at` as when the secret was last used, unless a later use is kept.
     async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
     async fn create_login_request(
@@ -799,6 +805,8 @@ pub trait SecretStore: AuditStore + Send + Sync {
         request: NewLoginRequest,
     ) -> Result<LoginRequest, StorageError>;
     async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
+    /// The schedules whose run made the request.
+    async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError>;
     /// The logins `session_id` is waiting for, or with none every session,
     /// oldest first.
     async fn waiting_login_requests(
@@ -3476,6 +3484,7 @@ mod tests {
             _: Uuid,
             _: String,
             _: LoginDetails,
+            _: SecretChangeMaker<'_>,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -3489,6 +3498,9 @@ mod tests {
         async fn ended_secrets(&self, _: DateTime<Utc>) -> Result<Vec<SecretRecord>, StorageError> {
             unimplemented!()
         }
+        async fn is_over(&self, _: KeptUntil, _: DateTime<Utc>) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
         async fn record_secret_use(&self, _: Uuid, _: DateTime<Utc>) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -3499,6 +3511,9 @@ mod tests {
             unimplemented!()
         }
         async fn get_login_request(&self, _: Uuid) -> Result<Option<LoginRequest>, StorageError> {
+            unimplemented!()
+        }
+        async fn login_request_schedules(&self, _: Uuid) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn waiting_login_requests(

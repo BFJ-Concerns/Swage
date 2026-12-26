@@ -662,6 +662,11 @@ pub struct SecretRecord {
     pub updated_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub details: LoginDetails,
+    /// How often it has been marked to wait for the person's yes. What a run
+    /// was given under an earlier count ended with the mark.
+    pub times_marked: u32,
+    /// When it was found to have reached its end, which it does once.
+    pub ended_at: Option<DateTime<Utc>>,
     /// When the value was last read to be used.
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -679,6 +684,8 @@ pub struct NewLoginRequest {
     pub material_kind: String,
     pub username: Option<String>,
     pub site: Option<String>,
+    /// The schedules whose run is asking.
+    pub schedule_ids: Vec<Uuid>,
 }
 
 /// The owner of a secret whose value is an agent's: an agent gave it, or had

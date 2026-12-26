@@ -974,14 +974,21 @@ CREATE TABLE secrets (
     -- any agent use it as far as its own permissions go.
     agents_json        TEXT,
     waits_for_yes      INTEGER NOT NULL DEFAULT 0 CHECK (waits_for_yes IN (0, 1)),
+    -- How often the login has been marked to wait for a yes. What a run was
+    -- given before a mark ends with it, and is known by an earlier count.
+    times_marked       INTEGER NOT NULL DEFAULT 0,
     -- How long the secret is kept: until the date, or until the session or
     -- schedule named here has ended. NULL keeps it until it is removed.
     kept_until_kind    TEXT CHECK (kept_until_kind IN ('date', 'conversation', 'schedule')),
     kept_until         TEXT,
+    -- When the secret was found to have reached its end. It stays ended though
+    -- what it was kept for goes on again, until it is given another end.
+    ended_at           TEXT,
     -- When the value was last read to be used. Kept here as well as in the
     -- audit trail because deleting a conversation deletes its records.
     last_used_at       TEXT,
-    CHECK ((kept_until_kind IS NULL) = (kept_until IS NULL))
+    CHECK ((kept_until_kind IS NULL) = (kept_until IS NULL)),
+    CHECK (ended_at IS NULL OR kept_until IS NOT NULL)
 );
 
 CREATE INDEX idx_secrets_scope
@@ -1015,6 +1022,9 @@ CREATE TABLE login_requests (
     material_kind TEXT NOT NULL,
     username      TEXT,
     site          TEXT,
+    -- The schedules whose run asked, as a JSON list of ids, so that the reply
+    -- still goes where theirs do once their history is cleared.
+    schedule_ids_json TEXT NOT NULL DEFAULT '[]',
     state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
     secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
     created_at    TEXT NOT NULL,

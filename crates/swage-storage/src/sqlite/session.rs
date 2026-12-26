@@ -611,10 +611,13 @@ impl SessionStore for SqliteStorage {
 
     async fn unarchive_session(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
-            let affected = conn.execute(
+            let transaction = conn.unchecked_transaction()?;
+            super::secret::keep_ends_reached(&transaction, Utc::now())?;
+            let affected = transaction.execute(
                 "UPDATE sessions SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL",
                 params![id.to_string()],
             )?;
+            transaction.commit()?;
             Ok(affected > 0)
         })
         .await

@@ -660,6 +660,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) secrets: HashMap<Uuid, swage_storage::SecretRecord>,
     pub(crate) managed_secret_values: HashMap<Uuid, String>,
     pub(crate) login_requests: Vec<swage_storage::LoginRequest>,
+    pub(crate) login_request_schedules: HashMap<Uuid, Vec<Uuid>>,
     pub(crate) provider_rounds: Vec<swage_storage::ProviderRoundRecord>,
     pub(crate) provider_round_reasoning: Vec<(Uuid, swage_storage::ProviderRoundReasoning)>,
     pub(crate) provider_round_text: Vec<(Uuid, swage_storage::ProviderRoundText)>,
@@ -681,6 +682,40 @@ struct BranchedTurn {
 }
 
 impl InMemoryDb {
+    /// Whether `end` has come by `now`.
+    fn is_over(&self, end: &swage_storage::KeptUntil, now: chrono::DateTime<chrono::Utc>) -> bool {
+        use swage_storage::KeptUntil;
+        match end {
+            KeptUntil::Date { at } => *at <= now,
+            KeptUntil::Conversation { session_id } => self
+                .sessions
+                .get(session_id)
+                .is_none_or(|session| session.archived_at.is_some()),
+            KeptUntil::Schedule { schedule_id } => {
+                self.schedules.get(schedule_id).is_none_or(|schedule| {
+                    let runs = || {
+                        self.schedule_runs
+                            .values()
+                            .filter(|run| run.schedule_id == schedule.id)
+                    };
+                    let running = |run: &ScheduleRun| {
+                        matches!(
+                            run.state,
+                            ScheduleRunState::Pending | ScheduleRunState::Running
+                        )
+                    };
+                    let to_be_recorded = schedule.last_run_at.is_some_and(|fired| {
+                        fired > now - chrono::Duration::minutes(1)
+                            && !runs().any(|run| run.created_at >= fired)
+                    });
+                    schedule.status == ScheduleStatus::Completed
+                        && !runs().any(running)
+                        && !to_be_recorded
+                })
+            }
+        }
+    }
+
     /// Copy a turn whose reply or recorded request survives the cut. The
     /// anchor turn can retain its ending account and call settlements.
     /// A turn still held by the conversation can only become a prefix.
@@ -5839,7 +5874,9 @@ fn mock_secret_record(
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         revoked_at: None,
+        times_marked: u32::from(secret.details.waits_for_yes),
         details: secret.details,
+        ended_at: None,
         last_used_at: None,
     };
     (record, secret.value)
@@ -5950,6 +5987,7 @@ impl swage_storage::store::SecretStore for MockStorage {
         id: Uuid,
         name: String,
         details: swage_storage::LoginDetails,
+        _: swage_storage::model::SecretChangeMaker<'_>,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
         let record = db
@@ -5960,6 +5998,7 @@ impl swage_storage::store::SecretStore for MockStorage {
                 id: id.to_string(),
             })?;
         record.name = name;
+        record.times_marked += u32::from(details.waits_for_yes && !record.details.waits_for_yes);
         record.details = details;
         record.updated_at = chrono::Utc::now();
         Ok(record.clone())
@@ -5985,43 +6024,27 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<swage_storage::SecretRecord>, StorageError> {
-        use swage_storage::KeptUntil;
         let db = self.db.lock().await;
         Ok(db
             .secrets
             .values()
-            .filter(|secret| match &secret.details.kept_until {
-                None => false,
-                Some(KeptUntil::Date { at }) => *at <= now,
-                Some(KeptUntil::Conversation { session_id }) => db
-                    .sessions
-                    .get(session_id)
-                    .is_none_or(|session| session.archived_at.is_some()),
-                Some(KeptUntil::Schedule { schedule_id }) => {
-                    db.schedules.get(schedule_id).is_none_or(|schedule| {
-                        let runs = || {
-                            db.schedule_runs
-                                .values()
-                                .filter(|run| run.schedule_id == schedule.id)
-                        };
-                        let running = |run: &ScheduleRun| {
-                            matches!(
-                                run.state,
-                                ScheduleRunState::Pending | ScheduleRunState::Running
-                            )
-                        };
-                        let to_be_recorded = schedule.last_run_at.is_some_and(|fired| {
-                            fired > now - chrono::Duration::minutes(1)
-                                && !runs().any(|run| run.created_at >= fired)
-                        });
-                        schedule.status == ScheduleStatus::Completed
-                            && !runs().any(running)
-                            && !to_be_recorded
-                    })
-                }
+            .filter(|secret| {
+                secret
+                    .details
+                    .kept_until
+                    .as_ref()
+                    .is_some_and(|end| db.is_over(end, now))
             })
             .cloned()
             .collect())
+    }
+
+    async fn is_over(
+        &self,
+        end: swage_storage::KeptUntil,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageError> {
+        Ok(self.db.lock().await.is_over(&end, now))
     }
 
     async fn record_secret_use(
@@ -6039,6 +6062,7 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         request: swage_storage::NewLoginRequest,
     ) -> Result<swage_storage::LoginRequest, StorageError> {
+        let schedule_ids = request.schedule_ids;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
             session_id: request.session_id,
@@ -6054,7 +6078,9 @@ impl swage_storage::store::SecretStore for MockStorage {
             created_at: chrono::Utc::now(),
             settled_at: None,
         };
-        self.db.lock().await.login_requests.push(request.clone());
+        let mut db = self.db.lock().await;
+        db.login_request_schedules.insert(request.id, schedule_ids);
+        db.login_requests.push(request.clone());
         Ok(request)
     }
 
@@ -6068,6 +6094,17 @@ impl swage_storage::store::SecretStore for MockStorage {
             .iter()
             .find(|request| request.id == id)
             .cloned())
+    }
+
+    async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .login_request_schedules
+            .get(&id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn waiting_login_requests(

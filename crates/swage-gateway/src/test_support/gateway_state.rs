@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use swage_core::{CompletionRequest, StreamChunk};
 use swage_provider::LlmProvider;
+use swage_storage::SqliteStorage;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewThread};
-use swage_storage::store::{SessionStore, ThreadStore, TopicStore};
+use swage_storage::store::{SessionStore, Storage, ThreadStore, TopicStore};
 use uuid::Uuid;
 
 use super::{
@@ -29,6 +30,32 @@ pub(crate) fn sandboxed_turn_config() -> swage_config::ResolvedConfig {
 pub(crate) async fn make_state_with_session(provider_chunks: Vec<StreamChunk>) -> (AppState, Uuid) {
     let storage = Arc::new(MockStorage::new());
     make_state_with_storage(provider_chunks, storage).await
+}
+
+/// A gateway on a SQLite store, for what the mock store leaves to SQLite, with a
+/// session in the general scope.
+pub(crate) async fn sqlite_state_with_session() -> (AppState, Uuid) {
+    sqlite_state_replying(vec![]).await
+}
+
+/// [`sqlite_state_with_session`], on a provider that streams `reply` to
+/// every turn.
+pub(crate) async fn sqlite_state_replying(reply: Vec<StreamChunk>) -> (AppState, Uuid) {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("the general scope");
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("a session");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        storage as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(reply)),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    (state, session.id)
 }
 
 pub(crate) async fn make_state_with_storage(

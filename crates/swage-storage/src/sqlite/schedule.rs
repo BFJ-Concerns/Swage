@@ -478,6 +478,7 @@ impl ScheduleStore for SqliteStorage {
 
         let affected = self
             .with_conn(move |conn| {
+                super::secret::keep_ends_reached(conn, Utc::now())?;
                 conn.execute(
                     "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,
@@ -565,6 +566,7 @@ impl ScheduleStore for SqliteStorage {
             )
             .then(|| now.to_rfc3339());
 
+            super::secret::keep_ends_reached(conn, now)?;
             conn.execute(
                 "INSERT INTO schedule_runs
                  (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
