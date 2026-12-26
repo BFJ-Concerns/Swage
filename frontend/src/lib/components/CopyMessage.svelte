@@ -1,8 +1,9 @@
 <script module lang="ts">
-  import { webAction, type WebActions } from "../web-actions";
+  import { webAction, webActionStatus, type WebActions } from "../web-actions";
 
+  const name = "copy_message";
   const copyText = webAction({
-    name: "copy_message",
+    name,
     input: (text: string) => text,
     builtIn: text => text,
     result: bytes => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
@@ -13,6 +14,7 @@
   import { onDestroy } from "svelte";
 
   let { actions, text }: { actions: WebActions; text: string } = $props();
+  const status = $derived(webActionStatus(actions, name));
   let feedback = $state("");
   let reset: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(reset));
@@ -43,10 +45,14 @@
   }
 </script>
 
-<button type="button" class="text-btn" disabled={actions.status !== "ready"}
-  title={actions.status === "pending" ? "Loading copy options…" : undefined}
+<button type="button" class="text-btn" disabled={status !== "ready"}
+  title={status === "pending" ? "Loading copy options…" : undefined}
   onclick={copy}>Copy message</button>
-<span role="status">{feedback}</span>
+{#if status === "unavailable"}
+  <span>Copy unavailable. Select the text to copy it.</span>
+{:else}
+  <span role="status">{feedback}</span>
+{/if}
 
 <style>
   span {

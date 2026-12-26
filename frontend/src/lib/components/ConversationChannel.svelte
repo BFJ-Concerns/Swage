@@ -12,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
+  import { webActionStatus } from "../web-actions";
   import { webActionsFor } from "../web-actions/scope.svelte";
   import TranscriptDownload from "./TranscriptDownload.svelte";
   import MessageInput from "./MessageInput.svelte";
@@ -107,6 +108,7 @@
   const activeConversation = $derived(conversationStore.activeConversation);
   const selectedActions = webActionsFor(() => activeConversation);
   const actions = $derived(selectedActions());
+  const downloadStatus = $derived(webActionStatus(actions, "download_transcript"));
   const sessionAgentLabel = $derived(activeConversation?.agent_display_name);
   const activeStream = $derived(
     streamingStore.streamFor?.(activeConversation?.id ?? null),
@@ -430,9 +432,12 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
-                <button type="button" class="menu-item" disabled={actions.status !== "ready"}
-                  title={actions.status === "pending" ? "Loading transcript options…" : undefined}
+                <button type="button" class="menu-item" disabled={downloadStatus !== "ready"}
+                  title={downloadStatus === "pending" ? "Loading transcript options…" : undefined}
                   onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
+                {#if downloadStatus === "unavailable"}
+                  <p class="menu-error">Transcript downloads are unavailable for this session.</p>
+                {/if}
                 <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -446,7 +451,7 @@
     <p class="thread-notice" role="alert">Copy and download are unavailable. Reopen this session to try again.</p>
   {/if}
 
-  {#if downloading && activeConversation && actions.status === "ready"}
+  {#if downloading && activeConversation && downloadStatus === "ready"}
     <TranscriptDownload
       {actions}
       sessionId={activeConversation.id}

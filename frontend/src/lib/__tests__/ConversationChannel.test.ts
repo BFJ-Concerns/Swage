@@ -275,6 +275,40 @@ describe("ConversationChannel thread controls", () => {
     writeDraftText(saved.id, "");
   });
 
+  it.each(["copy_message", "download_transcript"])("disables only the unavailable %s action", async name => {
+    vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: null } });
+    const store = makeConversationStore([], null);
+    const saved = store.activeConversation!;
+    saved.messages = [{ role: "user", content: "My question", timestamp: saved.created_at }];
+    const read = vi.spyOn(conversations, "getConversation").mockResolvedValue(saved);
+    const { save } = captureDownload();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync();
+    const copy = buttonWithText("Copy message")!;
+    expect(copy.disabled).toBe(name === "copy_message");
+    copy.click();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    const download = buttonWithText("Download transcript…")!;
+    expect(download.disabled).toBe(name === "download_transcript");
+    flushSync(() => download.click());
+
+    if (name === "copy_message") {
+      expect(document.body.textContent).toContain("Select the text to copy it.");
+      expect(writeText).not.toHaveBeenCalled();
+      buttonWithText("Download")!.click();
+      await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    } else {
+      expect(document.body.textContent).toContain("Transcript downloads are unavailable for this session.");
+      expect(document.querySelector("dialog")).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+      expect(writeText).toHaveBeenCalledWith("My question");
+    }
+  });
+
   it("keeps copying and downloads unavailable when the session choices fail to load", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.mocked(selectWebActions).mockRejectedValueOnce(new Error("offline"));
