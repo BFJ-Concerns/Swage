@@ -161,6 +161,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("tools.require_approval", "Approval-gated tools"),
     ("providers.*.base_url", "Base URL"),
     ("providers.*.adapter", "Adapter"),
+    ("providers.*.api", "OpenAI API"),
     ("providers.*.api_key", "API key"),
     ("providers.*.api_key_env", "API key environment variable"),
     ("providers.*.api_key_secret_ref", "API key in use"),

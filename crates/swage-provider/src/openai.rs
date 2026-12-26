@@ -154,6 +154,10 @@ struct ChatCompletionsRequest {
     /// its prompt cache by: the session's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
+    /// The upstream provider asked for first, through a relay that chooses
+    /// between several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<serde_json::Value>,
 }
 
 /// Streaming options for OpenAI-compatible chat completions.
@@ -505,6 +509,19 @@ struct ChatCompletionsResponse {
     #[serde(default)]
     usage: Option<Usage>,
     model: Option<String>,
+    /// The upstream provider a relay (OpenRouter) says answered. Read only
+    /// where it is a name: another endpoint may put something else here.
+    #[serde(default, deserialize_with = "upstream_name")]
+    provider: Option<String>,
+}
+
+fn upstream_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(name) if !name.trim().is_empty() => Some(name),
+        _ => None,
+    })
 }
 
 /// A single completion choice.
@@ -1231,6 +1248,16 @@ impl OpenAiProvider {
         }
     }
 
+    /// The routing OpenRouter takes to try one upstream provider first,
+    /// which it names by a slug of the name its replies give. A name it
+    /// does not know leaves the choice to it, so a caller reads which
+    /// upstream answered from the reply.
+    fn upstream_asked_for(&self) -> Option<serde_json::Value> {
+        let name = self.config.upstream.as_deref()?;
+        let slug = name.trim().to_lowercase().replace(char::is_whitespace, "-");
+        Some(serde_json::json!({ "order": [slug] }))
+    }
+
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest, stream: bool) -> ChatCompletionsRequest {
         let model = request
@@ -1244,6 +1271,7 @@ impl OpenAiProvider {
         let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
             prompt_cache_key,
+            provider: self.upstream_asked_for(),
             model,
             effort: chat_effort_fields(
                 request.effort.as_ref(),
@@ -1283,6 +1311,7 @@ impl OpenAiProvider {
         let prompt_cache_key = self.ask_prompt_cache(&model, &mut messages);
         ChatCompletionsRequest {
             prompt_cache_key,
+            provider: self.upstream_asked_for(),
             model,
             // ToolCompletionRequest has no per-call effort surface.
             effort: serde_json::Map::new(),
@@ -1863,6 +1892,7 @@ impl LlmProvider for OpenAiProvider {
             provider_stop_reason: None,
             cost: None,
             model: response.model,
+            upstream: response.provider,
         })
     }
 
@@ -1907,6 +1937,7 @@ impl LlmProvider for OpenAiProvider {
             cost: None,
             tool_calls,
             model: response.model,
+            upstream: response.provider,
         })
     }
 

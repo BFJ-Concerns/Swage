@@ -184,6 +184,8 @@ pub struct ClientSurface {
     save_security_settings: security_settings::SaveSecuritySettingsRequest,
     model_discovery_query: settings::ModelDiscoveryQuery,
     model_discovery: settings::ModelDiscoveryResponse,
+    check_model_request: settings::CheckModelRequest,
+    model_check: settings::ModelCheckResponse,
     workflow_capabilities: host::WorkflowCapabilitiesResponse,
     provider_capabilities_request: settings::ProviderCapabilitiesRequest,
     provider_capabilities: settings::ProviderCapabilitiesResponse,

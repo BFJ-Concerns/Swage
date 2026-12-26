@@ -1510,11 +1510,16 @@
         "type": "object"
       },
       "CapabilitySource": {
-        "description": "Where the value a model is served with comes from.",
+        "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
         "oneOf": [
           {
             "const": "model",
-            "description": "The model's own settings.",
+            "description": "The model's own settings: what a person, or an agent they allow,\nset for it.",
+            "type": "string"
+          },
+          {
+            "const": "provider",
+            "description": "The provider's own settings: what a person set for every model it\nserves.",
             "type": "string"
           },
           {
@@ -1523,8 +1528,18 @@
             "type": "string"
           },
           {
+            "const": "check",
+            "description": "What a check of the model on its provider found\n([`CheckedCapabilities`]).",
+            "type": "string"
+          },
+          {
             "const": "protocol_default",
-            "description": "The default for the provider's protocol, where neither says.",
+            "description": "What Swage knows of the provider's protocol, where none of the\nothers says.",
+            "type": "string"
+          },
+          {
+            "const": "not_known",
+            "description": "Not known: a check of the model ran and could not tell, and nothing\nabove it says. The value beside this source is the one Swage acts\non meanwhile, which is the protocol's; it is not a finding, and is\nshown as not known.",
             "type": "string"
           }
         ]
@@ -1682,6 +1697,160 @@
           "status",
           "route_count",
           "delivery_count"
+        ],
+        "type": "object"
+      },
+      "CheckModelRequest": {
+        "additionalProperties": false,
+        "description": "Which of a provider's models to ask what it does.",
+        "properties": {
+          "model_id": {
+            "description": "The provider's own id for the model.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model_id"
+        ],
+        "type": "object"
+      },
+      "CheckedCapabilities": {
+        "description": "What checks of one model on its provider found: requests Swage sent the\nmodel to see what it does, where neither a person nor the provider's\nlisting says. Each answer is unset until a check has asked for it, and\nkeeps what the last check to ask found.",
+        "properties": {
+          "accepts_supplied_reasoning": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the model is given reasoning written elsewhere and supplied\nwith a reply ([`ModelCapabilitiesConfig::accepts_supplied_reasoning`])."
+          },
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which of OpenAI's APIs answered for the model, on a provider that\nspeaks one of them ([`OpenAiApi`])."
+          },
+          "asked_over": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The API the other answers here were asked over, on such a provider.\nThey say nothing of the model over the other one."
+          },
+          "drops_earlier_reasoning": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the provider drops reasoning from replies before the latest\nuser message ([`ModelCapabilitiesConfig::drops_earlier_reasoning`])."
+          },
+          "reads_images": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "several_tool_calls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the model makes several tool calls in one reply when it is\nlet. A turn asks for one at a time whatever this says."
+          },
+          "supports_tools": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Checked_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "through": {
+            "description": "The upstream providers a relay named as answering, where the\nanswers here were found through them. Where there are several, an\nanswer is one they all gave.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "Checked_OpenAiApi": {
+        "description": "What a check of a model on its provider found for one answer, and when.\n\nThe schema names each kind of answer's own type (`Checked_boolean`), so\nthat a second kind of answer takes a name of its own beside it.",
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the check found. Unset where the check ran and could not tell:\nthe answer is then held as not known, and no guess is kept in its\nplace."
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "failed": {
+            "description": "Whether the answer is unset because the check's requests failed,\nrather than because what came back could not tell. A failure is\nusually passing, so the model is asked again later.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checked_at"
+        ],
+        "type": "object"
+      },
+      "Checked_boolean": {
+        "description": "What a check of a model on its provider found for one answer, and when.\n\nThe schema names each kind of answer's own type (`Checked_boolean`), so\nthat a second kind of answer takes a name of its own beside it.",
+        "properties": {
+          "answer": {
+            "description": "What the check found. Unset where the check ran and could not tell:\nthe answer is then held as not known, and no guess is kept in its\nplace.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "failed": {
+            "description": "Whether the answer is unset because the check's requests failed,\nrather than because what came back could not tell. A failure is\nusually passing, so the model is asked again later.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "checked_at"
         ],
         "type": "object"
       },
@@ -6072,18 +6241,18 @@
         ],
         "type": "object"
       },
-      "ModelAnswer": {
-        "description": "One answer about a model, with where it comes from and why it is so.",
+      "ModelAnswer_OpenAiApi": {
+        "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
         "properties": {
           "answer": {
-            "type": "boolean"
+            "$ref": "#/components/schemas/OpenAiApi",
+            "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found."
           },
           "source": {
-            "$ref": "#/components/schemas/CapabilitySource",
-            "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+            "$ref": "#/components/schemas/CapabilitySource"
           },
           "why": {
-            "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+            "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
             "type": "string"
           }
         },
@@ -6091,6 +6260,76 @@
           "answer",
           "source",
           "why"
+        ],
+        "type": "object"
+      },
+      "ModelAnswer_boolean": {
+        "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
+        "properties": {
+          "answer": {
+            "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found.",
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/CapabilitySource"
+          },
+          "why": {
+            "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer",
+          "source",
+          "why"
+        ],
+        "type": "object"
+      },
+      "ModelAnswers": {
+        "description": "What a model on its provider does, each answer as every reader of it\ntakes it: a turn, the provider's adapter, a plugin and the Settings\npage read these and never weigh the sources for themselves.",
+        "properties": {
+          "accepts_supplied_reasoning": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean",
+            "description": "Whether the model is given reasoning a plugin's step supplies with\na reply."
+          },
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswer_OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which of OpenAI's APIs the model is spoken to in; unset on a\nprovider that speaks neither."
+          },
+          "drops_earlier_reasoning": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean",
+            "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it."
+          },
+          "reads_images": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean"
+          },
+          "several_tool_calls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswer_boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the model makes several tool calls in one reply when it is\nlet; unset until a check has asked. A turn asks for one at a time\nwhatever this says."
+          },
+          "supports_tools": {
+            "$ref": "#/components/schemas/ModelAnswer_boolean"
+          }
+        },
+        "required": [
+          "accepts_supplied_reasoning",
+          "drops_earlier_reasoning",
+          "reads_images",
+          "supports_tools"
         ],
         "type": "object"
       },
@@ -6188,6 +6427,18 @@
         "additionalProperties": false,
         "description": "One model row: the model the provider serves, and the effort control the\nrow declares, if it declares one.",
         "properties": {
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The API the row is spoken to in, on an `openai` provider; Chat\nCompletions where none is named."
+          },
           "effort": {
             "anyOf": [
               {
@@ -6305,6 +6556,35 @@
         ],
         "type": "object"
       },
+      "ModelCheckResponse": {
+        "description": "How a check of a model went. What it found is on the model's row\n(`checked`, and `answers` with its source).",
+        "properties": {
+          "failed": {
+            "description": "Why the model could not be asked, where it could not. Its answers\nare left as they were, or not known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requests": {
+            "description": "How many requests were sent. Each is among the recorded model calls\nwith its cost.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "through": {
+            "description": "The upstream provider a relay named as answering, which is what the\nfindings are kept for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
       "ModelDiscoveryQuery": {
         "description": "Optional search text for a saved or draft provider's model listing.",
         "properties": {
@@ -6418,10 +6698,25 @@
             },
             "type": "array"
           },
+          "answers": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswers"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the model does as things stand, each answer with its source.\nUnset where the model's provider is not configured, so that there\nis no protocol to answer by. The gateway reports it; a save ignores\nit."
+          },
           "capabilities": {
             "$ref": "#/components/schemas/ModelCapabilitiesConfig",
             "default": {},
             "description": "The model's own settings, each of which overrides what its\nprovider's model listing declares."
+          },
+          "checked": {
+            "$ref": "#/components/schemas/CheckedCapabilities",
+            "description": "What checks of the model on its provider found, with when each\nanswer was checked. The gateway reads it from its saved findings; a\nsave ignores it."
           },
           "context_window": {
             "format": "uint32",
@@ -6440,6 +6735,17 @@
                 "type": "null"
               }
             ]
+          },
+          "found": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelAnswers"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What stands for each answer with nothing of a person's own set on\nthe model: what Swage found, and what clearing a person's answer\nreturns the model to. It differs from `answers` only where\n`capabilities` sets the answer. Unset where `answers` is. The\ngateway reports it; a save ignores it."
           },
           "from_listing": {
             "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it unless it is the owner's default. The gateway reports it; a save ignores it.",
@@ -6667,6 +6973,21 @@
           "control"
         ],
         "type": "object"
+      },
+      "OpenAiApi": {
+        "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
+        "oneOf": [
+          {
+            "const": "chat_completions",
+            "description": "`POST /chat/completions`.",
+            "type": "string"
+          },
+          {
+            "const": "responses",
+            "description": "`POST /responses`.",
+            "type": "string"
+          }
+        ]
       },
       "OpenBrowserPageRequest": {
         "description": "Show a page to the person: `POST /api/browser-pages`.\n\nWith `session_id`, the page is the one that conversation's agent uses,\nand the agent is kept from it until it is handed back. Without one, the\npage belongs to no conversation and closes when the person is done; the\nsite's sign-in stays in the browser either way.",
@@ -8181,7 +8502,6 @@
         "oneOf": [
           {
             "enum": [
-              "openai",
               "anthropic",
               "google",
               "openrouter",
@@ -8190,8 +8510,13 @@
             "type": "string"
           },
           {
+            "const": "openai",
+            "description": "OpenAI, or an endpoint compatible with it. Which of OpenAI's APIs\neach model is spoken to in is the provider's `api` where a person\nset it, and is otherwise found by asking.",
+            "type": "string"
+          },
+          {
             "const": "openai-responses",
-            "description": "The OpenAI Responses API — the envelope GPT-family models are\naddressed with by their native harness.",
+            "description": "OpenAI, or an endpoint compatible with it, always spoken to in the\nResponses API: how a provider was given that API before `api`.",
             "type": "string"
           },
           {
@@ -8330,6 +8655,18 @@
               "string",
               "null"
             ]
+          },
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Which of OpenAI's APIs every model on the provider is spoken to in,\nwhere a person set it; unset, each model is asked. Only for the\n`openai` protocol."
           },
           "api_key_env": {
             "type": [
@@ -8501,7 +8838,7 @@
           "tools_withheld": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ModelAnswer"
+                "$ref": "#/components/schemas/ModelAnswer_boolean"
               },
               {
                 "type": "null"
@@ -9707,6 +10044,18 @@
               "string",
               "null"
             ]
+          },
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAiApi"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Which of OpenAI's APIs every model on the provider is spoken to in,\nwhere a person set it; unset, each model is asked. Only for the\n`openai` protocol."
           },
           "api_key": {
             "default": null,
@@ -19344,7 +19693,7 @@
   },
   "info": {
     "title": "Swage client surface",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -21756,6 +22105,47 @@
           }
         },
         "summary": "Discover models for draft provider settings."
+      }
+    },
+    "/api/settings/providers/{id}/models/check": {
+      "post": {
+        "operationId": "check_provider_model",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckModelRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelCheckResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Ask a configured provider's model what it does, with a few small requests, and keep what is found."
       }
     },
     "/api/settings/providers/{id}/models/refresh": {

@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import type { ModelAnswer } from "../protocol/ModelAnswer";
+import type { ModelAnswers } from "../protocol/ModelAnswers";
+import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buttonContaining } from "./fixtures/buttons";
 import { flushSync, mount, unmount } from "svelte";
@@ -61,7 +64,17 @@ vi.mock("../api/settings", () => ({
   restartGateway: vi.fn(),
   saveSettings: vi.fn(),
   trustServiceAddress: vi.fn(),
+  checkProviderModel: vi.fn(),
 }));
+
+// The gateway's answers for one row: the protocol's own, but for those given.
+function answersOf(given: Partial<ModelAnswers>): ModelAnswers {
+  const byDefault: ModelAnswer = { answer: true, source: "protocol_default", why: "The default for its provider's protocol." };
+  return {
+    accepts_supplied_reasoning: byDefault, drops_earlier_reasoning: byDefault,
+    reads_images: byDefault, supports_tools: byDefault, ...given,
+  };
+}
 
 vi.mock("../api/agent-definitions", () => ({
   agentCatalogue: vi.fn(),
@@ -711,6 +724,96 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
+  it("states an answer the gateway found for a model with where it came from", async () => {
+    const settings = configuredProvider("stored");
+    const row = settings.models["proxy:MixedCase-Model"];
+    row.found = answersOf({ drops_earlier_reasoning: { answer: false, source: "check", why: "A check of the model on its provider found so." } });
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
+    expect(earlier.options[0].textContent).toBe("Found by a check (Kept)");
+    expect(descriptionOf(earlier)).toContain("A check of the model on its provider found so.");
+  });
+
+  it("states an answer a check could not reach as not known, beside what Swage goes by meanwhile", async () => {
+    const settings = configuredProvider("stored");
+    const row = settings.models["proxy:MixedCase-Model"];
+    row.found = answersOf({ drops_earlier_reasoning: { answer: true, source: "not_known", why: "Not known: a check of the model on its provider could not tell." } });
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const earlier = modelSetting("proxy:MixedCase-Model", "Reasoning before the last message");
+    expect(earlier.options[0].textContent).toBe("Not known (taken as Dropped)");
+  });
+
+  it("says which API a model is used over, checks it again when asked, and says how that went", async () => {
+    const settings = configuredProvider("stored");
+    const row = settings.models["proxy:MixedCase-Model"];
+    row.answers = answersOf({
+      api: { answer: "responses", source: "check", why: "Swage asked the model, and this API answered." },
+      several_tool_calls: { answer: true, source: "check", why: "A check of the model on its provider found so." },
+    });
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings("proxy:MixedCase-Model");
+    await flushUi();
+    expect(document.body.textContent).toContain("Uses OpenAI's Responses API. Swage asked the model, and this API answered.");
+    expect(document.body.textContent).toContain("Makes several tool calls in one reply when it is let.");
+
+    const again = () => document.querySelector<HTMLButtonElement>('button[aria-label="Check proxy:MixedCase-Model again"]')!;
+    let answer!: (checked: ModelCheckResponse) => void;
+    vi.mocked(settingsApi.checkProviderModel).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    again().click();
+    await flushUi();
+    expect(settingsApi.checkProviderModel).toHaveBeenCalledWith("proxy", "MixedCase-Model");
+    expect(again().disabled).toBe(true);
+    answer({ requests: 9, through: "Fireworks" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Checked through Fireworks. 9 requests sent."));
+
+    vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
+    again().click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("The model could not be checked: the provider did not accept the API key. 1 request sent. What was known before still stands."));
+  });
+
+  it("offers no check of a model an installed program or a plugin sends requests for", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = "plugin";
+    settings.models["proxy:MixedCase-Model"].answers = answersOf({});
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings("proxy:MixedCase-Model");
+    await flushUi();
+    expect(document.querySelector('button[aria-label="Check proxy:MixedCase-Model again"]')).toBeNull();
+  });
+
+  it("lets a person set which of OpenAI's APIs a provider uses, one stored as always Responses included", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = "openai-responses";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    expect(document.querySelector(".meta-protocol")?.textContent).toBe("OpenAI compatible");
+    const api = document.querySelector<HTMLSelectElement>("#provider-proxy-api")!;
+    expect(api.value).toBe("responses");
+    const sent = () => vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
+    choose(api, "chat_completions");
+    await waitForSaveCall();
+    expect(sent()).toMatchObject({ protocol: "openai", api: "chat_completions" });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(api, "");
+    await waitForSaveCall();
+    expect(sent().protocol).toBe("openai");
+    expect(sent().api ?? null).toBeNull();
   });
 
   it("shows whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and where each comes from", async () => {
@@ -2242,10 +2345,11 @@ describe("SettingsPage", () => {
     buttonContaining("Add provider").click(); await flushUi();
     const kinds = document.querySelector('[role="group"][aria-label="Kind of provider"]')!;
     const options = [...kinds.querySelectorAll("li button")];
-    expect(options).toHaveLength(9);
+    expect(options).toHaveLength(8);
     for (const option of options) expect(option.querySelector(".kind-guidance")?.textContent?.length ?? 0).toBeGreaterThan(15);
-    expect(kinds.textContent).toContain("Responses API");
-    expect(kinds.textContent).toContain("Chat Completions API");
+    // Which of OpenAI's APIs an endpoint speaks is found out, not asked.
+    expect(kinds.textContent).not.toContain("Responses");
+    expect(kinds.textContent).not.toContain("Chat Completions");
   });
 
   it("warns on immediate reload and flushes provider edits on navigation", async () => {

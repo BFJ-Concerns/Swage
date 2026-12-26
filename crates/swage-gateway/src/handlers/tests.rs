@@ -94,6 +94,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             command: None,
             state_dir: None,
             plaintext_credentials: None,
+            api: None,
         })
         .send()
         .await

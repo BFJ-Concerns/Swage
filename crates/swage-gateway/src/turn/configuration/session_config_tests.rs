@@ -160,9 +160,11 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
                     default_effort: None,
                     capabilities: swage_config::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
+                    served_api: None,
                 },
             )]
             .into_iter()
@@ -240,9 +242,11 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
                         listed: Default::default(),
+                        checked: Default::default(),
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 ),
                 (
@@ -256,9 +260,11 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
                         listed: Default::default(),
+                        checked: Default::default(),
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 ),
             ]

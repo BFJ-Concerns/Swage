@@ -225,6 +225,8 @@ fn typescript_bindings_are_regenerated() {
     client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
         .expect("export workflow capabilities");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
+    client::settings::CheckModelRequest::export_all(&cfg).expect("export model check request");
+    client::settings::ModelCheckResponse::export_all(&cfg).expect("export model check");
     client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
         .expect("export provider capabilities request");
     client::settings::ProviderCapabilitiesResponse::export_all(&cfg)

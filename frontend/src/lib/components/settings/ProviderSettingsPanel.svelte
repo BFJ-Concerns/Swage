@@ -114,17 +114,23 @@
   }
 
   const PROVIDER_KINDS = [
-    { description: "Use the OpenAI Chat Completions API.", id: "OpenAi", label: "OpenAI", protocol: "openai" },
-    { description: "Use the OpenAI Responses API when your endpoint supports Responses.", id: "OpenAiResponses", label: "OpenAI Responses", protocol: "openai-responses" },
+    { description: "Use OpenAI's own models, with a key from your OpenAI account.", id: "OpenAi", label: "OpenAI", protocol: "openai" },
     { description: "Use the Anthropic Messages API.", id: "Anthropic", label: "Anthropic", protocol: "anthropic" },
     { description: "Use the Google Gemini API.", id: "Google", label: "Google", protocol: "google" },
     { description: "Use OpenRouter to access its model catalogue.", id: "OpenRouter", label: "OpenRouter", protocol: "openrouter" },
-    { description: "Use a proxy or local server offering the OpenAI Chat Completions API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
+    { description: "Use a proxy, a local server or another service that offers an OpenAI-style API.", id: "OpenAiCompatible", label: "OpenAI compatible", protocol: "openai" },
     { description: "Use the Codex program installed on the computer Swage runs on, signed in to a ChatGPT account.", id: "Codex", label: "Codex", protocol: "codex" },
     { description: "Use Google's Antigravity CLI installed on the computer Swage runs on, signed in to a Google account.", id: "Antigravity", label: "Antigravity", protocol: "antigravity" },
     { description: "Use a Claude subscription. This runs the Claude Code program installed on the computer Swage runs on.", id: "ClaudeSubscription", label: "Claude subscription", protocol: "claude-subscription" },
     { description: "Use an installed plugin's adapter for an endpoint no other kind speaks.", id: "Plugin", label: "Plugin adapter", protocol: "plugin" },
   ] as const satisfies readonly ProviderKindDefinition[];
+  // Which of OpenAI's APIs a provider is spoken to in is a setting of its
+  // own, so one stored as always using Responses is the same kind.
+  function providerKindLabel(provider: ProviderSettings): string {
+    const protocol = provider.protocol === "openai-responses" ? "openai" : provider.protocol;
+    if (protocol === "openai" && provider.base_url) return "OpenAI compatible";
+    return PROVIDER_KINDS.find((kind) => kind.protocol === protocol)?.label ?? protocol;
+  }
   // The model provider adapters installed plugins declare. A plugin kind is
   // offered only while there is one to choose.
   let adapters = $state<ProviderAdapterChoice[]>([]);
@@ -317,6 +323,7 @@
           base_url: provider.base_url,
           api_key_secret_ref: provider.api_key_secret_ref,
           api_key_env: provider.api_key_env,
+          api: provider.api,
           plaintext_credentials: provider.plaintext_credentials,
           ...(provider.protocol === "plugin" ? { adapter: provider.adapter } : {}),
           ...(installedProgram(provider.protocol) ? {
@@ -609,7 +616,7 @@
     {#each providerIds as id (id)}
       {@const provider = settings.providers[id]}
       <ProviderConfiguration
-        {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
+        {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         {deviceCode} selected={selectedProvider === id} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={keyRefused(id)} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} listingNote={selectedProvider === id ? listingNote : null} {isPersisting}

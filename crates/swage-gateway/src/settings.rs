@@ -18,6 +18,7 @@ pub(crate) mod choices;
 mod google_discovery;
 mod listing_call;
 pub(crate) mod listing_refresh;
+pub mod model_check;
 mod model_listing;
 pub(crate) mod scope_files;
 
@@ -96,6 +97,7 @@ fn settings_from_config(
                     adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: try_wire_from_config(provider.protocol.clone())?,
+                    api: provider.api,
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -116,7 +118,17 @@ fn settings_from_config(
     let models = config
         .models
         .every_row()
-        .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
+        .map(|(id, model)| {
+            let mut row = ModelSettings::from(model.clone());
+            // The answers a turn on the model reads, and what stands
+            // without the person's own, so that the page states them and
+            // weighs no source for itself.
+            if let Some(provider) = config.providers.entries.get(&model.provider_id) {
+                row.answers = Some(model.answers(&provider.protocol));
+                row.found = Some(model.found_answers(&provider.protocol));
+            }
+            (id.clone(), row)
+        })
         .collect();
 
     let model_effort_choices = config
@@ -284,6 +296,15 @@ fn provider_snapshot(
         return None;
     }
     let mut view = json!({ "models": models });
+    // What is in force for a model is worked out from the settings here, so
+    // it is no setting of its own for a record to say was changed.
+    for (_, model) in view["models"].as_object_mut().into_iter().flatten() {
+        let model = model
+            .as_object_mut()
+            .expect("a model serialises as an object");
+        model.remove("answers");
+        model.remove("found");
+    }
     if let Some(count) = settings.listed_model_counts.get(id) {
         view["listed_model_count"] = json!(count);
     }
@@ -474,6 +495,7 @@ pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest
                     SaveProviderSettings {
                         display_name: provider.display_name.clone(),
                         protocol: provider.protocol.clone(),
+                        api: provider.api,
                         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                         base_url: provider.base_url.clone(),
                         api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -876,6 +898,10 @@ pub async fn apply_settings_change(
 /// listing. The gateway writes these, and a save ignores them.
 const LISTING_REPORTS: [&str; 3] = ["listed", "missing_from_listing", "from_listing"];
 
+/// What a model entry tells of what Swage found by asking the model, and of
+/// the answers in force for it. A save ignores these too.
+const FOUND_REPORTS: [&str; 3] = ["checked", "answers", "found"];
+
 /// Refuse a change that names something laying it over the document would
 /// not change: a name the document has no place for, such as a misspelt
 /// setting or one the reading only reports; what a model's listing says of
@@ -953,12 +979,19 @@ fn refuse_what_a_change_cannot_carry(
             }
             // What the entry already holds may be named again, as a row
             // copied from a reading names it.
-            if let Some(field) = LISTING_REPORTS.into_iter().find(|field| {
+            let names_anew = |field: &&str| {
                 value.get(*field).is_some_and(|given| {
                     held.and_then(|held| held.get(*field))
                         .map_or_else(|| !says_nothing(given), |held| held != given)
                 })
-            }) {
+            };
+            if let Some(field) = FOUND_REPORTS.into_iter().find(names_anew) {
+                return refuse(format!(
+                    "`models.{id}.{field}` is what Swage works out about the model and cannot \
+                     be set. What the model can do is set in its `capabilities`."
+                ));
+            }
+            if let Some(field) = LISTING_REPORTS.into_iter().find(names_anew) {
                 return refuse(format!(
                     "`models.{id}.{field}` is read from the provider's model listing and cannot \
                      be set. What the model can do is set in its `capabilities`, and whether it \
@@ -1451,6 +1484,7 @@ pub(super) async fn change_catalogue_on_publish(
                 display_name: provider.display_name.clone(),
                 worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                 protocol: config_from_wire(provider.protocol.clone())?,
+                api: provider.api,
                 api_key_secret_ref: provider.api_key_secret_ref.clone(),
                 api_key_env: provider.api_key_env.clone(),
                 base_url: provider.base_url.clone(),
@@ -1953,6 +1987,7 @@ pub(super) async fn change_catalogue_on_publish(
                     before.chat.get(provider_id).is_some_and(|was| was != key)
                 });
             state.replace_runtime(runtime_config, provider, tool_dispatcher);
+            model_check::queue_newly_chosen(state, &previous_config, &state.active_config());
             published();
             state.note_chat_keys_built(built.chat);
             if let Some(voice_provider) = voice_provider {
@@ -2465,6 +2500,7 @@ pub fn describe_provider_capabilities(
         .map(|(key, model)| {
             let choices = swage_config::ModelEndpointConfig {
                 model_id: model.model_id,
+                served_api: model.api.map(swage_config::Sourced::protocol),
                 capabilities: ModelCapabilitiesConfig {
                     effort: model.effort,
                     effort_parameters: model.effort_parameters,
@@ -2503,6 +2539,7 @@ fn save_provider_into_endpoint_config(
         display_name: provider.display_name.clone(),
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
         protocol: configured_provider_protocol(&provider.protocol)?,
+        api: provider.api,
         base_url: provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,
@@ -2536,6 +2573,7 @@ fn settings_response_from_saved_config(
                     adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: wire_from_config(provider.protocol.clone()),
+                    api: provider.api,
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -3128,6 +3166,7 @@ mod tests {
         use swage_protocol::client::settings::{ModelCapabilitiesDraft, ProviderProtocol};
 
         let row = |model_id: &str, effort: Option<EffortCapability>| ModelCapabilitiesDraft {
+            api: None,
             model_id: model_id.into(),
             effort,
             effort_parameters: None,
@@ -3425,6 +3464,7 @@ mod tests {
             adapter: None,
             state_dir: None,
             plaintext_credentials: None,
+            api: None,
         };
 
         let response = discover_models(&state, "draft".into(), Some("LIVE".into()), Some(draft))
@@ -3765,6 +3805,7 @@ mod tests {
             command: None,
             state_dir: None,
             plaintext_credentials: Some(policy),
+            api: None,
         };
         let events = || async {
             storage
@@ -5395,6 +5436,7 @@ mod tests {
                 command: None,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
 
@@ -5513,9 +5555,11 @@ mod tests {
                     effort_change_costs_cache: None,
                 },
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         let state = AppState::new_with_config_root(
@@ -5547,6 +5591,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5578,6 +5623,9 @@ mod tests {
                         effort_change_costs_cache: None,
                     },
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5840,6 +5888,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5857,6 +5906,9 @@ mod tests {
                     default_effort: None,
                     capabilities: Default::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -6101,6 +6153,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: Default::default(),
+                    api: None,
                 },
             );
         }
@@ -6144,6 +6197,7 @@ mod tests {
                         command: provider.command.clone(),
                         state_dir: provider.state_dir.clone(),
                         plaintext_credentials: None,
+                        api: None,
                     },
                 )
             })
@@ -6245,6 +6299,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -6263,6 +6318,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -6411,6 +6469,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -6429,6 +6488,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -6576,6 +6638,9 @@ mod tests {
                 effort_change_costs_cache: None,
             },
             listed: Default::default(),
+            checked: Default::default(),
+            answers: None,
+            found: None,
             missing_from_listing: false,
             offered: true,
             from_listing: false,
