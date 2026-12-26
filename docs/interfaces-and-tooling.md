@@ -1931,6 +1931,25 @@ begun, and the run goes on if you close the page. A run asked for while the one
 before is still going is recorded as skipped. **Show its runs** gives each run's
 outcome, with a link to its session.
 
+A schedule needs the agent it runs as. If that agent is deleted, its runs do not
+start. The schedule's card and the **Activity** page say so, and one message goes
+where the schedule sends its output. Make an agent with the same id again, or
+delete the schedule and make one that runs as another agent. An agent that
+deletes another is told which schedules used it.
+
+### Where a schedule's output goes
+
+Every run's output is kept with the run, on the **Schedules** page. To have it
+sent to you as well, choose a destination under **Where its output goes** when
+you make or change the schedule: any Telegram chat [linked to Swage](#telegram),
+a web address, or both. An agent that makes a schedule for you can see which
+chats are linked. The card names the destinations, and **Show its runs** says of
+each run where it was sent and whether it arrived.
+
+When something could not be sent, the card, the run and the **Activity** page say
+so, and the first two say why. **Send again** sends what was kept to each
+destination it did not reach. The agent and the script do not run again.
+
 ### Scripts in schedules
 
 A schedule can start each run with a shell script, before any model is
@@ -1943,11 +1962,13 @@ Choose what follows a script that ends without an error:
 
 - **Wake the agent** gives the agent the schedule's instruction and what the
   script wrote. When the last line the script writes is
-  `{"wakeAgent": false}`, the agent is not woken and the run is recorded as
-  skipped. Any other ending wakes it, one that wrote nothing included.
+  `{"wakeAgent": false}`, with nothing else on it, the agent is not woken and
+  the run is recorded as skipped. Any other ending wakes it, one that wrote
+  nothing included.
 - **Send what it wrote** makes the script the whole job. Its output goes
   where the schedule delivers, with no model called. A script that writes
-  nothing sends nothing.
+  nothing sends nothing, and neither does one whose last line is
+  `{"wakeAgent": false}`.
 
 This script wakes the agent only when the inbox folder holds a file. Its first
 line ends it with an error where the folder cannot be read, so that a folder
@@ -1970,7 +1991,8 @@ the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
 **Stop the script** ends a script that is running. It stands beside the
-script on the schedule's card and beside the run in **Show its runs**. The run
+script on the schedule's card, beside the run in **Show its runs** and on the
+**Activity** page, which lists a running script. The run
 is recorded as stopped, no agent is woken, nothing is sent, and the schedule
 keeps its timing. A script that was running when Swage stopped or lost power is
 ended too. When Swage starts again its run is recorded as stopped and is not
@@ -2039,6 +2061,8 @@ outcomes produce this record:
   run is marked `skipped` with skip reason `script`.
 - **Nothing written** — a script that is the whole job wrote nothing. The
   run is marked `completed_empty`.
+- **Script stopped** — the script was stopped before it finished. The run is
+  marked `stopped`, with a message saying who or what stopped it.
 - **Overlap skip** — a previous run was still executing when this run came
   due. The run is marked `skipped` with skip reason `overlap`.
 - **Failure before delivery** — the run failed before delivery was
