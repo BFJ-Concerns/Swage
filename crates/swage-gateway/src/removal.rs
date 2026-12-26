@@ -289,7 +289,7 @@ async fn stop_work(state: &AppState, session_id: Uuid) -> bool {
         .session_authority
         .transition(session_id)
         .await
-        .stop_and_drain()
+        .stop_and_drain(crate::session_authority::AuthorityChange::Removal)
         .await;
     state.plugins.stop_session(session_id).await;
     stopped > 0

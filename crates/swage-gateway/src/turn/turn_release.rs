@@ -605,6 +605,58 @@ async fn settle_failed_turn_records(
     if turn.state == TurnState::Cancelled {
         return Ok(());
     }
+    keep_unadmitted_input(state, &turn, input).await?;
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        &error.to_string(),
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    Ok(())
+}
+
+/// A change of permissions can cancel the turn before the request was
+/// recorded. Keep it for the person to see what stopped, outside model history.
+pub(super) async fn record_permission_stop(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    input: Option<&super::TurnInput>,
+) {
+    let turn = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if turn.state == TurnState::Cancelled => turn,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::error!(%error, %turn_id, "could not read the stopped turn");
+            return;
+        }
+    };
+    if let Some(reason) = super::projection::record_failure_explanation(
+        state,
+        session_id,
+        turn_id,
+        crate::permission_preset::STOPPED_BY_SWITCH,
+    )
+    .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    if let Err(error) = keep_unadmitted_input(state, &turn, input).await {
+        tracing::error!(%error, %turn_id, "could not retain the stopped request");
+    }
+}
+
+async fn keep_unadmitted_input(
+    state: &AppState,
+    turn: &swage_storage::Turn,
+    input: Option<&super::TurnInput>,
+) -> Result<(), GatewayError> {
+    let turn_id = turn.id;
     if let Some(input) = input {
         let recorded = state
             .storage
@@ -636,17 +688,6 @@ async fn settle_failed_turn_records(
                 .await?;
         }
     }
-    if let Some(reason) = super::projection::record_failure_explanation(
-        state,
-        session_id,
-        turn_id,
-        &error.to_string(),
-    )
-    .await
-    {
-        tracing::error!(%reason, %turn_id, "turn record integrity lost");
-    }
-    crate::service::announce_session_updated(&state.broadcast, session_id);
     Ok(())
 }
 
