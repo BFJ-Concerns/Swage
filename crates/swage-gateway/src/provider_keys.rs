@@ -138,14 +138,12 @@ pub(crate) struct ProviderKeys {
     running: Option<AppState>,
 }
 
-/// A saved destination must still exist even if the installation has
-/// stopped using this credential altogether. A topic or agent can also
-/// have a provider of its own, so check the live layers in that case.
+/// A saved destination must still exist. A topic or agent can use the
+/// same credential as the installation at a different saved address.
 pub(crate) fn check_key_destination(
     state: &AppState,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<(), ProviderError> {
-    let source = KeySource::of(provider);
     let matches = |entry: &swage_config::ProviderEndpointConfig| {
         crate::settings::same_endpoint(entry, provider)
     };
@@ -158,20 +156,19 @@ pub(crate) fn check_key_destination(
         if entries.values().any(matches) {
             return Ok(());
         }
-        (!entries.values().any(|entry| KeySource::of(entry) == source)).then(|| running.clone())
+        running.clone()
     };
-    if let Some(running) = running
-        && crate::settings::scope_files::scope_layers(&state.config_root)
-            .into_iter()
-            .any(|layer| {
-                swage_config::overlay_scope_configuration(
-                    running.clone(),
-                    &state.config_root,
-                    &layer.scope,
-                    layer.agent.as_deref(),
-                )
-                .is_ok_and(|scope| scope.providers.entries.values().any(matches))
-            })
+    if crate::settings::scope_files::scope_layers(&state.config_root)
+        .into_iter()
+        .any(|layer| {
+            swage_config::overlay_scope_configuration(
+                running.clone(),
+                &state.config_root,
+                &layer.scope,
+                layer.agent.as_deref(),
+            )
+            .is_ok_and(|scope| scope.providers.entries.values().any(matches))
+        })
     {
         return Ok(());
     }
@@ -915,6 +912,7 @@ mod tests {
         )
         .await;
         let endpoint = provider(&secret.reference);
+        save_provider_sending(&state, &secret.reference).await;
         let keys = ProviderKeys::for_call(&state);
         for directory in ["topics/orchard", "topics/orchard/agents/coder"] {
             let path = home.path().join(directory).join("config.toml");
@@ -929,6 +927,30 @@ mod tests {
             std::fs::remove_file(path).unwrap();
             assert!(keys.key(&endpoint).await.is_err());
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_provider_can_share_an_environment_variable() {
+        let (state, home) = gateway();
+        let mut endpoint = provider("unused");
+        endpoint.api_key_secret_ref = None;
+        endpoint.api_key_env = Some("SHARED_KEY".into());
+        let mut installation = endpoint.clone();
+        installation.base_url = Some("https://installation.invalid".into());
+        state
+            .runtime_config
+            .write()
+            .unwrap()
+            .providers
+            .entries
+            .insert("other".into(), installation);
+        let directory = home.path().join("topics/orchard/agents/coder");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("config.toml"),
+            "[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://provider.invalid'\napi_key_env = 'SHARED_KEY'\n").unwrap();
+        check_key_destination(&state, &endpoint).unwrap();
+        endpoint.base_url = Some("https://unsaved.invalid".into());
+        assert!(check_key_destination(&state, &endpoint).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
