@@ -958,7 +958,34 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             }) {
                 crate::service::announce_appended_message(&self.state, session_id, message);
             }
-            return Ok(());
+        }
+        // A delegated turn sends its events to this recorder instead of
+        // the ordinary projection loop. Its own attempts set its price.
+        if let AgentEvent::TurnCompleted {
+            turn_id,
+            input_tokens,
+            output_tokens,
+            cached_input,
+            ..
+        } = &event
+        {
+            let prices = self.state.active_config().runtime.pricing;
+            if !prices.models.is_empty()
+                && let Some(snapshot) = self.state.storage.get_snapshot(*turn_id).await?
+            {
+                let report: serde_json::Value = serde_json::from_str(&snapshot)
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                if let Some(cost) = super::projection::compute_turn_cost(
+                    &report,
+                    &prices,
+                    report["selection"]["model_id"].as_str(),
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input,
+                ) {
+                    self.state.storage.update_cost(*turn_id, cost).await?;
+                }
+            }
         }
         if let AgentEvent::RecordIntegrityLost { turn_id, reason } = &event {
             // Constitutive record loss (record_durability.rs): the child has

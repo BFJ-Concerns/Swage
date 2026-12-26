@@ -8612,6 +8612,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_id": {
             "type": [
               "string",
@@ -15236,6 +15242,14 @@
       },
       "TurnContextResponse": {
         "properties": {
+          "cost_microcents": {
+            "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "execution_isolation": {
             "anyOf": [
               {

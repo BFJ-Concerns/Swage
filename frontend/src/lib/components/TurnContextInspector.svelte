@@ -339,7 +339,7 @@
       </section>
     {/if}
 
-    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null || costMicrocents != null}
+    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null || !running}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
         {#if model?.model_id}<p>Selected model: {model.model_id}</p>{/if}
@@ -357,7 +357,9 @@
         {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
         {#if report.budget_remaining != null}<p>Remaining: {report.budget_remaining} tokens</p>{/if}
-        {#if costMicrocents != null}<p>Turn cost: {costWords(costMicrocents)}</p>{/if}
+        {#if !running}
+          <p>Turn cost: {costMicrocents == null ? "unknown" : costWords(costMicrocents)}</p>
+        {/if}
       </section>
     {/if}
 

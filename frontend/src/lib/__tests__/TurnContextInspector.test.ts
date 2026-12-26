@@ -600,17 +600,20 @@ it.each([
   expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
 });
 
-it("shows the turn's cost when recorded", async () => {
+it.each([
+  [1_230_000, "$0.0123"],
+  [null, "unknown"],
+] as const)("shows the turn cost for %s microcents", async (costMicrocents, expected) => {
   vi.mocked(fetchTurnContext).mockResolvedValue({
     report: recordedRequest(),
     running: false,
     isolation: null,
-    costMicrocents: 1_230_000,
+    costMicrocents,
   });
   component = mount(TurnContextInspector, {
     target: document.body,
     props: { turnId: "priced-turn", onClose: () => {} },
   });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
-  expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Turn cost: $0.0123");
+  expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain(`Turn cost: ${expected}`);
 });

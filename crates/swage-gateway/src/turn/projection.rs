@@ -97,44 +97,48 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
 
 /// Price a completed turn from its recorded provider attempts, each at the
 /// model that actually served that attempt, or from the turn's aggregate
-/// counts when no attempt-level usage was recorded.
-fn compute_turn_cost(
+/// counts when the adapter did not record individual requests.
+pub(super) fn compute_turn_cost(
     report_json: &serde_json::Value,
     pricing_config: &PricingConfig,
-    fallback_model: &str,
+    fallback_model: Option<&str>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
     cached_input: swage_protocol::client::runtime_settings::CachedInput,
 ) -> Option<i64> {
-    if let Some(attempts) = report_json.get("provider_attempts").and_then(|value| {
-        serde_json::from_value::<Vec<swage_protocol::client::context::ProviderAttemptRecord>>(
-            value.clone(),
-        )
-        .ok()
-    }) {
-        let with_usage: Vec<_> = attempts
-            .iter()
-            .filter_map(|attempt| attempt.usage.as_ref().map(|usage| (&attempt.model_id, usage)))
-            .collect();
-        if !with_usage.is_empty() {
-            return with_usage.into_iter().try_fold(0i64, |acc, (model, usage)| {
-                let cached = swage_protocol::client::runtime_settings::CachedInput {
+    use serde::Deserialize;
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    // Read just the billing fields. An attempt also contains a copy of
+    // the entire request, which can be much larger than the reply.
+    let mut total = None;
+    if let Some(records) = report_json.get("provider_attempts") {
+        for record in records.as_array()? {
+            if ProviderAttemptOutcome::deserialize(record.get("outcome")?).ok()?
+                == ProviderAttemptOutcome::NotSent
+            {
+                continue;
+            }
+            // A partial sum would present an unreported attempt as free.
+            let usage = swage_core::TokenUsage::deserialize(record.get("usage")?).ok()?;
+            let cost = pricing_config.compute_cost_with_cache(
+                record.get("model_id")?.as_str()?,
+                usage.input_tokens,
+                usage.output_tokens,
+                swage_protocol::client::runtime_settings::CachedInput {
                     read: usage.cache_read_input_tokens.unwrap_or(0),
                     written: usage.cache_write_input_tokens.unwrap_or(0),
                     written_for_longer: usage.cache_write_long_input_tokens.unwrap_or(0),
-                };
-                let cost = pricing_config.compute_cost_with_cache(
-                    model,
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    cached,
-                )?;
-                acc.checked_add(cost)
-            });
+                },
+            )?;
+            total = Some(cost.checked_add(total.unwrap_or(0))?);
         }
     }
+    if total.is_some() {
+        return total;
+    }
     input_tokens.zip(output_tokens).and_then(|(input, output)| {
-        pricing_config.compute_cost_with_cache(fallback_model, input, output, cached_input)
+        pricing_config.compute_cost_with_cache(fallback_model?, input, output, cached_input)
     })
 }
 
@@ -665,11 +669,11 @@ pub(super) async fn project_agent_events<T>(
                 // Price each recorded attempt at the model that served it
                 // (covering failover, wrapper rewrites and response-named
                 // models), falling back to the turn's aggregate counts when
-                // no attempt-level usage was recorded.
+                // there is no record of individual requests.
                 let cost_microcents = compute_turn_cost(
                     report_json,
                     pricing_config,
-                    model_name,
+                    Some(model_name),
                     input_tokens,
                     output_tokens,
                     cached_input,

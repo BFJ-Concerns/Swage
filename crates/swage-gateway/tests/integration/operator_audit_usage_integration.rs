@@ -509,7 +509,7 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
         .await
         .unwrap();
     storage.update_tokens(turn.id, 120, 45).await.unwrap();
-    storage.update_cost(turn.id, 700).await.unwrap();
+
     storage
         .update_turn_state(turn.id, TurnState::Completed)
         .await
@@ -562,6 +562,38 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    for scope in ["run", "session", "schedule"] {
+        assert_eq!(
+            body[scope].get("cost_microcents"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+
+    storage.update_cost(turn.id, 700).await.unwrap();
+    let reply = storage
+        .append_message(AppendMessage {
+            turn_id: Some(turn.id),
+            ..swage_storage::fixtures::append_message(
+                thread_id,
+                swage_core::Role::Assistant,
+                "answer",
+            )
+        })
+        .await
+        .unwrap();
+    storage
+        .create_branch(thread_id, reply.id, false)
+        .await
+        .unwrap();
+    let (status, body) = get_json(
+        &router,
+        &format!(
+            "/api/operator/usage?run_kind=user_turn&run_id={}&session_id={}&schedule_id={}",
+            turn.id, session_id, schedule.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(body["run"]["kind"], "user_turn");
     assert_eq!(body["run"]["input_tokens"], 120);
     assert_eq!(body["run"]["output_tokens"], 45);
@@ -572,6 +604,26 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     assert_eq!(body["schedule"]["run_count"], 1);
     assert_eq!(body["schedule"]["input_tokens"], 120);
     assert_eq!(body["schedule"]["cost_microcents"], 700);
+
+    let older = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("unpriced".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    storage.update_tokens(older.id, 40, 10).await.unwrap();
+    let (status, body) = get_json(
+        &router,
+        &format!("/api/operator/usage?session_id={session_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["session"]["run_count"], 2);
+    assert!(body["session"]["cost_microcents"].is_null());
 
     let (status, body) = get_json(
         &router,

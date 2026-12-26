@@ -1840,6 +1840,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "request_id": {
           "type": [
             "string",

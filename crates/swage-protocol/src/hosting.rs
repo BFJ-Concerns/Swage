@@ -401,8 +401,9 @@ pub struct UsageAggregate {
     pub input_tokens: i64,
     #[ts(type = "number")]
     pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Unknown if any included turn has no recorded cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -415,8 +416,9 @@ pub struct RunUsage {
     pub input_tokens: i64,
     #[ts(type = "number")]
     pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Unknown if any included turn has no recorded cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

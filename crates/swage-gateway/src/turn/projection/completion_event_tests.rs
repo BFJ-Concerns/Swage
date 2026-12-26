@@ -217,7 +217,7 @@ async fn process_turn_logs_token_usage_at_completion() {
             );
             let config = with_mock_provider_entries(config);
             let (state, session_id) = make_state_with_config(chunks, config).await;
-            let (tx, _rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
 
             process_turn(
                 &state,
@@ -230,6 +230,15 @@ async fn process_turn_logs_token_usage_at_completion() {
             )
             .await
             .expect("turn should complete");
+
+            let turn_id = std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|event| match event {
+                    ServerEvent::TurnComplete { turn_id, .. } => Some(turn_id),
+                    _ => None,
+                })
+                .expect("TurnComplete event");
+            let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.cost_microcents, Some(400));
         })
         .await;
 
@@ -904,69 +913,6 @@ async fn turn_complete_omits_usage_when_not_subscribed() {
     }
 }
 
-#[tokio::test]
-async fn completed_turn_persists_its_cost_on_the_turn_record() {
-    use swage_core::TokenUsage;
-
-    let chunks = vec![
-        StreamChunk::Delta {
-            content: "ok".to_string(),
-        },
-        StreamChunk::Usage(TokenUsage::new(100, 50)),
-        StreamChunk::Done {
-            finish_reason: None,
-        },
-    ];
-    let mut config = swage_config::ResolvedConfig::default();
-    config.models.default = "fixture".into();
-    config.models.entries.insert(
-        "fixture".into(),
-        swage_config::ModelEndpointConfig {
-            model_id: "mock-model".into(),
-            provider_id: "fixture-provider".into(),
-            ..Default::default()
-        },
-    );
-    config.runtime.pricing.models.insert(
-        "mock-model".into(),
-        swage_config::model::ModelPricing {
-            input_price_per_mtok: 2_000_000,
-            output_price_per_mtok: 4_000_000,
-            ..Default::default()
-        },
-    );
-    let config = with_mock_provider_entries(config);
-    let (state, session_id) = make_state_with_config(chunks, config).await;
-    let (tx, mut rx) = mpsc::unbounded_channel();
-
-    process_turn(
-        &state,
-        session_id,
-        None,
-        "test".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(false))),
-        None,
-    )
-    .await
-    .expect("turn should complete");
-
-    let mut turn_id = None;
-    while let Ok(event) = rx.try_recv() {
-        if let ServerEvent::TurnComplete { turn_id: id, .. } = event {
-            turn_id = Some(id);
-        }
-    }
-    let turn_id = turn_id.expect("TurnComplete event");
-    let turn = state
-        .storage
-        .get_turn(turn_id)
-        .await
-        .expect("get_turn")
-        .expect("stored turn");
-    assert_eq!(turn.cost_microcents, Some(400));
-}
-
 #[test]
 fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
     use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
@@ -1014,11 +960,34 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
     let cost = super::compute_turn_cost(
         &report_json,
         &pricing,
-        "requested-model",
+        Some("requested-model"),
         Some(1_000_000),
         Some(500_000),
         CachedInput::default(),
     );
     // 1M input at 1_000_000 + 500k output at 2_000_000 = 2_000_000 microcents
     assert_eq!(cost, Some(2_000_000));
+
+    for missing in [
+        serde_json::json!({"usage": null}),
+        serde_json::json!({"model_id": "unpriced"}),
+    ] {
+        let mut second = report_json["provider_attempts"][0].clone();
+        second
+            .as_object_mut()
+            .unwrap()
+            .extend(missing.as_object().unwrap().clone());
+        let mixed = serde_json::json!({"provider_attempts": [attempt, second]});
+        assert_eq!(
+            super::compute_turn_cost(
+                &mixed,
+                &pricing,
+                Some("requested-model"),
+                Some(1_000_000),
+                Some(500_000),
+                CachedInput::default()
+            ),
+            None
+        );
+    }
 }

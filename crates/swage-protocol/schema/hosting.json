@@ -1692,14 +1692,22 @@
       "description": "What a set of model calls came to.",
       "properties": {
         "cache_read_tokens": {
+          "description": "Of the input, what the prompt cache served; absent where no call\nreported cache reads.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "cache_write_tokens": {
+          "description": "Of the input, what was written to the prompt cache; absent where no\ncall reported cache writes.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "calls": {
           "format": "uint64",
@@ -1707,23 +1715,26 @@
           "type": "integer"
         },
         "input_tokens": {
-          "description": "The input of the calls whose provider reported their usage.",
+          "description": "The input of the calls whose provider reported their usage; absent\nwhere none did.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "output_tokens": {
+          "description": "The output of the calls whose provider reported their usage; absent\nwhere none did.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
-        "calls",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens"
+        "calls"
       ],
       "type": "object"
     },
@@ -3132,8 +3143,12 @@
     "RunUsage": {
       "properties": {
         "cost_microcents": {
+          "description": "Unknown if any included turn has no recorded cost.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
@@ -3161,8 +3176,7 @@
         "kind",
         "id",
         "input_tokens",
-        "output_tokens",
-        "cost_microcents"
+        "output_tokens"
       ],
       "type": "object"
     },
@@ -4395,8 +4409,12 @@
     "UsageAggregate": {
       "properties": {
         "cost_microcents": {
+          "description": "Unknown if any included turn has no recorded cost.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
@@ -4423,8 +4441,7 @@
         "id",
         "run_count",
         "input_tokens",
-        "output_tokens",
-        "cost_microcents"
+        "output_tokens"
       ],
       "type": "object"
     },
