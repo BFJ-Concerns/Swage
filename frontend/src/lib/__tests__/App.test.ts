@@ -1563,7 +1563,7 @@ describe("ambient channel control path", () => {
     vi.mocked(getConversation).mockClear();
 
     const pendingRead = Promise.withResolvers<RecentSessionsEntry[]>();
-    vi.mocked(listRecentSessions).mockReturnValueOnce(pendingRead.promise);
+    vi.mocked(listRecentSessions).mockReturnValueOnce(pendingRead.promise).mockResolvedValueOnce([]);
     changeSelection(document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')!, empty.id);
     await vi.waitFor(() => {
       expect(listRecentSessions).toHaveBeenLastCalledWith(empty.id, false);

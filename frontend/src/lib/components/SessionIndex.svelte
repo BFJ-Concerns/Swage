@@ -49,6 +49,7 @@
   }: Props = $props();
 
   let topicFilter = $state<string | null>(null);
+  let hasArchived = $state(false);
   let showArchived = $state(false);
   let entries = $state<RecentSessionsEntry[]>([]);
   let loadState = $state<"loading" | "loaded" | "error">("loading");
@@ -65,6 +66,13 @@
     try {
       const loaded = await listRecentSessions(topicFilter, showArchived);
       if (generation !== loadGeneration) return;
+      // Only an empty current list needs a second read to distinguish
+      // a first visit from a return after every session was archived.
+      const archived = !showArchived && loaded.length === 0
+        ? await listRecentSessions(topicFilter, true)
+        : [];
+      if (generation !== loadGeneration) return;
+      hasArchived = archived.length > 0;
       entries = loaded;
       errorMessage = "";
       loadState = "loaded";
@@ -260,7 +268,16 @@
       <p class="state error" role="alert">The session list could not be read: {errorMessage}</p>
     {:else if entries.length === 0}
       <p class="state">
-        {#if showArchived}Nothing has been archived.{:else if topicFilter}No sessions in this topic yet.{:else}No sessions yet. Your first message starts one.{/if}
+        {#if showArchived}
+          Nothing has been archived.
+        {:else if hasArchived}
+          {topicFilter ? "All sessions in this topic are archived." : "All sessions are archived."}
+          Choose Show archived to see them.
+        {:else if topicFilter}
+          No sessions in this topic yet.
+        {:else}
+          No sessions yet. Your first message starts one.
+        {/if}
       </p>
     {:else}
       <ul class="entries">

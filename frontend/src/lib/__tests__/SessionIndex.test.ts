@@ -397,7 +397,7 @@ describe("SessionIndex", () => {
 
     filterByTopic("ops");
     await settle();
-    expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith("ops", false);
+    expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith("ops", true);
     expect(document.querySelector('section[aria-label="Sessions"] p')?.textContent?.trim()).toBe("No sessions in this topic yet.");
   });
 
@@ -414,17 +414,35 @@ describe("SessionIndex", () => {
     expect(sessionButton("Plan the release")).toBeDefined();
   });
 
+  it("offers the archive for an empty topic only when that topic has archived sessions", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockImplementation(async (topic, archived) =>
+      topic === "ops" && archived ? [conversationEntry(makeSession({ archived_at: "2026-09-01T00:00:00Z" }))] : [],
+    );
+    component = mount(SessionIndex, {
+      target: document.body,
+      props: { topics: [{ id: "ops", name: "Ops", description: "", slug: "ops", created_at: "" }] },
+    });
+    await settle();
+    expect(document.body.textContent).toContain("No sessions yet.");
+    filterByTopic("ops");
+    await settle();
+    expect(document.body.textContent).toContain("All sessions in this topic are archived.");
+    flushSync(() => buttonNamed("Show archived").click());
+    await settle();
+    expect(sessionButton("Plan the release")).toBeDefined();
+  });
+
   it("shows the archived sessions on request and lets one be resumed from there", async () => {
     vi.mocked(sessionsApi.listRecentSessions)
       .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([
+      .mockResolvedValue([
         conversationEntry(makeSession({ id: "old", message_preview: "From last month", archived_at: "2026-09-01T00:00:00Z" })),
       ]);
     const onSelectSession = vi.fn();
 
     component = mount(SessionIndex, { target: document.body, props: { onSelectSession } });
     await settle();
-    expect(document.querySelector("section p")?.textContent?.trim()).toBe("No sessions yet. Your first message starts one.");
+    expect(document.querySelector("section p")?.textContent?.trim()).toContain("All sessions are archived.");
 
     flushSync(() => buttonNamed("Show archived").click());
     await settle();

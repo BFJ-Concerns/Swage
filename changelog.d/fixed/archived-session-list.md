@@ -1,0 +1,1 @@
+- When every session is archived, the session list tells you how to see them. This also works when you filter by topic.
