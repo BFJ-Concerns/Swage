@@ -301,6 +301,11 @@ impl fmt::Display for Error {
             write!(f, " for url ({url})")?;
         }
 
+        #[cfg(feature = "__rustls")]
+        if let Some(refused) = crate::secure_connect::Explained::beneath(self) {
+            write!(f, ": {refused}")?;
+        }
+
         Ok(())
     }
 }

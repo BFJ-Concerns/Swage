@@ -379,6 +379,8 @@ if_hyper! {
     mod proxy;
     pub mod redirect;
     pub mod retry;
+    #[cfg(feature = "__rustls")]
+    pub mod secure_connect;
     #[cfg(feature = "__tls")]
     pub mod tls;
     mod util;

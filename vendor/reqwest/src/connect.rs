@@ -29,6 +29,8 @@ use self::rustls_tls_conn::RustlsTlsConn;
 use crate::dns::DynResolver;
 use crate::error::{cast_to_internal_error, BoxError};
 use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
+#[cfg(feature = "__rustls")]
+use crate::secure_connect::{Dialler, Dialling, SecureConnect};
 use sealed::{Conn, Unnameable};
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
@@ -78,6 +80,8 @@ pub(crate) struct ConnectorBuilder {
     tls_info: bool,
     #[cfg(feature = "__tls")]
     user_agent: Option<HeaderValue>,
+    #[cfg(feature = "__rustls")]
+    secure_connect: Option<Arc<dyn SecureConnect>>,
     #[cfg(feature = "socks")]
     resolver: Option<DynResolver>,
     #[cfg(unix)]
@@ -100,6 +104,8 @@ where {
             tls_info: self.tls_info,
             #[cfg(feature = "__tls")]
             user_agent: self.user_agent,
+            #[cfg(feature = "__rustls")]
+            secure_connect: self.secure_connect,
             simple_timeout: None,
             #[cfg(feature = "socks")]
             resolver: self.resolver.unwrap_or_else(DynResolver::gai),
@@ -325,6 +331,8 @@ where {
             nodelay,
             tls_info,
             user_agent,
+            #[cfg(feature = "__rustls")]
+            secure_connect: None,
             timeout: None,
             #[cfg(feature = "socks")]
             resolver: None,
@@ -400,6 +408,8 @@ where {
             nodelay,
             tls_info,
             user_agent,
+            #[cfg(feature = "__rustls")]
+            secure_connect: None,
             timeout: None,
             #[cfg(feature = "socks")]
             resolver: None,
@@ -412,6 +422,11 @@ where {
 
     pub(crate) fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
+    }
+
+    #[cfg(feature = "__rustls")]
+    pub(crate) fn set_secure_connect(&mut self, connect: Option<Arc<dyn SecureConnect>>) {
+        self.secure_connect = connect;
     }
 
     pub(crate) fn set_verbose(&mut self, enabled: bool) {
@@ -496,6 +511,8 @@ pub(crate) struct ConnectorService {
     tls_info: bool,
     #[cfg(feature = "__tls")]
     user_agent: Option<HeaderValue>,
+    #[cfg(feature = "__rustls")]
+    secure_connect: Option<Arc<dyn SecureConnect>>,
     #[cfg(feature = "socks")]
     resolver: DynResolver,
     /// If set, this always takes priority over TCP.
@@ -610,7 +627,64 @@ impl ConnectorService {
             .map_err(Into::into)
     }
 
+    /// Secure a connection to `dst` as [`SecureConnect`] does, each of its
+    /// dials made by `open`.
+    #[cfg(feature = "__rustls")]
+    async fn secured_by(
+        &self,
+        connect: &dyn SecureConnect,
+        dst: Uri,
+        http2: bool,
+        is_proxy: bool,
+        open: impl Fn() -> Dialling + Send + Sync + 'static,
+    ) -> Result<Conn, BoxError> {
+        let dialler = Dialler::new(open);
+        let opened = dialler.opened();
+        let secured = connect.secure_connect(dst, http2, dialler).await?;
+        Ok(Conn {
+            inner: self.verbose.wrap(secured.opened_as(&opened)),
+            is_proxy,
+            tls_info: false,
+        })
+    }
+
+    /// Connect to `dst` over TCP, secured by the client's
+    /// [`SecureConnect`]; `None` where it has none or `dst` is not `https`.
+    #[cfg(feature = "__rustls")]
+    async fn connect_secured(
+        &self,
+        dst: &Uri,
+        http2: bool,
+        is_proxy: bool,
+    ) -> Option<Result<Conn, BoxError>> {
+        let connect = self.secure_connect.as_ref()?;
+        if dst.scheme() != Some(&Scheme::HTTPS) {
+            return None;
+        }
+        #[allow(irrefutable_let_patterns)]
+        let Inner::RustlsTls { http, .. } = &self.inner
+        else {
+            return None;
+        };
+        let mut http = http.clone();
+        http.set_nodelay(true);
+        let server = dst.clone();
+        let open = move || -> Dialling {
+            let connecting = http.clone().call(server.clone());
+            Box::pin(async move { Ok(Box::new(connecting.await?) as BoxConn) })
+        };
+        Some(
+            self.secured_by(connect.as_ref(), dst.clone(), http2, is_proxy, open)
+                .await,
+        )
+    }
+
     async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
+        #[cfg(feature = "__rustls")]
+        if let Some(connected) = self.connect_secured(&dst, true, is_proxy).await {
+            return connected;
+        }
+
         match self.inner {
             #[cfg(not(feature = "__tls"))]
             Inner::Http(mut http) => {
@@ -843,6 +917,42 @@ impl ConnectorService {
                 tls,
                 tls_proxy,
             } => {
+                if let (Some(connect), true) =
+                    (&self.secure_connect, dst.scheme() == Some(&Scheme::HTTPS))
+                {
+                    log::trace!("tunneling HTTPS over proxy");
+                    let mut headers = misc.cloned().unwrap_or_default();
+                    if let Some(ua) = &self.user_agent {
+                        headers.insert(http::header::USER_AGENT, ua.clone());
+                    }
+                    let server = dst.clone();
+                    let service = self.clone();
+                    let open = move || -> Dialling {
+                        let service = service.clone();
+                        let to_proxy = tower::service_fn(move |proxy: Uri| {
+                            let service = service.clone();
+                            async move {
+                                match service.connect_secured(&proxy, false, false).await {
+                                    Some(connected) => connected,
+                                    None => service.connect_with_maybe_proxy(proxy, false).await,
+                                }
+                            }
+                        });
+                        let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
+                            proxy_dst.clone(),
+                            to_proxy,
+                        )
+                        .with_headers(headers.clone());
+                        if let Some(auth) = auth.clone() {
+                            tunnel = tunnel.with_auth(auth);
+                        }
+                        let tunnelling = tunnel.call(server.clone());
+                        Box::pin(async move { Ok(Box::new(tunnelling.await?) as BoxConn) })
+                    };
+                    return self
+                        .secured_by(connect.as_ref(), dst, true, false, open)
+                        .await;
+                }
                 if dst.scheme() == Some(&Scheme::HTTPS) {
                     use rustls_pki_types::ServerName;
                     use std::convert::TryFrom;
@@ -955,7 +1065,7 @@ impl Service<Uri> for ConnectorService {
 }
 
 #[cfg(feature = "__tls")]
-trait TlsInfoFactory {
+pub(crate) trait TlsInfoFactory {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo>;
 }
 
@@ -963,6 +1073,20 @@ trait TlsInfoFactory {
 impl<T: TlsInfoFactory> TlsInfoFactory for TokioIo<T> {
     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         self.inner().tls_info()
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl TlsInfoFactory for crate::secure_connect::SecuredConnection {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        None
+    }
+}
+
+#[cfg(feature = "__rustls")]
+impl TlsInfoFactory for Conn {
+    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+        self.inner.tls_info()
     }
 }
 
@@ -1321,16 +1445,16 @@ pub(crate) trait AsyncConn:
 impl<T: Read + Write + Connection + Send + Sync + Unpin + 'static> AsyncConn for T {}
 
 #[cfg(feature = "__tls")]
-trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
+pub(crate) trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
 #[cfg(not(feature = "__tls"))]
-trait AsyncConnWithInfo: AsyncConn {}
+pub(crate) trait AsyncConnWithInfo: AsyncConn {}
 
 #[cfg(feature = "__tls")]
 impl<T: AsyncConn + TlsInfoFactory> AsyncConnWithInfo for T {}
 #[cfg(not(feature = "__tls"))]
 impl<T: AsyncConn> AsyncConnWithInfo for T {}
 
-type BoxConn = Box<dyn AsyncConnWithInfo>;
+pub(crate) type BoxConn = Box<dyn AsyncConnWithInfo>;
 
 pub(crate) mod sealed {
     use super::*;

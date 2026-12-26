@@ -201,6 +201,8 @@ struct Config {
     tls_info: bool,
     #[cfg(feature = "__tls")]
     tls: TlsBackend,
+    #[cfg(feature = "__rustls")]
+    secure_connect: Option<Arc<dyn crate::secure_connect::SecureConnect>>,
     connector_layers: Vec<BoxedConnectorLayer>,
     http_version_pref: HttpVersionPref,
     http09_responses: bool,
@@ -329,6 +331,8 @@ impl ClientBuilder {
                 tls_info: false,
                 #[cfg(feature = "__tls")]
                 tls: TlsBackend::default(),
+                #[cfg(feature = "__rustls")]
+                secure_connect: None,
                 connector_layers: Vec::new(),
                 http_version_pref: HttpVersionPref::All,
                 http09_responses: false,
@@ -921,6 +925,8 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        #[cfg(feature = "__rustls")]
+        connector_builder.set_secure_connect(config.secure_connect);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -2238,6 +2244,19 @@ impl ClientBuilder {
     #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
     pub fn use_preconfigured_tls(self, tls: impl Any) -> ClientBuilder {
         self.tls_backend_preconfigured(tls)
+    }
+
+    /// Secure every `https` connection with `connect`, in place of the TLS
+    /// backend. A client on a Unix socket or behind a SOCKS proxy still
+    /// uses the backend, and no `TlsInfo` is given for a connection
+    /// `connect` secured.
+    #[cfg(feature = "__rustls")]
+    pub fn secure_connect(
+        mut self,
+        connect: impl crate::secure_connect::SecureConnect,
+    ) -> ClientBuilder {
+        self.config.secure_connect = Some(Arc::new(connect));
+        self
     }
 
     /// Add TLS information as `TlsInfo` extension to responses.
