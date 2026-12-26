@@ -2512,7 +2512,7 @@ mod tests {
             },
             ..ModelEndpointConfig::default()
         };
-        let documented = crate::effort_control::openai_effort_capability();
+        let documented = crate::effort_control::openai_model_effort_capability("gpt-5").unwrap();
         for protocol in [
             Protocol::OpenAi,
             Protocol::OpenRouter,

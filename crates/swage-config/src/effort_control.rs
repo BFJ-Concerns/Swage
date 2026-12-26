@@ -51,14 +51,20 @@ impl Protocol {
 /// Codex's app-server accepts the documented named per-turn effort control
 /// for current Codex models. Other route model ids defer to the catalogue.
 pub fn codex_effort_capability(model: &str) -> Option<EffortCapability> {
-    model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5.")
-        .then_some(EffortCapability::Levels {
-            levels: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],
-            can_disable: false,
-        })
+    let EffortCapability::Levels { mut levels, .. } = openai_model_effort_capability(model)? else {
+        return None;
+    };
+    // The installed program carries named levels, never an explicit off.
+    levels.retain(|level| {
+        matches!(
+            level,
+            Effort::Low | Effort::Medium | Effort::High | Effort::Xhigh
+        )
+    });
+    Some(EffortCapability::Levels {
+        levels,
+        can_disable: false,
+    })
 }
 
 /// The effort control Anthropic documents for the Messages API, per model:
@@ -126,28 +132,8 @@ pub fn matches_anthropic_model_id(model: &str, id: &str) -> bool {
     })
 }
 
-/// The effort control OpenAI documents for its GPT reasoning models, shared
-/// by Chat Completions (`reasoning_effort`) and the Responses API
-/// (`reasoning.effort`): `none` through `xhigh`, where `none` is the
-/// model's own off. `max` is not a level the control accepts.
-pub fn openai_effort_capability() -> EffortCapability {
-    EffortCapability::Levels {
-        levels: vec![
-            Effort::Minimal,
-            Effort::Low,
-            Effort::Medium,
-            Effort::High,
-            Effort::Xhigh,
-        ],
-        can_disable: true,
-    }
-}
-
-/// Whether a model id names one of OpenAI's own reasoning models — the
-/// models the documented control is known to accept. The Chat Completions
-/// adapter also serves arbitrary OpenAI-compatible endpoints, whose models
-/// the adapter cannot vouch for: those answer `None`, and the catalogue's
-/// own declaration governs.
+/// Whether to request reasoning for replay. This family check is broader
+/// than the set of models with documented effort levels.
 pub fn is_openai_reasoning_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
     model.starts_with("gpt-5")
@@ -159,8 +145,45 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
         || model.starts_with("o4")
 }
 
+/// The named efforts accepted by each OpenAI model, shared by Responses
+/// and Chat Completions. See developers.openai.com/api/docs/models/ and
+/// its individual model pages (2026-12-26). Recognising a reasoning
+/// family for replay does not establish the levels of a new variant.
 pub fn openai_model_effort_capability(model: &str) -> Option<EffortCapability> {
-    is_openai_reasoning_model(model).then(openai_effort_capability)
+    use Effort::{High, Low, Max, Medium, Minimal, Xhigh};
+    let id = model.trim().to_ascii_lowercase();
+    let id = id.strip_prefix("openai/").unwrap_or(&id);
+    // Dated snapshots use the same control as their base model.
+    let id = id
+        .split_at_checked(id.len().saturating_sub(11))
+        .filter(|(_, suffix)| {
+            suffix.len() == 11 && chrono::NaiveDate::parse_from_str(suffix, "-%Y-%m-%d").is_ok()
+        })
+        .map_or(id, |(base, _)| base);
+    let (levels, can_disable) = match id {
+        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" => (vec![Minimal, Low, Medium, High], false),
+        "gpt-5-pro" => (vec![High], false),
+        "gpt-5.1" => (vec![Low, Medium, High], true),
+        "gpt-5.2" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" => {
+            (vec![Low, Medium, High, Xhigh], true)
+        }
+        "gpt-5.2-pro" | "gpt-5.4-pro" | "gpt-5.5-pro" => (vec![Medium, High, Xhigh], false),
+        "gpt-5-codex" | "gpt-5.1-codex" | "gpt-5.1-codex-mini" | "o1" | "o3" | "o3-mini"
+        | "o4-mini" => (vec![Low, Medium, High], false),
+        "gpt-5.1-codex-max" | "gpt-5.2-codex" | "gpt-5.3-codex" => {
+            (vec![Low, Medium, High, Xhigh], false)
+        }
+        "gpt-5.6" | "gpt-5.6-luna" | "gpt-5.6-terra" | "gpt-5.6-sol" | "gpt-6-luna"
+        | "gpt-6-sol" | "gpt-6.1-terra" => (vec![Low, Medium, High, Xhigh, Max], true),
+        "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.3-astra" => {
+            (vec![Low, Medium, High, Xhigh, Max], false)
+        }
+        _ => return None,
+    };
+    Some(EffortCapability::Levels {
+        levels,
+        can_disable,
+    })
 }
 
 /// The documented Gemini 2.5 Flash control is a numeric thinking budget from
@@ -182,5 +205,60 @@ pub fn google_effort_capability(model: &str) -> Option<EffortCapability> {
         })
     } else {
         None
+    }
+}
+
+#[test]
+fn openai_choices_follow_the_model_on_each_api() {
+    use Effort::{High, Low, Max, Medium, Minimal, Off, Xhigh};
+    let cases: &[(&str, &[Effort])] = &[
+        ("gpt-5-pro", &[High]),
+        ("gpt-5-2025-08-07", &[Minimal, Low, Medium, High]),
+        ("gpt-5.1", &[Off, Low, Medium, High]),
+        ("gpt-5.2", &[Off, Low, Medium, High, Xhigh]),
+        ("gpt-5.4-mini", &[Off, Low, Medium, High, Xhigh]),
+        ("openai/gpt-5.5", &[Off, Low, Medium, High, Xhigh]),
+        ("gpt-5.2-pro", &[Medium, High, Xhigh]),
+        ("gpt-5.4-pro-2026-03-05", &[Medium, High, Xhigh]),
+        ("gpt-5.5-pro", &[Medium, High, Xhigh]),
+        ("gpt-5.3-codex", &[Low, Medium, High, Xhigh]),
+        ("o3-mini", &[Low, Medium, High]),
+        ("gpt-5.6-terra", &[Off, Low, Medium, High, Xhigh, Max]),
+        ("gpt-6-luna", &[Off, Low, Medium, High, Xhigh, Max]),
+        ("gpt-6.1-sol", &[Low, Medium, High, Xhigh, Max]),
+        ("gpt-6.2-sol", &[Low, Medium, High, Xhigh, Max]),
+        ("gpt-6.3-astra", &[Low, Medium, High, Xhigh, Max]),
+        ("gpt-5-chat-latest", &[]),
+        ("gpt-5-pro-other", &[]),
+        ("o123", &[]),
+    ];
+    assert_eq!(
+        codex_effort_capability("gpt-5.5-pro")
+            .unwrap()
+            .levels_served_as_asked(),
+        [Medium, High, Xhigh]
+    );
+    assert_eq!(
+        codex_effort_capability("gpt-5.1")
+            .unwrap()
+            .levels_served_as_asked(),
+        [Low, Medium, High]
+    );
+    for &(id, expected) in cases {
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenAiResponses,
+            Protocol::OpenRouter,
+        ] {
+            let row = crate::ModelEndpointConfig {
+                model_id: id.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                row.effort_choices(&protocol).levels,
+                expected,
+                "{protocol:?} {id}"
+            );
+        }
     }
 }

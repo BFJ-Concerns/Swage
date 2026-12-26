@@ -3154,12 +3154,11 @@ mod tests {
         assert_eq!(
             settings.model_effort_choices["gpt"].levels,
             [
-                Effort::Off,
-                Effort::Minimal,
                 Effort::Low,
                 Effort::Medium,
                 Effort::High,
                 Effort::Xhigh,
+                Effort::Max,
             ]
         );
         assert_eq!(
