@@ -151,6 +151,11 @@
   <RuntimeSettingsFields panel="automation" sections={["context", "attachments"]} bind:settings {refusals} />
 </section>
 
+<section class="settings-group">
+  <h2>Connections to other servers</h2>
+  <RuntimeSettingsFields panel="automation" sections={["connections"]} bind:settings {refusals} />
+</section>
+
 <style>
   .input {
     width: 100%;

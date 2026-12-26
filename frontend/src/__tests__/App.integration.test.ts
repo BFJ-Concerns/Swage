@@ -312,6 +312,7 @@ function makeSettings(
     memory: { curator: true, curator_idle_minutes: 10 },
     judge: { model: "" },
     attachments: { accepted_schemes: ["https", "data"] },
+    connections: { old_servers: [] },
     voice: {},
     restart_required: false,
     can_restart: false,

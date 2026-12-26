@@ -222,8 +222,40 @@ post-quantum offer, even to a server that agreed a classical key exchange
 last time, so a server that has since added post-quantum key exchange is
 met with it.
 
-A server that offers only finite-field Diffie-Hellman or RSA key
-exchange, only CBC cipher suites, or only TLS 1.0 or 1.1 is refused.
+### Older servers
+
+A server with nothing newer than TLS 1.2 and its older algorithms (RSA or
+finite-field Diffie-Hellman key exchange, CBC cipher suites, SHA-1
+signatures) connects with nothing to set, as it does for the programs on a
+current Windows, Debian or Ubuntu. Swage asks for its usual algorithms first
+and for the older ones only when a server has none of those, so a server that
+is brought up to date is met on its new algorithms from the next connection.
+
+A server too old even for those systems, such as one that has only TLS 1.0 or
+1.1, is refused, and the error says what it offers. You can have Swage connect
+to it all the same:
+
+1. Open **Settings → Tools** and find **Old servers**.
+2. Add the server on a line of its own, as `printer.example`, or as
+   `printer.example:8443` where its port is not 443.
+
+The change takes effect on the next connection, for that server and no other.
+It gives up some protection: someone on the network between Swage and the
+server could read or change what is sent, passwords and keys included. The
+server's certificate is still checked. To take it back, remove the line; Swage
+closes any connection that needed it.
+
+For `swage run` or a device whose gateway is behind such a server, add it to
+`config.toml` on the machine the command runs on:
+
+```toml
+[connections]
+old_servers = ["gateway.example:8443"]
+```
+
+A server is refused whatever you add if it has only SSL 3.0 or older, or only
+cipher suites that use single DES, are export-grade, encrypt nothing or check
+no certificate.
 
 Two kinds of connection keep their own TLS and are not covered:
 
@@ -3459,11 +3491,11 @@ plain `http`, where nothing vouches for the peer:
 
 | Field | Holds |
 |---|---|
-| `version` | `"1.2"` or `"1.3"` |
-| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384` |
+| `version` | `"1.3"` or `"1.2"`, or with an [older server](#older-servers) `"1.1"` or `"1.0"` |
+| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384`. `group` is `null` where an older server exchanged keys with RSA or in a finite field of its own |
 | `certificates` | The chain the peer presented, its own certificate first, each the base64 of its DER encoding |
 | `public_key_sha384` | The SHA-384 digest of the peer certificate's SubjectPublicKeyInfo, in lower-case hexadecimal |
-| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` on TLS 1.2 |
+| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` before TLS 1.3 |
 
 The peer has already been verified against the machine's certificate store
 for the endpoint's host, and no TLS session is resumed, so the peer proved

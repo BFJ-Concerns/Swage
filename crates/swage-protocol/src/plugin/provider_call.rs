@@ -131,8 +131,10 @@ pub struct TlsSession {
     /// The protocol version.
     pub version: TlsVersion,
     /// The key exchange group, by its name in IANA's TLS Supported Groups
-    /// registry, such as `X25519MLKEM768` or `secp384r1`.
-    pub group: String,
+    /// registry, such as `X25519MLKEM768` or `secp384r1`. Absent where an
+    /// older server exchanged keys with RSA or in a finite field of its own,
+    /// neither of which the registry names.
+    pub group: Option<String>,
     /// The cipher suite, by its name in IANA's TLS Cipher Suites registry,
     /// such as `TLS_AES_256_GCM_SHA384`.
     pub cipher_suite: String,
@@ -147,7 +149,7 @@ pub struct TlsSession {
     /// this connection and to no other: the 32 bytes RFC 9266 defines as
     /// the `tls-exporter` channel binding (label
     /// `EXPORTER-Channel-Binding`, empty context), in lower-case
-    /// hexadecimal. Absent on TLS 1.2, where the binding is not sound
+    /// hexadecimal. Absent before TLS 1.3, where the binding is not sound
     /// without an extension the gateway cannot confirm was negotiated.
     pub exporter: Option<String>,
 }
@@ -155,6 +157,10 @@ pub struct TlsSession {
 /// A TLS protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 pub enum TlsVersion {
+    #[serde(rename = "1.0")]
+    Tls10,
+    #[serde(rename = "1.1")]
+    Tls11,
     #[serde(rename = "1.2")]
     Tls12,
     #[serde(rename = "1.3")]

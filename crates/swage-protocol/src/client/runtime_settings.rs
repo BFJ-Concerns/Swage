@@ -276,6 +276,42 @@ pub fn is_uri_scheme(scheme: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
+/// A server as [`ConnectionsConfig::old_servers`] names one: a host name or
+/// address, with its port where that is not 443. An `https://` before it and a
+/// `/` after it are passed over, so the start of an address can be pasted. The
+/// browser checks each entry against this pattern; [`old_server`] is the rule
+/// for the gateway, which also refuses a port no server can have.
+pub const OLD_SERVER_PATTERN: &str =
+    r"^(https://)?([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$";
+
+/// The host and port `entry` names, where it is one
+/// [`OLD_SERVER_PATTERN`] describes.
+pub fn old_server(entry: &str) -> Option<(&str, u16)> {
+    const HTTPS_PORT: u16 = 443;
+    let entry = entry.strip_prefix("https://").unwrap_or(entry);
+    let entry = entry.strip_suffix('/').unwrap_or(entry);
+    let (host, port, allowed): (_, _, fn(u8) -> bool) =
+        if let Some(address) = entry.strip_prefix('[') {
+            let (host, port) = address.split_once(']')?;
+            (host, port, |byte| {
+                byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.')
+            })
+        } else {
+            let (host, port) = entry.split_at(entry.find(':').unwrap_or(entry.len()));
+            (host, port, |byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+            })
+        };
+    let port = match port.strip_prefix(':') {
+        None if port.is_empty() => HTTPS_PORT,
+        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            port.parse().ok().filter(|port| *port != 0)?
+        }
+        _ => return None,
+    };
+    (!host.is_empty() && host.bytes().all(allowed)).then_some((host, port))
+}
+
 /// A compaction threshold is one table (`{ messages = N }` or
 /// `{ tokens = N }`): a layer that sets it replaces it whole.
 impl SettingsField for CompactionThresholdConfig {
@@ -590,6 +626,29 @@ runtime_settings! {
             }
         }
         problems
+    }
+
+    /// The connections Swage opens to other servers.
+    section connections in "automation" as ConnectionsConfig / PartialConnectionsConfig {
+        /// Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.
+        #[schemars(inner(regex(pattern = OLD_SERVER_PATTERN)))]
+        old_servers: Vec<String> = Vec::new() => {
+            label: "Old servers",
+            levels: [Global],
+            input_label: "Old servers",
+            item_rule: "a server's name or address, with a colon and its port where that is not 443",
+        },
+    }
+    problems(section) {
+        section
+            .old_servers
+            .iter()
+            .filter(|entry| old_server(entry).is_none())
+            .map(|entry| SettingsProblem {
+                field: "old_servers".into(),
+                message: format!("`{entry}` names no server: use its name or address, with a colon and its port where that is not 443, such as printer.example:8443"),
+            })
+            .collect()
     }
 
     /// Model routes for voice, served by the voice provider's endpoint. An
@@ -946,6 +1005,38 @@ mod tests {
                 "base_url".to_owned()
             ]]
         );
+    }
+
+    #[test]
+    fn an_old_server_is_a_host_with_its_port() {
+        for (entry, server) in [
+            ("printer.example", ("printer.example", 443)),
+            ("printer.example:8443", ("printer.example", 8443)),
+            ("https://printer.example:8443/", ("printer.example", 8443)),
+            ("192.168.1.9", ("192.168.1.9", 443)),
+            ("[fd00::9]", ("fd00::9", 443)),
+            ("[fd00::9]:8443", ("fd00::9", 8443)),
+        ] {
+            assert_eq!(super::old_server(entry), Some(server), "{entry}");
+        }
+        for entry in [
+            "",
+            "https://",
+            "http://printer.example",
+            "printer.example:",
+            "printer.example:0",
+            "printer.example:65536",
+            "printer.example:+80",
+            "printer.example/admin",
+            "someone@printer.example",
+            "printer example",
+            "*.example",
+            "fd00::9",
+            "[printer.example]",
+            "[fd00::9]8443",
+        ] {
+            assert_eq!(super::old_server(entry), None, "{entry}");
+        }
     }
 
     #[test]
