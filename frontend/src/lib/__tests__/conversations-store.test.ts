@@ -1578,6 +1578,11 @@ describe("live transcript settlement", () => {
     const stream = createStreamingStore({ conversationStore: conversations });
 
     stream.startTurn("First request");
+    const { client_id } = conversations.activeConversation!.messages[0]!;
+    stream.handleServerEvent({ type: "request_recorded", session_id: "conv-1", message: {
+      id: "request-1", client_id: client_id!, position: 0, thread_id: "conv-1-root", role: "user", content: "First request",
+      timestamp: "2026-12-10T17:00:00Z", turn_id: "turn-1", turn_state: "pending",
+    } } as Parameters<typeof stream.handleServerEvent>[0]);
     stream.handleServerEvent({ type: "error", code: "provider_error", message: "Provider unavailable" });
     stream.startTurn("Next request");
 

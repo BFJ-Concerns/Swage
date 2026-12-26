@@ -207,6 +207,13 @@ const NOT_SENT_PAGE_CLOSED =
 
 const NOT_SENT_STOPPED = "Your message was not sent, because you pressed Stop.";
 
+/** Why a message is given back whose turn ended before the gateway held it. */
+const TURN_ENDED_FIRST = {
+  cancelled: "Your message was not sent, because its turn was stopped first.",
+  failed: "Your message was not sent, because its turn failed first.",
+  interrupted: "Your message was not sent, because its turn was interrupted first.",
+};
+
 // Cancellation records the stop decision without asserting completed effects.
 const CANCELLED_TOOL_RESULT = "tool call was cancelled when its turn was stopped";
 
@@ -619,14 +626,40 @@ export function createStreamingStore(
   }
 
   /**
-   * The gateway produced live output or a terminal outcome for this view's
-   * active turn without first naming its `client_id`: account for the
+   * The gateway produced live output for this view's active turn, or
+   * completed it, without first naming its `client_id`: account for the
    * pending request in the ledger so it is no longer held as unanswered.
    */
   function accountForPendingRequest(conversationId: string | null, stream: InternalStreamState): void {
     const request = stream.pendingRequest;
     if (!conversationId || !request || request.queued || stream.replay) return;
     ledger.accountedFor(conversationId, [request.message.client_id]);
+  }
+
+  /**
+   * This view's turn is ending: the one rule for whether the page may let go
+   * of the message that started it. The gateway announces a message as soon
+   * as it holds it, pictures included, and replies only to one it holds, so
+   * an ending with neither says that it may hold nothing. The page then
+   * keeps its copy, out of the transcript, for the thread's record to
+   * decide, and gives it back for `because` where the record lacks it.
+   * Returns whether that is how the turn ended.
+   */
+  function endedUnrecorded(
+    conversationId: string | null,
+    stream: InternalStreamState,
+    because: string,
+  ): boolean {
+    if (hasReplyOutput(get(stream.partsStore))) {
+      accountForPendingRequest(conversationId, stream);
+      return false;
+    }
+    if (!isUnrecordedPending(conversationId, stream)) return false;
+    const clientId = stream.pendingRequest!.message.client_id;
+    demoteUnansweredRequest(conversationId, stream);
+    if (conversationId) ledger.turnEnded(conversationId, clientId, because);
+    finishStream(conversationId, stream);
+    return true;
   }
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
@@ -989,21 +1022,6 @@ export function createStreamingStore(
           case "error":
           case "shutdown": {
             if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
-            if (
-              event.type === "shutdown" &&
-              isUnrecordedPending(ownerId, stream) &&
-              !hasReplyOutput(get(stream.partsStore))
-            ) {
-              // The gateway announced shutdown before confirming this request
-              // in storage (even if turn_started already arrived). Do not
-              // settle it as interrupted or forget it: demote it to waiting
-              // sends so reconnect or reload checks the record and gives it
-              // back with its attachments if it did not land.
-              demoteUnansweredRequest(ownerId, stream);
-              setStreamActive(ownerId, stream, false);
-              stream.turnStartedAtStore.set(null);
-              break;
-            }
             if (event.type === "error" && event.code === "frame_not_sent") break;
             if (
               event.type === "error" &&
@@ -1015,9 +1033,14 @@ export function createStreamingStore(
               break;
             }
 
-            if (event.type !== "shutdown") accountForPendingRequest(ownerId, stream);
             const code = event.type === "shutdown" ? "gateway_shutdown" : event.code;
             const message = event.type === "shutdown" ? event.reason : event.message;
+            if (endedUnrecorded(ownerId, stream, event.type === "turn_failed" ? TURN_ENDED_FIRST.failed : UNCONFIRMED_SEND)) {
+              // A shutdown is told by the connection, and once it is back the
+              // record is read; any other ending says here what went wrong.
+              if (code !== "gateway_shutdown") stream.turnErrorStore.set({ code, message });
+              break;
+            }
             // An interruption the gateway names (a shutdown stopping a delegated
             // child) ends the turn interrupted, like an expired approval.
             const interrupted =
@@ -1087,25 +1110,12 @@ export function createStreamingStore(
               }, ownerId);
               break;
             }
-            if (
-              event.type === "turn_interrupted" &&
-              isUnrecordedPending(ownerId, stream) &&
-              !hasReplyOutput(get(stream.partsStore))
-            ) {
-              // The turn was interrupted during admission before storage
-              // recorded the request and its attachments (no request_recorded
-              // arrived). Demote the send back to waitingSends instead of
-              // forgetting it so record verification gives it back if absent.
-              demoteUnansweredRequest(ownerId, stream);
-              finishStream(ownerId, stream);
-              break;
-            }
+            if (endedUnrecorded(ownerId, stream, TURN_ENDED_FIRST[state])) break;
             const settled = state === "cancelled"
               ? withCalls(get(stream.partsStore), settleCancelledCall)
               : get(stream.partsStore);
             const settledCalls = callsOf(settled);
             const settledEntries = settled.filter((part): part is RunEntry => part.type !== "text");
-            accountForPendingRequest(ownerId, stream);
             stream.runningTurnId = event.turn_id;
             const partial = textOf(settled);
             if (partial) {

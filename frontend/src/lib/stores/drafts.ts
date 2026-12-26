@@ -184,18 +184,20 @@ export function clearDraftRetry(conversation: string): void {
  * Put what `from` holds after what `to` holds, and leave `from` empty: the
  * person's words go where the person now is. A retry link belongs to its
  * original conversation's failed turn and does not cross to another session.
+ * Returns whether there was anything to move.
  */
-export function moveDraft(from: string, to: string): void {
-  if (from === to) return;
+export function moveDraft(from: string, to: string): boolean {
+  if (from === to) return false;
   const held = get(all);
   const moving = draftOf(held, from);
-  if (hasNothing(moving)) return;
+  if (hasNothing(moving)) return false;
   const standing = draftOf(held, to);
   change(to, {
     text: [standing.text, moving.text].filter(Boolean).join("\n\n"),
     pictures: [...standing.pictures, ...moving.pictures],
   });
   change(from, NOTHING);
+  return true;
 }
 
 export function discardDraft(conversation: string): void {

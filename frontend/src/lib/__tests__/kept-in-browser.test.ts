@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetWhatIsKept, openShelf } from "../kept-in-browser";
 
 // Writes land when their transaction completes, which the shelf does not
-// make its callers wait for: a read begun after one is queued behind it.
+// make its callers wait for: it then clears them from its journal, however
+// long a busy machine takes over it.
 async function written(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await vi.waitFor(() => expect(localStorage.getItem("swage-kept-pending")).toBeNull(), { timeout: 4_000 });
 }
 
 describe("what the browser keeps for a person", () => {
@@ -177,5 +178,54 @@ describe("what the browser keeps for a person", () => {
 
     const reloaded = await openShelf("this install");
     expect(await reloaded!.get("draft-pictures:conv-1")).toEqual(largeDraftPic);
+  });
+
+  // A picture that alone is more than the browser's quick store holds.
+  const oversized = {
+    client_id: "big", conversation_id: "conv-1", content: "Every word of this", state: "waiting",
+    attachments: [{ kind: "image_url", url: `data:image/png;base64,${"C".repeat(5_600_000)}` }],
+  };
+
+  it("keeps the words of a message whose picture is too large to keep at once, and says what it left out", async () => {
+    const first = await openShelf("this install");
+    first!.put("sent:big", oversized, ["attachments"]);
+    const journal = localStorage.getItem("swage-kept-pending");
+    // The reload cut off the browser's database before it had written.
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const claimed = await openShelf("this install");
+    expect(await claimed!.get("sent:big")).toBeUndefined();
+    localStorage.setItem("swage-kept-pending", journal!);
+
+    const { attachments: _picture, ...words } = oversized;
+    expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...words, left_out: ["attachments"] });
+  });
+
+  it("keeps the picture too where only the last change to its message was cut off", async () => {
+    const first = await openShelf("this install");
+    first!.put("sent:big", oversized, ["attachments"]);
+    await written();
+    first!.put("sent:big", { ...oversized, state: "written" }, ["attachments"]);
+    const journal = localStorage.getItem("swage-kept-pending");
+    await written();
+    first!.put("sent:big", oversized, ["attachments"]);
+    await written();
+    localStorage.setItem("swage-kept-pending", journal!);
+
+    expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...oversized, state: "written" });
+  });
+
+  it("keeps the words where a picture just fits and leaves the journal no room", async () => {
+    const shelf = await openShelf("this install");
+    // Ten characters short of all that the test's localStorage holds.
+    const slot = "swage-kept-pending-v:sent:big";
+    const withPicture = (url: string) => ({ ...oversized, attachments: [{ kind: "image_url", url }] });
+    const around = slot.length + JSON.stringify(withPicture("")).length;
+    shelf!.put("sent:big", withPicture("C".repeat(5_000_000 - around - 10)), ["attachments"]);
+    const entry = JSON.parse(localStorage.getItem("swage-kept-pending")!).entries["sent:big"];
+    expect(entry.op).toBe("put_partly");
+    expect(entry.value.content).toBe(oversized.content);
+    expect(localStorage.getItem(slot)).toBeNull();
+    await written();
+    expect(localStorage.getItem("swage-kept-pending")).toBeNull();
   });
 });

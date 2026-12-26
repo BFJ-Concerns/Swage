@@ -2800,8 +2800,12 @@ page keeps the same things in memory until it is closed.
   `sent:<client_id>`): one ledger decides when a kept message may be
   forgotten — only when the gateway accounts for its `client_id`, when the
   person takes it back into their draft, clears it, or sends it again, or
-  when its conversation is confirmed deleted. Neither a `shutdown` frame
-  before acknowledgement nor another turn replaying drops a kept send.
+  when its conversation is confirmed deleted. The gateway accounts for it
+  with a `request_recorded` frame, sent as soon as storage holds the message
+  and its attachments, or by replying to it. A turn that ends in any way
+  (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
+  neither leaves the send kept, and its thread's record decides whether it
+  is given back. Another turn replaying drops no kept send either.
   Its `state` is `waiting` before it is written to a socket, `written`
   after, `unconfirmed` once an idle record lacks it, and `returned` once
   given back with a reason; `retry_of` is preserved across refusals and
@@ -2810,6 +2814,12 @@ page keeps the same things in memory until it is closed.
   never blocks the page; `waiting` becomes a returned message and is not
   sent, and `written` is looked for by `client_id` in its thread's record
   and re-checked on `session_updated` once a working conversation finishes.
+  The same check asks whether a conversation out of view that holds a
+  returned message or a draft still exists, and moves both to the unstarted
+  session's draft where it does not. A send whose attachments are too large
+  for the `localStorage` journal is journaled without them; cut off before
+  its IndexedDB write, it is read back with `left_out: ["attachments"]`, and
+  the page says that its pictures did not come back.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
@@ -4610,7 +4620,8 @@ message ID. A request that turn refuses ends it `failed`, with
 - Refused at admission, or blocked by an inbound hook from the gateway's
   hook registry (`InboundRefusal::Refused`, which also covers attachments the
   turn's provider does not accept): the message is
-  kept on the failed turn, and `request_recorded` carries it; read it from
+  kept on the failed turn with its attachments, out of the model's history,
+  and `request_recorded` carries it; read it from
   the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
   (`ConversationThreadDetail`). `GET /api/conversations/<id>`
   (`ConversationDetail.messages`) reads the root thread alone, so it does

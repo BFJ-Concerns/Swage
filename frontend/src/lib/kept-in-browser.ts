@@ -17,7 +17,9 @@
 // A small synchronous write-ahead journal in localStorage records pending
 // changes until their IndexedDB transaction commits, and replays them on
 // the next open, so a cleared draft never reappears after an immediate
-// reload and a sent message is never lost between Send and reload.
+// reload and a sent message is never lost between Send and reload. What is
+// too large for localStorage is journaled without the fields its writer named
+// as those that can be left out, and read back saying so.
 //
 // Only what is handed to `put` is kept. A field that takes a secret hands
 // nothing here.
@@ -35,7 +37,12 @@ const JOURNAL_VALUE_PREFIX = "swage-kept-pending-v:";
 const JOURNAL_INLINE_LIMIT = 32_768;
 
 export type ShelfOp =
-  | { readonly type: "put"; readonly key: string; readonly value: unknown }
+  | {
+    readonly type: "put";
+    readonly key: string;
+    readonly value: unknown;
+    readonly canLeaveOut?: readonly string[];
+  }
   | { readonly type: "remove"; readonly key: string };
 
 /** The records kept in this browser for the person signed in to it. */
@@ -44,8 +51,13 @@ export interface Shelf {
   entries(): Promise<Map<string, unknown>>;
   /** The record under `key`, or undefined where none is kept. */
   get(key: string): Promise<unknown>;
-  /** Keep `value` under `key`, in place of what was there. */
-  put(key: string, value: unknown): void;
+  /**
+   * Keep `value` under `key`, in place of what was there. `canLeaveOut` names
+   * the fields that may be lost if the page is reloaded before the browser
+   * has written a value too large to keep at once: it is then read back
+   * without them, and names them in `left_out`.
+   */
+  put(key: string, value: unknown, canLeaveOut?: readonly string[]): void;
   remove(key: string): void;
   /** Remove several keys in one transaction. */
   removeMany?(keys: readonly string[]): void;
@@ -60,7 +72,8 @@ export interface Shelf {
 type JournalEntry =
   | { readonly seq: number; readonly op: "remove" }
   | { readonly seq: number; readonly op: "put"; readonly value: unknown }
-  | { readonly seq: number; readonly op: "put_external" };
+  | { readonly seq: number; readonly op: "put_external" }
+  | { readonly seq: number; readonly op: "put_partly"; readonly value: object; readonly left_out: readonly string[] };
 
 interface PendingJournal {
   owner: string;
@@ -118,9 +131,10 @@ function clearAllExternalJournalValues(): void {
   }
 }
 
-function saveJournal(journal: PendingJournal | null): void {
+/** Returns whether the journal is kept as given. */
+function saveJournal(journal: PendingJournal | null): boolean {
   const storage = readLocalStorage();
-  if (!storage) return;
+  if (!storage) return false;
   try {
     if (!journal || Object.keys(journal.entries).length === 0) {
       storage.removeItem(JOURNAL_KEY);
@@ -128,12 +142,33 @@ function saveJournal(journal: PendingJournal | null): void {
     } else {
       storage.setItem(JOURNAL_KEY, JSON.stringify(journal));
     }
+    return true;
   } catch {
     // Quota or private-mode failure: IndexedDB still carries the write.
+    return false;
   }
 }
 
-function makeJournalEntry(seq: number, op: ShelfOp): JournalEntry | null {
+// `op`'s value without the fields that can be left out of it, for when there
+// is no room for the whole.
+function partialEntry(seq: number, op: ShelfOp): JournalEntry | null {
+  if (op.type !== "put" || !op.canLeaveOut || typeof op.value !== "object" || op.value === null) return null;
+  const left_out = op.canLeaveOut.filter((field) => field in (op.value as object));
+  if (left_out.length === 0) return null;
+  const value = Object.fromEntries(Object.entries(op.value).filter(([field]) => !left_out.includes(field)));
+  return { seq, op: "put_partly", value, left_out };
+}
+
+/** The value a partial entry stands for: whole where `stored`, an earlier
+ *  write of the same record, has what was left out. */
+function completed(entry: JournalEntry & { op: "put_partly" }, stored: unknown): object {
+  const before = typeof stored === "object" && stored !== null ? stored as Record<string, unknown> : {};
+  const restored = Object.fromEntries(entry.left_out.filter((field) => field in before).map((field) => [field, before[field]]));
+  const left_out = entry.left_out.filter((field) => !(field in before));
+  return { ...entry.value, ...restored, ...(left_out.length ? { left_out } : {}) };
+}
+
+function makeJournalEntry(seq: number, op: ShelfOp, roomForLarge: boolean): JournalEntry | null {
   if (op.type === "remove") {
     removeExternalJournalValue(op.key);
     return { seq, op: "remove" };
@@ -151,12 +186,15 @@ function makeJournalEntry(seq: number, op: ShelfOp): JournalEntry | null {
     const storage = readLocalStorage();
     if (!storage) return null;
     try {
-      storage.setItem(JOURNAL_VALUE_PREFIX + op.key, serialised);
-      return { seq, op: "put_external" };
+      if (roomForLarge) {
+        storage.setItem(JOURNAL_VALUE_PREFIX + op.key, serialised);
+        return { seq, op: "put_external" };
+      }
     } catch {
-      removeExternalJournalValue(op.key);
-      return null;
+      // No room for it: what can be kept of it is, below.
     }
+    removeExternalJournalValue(op.key);
+    return partialEntry(seq, op);
   } catch {
     // Unserialisable values skip the synchronous journal.
   }
@@ -275,6 +313,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           } else if (entry.op === "put_external") {
             const loaded = readExternalJournalValue(key);
             if (loaded.ok) replayStore.put(loaded.value, key);
+          } else if (entry.op === "put_partly") {
+            replayStore.put(completed(entry, await settled(replayStore.get(key))), key);
           }
         }
         for (const [key, entry] of entries) {
@@ -292,17 +332,22 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       const existing = loadJournal();
       if (existing && existing.owner !== keptFor) return recorded;
       const journal: PendingJournal = existing ?? { owner: keptFor, seq: 0, entries: {} };
-      for (const op of ops) {
-        const seq = ++journal.seq;
-        const entry = makeJournalEntry(seq, op);
-        if (entry) {
-          journal.entries[op.key] = entry;
-          recorded.set(op.key, seq);
-        } else {
-          delete journal.entries[op.key];
+      // A large value can fit and leave no room for the journal that names
+      // it, so what does not save with large values is saved without them.
+      for (const roomForLarge of [true, false]) {
+        recorded.clear();
+        for (const op of ops) {
+          const seq = ++journal.seq;
+          const entry = makeJournalEntry(seq, op, roomForLarge);
+          if (entry) {
+            journal.entries[op.key] = entry;
+            recorded.set(op.key, seq);
+          } else {
+            delete journal.entries[op.key];
+          }
         }
+        if (saveJournal(journal)) break;
       }
-      saveJournal(journal);
       return recorded;
     }
 
@@ -389,8 +434,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
         }
         return value;
       },
-      put(key, value) {
-        write([{ type: "put", key, value }]);
+      put(key, value, canLeaveOut) {
+        write([{ type: "put", key, value, canLeaveOut }]);
       },
       remove(key) {
         write([{ type: "remove", key }]);

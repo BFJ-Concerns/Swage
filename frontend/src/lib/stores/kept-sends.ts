@@ -13,8 +13,9 @@
 //      (optionally rescuing unsent messages into a draft first when deleted
 //      elsewhere).
 //
-// Nothing else — not a shutdown frame, not another turn replaying, not a
-// stream resetting — can ever drop a kept send from memory or from storage.
+// Nothing else — not the end of its turn, not a shutdown frame, not another
+// turn replaying, not a stream resetting — can ever drop a kept send from
+// memory or from storage.
 // Notices are tracked per message (`clientId`) and per thread (`threadId`),
 // never collapsed to one per conversation.
 
@@ -35,6 +36,9 @@ export interface WaitingSend {
   readonly timestamp: string;
   /** Why the page cannot tell that the gateway received it, once it cannot. */
   readonly unconfirmed?: string;
+  /** Its turn ended with no word that the gateway holds it: its thread's
+   *  record says whether it does. */
+  readonly turnEnded?: boolean;
 }
 
 export interface RefusedSend extends WaitingSend {
@@ -63,6 +67,8 @@ export interface KeptSend {
    */
   readonly state: "waiting" | "written" | "returned";
   readonly reason?: string;
+  /** What the browser had no room to keep of it before the page was reloaded. */
+  readonly left_out?: readonly string[];
 }
 
 /** Whether `value`, as read back from the browser, is a kept send. */
@@ -75,7 +81,8 @@ export function isKeptSend(value: unknown): value is KeptSend {
     (send.attachments === undefined || Array.isArray(send.attachments)) &&
     (send.retry_of === undefined || typeof send.retry_of === "string") &&
     (send.state === "waiting" || send.state === "written" || send.state === "returned") &&
-    (send.reason === undefined || typeof send.reason === "string");
+    (send.reason === undefined || typeof send.reason === "string") &&
+    (send.left_out === undefined || Array.isArray(send.left_out));
 }
 
 /** One message that did not go, waiting for the person to act on it. */
@@ -96,6 +103,10 @@ export interface TrackedSend {
   readonly timestamp: string;
   readonly state: "waiting" | "written" | "unconfirmed" | "returned";
   readonly reason?: string;
+  /** Why it did not arrive if the gateway proves not to hold it, once its
+   *  turn has ended with no word that it does. */
+  readonly endedBecause?: string;
+  readonly left_out?: readonly string[];
 }
 
 export interface KeptSendStorage {
@@ -124,6 +135,12 @@ export interface KeptSendsLedger {
   markWritten(conversationId: string, clientIds: readonly string[]): void;
   /** Transition a tracked send to `returned` with `reason`. */
   refuse(conversationId: string, clientId: string, reason: string): RefusedSend | undefined;
+  /**
+   * The turn a send started has ended with no word that the gateway holds
+   * the message. It stays kept, and is given back for `reason` where its
+   * thread's record lacks it.
+   */
+  turnEnded(conversationId: string, clientId: string, reason: string): void;
   /** Transition `written` sends missing from an idle record to `unconfirmed`. */
   markUnconfirmed(conversationId: string, clientIds: ReadonlySet<string>, reason: string): void;
   /** Forget sends the gateway has confirmed by `client_id`. */
@@ -137,7 +154,11 @@ export interface KeptSendsLedger {
    * before being forgotten.
    */
   conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
-  /** Take up sends kept by this browser from before a reload. */
+  /**
+   * Take up sends kept by this browser from before a reload. One that has
+   * changed on this page or in another tab since `kept` was read is left as
+   * that change made it.
+   */
   takeUp(kept: readonly KeptSend[], pageClosedReason: string): WaitingSend[];
   /**
    * Synchronise one kept send after another tab changed or removed its
@@ -157,7 +178,17 @@ function toKeptSend(send: TrackedSend): KeptSend {
     timestamp: send.timestamp,
     state: send.state === "returned" ? "returned" : send.state === "waiting" ? "waiting" : "written",
     ...(send.state === "returned" && send.reason !== undefined ? { reason: send.reason } : {}),
+    ...(send.left_out ? { left_out: send.left_out } : {}),
   };
+}
+
+/** What is said beside a message given back without the pictures sent with it. */
+export const PICTURES_LOST =
+  "Its pictures did not come back, because the page was reloaded before the browser had kept them. Attach them again.";
+
+/** Why a message is given back, and what of it could not be. */
+function givenBackBecause(send: TrackedSend): string {
+  return [send.reason, send.left_out?.includes("attachments") ? PICTURES_LOST : ""].filter(Boolean).join(" ");
 }
 
 function toWaitingSend(send: TrackedSend): WaitingSend {
@@ -168,7 +199,8 @@ function toWaitingSend(send: TrackedSend): WaitingSend {
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
     thread_id: send.thread_id,
     timestamp: send.timestamp,
-    ...(send.state === "unconfirmed" && send.reason ? { unconfirmed: send.reason } : {}),
+    ...(send.state === "unconfirmed" && send.reason ? { unconfirmed: givenBackBecause(send) } : {}),
+    ...(send.state === "written" && send.endedBecause ? { turnEnded: true } : {}),
   };
 }
 
@@ -180,7 +212,7 @@ function toRefusedSend(send: TrackedSend): RefusedSend {
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
     thread_id: send.thread_id,
     timestamp: send.timestamp,
-    reason: send.reason ?? "",
+    reason: givenBackBecause(send),
   };
 }
 
@@ -346,6 +378,11 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
       return undefined;
     },
 
+    turnEnded(conversationId, clientId, reason) {
+      updateConversation(conversationId, (current) => current.map((send) =>
+        send.client_id === clientId ? { ...send, endedBecause: reason } : send));
+    },
+
     markUnconfirmed(conversationId, clientIds, reason) {
       if (gone.has(conversationId) || clientIds.size === 0) return;
       const changed: TrackedSend[] = [];
@@ -354,7 +391,7 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
         const next = current.map((send) => {
           if (send.state === "written" && clientIds.has(send.client_id)) {
             modified = true;
-            const updated: TrackedSend = { ...send, state: "unconfirmed", reason };
+            const updated: TrackedSend = { ...send, state: "unconfirmed", reason: send.endedBecause ?? reason };
             changed.push(updated);
             return updated;
           }
@@ -410,31 +447,15 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
           syncRemove(send.client_id);
           continue;
         }
+        // `kept` was read before this change to the message was heard of.
+        if (revisions.has(send.client_id)) continue;
         // Record what was already on disk so unchanged entries are not
         // rewritten, while `"waiting"` -> `"returned"` updates storage.
         persisted.set(send.client_id, shelfSignature(send));
-        const tracked: TrackedSend = send.state === "written"
-          ? {
-            client_id: send.client_id,
-            conversation_id: send.conversation_id,
-            thread_id: send.thread_id,
-            content: send.content,
-            ...(send.attachments?.length ? { attachments: send.attachments } : {}),
-            ...(send.retry_of ? { retry_of: send.retry_of } : {}),
-            timestamp: send.timestamp,
-            state: "written",
-          }
-          : {
-            client_id: send.client_id,
-            conversation_id: send.conversation_id,
-            thread_id: send.thread_id,
-            content: send.content,
-            ...(send.attachments?.length ? { attachments: send.attachments } : {}),
-            ...(send.retry_of ? { retry_of: send.retry_of } : {}),
-            timestamp: send.timestamp,
-            state: "returned",
-            reason: send.reason ?? pageClosedReason,
-          };
+        const { state, reason, ...message } = send;
+        const tracked: TrackedSend = state === "written"
+          ? { ...message, state }
+          : { ...message, state: "returned", reason: reason ?? pageClosedReason };
         let added = false;
         updateConversation(send.conversation_id, (current) => {
           if (current.some((existing) => existing.client_id === send.client_id)) return current;

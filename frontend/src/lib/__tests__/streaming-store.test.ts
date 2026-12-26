@@ -1770,6 +1770,10 @@ describe("interrupted turns", () => {
     const settleUnansweredRequest = vi.fn();
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("Use echo");
+    store.handleServerEvent({ type: "request_recorded", session_id: "test-conversation", message: {
+      id: "request-1", client_id: store.streamFor("test-conversation").unansweredRequest!, role: "user",
+      content: "Use echo", timestamp: "2026-12-26T00:00:00Z", turn_id: "turn-1", turn_state: "processing",
+    } } as ServerEvent);
     if (content) store.handleServerEvent({ type: "token", content });
     store.handleServerEvent({ type: "error", code, message });
     if (content) {
@@ -1917,7 +1921,15 @@ describe("gateway shutdown", () => {
     ]);
   });
 
-  it("keeps a message and its picture when turn_interrupted arrives after turn_started but before request_recorded", () => {
+  const ENDINGS = [
+    [{ type: "cancelled", turn_id: "turn-1" }, "its turn was stopped first", null],
+    [{ type: "turn_interrupted", turn_id: "turn-1", code: "gateway_shutdown", message: "The gateway shut down while the turn was running." },
+      "its turn was interrupted first", null],
+    [{ type: "turn_failed", turn_id: "turn-1", code: "agent_error", message: "blocked by a hook" },
+      "its turn failed first", "blocked by a hook"],
+  ] as const;
+
+  function sendWithPicture(content: string) {
     const conv = createMockConversationStore();
     const settleUnansweredRequest = vi.fn();
     const discardOptimisticRequest = vi.fn();
@@ -1927,29 +1939,45 @@ describe("gateway shutdown", () => {
       conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
       keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
     });
-    store.startTurn("interrupted in hook", null, null, null, [picture]);
+    store.startTurn(content, null, null, null, [picture]);
     const clientId = store.streamFor("test-conversation").unansweredRequest!;
     store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    return { store, kept, picture, clientId, settleUnansweredRequest, discardOptimisticRequest };
+  }
 
-    store.handleServerEvent({
-      type: "turn_interrupted",
-      turn_id: "turn-1",
-      code: "gateway_shutdown",
-      message: "The gateway shut down while the turn was running.",
-    });
+  it.each(ENDINGS)("gives back a message and its picture where $type comes before the gateway holds it", (ending, because, cause) => {
+    const { store, kept, picture, clientId, settleUnansweredRequest, discardOptimisticRequest } =
+      sendWithPicture("ended in a hook");
+
+    store.handleServerEvent({ ...ending } as ServerEvent);
 
     expect(settleUnansweredRequest).not.toHaveBeenCalled();
     expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
     expect(store.isStreaming).toBe(false);
-    expect(kept.get(clientId)).toEqual(expect.objectContaining({
-      client_id: clientId,
-      content: "interrupted in hook",
-      attachments: [picture],
-      state: "written",
-    }));
-    expect(store.streamFor("test-conversation").waitingSends).toEqual([
-      expect.objectContaining({ client_id: clientId, content: "interrupted in hook", attachments: [picture] }),
-    ]);
+    expect(store.turnError?.message ?? null).toBe(cause);
+    const held = expect.objectContaining({ client_id: clientId, content: "ended in a hook", attachments: [picture] });
+    expect(kept.get(clientId)).toEqual(held);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([held]);
+
+    store.reconcileWaitingSends("test-conversation", null, [], [], new Set([clientId]));
+    expect(kept.get(clientId)).toEqual(held);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([expect.objectContaining({
+      client_id: clientId, attachments: [picture], unconfirmed: `Your message was not sent, because ${because}.`,
+    })]);
+  });
+
+  it.each(ENDINGS)("lets go of a message the gateway holds, where $type comes after", (ending) => {
+    const { store, kept, picture, clientId } = sendWithPicture("held by the gateway");
+    store.handleServerEvent({ type: "request_recorded", session_id: "test-conversation", message: {
+      id: "request-1", client_id: clientId, role: "user", content: "held by the gateway", attachments: [picture],
+      timestamp: "2026-12-26T00:00:00Z", turn_id: "turn-1", turn_state: "processing",
+    } } as ServerEvent);
+    expect(kept.size).toBe(0);
+
+    store.handleServerEvent({ ...ending } as ServerEvent);
+    expect(store.isStreaming).toBe(false);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
   });
 
   it("marks an unrecorded turn unconfirmed after reconnect when the gateway no longer runs it", () => {
@@ -2672,5 +2700,34 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(removed).toBe(true);
     expect(store.givenBackIn).toEqual([]);
     expect(store.streamFor("conv-2").refusedSends).toEqual([]);
+  });
+
+  it("is not brought back from a reading made before another tab dealt with it", async () => {
+    const { store } = conversation(true);
+    // Read as the page opened, and taken up only after the other tab's word.
+    const read = [{
+      client_id: "dealt-with", conversation_id: "conv-2", thread_id: null, content: "Dealt with in tab 1",
+      timestamp: "2026-12-26T00:00:00Z", state: "returned" as const, reason: "Model switched off.",
+    }];
+    await store.syncKeptSendFromStorage("dealt-with", async () => undefined);
+    store.takeUpKeptSends(read);
+    expect(store.givenBackIn).toEqual([]);
+    expect(store.streamFor("conv-2").refusedSends).toEqual([]);
+  });
+
+  it("says that its pictures did not come back where the browser had no room to keep them", () => {
+    const { store } = conversation(true);
+    const send = {
+      conversation_id: "conv-1", thread_id: null, timestamp: "2026-12-26T00:00:00Z", left_out: ["attachments"],
+    };
+    store.takeUpKeptSends([
+      { ...send, client_id: "refused", content: "Look at this", state: "returned", reason: "Model switched off." },
+      { ...send, client_id: "written", content: "And this", state: "written" },
+    ]);
+    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
+    const lost = "Its pictures did not come back, because the page was reloaded before the browser had kept them. Attach them again.";
+    expect(store.streamFor("conv-1").refusedSends[0]!.reason).toBe(`Model switched off. ${lost}`);
+    expect(store.streamFor("conv-1").waitingSends[0]!.unconfirmed)
+      .toBe(`This message did not arrive: Swage has no record of it. ${lost}`);
   });
 });
