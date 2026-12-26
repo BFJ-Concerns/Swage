@@ -187,12 +187,15 @@
   // offer what the last one held.
   let choices = $state<SettingsChoicesResponse | null>(null);
   let choicesProblem = $state<string | null>(null);
+  let choicesCurrent = $state(false);
   let choicesReading = 0;
   function readChoices(): void {
+    choicesCurrent = false;
     const reading = ++choicesReading;
     void fetchSettingsChoices().then((offered) => {
       if (destroyed || reading !== choicesReading) return;
       choices = offered;
+      choicesCurrent = true;
       choicesProblem = null;
     }).catch((err: unknown) => {
       if (destroyed || reading !== choicesReading) return;
@@ -782,7 +785,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

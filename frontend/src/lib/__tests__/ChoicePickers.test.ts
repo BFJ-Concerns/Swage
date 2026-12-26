@@ -307,6 +307,13 @@ describe("a setting that holds several choices", () => {
     expect(onchange).toHaveBeenLastCalledWith(["browser_*"]);
   });
 
+  it("takes a deny entry when the field is left", () => {
+    const onchange = list([]);
+    typeInto(field(), "browser_*");
+    leave(field());
+    expect(onchange).toHaveBeenCalledExactlyOnceWith(["browser_*"]);
+  });
+
   it("says what an empty list means", () => {
     list([]);
     expect(document.body).toHaveTextContent("No tool is withheld.");
@@ -318,7 +325,7 @@ describe("the named sets of tools", () => {
   function editor(bundles: Record<string, string[]>, waitingForYes: string[] = []) {
     const onchange = vi.fn();
     document.body.innerHTML = '<span id="bundles-label">Tool bundles</span>';
-    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, known: true, waitingForYes, onchange } });
+    component = mount(ToolBundles, { target: document.body, props: { id: "bundles", labelledBy: "bundles-label", bundles, tools, toolNames: new Set(tools.map((tool) => tool.value)), known: true, waitingForYes, onchange } });
     flushSync();
     return onchange;
   }
@@ -328,6 +335,14 @@ describe("the named sets of tools", () => {
     input.dispatchEvent(new Event("change", { bubbles: true }));
     flushSync();
   }
+
+  it("takes the name of a new bundle when the field is left", () => {
+    const onchange = editor({});
+    const input = named("Name for a new bundle");
+    typeInto(input, "reading");
+    leave(input);
+    expect(onchange).toHaveBeenCalledExactlyOnceWith({ reading: [] });
+  });
 
   it("starts a bundle from a name, and refuses a blank name or one already taken", () => {
     const onchange = editor({ research: ["web_search"] });
