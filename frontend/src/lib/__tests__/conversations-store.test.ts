@@ -888,6 +888,20 @@ describe("durable local updates", () => {
     expect(store.conversations).toEqual([makeSummary("conv-1"), makeSummary("conv-2")]);
   });
 
+  it("keeps the link on a workflow ending delivered to the open conversation", async () => {
+    const store = createConversationStore();
+    vi.mocked(api.getConversation).mockResolvedValueOnce(makeDetail("conv-1"));
+    await store.selectConversation("conv-1");
+
+    store.appendRecordedMessage({
+      id: "notice", position: 0, thread_id: "thread-1", workflow_run_id: "run-1",
+      role: "user", origin: "workflow", content: "The run failed.",
+      timestamp: "2026-01-01T00:01:00Z", turn_state: null, parts: [{ type: "text", text: "The run failed." }],
+    }, "conv-1");
+
+    expect(store.activeConversation!.messages.at(-1)?.workflow_run_id).toBe("run-1");
+  });
+
   it("installs a platform refusal account without changing activity or sidebar order", async () => {
     const store = createConversationStore();
     vi.mocked(api.listConversations).mockResolvedValueOnce([

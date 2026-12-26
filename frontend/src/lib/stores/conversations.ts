@@ -535,6 +535,7 @@ export function createConversationStore(
       client_id?: string;
       role: MessageView["role"];
       origin?: MessageView["origin"];
+      workflow_run_id?: MessageView["workflow_run_id"];
       content: string;
       submitted_content?: MessageView["submitted_content"];
       timestamp: string;
@@ -575,6 +576,7 @@ export function createConversationStore(
       ...(message.position === undefined ? {} : { position: message.position }),
       ...(message.client_id === undefined ? {} : { client_id: message.client_id }),
       ...(message.origin === undefined ? {} : { origin: message.origin }),
+      ...(message.workflow_run_id == null ? {} : { workflow_run_id: message.workflow_run_id }),
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
       ...(message.parts === undefined ? {} : { parts: message.parts }),
@@ -631,6 +633,7 @@ export function createConversationStore(
       ...(message.client_id == null ? {} : { client_id: message.client_id }),
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
+      workflow_run_id: message.workflow_run_id,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,
