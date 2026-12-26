@@ -25,7 +25,7 @@
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { takeSessionPage } from "../browser-page";
   import { momentWords } from "../schedule-words";
-  import { modelCallsPath } from "../router";
+  import { modelCallsPath, type Route } from "../router";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
   import { listSchedules } from "../api/operator";
@@ -54,6 +54,8 @@
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
     onNavigate?: (path: string) => void;
+    /** The address the page has now, for the links a reply carries. */
+    route?: Route;
     topics?: Topic[];
     /** The topic the session in view belongs to; null in the general scope. */
     currentTopic?: Topic | null;
@@ -91,6 +93,7 @@
     agentDefinitions = [],
     selectedAgentId = $bindable(),
     onNavigate,
+    route,
     topics = [],
     currentTopic = null,
     general = null,
@@ -506,6 +509,7 @@
     {streamingStore}
     {displayPreferences}
     {onNavigate}
+    {route}
     {surfaces}
     threadAbandoned={activeBranchAbandoned}
     sendBlockedReason={() => composer?.sendBlockedReason()}

@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { ApiError } from "../api/error";
 import { browserPagePath, newBrowserPagePath } from "../browser-page";
-import { conversationThreadPath, createRouter, modelCallsPath, parseRoute } from "../router";
+import { conversationThreadPath, createRouter, modelCallsPath, parseRoute, shownThreadPath } from "../router";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -30,6 +30,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/")).toEqual({
       path: "/",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -51,6 +52,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/conversations/abc-123")).toEqual({
       path: "/conversations/abc-123",
       conversationId: "abc-123",
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -72,7 +74,7 @@ describe("parseRoute", () => {
     const path = conversationThreadPath("conv", "branch+1", "surface/1");
     expect(path).toBe("/conversations/conv/surfaces/surface%2F1?branch=branch%2B1");
     expect(parseRoute(path)).toMatchObject({
-      conversationId: "conv", branchId: "branch+1", surfaceId: "surface/1",
+      conversationId: "conv", namesThread: true, branchId: "branch+1", surfaceId: "surface/1",
     });
   });
 
@@ -80,6 +82,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/workflow-runs/run-42")).toEqual({
       path: "/workflow-runs/run-42",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -113,6 +116,7 @@ describe("parseRoute", () => {
     expect(parseRoute(path)).toEqual({
       path: "/",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -134,6 +138,7 @@ describe("parseRoute", () => {
     expect(parseRoute("")).toEqual({
       path: "/",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -155,6 +160,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/workflow-runs/run-9")).toEqual({
       path: "/workflow-runs/run-9",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -177,6 +183,7 @@ describe("parseRoute", () => {
     expect(parseRoute(path)).toEqual({
       path,
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -198,6 +205,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/generation")).toEqual({
       path: "/settings/generation",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -268,6 +276,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/topic/research/workspaces")).toEqual({
       path: "/settings/topic/research/workspaces",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -287,6 +296,7 @@ describe("parseRoute", () => {
     expect(parseRoute("/settings/topic/research/surfaces")).toEqual({
       path: "/settings/topic/research/surfaces",
       conversationId: null,
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -469,10 +479,10 @@ describe("popstate", () => {
 
     window.history.replaceState(null, "", "/conversations/earlier-conv");
     popstateHandler!(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("earlier-conv", expect.any(Function)));
+    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("earlier-conv", expect.any(Function), undefined));
     window.history.replaceState(null, "", "/conversations/newer-conv");
     popstateHandler!(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("newer-conv", expect.any(Function)));
+    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("newer-conv", expect.any(Function), undefined));
 
     rejectEarlierSelection(
       new Error("HTTP 404 from GET /api/conversations/earlier-conv"),
@@ -587,7 +597,7 @@ describe("init with conversation store", () => {
     expect(popstateHandler).not.toBeNull();
     window.history.replaceState(null, "", "/conversations/new-conv");
     popstateHandler!(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("new-conv", expect.any(Function)));
+    await vi.waitFor(() => expect(selectConversation).toHaveBeenCalledWith("new-conv", expect.any(Function), undefined));
     rejectExistenceCheck(new Error("HTTP 404 from GET /api/conversations/active-conv"));
     await initialisation;
 
@@ -596,6 +606,7 @@ describe("init with conversation store", () => {
     expect(router.currentRoute).toEqual({
       path: "/conversations/new-conv",
       conversationId: "new-conv",
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -628,7 +639,7 @@ describe("init with conversation store", () => {
       },
     });
 
-    await router.navigate("/conversations/conv");
+    await router.navigate("/conversations/conv?branch=main");
 
     expect(selectConversation).toHaveBeenCalledWith("conv", expect.any(Function), null);
     expect(window.location.search).toBe("?branch=branch");
@@ -673,6 +684,158 @@ describe("init with conversation store", () => {
     expect(router.currentRoute.branchId).toBe("second");
   });
 
+  it("names the main thread in an address, apart from an address that names no thread", () => {
+    expect(conversationThreadPath("conv", null)).toBe("/conversations/conv?branch=main");
+    expect(parseRoute("/conversations/conv?branch=main")).toMatchObject({
+      conversationId: "conv", namesThread: true, branchId: null,
+    });
+    expect(parseRoute("/conversations/conv")).toMatchObject({
+      conversationId: "conv", namesThread: false, branchId: null,
+    });
+  });
+
+  it("gives a page its plain address until a thread has been named in it", () => {
+    const plain = parseRoute("/conversations/conv");
+    const named = parseRoute("/conversations/conv?branch=first");
+    expect(shownThreadPath(plain, "conv", null)).toBe("/conversations/conv");
+    expect(shownThreadPath(plain, "conv", "first", "notes")).toBe("/conversations/conv/surfaces/notes?branch=first");
+    expect(shownThreadPath(named, "conv", null)).toBe("/conversations/conv?branch=main");
+    // The thread another conversation's address names says nothing of this one.
+    expect(shownThreadPath(named, "other", null)).toBe("/conversations/other");
+  });
+
+  it("opens a conversation on the thread something last happened on when the address names none", async () => {
+    const store = {
+      activeConversationId: null as string | null,
+      activeThreadId: null as string | null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(async () => {
+        store.activeConversationId = "conv";
+        store.activeThreadId = "recent";
+      }),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv/surfaces/notes");
+
+    expect(store.selectConversation).toHaveBeenCalledWith("conv", expect.any(Function), undefined);
+    // The address says which thread came into view, so a reload stays on it.
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv/surfaces/notes?branch=recent");
+    expect(router.currentRoute).toMatchObject({ namesThread: true, branchId: "recent", surfaceId: "notes" });
+  });
+
+  it("keeps a plain address where the conversation opens on its main thread", async () => {
+    const store = {
+      activeConversationId: null as string | null,
+      activeThreadId: null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(async () => { store.activeConversationId = "conv"; }),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv");
+
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv");
+    expect(router.currentRoute.namesThread).toBe(false);
+  });
+
+  it.each([
+    ["an address that names it", "/conversations/conv?branch=main"],
+    ["the address of one of its messages", "/conversations/conv#message-4"],
+  ])("opens the main thread for %s, whatever is newer on a branch", async (_, address) => {
+    const store = {
+      activeConversationId: null as string | null,
+      activeThreadId: null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(async () => { store.activeConversationId = "conv"; }),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate(address);
+
+    expect(store.selectConversation).toHaveBeenCalledWith("conv", expect.any(Function), null);
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe(address);
+  });
+
+  it("stays on the branch in view when asked for its conversation with no thread named", async () => {
+    window.history.replaceState(null, "", "/browser/page-1");
+    const store = {
+      activeConversationId: "conv",
+      activeThreadId: "branch",
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv");
+
+    expect(store.selectConversation).not.toHaveBeenCalled();
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv?branch=branch");
+    expect(router.currentRoute.branchId).toBe("branch");
+  });
+
+  it.each([
+    ["goes on naming a main thread chosen by hand", "", "?branch=main", "?branch=main"],
+    ["goes on naming a main thread chosen by hand", "/surfaces/chart", "?branch=main", "?branch=main"],
+    ["leaves the address plain on a main thread nobody chose", "/surfaces/chart", "", ""],
+  ])("%s when asked for the conversation in view%s with no thread named", async (_, surface, shown, expected) => {
+    window.history.replaceState(null, "", "/conversations/conv" + shown);
+    const store = {
+      activeConversationId: "conv",
+      activeThreadId: null,
+      checkConversationExists: vi.fn(),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.navigate("/conversations/conv" + surface);
+
+    expect(store.selectConversation).not.toHaveBeenCalled();
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv" + surface + expected);
+    expect(router.currentRoute.namesThread).toBe(expected !== "");
+  });
+
+  it("names the branch in view when history returns to its conversation's plain address", async () => {
+    window.history.replaceState(null, "", "/conversations/conv");
+    const store = {
+      activeConversationId: "conv",
+      activeThreadId: "branch",
+      checkConversationExists: vi.fn().mockResolvedValue(undefined),
+      clearActiveConversation: vi.fn(),
+      selectConversation: vi.fn(),
+    };
+    const router = createRouter({ conversationStore: store });
+
+    await router.init();
+
+    expect(store.selectConversation).not.toHaveBeenCalled();
+    expect(window.location.search).toBe("?branch=branch");
+  });
+
+  it("names the main thread once a person has switched to it from a branch", async () => {
+    const router = createRouter();
+    await router.navigate("/conversations/conv?branch=first");
+
+    router.replaceConversationThread("conv", null);
+
+    expect(window.location.pathname + window.location.search).toBe("/conversations/conv?branch=main");
+    expect(router.currentRoute).toMatchObject({ namesThread: true, branchId: null });
+  });
+
+  it("names a branch made in a conversation whose address named no thread", async () => {
+    const router = createRouter();
+    await router.navigate("/conversations/conv");
+
+    router.replaceConversationThread("conv", "made");
+
+    expect(window.location.search).toBe("?branch=made");
+  });
+
   it.each(["", "/surfaces/notes"])(
     "uses the main thread address when a branch link opens the main transcript (%s)",
     async (surfacePath) => {
@@ -689,8 +852,9 @@ describe("init with conversation store", () => {
       await router.navigate(`${mainAddress}?branch=missing#branch-missing-message-1`);
 
       expect(window.location.pathname).toBe(mainAddress);
-      expect(window.location.search + window.location.hash).toBe("");
+      expect(window.location.search + window.location.hash).toBe("?branch=main");
       expect(router.currentRoute.branchId).toBeNull();
+      expect(router.currentRoute.namesThread).toBe(true);
     },
   );
 
@@ -728,6 +892,7 @@ describe("init with conversation store", () => {
     expect(router.currentRoute).toEqual({
       path: "/conversations/second-conv",
       conversationId: "second-conv",
+      namesThread: false,
       branchId: null,
       surfaceId: null,
       library: false,
@@ -761,7 +926,7 @@ describe("init with conversation store", () => {
 
     await router.init();
 
-    expect(selectConversation).toHaveBeenCalledWith("init-conv", expect.any(Function));
+    expect(selectConversation).toHaveBeenCalledWith("init-conv", expect.any(Function), undefined);
   });
 
   it("does not call selectConversation when URL is '/'", async () => {
@@ -821,7 +986,7 @@ describe("init with conversation store", () => {
 
     expect(checkConversationExists).not.toHaveBeenCalled();
     expect(selectConversation).toHaveBeenCalledOnce();
-    expect(selectConversation).toHaveBeenCalledWith("next-conv", expect.any(Function));
+    expect(selectConversation).toHaveBeenCalledWith("next-conv", expect.any(Function), undefined);
   });
 
   it("sets notFound and navigates to '/' when selectConversation rejects", async () => {

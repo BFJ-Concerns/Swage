@@ -1447,6 +1447,16 @@ pub trait ThreadStore: Send + Sync {
     /// List all threads for a session ordered by created_at ascending.
     async fn list_by_session(&self, session_id: Uuid) -> Result<Vec<Thread>, StorageError>;
 
+    /// When each thread of a session last had something happen on it: its
+    /// making, a message recorded on it, or a turn of its own starting or
+    /// ending, whichever is latest. A branch's copies of its parent's
+    /// messages and turns keep the times they were first recorded at, so a
+    /// branch nothing has been said on dates from its making.
+    async fn latest_activity_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError>;
+
     /// List all threads owned by an agent, ordered by created_at ascending.
     async fn list_threads_by_agent_id(&self, agent_id: &str) -> Result<Vec<Thread>, StorageError>;
 
@@ -3991,6 +4001,12 @@ mod tests {
             unimplemented!()
         }
         async fn list_by_session(&self, _: Uuid) -> Result<Vec<Thread>, StorageError> {
+            unimplemented!()
+        }
+        async fn latest_activity_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError> {
             unimplemented!()
         }
         async fn list_threads_by_agent_id(&self, _: &str) -> Result<Vec<Thread>, StorageError> {

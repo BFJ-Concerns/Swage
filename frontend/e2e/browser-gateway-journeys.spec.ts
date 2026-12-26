@@ -1249,9 +1249,20 @@ test("a branch at a failed request keeps the request and its address", async ({ 
   await expect(threads).toHaveValue(branchId);
   await expect(request).not.toContainText("Controlled provider failure");
 
+  // Chosen by hand, the main thread is named in the address, so a reload
+  // stays on it though the branch is where something last happened.
   await threads.selectOption({ label: "Main thread" });
-  await expect(page).toHaveURL(mainAddress);
+  await expect(page).toHaveURL(`${mainAddress}?branch=main`);
   await expect(request).toContainText("Controlled provider failure");
+  await page.reload();
+  await expect(threads).toHaveValue("");
+  await expect(request).toContainText("Controlled provider failure");
+
+  // An address that names no thread opens where something last happened.
+  await page.goto(mainAddress);
+  await expect(threads).toHaveValue(branchId);
+  await expect(page).toHaveURL(branchAddress);
+  await expect(request).not.toContainText("Controlled provider failure");
 });
 
 test("keeps the selected thread in surface addresses", async ({ page, context }) => {
@@ -1307,7 +1318,7 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   }
 
   await threads.selectOption({ label: "Main thread" });
-  await expect(page).toHaveURL(second.replace(branchQuery, ""));
+  await expect(page).toHaveURL(second.replace(branchQuery, "?branch=main"));
   await expect(page.getByLabel("Assistant message")).toBeVisible();
   await threads.selectOption(branchId);
   await expect(page).toHaveURL(second);
@@ -1321,7 +1332,7 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(page).toHaveURL(conversationAddress + branchQuery);
   await expect(threads).toHaveValue(branchId);
   await threads.selectOption({ label: "Main thread" });
-  await expect(page).toHaveURL(conversationAddress);
+  await expect(page).toHaveURL(`${conversationAddress}?branch=main`);
   await expect(surfaces).toBeHidden();
   await expect(page.getByLabel("Assistant message")).toBeVisible();
   await threads.selectOption(branchId);
@@ -1342,9 +1353,9 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await threads.selectOption({ label: "Main thread" });
   await expect(surfaces).toBeVisible();
   await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
-  await expect(page).toHaveURL(first.replace(branchQuery, ""));
+  await expect(page).toHaveURL(first.replace(branchQuery, "?branch=main"));
   await page.goBack();
-  await expect(page).toHaveURL(conversationAddress);
+  await expect(page).toHaveURL(`${conversationAddress}?branch=main`);
   await expect(surfaces).toBeHidden();
   await expect(threads).toHaveValue("");
 });

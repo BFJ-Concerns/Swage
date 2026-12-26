@@ -47,10 +47,18 @@ export interface ConversationStore {
   readonly historyRecoveryIncomplete?: boolean;
   loadConversations(topicId: string | null): Promise<void>;
   refreshConversations?(): Promise<void>;
+  /**
+   * Open a conversation on `thread`: a branch by its id, the main thread for
+   * null. Left out, it opens on the thread something last happened on, which
+   * the gateway names, and never on a branch that was set aside.
+   * `onSelected` is given the conversation's record, whose messages are the
+   * main thread's whichever thread is shown.
+   */
   selectConversation(
     id: string,
     shouldInstall?: () => boolean,
     onSelected?: (record: ConversationDetail) => void,
+    thread?: string | null,
   ): Promise<void>;
   // topicId is required by the underlying store but optional here so that
   // the router-aware proxy in App.svelte can satisfy this interface without
@@ -196,6 +204,8 @@ export function createConversationStore(
   refreshConversationRecord(id: string, threadId: string | null, options?: RecordRefresh): Promise<ConversationDetail | undefined>;
   branchIdFor(id: string, threadId: string | null): string | null;
   identifyRoot(id: string, threadId: string): void;
+  /** Resolves once no conversation is being opened: each first read is in view or was given up. */
+  whenOpened(): Promise<void>;
 } {
   const drainedQueueIds = new Map<string, Set<string>>();
 
@@ -258,12 +268,31 @@ export function createConversationStore(
     });
   }
 
-  // Load a conversation's root view and its branches together, so the
-  // thread switcher never shows a stale set beside a fresh history.
+  // The branch a conversation opens on, or null for its main thread. A
+  // thread the caller names is the one, set aside or not, where it is the
+  // main thread or one of the conversation's branches. With none named it is
+  // the thread the gateway says something last happened on, which is never
+  // one set aside. A branch the list read beside the record does not hold
+  // gives the main thread, which is always there to open: it belongs to
+  // another conversation, or was made or closed between the two reads.
+  function branchToOpenOn(
+    detail: ConversationDetail, branches: ConversationBranch[], thread: string | null | undefined,
+  ): string | null {
+    const wanted = thread === undefined ? detail.most_recent_thread_id : thread;
+    if (wanted === undefined || wanted === null || wanted === detail.root_thread_id) return null;
+    const listed = branches.find((branch) => branch.child_thread_id === wanted);
+    return listed && (thread !== undefined || listed.state !== "abandoned") ? wanted : null;
+  }
+
+  // Load a conversation's record and its branches together, so the thread
+  // switcher never shows a stale set beside a fresh history, and with them
+  // the branch it opens on, so the main thread is never shown on the way to
+  // another.
   async function loadConversationDetail(
     id: string,
     shouldInstall: () => boolean,
     onSelected?: (record: ConversationDetail) => void,
+    thread?: string | null,
   ): Promise<void> {
     const checkMissing = waitingSendsToCheck?.(id, null);
     const [detail, branches] = await Promise.all([
@@ -272,12 +301,30 @@ export function createConversationStore(
     ]);
     if (!shouldInstall()) return;
     rememberRoot(detail);
+    const branchId = branchToOpenOn(detail, branches, thread);
+    const checkMissingOnBranch = branchId === null ? undefined : waitingSendsToCheck?.(id, branchId);
+    // A branch that cannot be read is still the one shown, empty and with
+    // the offer to read it again, as when a switch to it fails.
+    const branch = branchId === null ? undefined : await api.getThread(branchId).catch(() => null);
+    if (!shouldInstall()) return;
     threadSelection += 1;
-    activeConversationStore.set(detail);
-    activeThreadIdStore.set(null);
+    activeConversationStore.set(
+      branch === undefined ? detail : { ...detail, messages: branch?.messages ?? [] },
+    );
+    activeThreadIdStore.set(branchId);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
     onRecordRead?.(detail, null, checkMissing);
+    if (branchId !== null) {
+      markIncomplete(conversationViewKey(id, branchId), branch === null);
+      // A send is reported missing only by the record of an idle thread.
+      if (branch) {
+        onRecordRead?.(
+          { ...detail, messages: branch.messages }, branchId,
+          branch.state === "processing" ? undefined : checkMissingOnBranch,
+        );
+      }
+    }
     onSelected?.(detail);
   }
 
@@ -300,6 +347,13 @@ export function createConversationStore(
       reportFailure: true,
       refreshQueue: get(incompleteRecords).has(conversationViewKey(active.id, threadId)),
     });
+  }
+
+  async function whenOpened(): Promise<void> {
+    for (let waited: typeof opening = null; opening && opening !== waited;) {
+      waited = opening;
+      await waited.settled;
+    }
   }
 
   function listBranch(branch: ConversationBranch): void {
@@ -691,11 +745,11 @@ export function createConversationStore(
       }
     },
 
-    async selectConversation(id, shouldInstall, onSelected) {
+    async selectConversation(id, shouldInstall, onSelected, thread) {
       const request = ++selectionRequest;
       isSelectingStore.set(true);
       const read = loadConversationDetail(
-        id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected,
+        id, () => request === selectionRequest && (shouldInstall?.() ?? true), onSelected, thread,
       );
       const mine = { id, settled: read.then(() => undefined, () => undefined) };
       opening = mine;
@@ -1013,20 +1067,22 @@ export function createConversationStore(
       if (get(activeThreadIdStore) === activeThreadId) await showThread(null);
     },
 
+    whenOpened,
+
     async refreshBranches() {
       // A conversation still being opened is waited for: a branch made or
       // set aside while its first read was on its way may not be in it.
-      for (let waited: typeof opening = null; opening && opening !== waited;) {
-        waited = opening;
-        await waited.settled;
-      }
+      if (opening) await whenOpened();
       const id = get(activeConversationStore)?.id;
       if (id === undefined) return;
-      const conversation = selectionRequest;
       for (;;) {
         const changes = branchChanges;
         const branches = await api.listBranches(id);
-        if (selectionRequest !== conversation || get(activeConversationStore)?.id !== id) return;
+        // The list is this conversation's for as long as it is the one
+        // shown. Another being opened meanwhile takes nothing from it: it
+        // may fail to open and leave this one in view, and where it does
+        // open it brings its own list.
+        if (get(activeConversationStore)?.id !== id) return;
         // A branch made or set aside here while the list was being read
         // may not be in it: read once more rather than lose it.
         if (changes !== branchChanges) continue;

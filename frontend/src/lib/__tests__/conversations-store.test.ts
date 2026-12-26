@@ -237,6 +237,204 @@ describe("selectConversation", () => {
 });
 
 // ---------------------------------------------------------------------------
+// The thread a conversation opens on
+// ---------------------------------------------------------------------------
+
+describe("the thread a conversation opens on", () => {
+  function makeBranch(id: string, state = "idle") {
+    return {
+      child_thread_id: id,
+      parent_thread_id: "thread-1",
+      branched_from_message_id: "message-1",
+      state,
+      created_at: "2026-01-02T00:00:00Z",
+    };
+  }
+
+  function said(content: string, threadId: string): import("../types").MessageView {
+    return { id: `${threadId}-${content}`, role: "user", content, timestamp: "2026-01-02T00:00:00Z", thread_id: threadId };
+  }
+
+  function makeThread(id: string, state = "idle") {
+    return {
+      id, session_id: "conv-1", agent_id: "gateway", state,
+      messages: [said("said on the branch", id)],
+    };
+  }
+
+  /** A conversation whose main thread holds one message, with what the gateway says was last active. */
+  function withBranches(mostRecent: string | undefined, branches: ReturnType<typeof makeBranch>[]) {
+    const detail = {
+      ...makeDetail("conv-1"),
+      most_recent_thread_id: mostRecent,
+      messages: [said("said on the main thread", "thread-1")],
+    };
+    vi.mocked(api.getConversation).mockResolvedValue(detail);
+    vi.mocked(api.listBranches).mockResolvedValue(branches);
+    vi.mocked(api.getThread).mockImplementation(async (id) => makeThread(id));
+    return detail;
+  }
+
+  it("opens on the branch something last happened on, without showing the main thread on the way", async () => {
+    withBranches("branch-2", [makeBranch("branch-1"), makeBranch("branch-2")]);
+    const store = createConversationStore();
+    // What the page shows while the branch is still being read.
+    let shownMeanwhile: unknown = "not read";
+    vi.mocked(api.getThread).mockImplementation(async (id) => {
+      shownMeanwhile = store.activeConversation;
+      return makeThread(id);
+    });
+
+    await store.selectConversation("conv-1");
+
+    expect(api.getThread).toHaveBeenCalledWith("branch-2");
+    expect(shownMeanwhile).toBeNull();
+    expect(store.activeThreadId).toBe("branch-2");
+    expect(store.activeConversation?.messages.map((message) => message.content)).toEqual(["said on the branch"]);
+    expect(store.branches?.map((branch) => branch.child_thread_id)).toEqual(["branch-1", "branch-2"]);
+  });
+
+  it("opens on the main thread where that is the one something last happened on", async () => {
+    withBranches("thread-1", [makeBranch("branch-1")]);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1");
+
+    expect(api.getThread).not.toHaveBeenCalled();
+    expect(store.activeThreadId).toBeNull();
+    expect(store.activeConversation?.messages.map((message) => message.content)).toEqual(["said on the main thread"]);
+  });
+
+  it("gives the record of the main thread to whoever opened the conversation, whichever thread is shown", async () => {
+    const detail = withBranches("branch-1", [makeBranch("branch-1")]);
+    const store = createConversationStore();
+    const onSelected = vi.fn();
+
+    await store.selectConversation("conv-1", undefined, onSelected);
+
+    expect(onSelected).toHaveBeenCalledWith(detail);
+  });
+
+  it("opens on the main thread when the address names it, whatever is newer on a branch", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1", undefined, undefined, null);
+
+    expect(api.getThread).not.toHaveBeenCalled();
+    expect(store.activeThreadId).toBeNull();
+  });
+
+  it("opens the branch a caller names, one set aside included", async () => {
+    withBranches("thread-1", [makeBranch("branch-1", "abandoned"), makeBranch("branch-2")]);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1", undefined, undefined, "branch-1");
+
+    expect(store.activeThreadId).toBe("branch-1");
+    expect(store.activeConversation?.messages.map((message) => message.content)).toEqual(["said on the branch"]);
+  });
+
+  it("opens on the main thread when a caller names it by its own id", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1", undefined, undefined, "thread-1");
+
+    expect(store.activeThreadId).toBeNull();
+  });
+
+  it("never reads a named thread the conversation does not list", async () => {
+    withBranches("thread-1", [makeBranch("branch-1")]);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1", undefined, undefined, "another-conversations-thread");
+
+    expect(api.getThread).not.toHaveBeenCalled();
+    expect(store.activeThreadId).toBeNull();
+    expect(store.activeConversation?.messages.map((message) => message.content)).toEqual(["said on the main thread"]);
+  });
+
+  it.each([
+    ["was set aside as the conversation was read", [makeBranch("branch-1", "abandoned")]],
+    ["was made after the branches were listed", []],
+  ])("opens on the main thread where the newest branch %s", async (_, branches) => {
+    withBranches("branch-1", branches);
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1");
+
+    expect(api.getThread).not.toHaveBeenCalled();
+    expect(store.activeThreadId).toBeNull();
+  });
+
+  it("shows the branch empty, with its record still to read, where it cannot be read", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    vi.mocked(api.getThread).mockRejectedValue(new Error("gateway unavailable"));
+    const store = createConversationStore();
+
+    await store.selectConversation("conv-1");
+
+    expect(store.activeThreadId).toBe("branch-1");
+    expect(store.activeConversation?.messages).toEqual([]);
+    expect(store.historyRecoveryIncomplete).toBe(true);
+
+    vi.mocked(api.getThread).mockImplementation(async (id) => makeThread(id));
+    await store.selectThread!("branch-1");
+
+    expect(store.activeConversation?.messages.map((message) => message.content)).toEqual(["said on the branch"]);
+    expect(store.historyRecoveryIncomplete).toBe(false);
+  });
+
+  it("opens nothing of a conversation the person has since left for another", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const branchRead = Promise.withResolvers<ReturnType<typeof makeThread>>();
+    vi.mocked(api.getThread).mockReturnValue(branchRead.promise);
+    const store = createConversationStore();
+
+    const first = store.selectConversation("conv-1");
+    await vi.waitFor(() => expect(api.getThread).toHaveBeenCalled());
+    vi.mocked(api.getConversation).mockResolvedValue(makeDetail("conv-2"));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    await store.selectConversation("conv-2");
+    branchRead.resolve(makeThread("branch-1"));
+    await first;
+
+    expect(store.activeConversation?.id).toBe("conv-2");
+    expect(store.activeThreadId).toBeNull();
+  });
+
+  it("looks in each thread it reads for a message whose sending was never answered for", async () => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const onRecordRead = vi.fn();
+    const sendsToCheck = vi.fn((_id: string, threadId: string | null) => new Set([threadId ?? "main"]));
+    const store = createConversationStore(onRecordRead, sendsToCheck);
+
+    await store.selectConversation("conv-1");
+
+    expect(onRecordRead).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: [expect.objectContaining({ content: "said on the main thread" })] }),
+      null, new Set(["main"]),
+    );
+    expect(onRecordRead).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: [expect.objectContaining({ content: "said on the branch" })] }),
+      "branch-1", new Set(["branch-1"]),
+    );
+  });
+
+  it("reports no message missing from a branch that is still at work", async () => {
+    withBranches("branch-1", [makeBranch("branch-1", "processing")]);
+    vi.mocked(api.getThread).mockImplementation(async (id) => makeThread(id, "processing"));
+    const onRecordRead = vi.fn();
+    const store = createConversationStore(onRecordRead, () => new Set(["sent"]));
+
+    await store.selectConversation("conv-1");
+
+    expect(onRecordRead).toHaveBeenCalledWith(expect.anything(), "branch-1", undefined);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // createConversation
 // ---------------------------------------------------------------------------
 
@@ -1319,6 +1517,26 @@ describe("threads and branches", () => {
     await reading;
 
     expect(store.branches).toEqual([]);
+  });
+
+  it("keeps what it read of the open conversation's branches when another fails to open meanwhile", async () => {
+    vi.mocked(api.getConversation).mockImplementation(async (id) => makeRootDetail(id));
+    vi.mocked(api.listBranches).mockResolvedValue([]);
+    const store = createConversationStore();
+    await store.selectConversation("conv-1");
+
+    // The branches are being read when the person chooses another
+    // conversation, which cannot be read: the first stays in view.
+    let answer!: (branches: ReturnType<typeof makeBranch>[]) => void;
+    vi.mocked(api.listBranches).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const reading = store.refreshBranches!();
+    vi.mocked(api.getConversation).mockRejectedValueOnce(new Error("gateway unavailable"));
+    await expect(store.selectConversation("conv-2")).rejects.toThrow("gateway unavailable");
+    answer([makeBranch("made-elsewhere")]);
+    await reading;
+
+    expect(store.activeConversation?.id).toBe("conv-1");
+    expect(store.branches?.map((branch) => branch.child_thread_id)).toEqual(["made-elsewhere"]);
   });
 
   it("abandoning with the root thread active does nothing", async () => {

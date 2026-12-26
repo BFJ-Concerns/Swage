@@ -87,9 +87,7 @@ impl IpcTransport {
                 .writer
                 .write(&self.outgoing_frame[self.outgoing_offset..])
                 .await
-                .map_err(|e| SandboxError::IpcError {
-                    message: format!("write failed: {e}"),
-                })?;
+                .map_err(|error| failed("write", &error))?;
             if written == 0 {
                 return Err(SandboxError::IpcError {
                     message: "socket stopped accepting IPC bytes".into(),
@@ -112,7 +110,7 @@ impl IpcTransport {
 
     /// Read one line from the socket and deserialise it as an `IpcMessage`.
     ///
-    /// Returns `SandboxError::IpcError` if the connection closes before a
+    /// Returns `SandboxError::Ended` if the connection closes before a
     /// complete line is received.
     pub async fn receive(&mut self) -> Result<IpcMessage, SandboxError> {
         let remaining = (MAX_IPC_MESSAGE_BYTES + 1).saturating_sub(self.incoming_frame.len());
@@ -120,22 +118,16 @@ impl IpcTransport {
             .take(remaining as u64)
             .read_until(b'\n', &mut self.incoming_frame)
             .await
-            .map_err(|e| SandboxError::IpcError {
-                message: format!("read failed: {e}"),
-            })?;
+            .map_err(|error| failed("read", &error))?;
 
         if bytes == 0 && self.incoming_frame.is_empty() {
-            // EOF — remote end closed the connection.
-            return Err(SandboxError::IpcError {
-                message: "connection closed".into(),
-            });
+            // EOF — the process at the other end is gone.
+            return Err(SandboxError::Ended);
         }
 
         if self.incoming_frame.last() != Some(&b'\n') {
             if self.incoming_frame.len() <= MAX_IPC_MESSAGE_BYTES {
-                return Err(SandboxError::IpcError {
-                    message: "connection closed before the IPC frame delimiter".into(),
-                });
+                return Err(SandboxError::Ended);
             }
             return Err(SandboxError::IpcError {
                 message: format!("IPC message exceeds {MAX_IPC_MESSAGE_BYTES} byte limit"),
@@ -164,6 +156,18 @@ impl IpcTransport {
             .map_err(|_| SandboxError::IpcError {
                 message: "timeout waiting for IPC message".into(),
             })?
+    }
+}
+
+/// A read or a write that failed: because nothing is at the other end any
+/// more, or for the reason the system gives.
+fn failed(action: &str, error: &std::io::Error) -> SandboxError {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    match error.kind() {
+        BrokenPipe | ConnectionReset => SandboxError::Ended,
+        _ => SandboxError::IpcError {
+            message: format!("{action} failed: {error}"),
+        },
     }
 }
 
@@ -343,7 +347,7 @@ mod tests {
         drop(b); // close the remote end
 
         let result = transport.receive().await;
-        assert!(result.is_err(), "closed connection should return an error");
+        assert!(matches!(result, Err(SandboxError::Ended)), "{result:?}");
     }
 
     #[tokio::test]

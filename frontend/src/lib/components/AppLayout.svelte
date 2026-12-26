@@ -32,7 +32,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { conversationThreadPath } from "../router";
+  import { shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
@@ -273,7 +273,7 @@
   /** The address of the session in view, or of a new one. */
   function sessionPath(surfaceId: string | null = null): string {
     return activeConversation
-      ? conversationThreadPath(activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
+      ? shownThreadPath(route, activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
       : "/";
   }
 
@@ -487,6 +487,7 @@
             {agentDefinitions}
             bind:selectedAgentId
             {onNavigate}
+            {route}
             {topics}
             {currentTopic}
             {general}

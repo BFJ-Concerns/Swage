@@ -51,7 +51,7 @@
   import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
   import { watchSessionList } from "./lib/gateway-signal-updates";
   import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
-  import { conversationPath, conversationThreadPath, createRouter } from "./lib/router";
+  import { conversationPath, conversationThreadPath, createRouter, shownThreadPath } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
   import {
@@ -337,6 +337,9 @@
   // Child components receive a proxy shaped like ConversationStore that calls
   // these instead of the originals, keeping the URL and connection in sync.
 
+  // Opens a conversation on the thread an address names: a branch by its id,
+  // the main thread for null, and for an address that names none, the thread
+  // something last happened on.
   async function openConversation(
     id: string, isCurrent: () => boolean, sourceThread?: string | null,
   ): Promise<void> {
@@ -365,13 +368,12 @@
       }).then((thread) => {
         if (thread) settleFrom(thread.messages, thread.queued);
       });
-    });
+    }, sourceThread);
     if (!isCurrent()) return;
-    if (sourceThread && !conversationStore.branches?.some(branch => branch.child_thread_id === sourceThread)) {
+    // The address named a branch this conversation does not have: its main
+    // thread is shown, and the person is told why.
+    if (sourceThread && conversationStore.branchIdFor(id, sourceThread) !== (conversationStore.activeThreadId ?? null)) {
       actionError = "Could not open conversation branch";
-    } else if (sourceThread) {
-      await conversationStore.selectThread!(sourceThread);
-      if (!isCurrent()) return;
     }
     if (currentRoute.surfaceId) surfacesOpen = true;
     pendingStart = null;
@@ -854,6 +856,7 @@
     watchOpenConversation({
       openConversationId: () => conversationStore.activeConversation?.id ?? null,
       openingConversationId: () => conversationStore.openingConversationId ?? null,
+      opened: () => conversationStore.whenOpened(),
       holdsSocket: () => {
         const id = conversationStore.activeConversation?.id;
         return connectionStore.status === "connected" && !conversationStore.historyRecoveryIncomplete &&
@@ -877,7 +880,7 @@
     surfacesOpen = open;
     const id = conversationStore.activeConversation?.id;
     if (!open && id && currentRoute.surfaceId) {
-      void router.navigate(conversationThreadPath(id, conversationStore.activeThreadId ?? null));
+      void router.navigate(shownThreadPath(currentRoute, id, conversationStore.activeThreadId ?? null));
     }
   }
 

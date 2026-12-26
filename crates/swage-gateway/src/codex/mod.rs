@@ -696,7 +696,7 @@ async fn run_model(
                     });
                     continue;
                 }
-                None => break Err(provider_error("Codex App Server transport closed mid-turn")),
+                None => break Err(provider_error("Codex stopped before it finished the turn")),
             };
             codex_turns.note(&notification);
             let params = &notification.params;
@@ -2523,7 +2523,7 @@ mod tests {
             result
                 .expect_err("child death must fail the turn")
                 .to_string()
-                .contains("transport closed")
+                .contains("Codex stopped before it finished")
         );
     }
 

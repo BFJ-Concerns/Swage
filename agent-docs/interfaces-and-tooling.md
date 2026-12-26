@@ -203,9 +203,16 @@ for a message on the conversation's root thread and as
 a branch, `<n>` being the message's `position` and `<thread-uuid>` the
 branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
 tab renders each citation in a page body as a link: to
-`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=main#message-<n>` for the root thread, and to
 `/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
-for a branch. The conversation view opens the thread `?branch=` names, gives
+for a branch. The conversation view opens the thread `?branch=` names
+(`main` is the root thread), and where the address has no `?branch=`, the
+thread `most_recent_thread_id` names, or the root thread for an address
+that carries a `#message-<n>` fragment (`threadNamedBy` in `router.ts`). It
+writes the thread into its own address once a branch is shown or a thread
+is chosen (`shownThreadPath`), and by the same rule (`addressedThread`)
+into the surface links its replies carry and into an address it is sent to
+that names no thread. It gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it. An instruction pass
@@ -479,7 +486,16 @@ it completes.
 
 A conversation can be branched from any message. The conversation's detail
 carries a `root_thread_id` — the thread it started on — and its `messages`
-are that thread's messages. A branch is a sibling thread
+are that thread's messages. It also carries `most_recent_thread_id`, the
+thread something last happened on among the root and the branches not
+abandoned (`most_recent_thread` in `thread_selection.rs`): the latest of
+a thread's making, a message recorded on it, and a turn of its own starting
+or ending (`ThreadStore::latest_activity_by_session`). A branch's copies of
+its parent's messages and turns keep their first times, so a branch dates
+from its making until something is said on it. A view that was told no
+thread opens there. A request that names no thread, a `POST /api/turns`
+without `thread_id` among them, still resolves the root
+(`resolve_thread_for_session`). A branch is a sibling thread
 (`ConversationBranchResponse`) that carries the parent's messages up to the
 message it was branched from, then diverges. A branch's messages are read
 from `GET /api/threads/{id}` (`ConversationThreadDetail`).

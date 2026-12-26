@@ -604,6 +604,26 @@ async fn bubblewrap_sandbox_real_binary_stops_abandoned_shell_command() {
     eprintln!("bubblewrap check completed: {name}");
 }
 
+/// The sandbox process is gone in the middle of a command: the call says so,
+/// and so does one made after it.
+#[tokio::test]
+async fn a_sandbox_that_ended_by_itself_is_said_to_have_ended() {
+    let mut env_guard = ProcessEnvGuard::new();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    sandbox.spawn_agent().await.unwrap();
+
+    // The shell's parent is the sandbox process.
+    for command in ["kill -KILL $PPID; sleep 5", "true"] {
+        let error = sandbox
+            .execute_tool("shell", json!({ "command": command }))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SandboxError::Ended), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn fallback_sandbox_real_binary_stops_abandoned_shell_command() {
     let mut env_guard = ProcessEnvGuard::new();
