@@ -201,6 +201,7 @@ vi.mock("../lib/api/settings", () => ({
   })),
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(),
   fetchProviderSecrets: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   restartGateway: vi.fn(),
@@ -312,6 +313,7 @@ function makeSettings(
     memory: { curator: true, curator_idle_minutes: 10 },
     judge: { model: "" },
     attachments: { accepted_schemes: ["https", "data"] },
+    connections: { old_servers: [] },
     voice: {},
     restart_required: false,
     can_restart: false,
@@ -535,6 +537,7 @@ describe("App", () => {
       secrets: [],
       problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [] });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),
     );
@@ -1146,7 +1149,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
     await chooseDraftTopic("proj-default");
@@ -1237,7 +1240,7 @@ describe("App", () => {
     );
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(
       websocketHarness.clientFor(deletedConversation.id)?.connect,
@@ -1319,7 +1322,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
   });
@@ -1530,12 +1533,12 @@ describe("App", () => {
       await settleUi();
       if (outcome === "land") {
         expect(effort().value).toBe("high");
-        expect(document.body.textContent).not.toContain("The effort was not changed");
+        expect(document.body.textContent).not.toContain("Could not change effort");
       } else {
         expect(effort().value).toBe("low");
-        expect(document.body.textContent).toContain("The effort was not changed: gateway away");
+        expect(document.body.textContent).toContain("Could not change effort: gateway away");
       }
-      expect(document.body.textContent).not.toContain("Changing the effort…");
+      expect(document.body.textContent).not.toContain("Updating effort…");
       unmount(component);
       component = undefined;
       addEventListenerSpy.mockRestore();
@@ -1729,7 +1732,7 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
 
-  const NO_MODEL_GUIDANCE = "No chat models are available.";
+  const NO_MODEL_GUIDANCE = "No models are enabled.";
 
   /** Chooses the default model on the Providers settings page. */
   function chooseDefaultModel(modelId: string) {
@@ -2643,7 +2646,10 @@ describe("App", () => {
     read.resolve(reconnectDetail());
     await settleUi();
 
-    expect.soft(requestText("Sent after reconnect")).toBeDefined();
+    // Because a queued message was held on the thread when this message was
+    // sent, it waits behind the queue rather than jumping ahead of it.
+    const waiting = document.querySelector('[aria-label="Waiting message"]');
+    expect.soft(waiting?.textContent).toContain("Sent after reconnect");
     const queue = document.querySelector('[aria-label="Queued message"]');
     expect(queue?.textContent).toContain("Newly held");
   });
@@ -2857,7 +2863,7 @@ describe("App", () => {
   });
 
   const INCOMPLETE_RECORD_NOTICE =
-    "Some of this session could not be read, so the messages and queued messages shown may be incomplete.";
+    "Some messages in this session could not be loaded, so the history or queue may be incomplete.";
   it("shows a usable partial reply when the reconnect record cannot be read", async () => {
     const listeners: Array<(event: ServerEvent) => void> = [];
     const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({

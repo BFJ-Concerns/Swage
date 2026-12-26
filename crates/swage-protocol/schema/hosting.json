@@ -1621,6 +1621,11 @@
           "type": "string"
         },
         {
+          "const": "model_check",
+          "description": "A small request to find out what a model on its provider does.",
+          "type": "string"
+        },
+        {
           "const": "plugin",
           "description": "A call a plugin made for itself.",
           "type": "string"
@@ -2092,12 +2097,16 @@
           "description": "The topic's display name, including the current name of the default topic.",
           "type": "string"
         },
-        "workflow_run_id": {
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+        "workflow_worker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperatorWorkflowWorker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The workflow run this session is a worker of, when it is one."
         }
       },
       "required": [
@@ -2196,6 +2205,13 @@
             "null"
           ]
         },
+        "given": {
+          "description": "What the run was started with, in a line. Absent where it was started\nwith nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -2217,6 +2233,10 @@
             "null"
           ]
         },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        },
         "state": {
           "type": "string"
         }
@@ -2225,7 +2245,39 @@
         "id",
         "name",
         "state",
-        "activity"
+        "activity",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "OperatorWorkflowWorker": {
+      "description": "The workflow run a session works for, and what the run has it do.",
+      "properties": {
+        "label": {
+          "description": "What the workflow calls the piece of work the session is doing, or\ndid last. Absent where the workflow gave it no name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_given": {
+          "description": "What the run was started with, as its own summary gives it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "run_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_name"
       ],
       "type": "object"
     },

@@ -25,8 +25,16 @@
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
   import { openShelf, type Shelf } from "./lib/kept-in-browser";
-  import { discardDraft, keepDrafts, moveDraft, UNSTARTED_SESSION } from "./lib/stores/drafts";
+  import {
+    appendToDraft,
+    discardDraft,
+    draftConversationIds,
+    keepDrafts,
+    moveDraft,
+    UNSTARTED_SESSION,
+  } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
+  import { modelNames as namesOfModels } from "./lib/model-names";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
@@ -42,8 +50,10 @@
     isKeptSend,
     withConversationAutoCreate,
     type ConversationCreation,
+    type GivenBack,
     type WaitingSend,
   } from "./lib/stores/streaming";
+  import { PICTURES_LOST } from "./lib/stores/kept-sends";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
   import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
@@ -70,13 +80,13 @@
 
   const topicStore = createTopicStore();
   let streamingStore: ReturnType<typeof createStreamingStore>;
-  const waitingSendsBeforeReconnect = new WeakSet<WaitingSend>();
+  const waitingSendsBeforeReconnect = new Set<string>();
   const conversationStore = createConversationStore(
     (record, threadId, checkMissing) => {
       streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
     },
     (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
-      .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send))
+      .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send.client_id))
       .map((send) => send.client_id)),
     (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
   );
@@ -156,6 +166,7 @@
     onMessagesWritten: (conversationId, clientIds) => streamingStore.messagesWritten(conversationId, clientIds),
     onReconnect: (conversationId, writtenMessages) => {
       streamingStore.clearConnectionError(conversationId);
+      streamingStore.clearShutdownError(conversationId);
       const stream = streamingStore.streamFor(conversationId);
       // A message written to this connection as it opened may still be on
       // its way when the record is read, and the gateway answers for it
@@ -164,7 +175,7 @@
       // this fails or finds a turn running.
       const written = new Set(writtenMessages);
       for (const send of stream.waitingSends) {
-        if (!send.unconfirmed && !written.has(send.client_id)) waitingSendsBeforeReconnect.add(send);
+        if (!send.unconfirmed && !written.has(send.client_id)) waitingSendsBeforeReconnect.add(send.client_id);
       }
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
@@ -208,7 +219,7 @@
     conversationStore,
     connectionStore,
     keptSends: {
-      put: (send) => shelf?.put(KEPT_SEND + send.client_id, send),
+      put: (send) => shelf?.put(KEPT_SEND + send.client_id, send, ["attachments"]),
       remove: (clientId) => shelf?.remove(KEPT_SEND + clientId),
     },
     stopTurn: async (id) => {
@@ -223,9 +234,16 @@
     },
   });
 
+  // The messages whose turn ended before the gateway said that it held them.
+  function endedUnheld(conversationId: string): string[] {
+    return streamingStore.streamFor(conversationId).waitingSends
+      .filter((send) => send.turnEnded).map((send) => send.client_id);
+  }
+
   connectionStore.onServerEvent((event, conversationId) => {
     const recovery = recoveringTurn(conversationId);
     const recordedEnding = recovery && !recovery.ending && streamingStore.recordedTurnEnding(conversationId);
+    const endedBefore = new Set(endedUnheld(conversationId));
     streamingStore.handleServerEvent(event, conversationId, Boolean(recordedEnding));
     // The gateway may have refused a message, or failed a turn, over a model
     // that has changed. A message the page could not send says nothing of
@@ -241,10 +259,18 @@
       event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
     if (turnEnded) {
       for (const send of streamingStore.streamFor(conversationId).waitingSends) {
-        if (!send.unconfirmed && waitingSendsBeforeReconnect.has(send)) void lookForSend(conversationId, send);
+        if (send.unconfirmed) continue;
+        // One whose own turn ended before the gateway said that it holds the
+        // message is looked for at once.
+        if (send.turnEnded) waitingSendsBeforeReconnect.add(send.client_id);
+        if (waitingSendsBeforeReconnect.has(send.client_id)) void lookForSend(conversationId, send);
       }
     }
-    if (recordedEnding && (
+    if (recordedEnding && endedUnheld(conversationId).some((id) => !endedBefore.has(id))) {
+      // The gateway may never have stored the message this turn was for, so
+      // no record of its ending need come: the message is looked for instead.
+      recoveringTurns.delete(conversationId);
+    } else if (recordedEnding && (
       !connectionStore.hasLocalStream(conversationId) ||
       streamingStore.streamFor(conversationId).activeTurnGeneration !== recovery.generation
     )) {
@@ -265,64 +291,154 @@
 
   // Bring back what the person wrote here before the page was last closed
   // or reloaded: each conversation's draft, and each message sent that the
-  // gateway had not answered for. One that may have gone is looked for in
-  // its conversation's record, which says whether it arrived.
+  // gateway had not answered for. All of it is taken up as it is read, so
+  // that whatever another tab does with it from then on is followed here; what
+  // the gateway says of each conversation is asked for in the background, so
+  // that one slow answer never holds the page on the loading screen.
   async function takeUpWhatWasKept(): Promise<void> {
     const { kept_for: keptFor } = await accessStatus();
     if (!keptFor) return;
     shelf = await openShelf(keptFor);
     if (!shelf) return;
-    await keepDrafts(shelf);
-    const kept = [...await shelf.entries()].flatMap(([key, value]) =>
-      key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
-    // A conversation deleted since, here or from elsewhere, has taken what
-    // was sent there with it: nothing is offered back for it.
-    const records = new Map<string, ConversationDetail | null>();
-    await Promise.all([...new Set(kept.map((send) => send.conversation_id))].map(async (id) => {
-      try {
-        records.set(id, await getConversation(id));
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) records.set(id, null);
-        else console.warn("Could not read the record of a conversation with a message kept for it:", error);
-      }
-    }));
-    const sends = kept.filter((send) => {
-      const gone = records.get(send.conversation_id) === null;
-      if (gone) shelf?.remove(KEPT_SEND + send.client_id);
-      return !gone;
+    const activeShelf = shelf;
+    // Keep the kept-sends ledger in sync with other tabs: when another tab
+    // restores, clears, resends, confirms, or deletes a kept send, drop it
+    // here too so notices disappear and switching to its session never brings
+    // it back a second time.
+    activeShelf.onChangedElsewhere((key) => {
+      if (!key.startsWith(KEPT_SEND)) return;
+      const clientId = key.slice(KEPT_SEND.length);
+      if (!clientId) return;
+      void streamingStore.syncKeptSendFromStorage(clientId, () => activeShelf.get(key)).then((removed) => {
+        if (removed) waitingSendsBeforeReconnect.delete(clientId);
+      });
     });
-    const mayHaveGone = streamingStore.takeUpKeptSends(sends);
-    const sentOn = new Map(sends.map((send) => [send.client_id, send.conversation_id]));
-    for (const send of mayHaveGone) {
-      // Looked for again whenever its thread's record is read in the page.
-      waitingSendsBeforeReconnect.add(send);
-      const conversationId = sentOn.get(send.client_id)!;
-      void lookForSend(conversationId, send, records.get(conversationId) ?? undefined);
-    }
+    await keepDrafts(activeShelf);
+    const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
+      key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
+    // Looked for whenever its thread's record is read in the page, or when a
+    // session signal announces that the conversation changed.
+    for (const send of streamingStore.takeUpKeptSends(kept)) waitingSendsBeforeReconnect.add(send.client_id);
+    lookForWhatIsKept();
   }
+
+  // Track in-flight lookups per conversation so a signal arriving while one
+  // is running triggers one more check after it finishes.
+  const pendingSendLookups = new Set<string>();
+  const pendingSendLookupStale = new Set<string>();
 
   // Whether a message written to a connection now gone arrived is in its
   // thread's record, read here whichever session the page shows.
-  async function lookForSend(conversationId: string, send: WaitingSend, read?: ConversationDetail): Promise<void> {
+  async function lookForSend(conversationId: string, send: WaitingSend): Promise<void> {
+    let record: ConversationDetail;
     try {
-      const record = read ?? await getConversation(conversationId);
+      record = await getConversation(conversationId);
+    } catch (error) {
+      // Its conversation is gone: rescue any kept messages and draft through
+      // the single deletion path. Any other failure leaves it to be checked
+      // again when the conversation is opened or signalled.
+      if (error instanceof ApiError && error.status === 404) sessionDeleted(conversationId);
+      else console.warn("Could not look for a sent message in its conversation's record:", error);
+      return;
+    }
+    try {
       const messages = send.thread_id === null ? record.messages : (await getThread(send.thread_id)).messages;
       streamingStore.reconcileWaitingSends(
         conversationId, send.thread_id, messages, record.queued, new Set([send.client_id]),
       );
     } catch (error) {
-      // Its conversation is gone, and the message with it. Any other
-      // failure leaves it to be looked for when the conversation is opened.
-      if (error instanceof ApiError && error.status === 404) streamingStore.forgetSends(conversationId);
-      else console.warn("Could not look for a sent message in its conversation's record:", error);
+      if (error instanceof ApiError && error.status === 404) {
+        streamingStore.reconcileWaitingSends(
+          conversationId, send.thread_id, [], record.queued, new Set([send.client_id]),
+        );
+      } else {
+        console.warn("Could not look for a sent message in its thread's record:", error);
+      }
     }
   }
 
-  // A message that did not go, in a session the person is not looking at.
+  // Ask the gateway again about what is kept here for `conversationId`, or
+  // for every conversation: whether a written send arrived (one sent to a
+  // conversation still working when the page reloaded, say, once its turn
+  // ends), and whether a conversation out of view that holds a message given
+  // back, or words in its message box, still exists.
+  function lookForWhatIsKept(conversationId?: string): void {
+    const written = streamingStore.unansweredWrittenSends(conversationId)
+      .filter(({ send }) => waitingSendsBeforeReconnect.has(send.client_id))
+      .map((entry) => entry.conversationId);
+    const heldOffScreen = [
+      ...streamingStore.givenBackIn.map((place) => place.conversationId),
+      ...draftConversationIds(),
+    ].filter((id) => (conversationId === undefined || id === conversationId) &&
+      id !== conversationStore.activeConversation?.id);
+    for (const id of new Set([...written, ...heldOffScreen])) {
+      if (pendingSendLookups.has(id)) {
+        pendingSendLookupStale.add(id);
+        continue;
+      }
+      pendingSendLookups.add(id);
+      void (async () => {
+        try {
+          const toCheck = streamingStore.unansweredWrittenSends(id)
+            .filter(({ send }) => waitingSendsBeforeReconnect.has(send.client_id));
+          let record: ConversationDetail;
+          try {
+            record = await getConversation(id);
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
+            else console.warn("Could not check kept messages in conversation record:", error);
+            return;
+          }
+          const threads = new Map<string | null, WaitingSend[]>();
+          for (const { send } of toCheck) {
+            const list = threads.get(send.thread_id) ?? [];
+            list.push(send);
+            threads.set(send.thread_id, list);
+          }
+          for (const [threadId, sends] of threads) {
+            let messages: MessageView[];
+            try {
+              messages = threadId === null ? record.messages : (await getThread(threadId)).messages;
+            } catch (error) {
+              if (error instanceof ApiError && error.status === 404) messages = [];
+              else {
+                console.warn("Could not check kept messages in thread record:", error);
+                continue;
+              }
+            }
+            streamingStore.reconcileWaitingSends(
+              id, threadId, messages, record.queued, new Set(sends.map((send) => send.client_id)),
+            );
+          }
+        } finally {
+          pendingSendLookups.delete(id);
+          if (pendingSendLookupStale.delete(id)) lookForWhatIsKept(id);
+        }
+      })();
+    }
+  }
+
+  function isGivenBackInView(place: GivenBack): boolean {
+    if (
+      currentRoute.settingsTab !== null ||
+      currentRoute.settingsTopicSlug !== null ||
+      currentRoute.workflowRunId !== null ||
+      currentRoute.browser !== null ||
+      currentRoute.library ||
+      currentRoute.place !== null
+    ) {
+      return false;
+    }
+    if (conversationStore.activeConversation?.id !== place.conversationId) return false;
+    return conversationStore.branchIdFor(place.conversationId, place.threadId) ===
+      (conversationStore.activeThreadId ?? null);
+  }
+
+  // Messages that did not go, in a session or branch the person is not
+  // looking at. Dismissals are per message, never per conversation.
   let dismissedUnsent = $state<readonly string[]>([]);
-  const unsentElsewhere = $derived(streamingStore.givenBackIn.find((place) =>
-    place.conversationId !== conversationStore.activeConversation?.id &&
-    !dismissedUnsent.includes(place.conversationId)));
+  const unsentElsewhere = $derived(streamingStore.givenBackIn.filter((place) =>
+    !isGivenBackInView(place) && !dismissedUnsent.includes(place.clientId)));
 
   // Surfaces and session lists share the gateway’s page-wide signal channel.
   const surfacesStore = createSurfacesStore();
@@ -371,7 +487,7 @@
     // The address named a branch this conversation does not have: its main
     // thread is shown, and the person is told why.
     if (sourceThread && conversationStore.branchIdFor(id, sourceThread) !== (conversationStore.activeThreadId ?? null)) {
-      actionError = "Could not open conversation branch";
+      actionError = "Could not open branch";
     }
     if (currentRoute.surfaceId) surfacesOpen = true;
     pendingStart = null;
@@ -468,7 +584,7 @@
       return { status: "created", id };
     } catch (err) {
       if (generation !== scopeGeneration) return { status: "superseded" };
-      actionError = describeActionError("Could not create conversation", err);
+      actionError = describeActionError("Could not create session", err);
       return { status: "failed" };
     }
   }
@@ -496,6 +612,11 @@
   // once the deleted thing has gone from view. Each stays until dismissed.
   let deletionNotices = $state<{ id: number; deleted: "session" | "topic"; lines: string[] }[]>([]);
   let deletionNoticeCount = 0;
+  // Notices for unsent messages, given back or still being written, rescued
+  // from a conversation that was deleted off-screen elsewhere, so the person
+  // knows where to find them.
+  let rescuedNotices = $state<{ id: number; count: number; picturesLost: boolean }[]>([]);
+  let rescuedNoticeCount = 0;
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
@@ -504,27 +625,45 @@
 
   // Nothing runs, waits for an answer or is followed here in a session that
   // no longer exists, and nothing sent there waits to go or to be sent again.
-  function forgetSession(id: string): void {
+  function forgetSession(
+    id: string,
+    rescue?: Parameters<typeof streamingStore.forgetSends>[1],
+  ): void {
     recoveringTurns.delete(id);
     streamingStore.endDeletedConversation(id);
-    streamingStore.forgetSends(id);
+    streamingStore.forgetSends(id, rescue);
   }
 
-  // A session open here, or one whose work is followed from here, was
-  // deleted somewhere else: by the person in another tab, or by an agent
-  // deleting it or its topic. This tab learns of it from a read the gateway
-  // answers with "not found" after its signal, or from a socket that can no
-  // longer be opened. The session leaves the view by the route a session
-  // that no longer exists takes, which says here that it was deleted.
+  // A session open here, or one holding kept sends or drafts off-screen, was
+  // deleted somewhere else: in another window, or by an agent deleting it or
+  // its topic. This tab learns of it from a read the gateway answers with
+  // "not found", or from a socket that can no longer be opened. The person did
+  // not delete it in this tab, so its draft and any kept sends are rescued
+  // into the unstarted session's draft before the deleted session is forgotten.
   function sessionDeleted(id: string): void {
     const open = conversationStore.activeConversation;
     if (deletingSessions.has(id)) return;
     if (open?.id === id && open.topic_id && deletingTopics.has(open.topic_id)) return;
-    forgetSession(id);
-    if (open?.id !== id && currentRoute.conversationId !== id) return;
-    // The person did not delete it: what they were writing there is still
-    // theirs, and goes with them to the session about to start.
-    moveDraft(id, UNSTARTED_SESSION);
+    // One out of view may belong to the topic being deleted here: that
+    // deletion clears what is kept for every session it finds gone.
+    if (open?.id !== id && deletingTopics.size > 0) return;
+    const inViewHere = open?.id === id || currentRoute.conversationId === id;
+    let rescuedCount = moveDraft(id, UNSTARTED_SESSION) ? 1 : 0;
+    let picturesLost = false;
+    forgetSession(id, (sends) => {
+      rescuedCount += sends.length;
+      picturesLost = sends.some((send) => send.left_out?.includes("attachments"));
+      for (const send of sends) {
+        const pictures = (send.attachments ?? []).map(({ url }, index) => ({
+          name: `Attachment ${index + 1}`, url,
+        }));
+        appendToDraft(UNSTARTED_SESSION, send.content, pictures);
+      }
+    });
+    if (!inViewHere && rescuedCount > 0) {
+      rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];
+    }
+    if (!inViewHere) return;
     router.conversationDeleted(id);
     void conversationStore.refreshConversations!();
     // Its topic may have been deleted with it.
@@ -557,17 +696,39 @@
     let answer;
     try {
       answer = await topicStore.deleteTopic(topicId);
+      const forgotten = new Set<string>();
+      const clearDeleted = (id: string) => {
+        if (forgotten.has(id)) return;
+        forgotten.add(id);
+        forgetSession(id);
+        discardDraft(id);
+      };
+      for (const id of answer.conversations_stopped) clearDeleted(id);
+      if (scopeLoadedFor === topicId) {
+        for (const summary of conversationStore.conversations) clearDeleted(summary.id);
+      }
+      const open = conversationStore.activeConversation;
+      if (open?.topic_id === topicId) {
+        clearDeleted(open.id);
+        scopeGeneration += 1;
+        connectionStore.deselect?.();
+        conversationStore.clearActiveConversation();
+      }
+      // Idle sessions in the deleted topic may also hold kept sends or drafts:
+      // check any remaining kept conversations so no notice points to a gone session.
+      const candidates = new Set<string>([
+        ...streamingStore.keptConversationIds(),
+        ...draftConversationIds(),
+      ]);
+      await Promise.all([...candidates].filter((id) => !forgotten.has(id)).map(async (id) => {
+        try {
+          await getConversation(id);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) clearDeleted(id);
+        }
+      }));
     } finally {
       deletingTopics.delete(topicId);
-    }
-    for (const id of answer.conversations_stopped) forgetSession(id);
-    const open = conversationStore.activeConversation;
-    if (open?.topic_id === topicId) {
-      forgetSession(open.id);
-      discardDraft(open.id);
-      scopeGeneration += 1;
-      connectionStore.deselect?.();
-      conversationStore.clearActiveConversation();
     }
     tellDeletionOutcome("topic", answer);
     await leaveDeletedScope(false);
@@ -581,9 +742,20 @@
       answer = await conversationStore.deleteConversation(id);
     } catch (error) {
       deletingSessions.delete(id);
-      // Something else deleted it first: it is gone all the same.
-      if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
-      else actionError = describeActionError("Could not delete conversation", error);
+      // Something else deleted it first: the person asked to delete it here,
+      // so clear its state without rescuing its draft or kept sends.
+      if (error instanceof ApiError && error.status === 404) {
+        forgetSession(id);
+        discardDraft(id);
+        const inViewHere = conversationStore.activeConversation?.id === id || currentRoute.conversationId === id;
+        if (inViewHere) {
+          router.conversationDeleted(id);
+          void conversationStore.refreshConversations!();
+          void leaveDeletedScope(true);
+        }
+      } else {
+        actionError = describeActionError("Could not delete session", error);
+      }
       return;
     }
     deletingSessions.delete(id);
@@ -716,7 +888,7 @@
     },
     onRouteChange: handleRouteChange,
     onNavigationError: (error) => {
-      actionError = describeActionError("Could not open conversation", error);
+      actionError = describeActionError("Could not open session", error);
     },
   });
 
@@ -729,9 +901,7 @@
   let actionError = $state<string | null>(null);
 
   function describeActionError(action: string, error: unknown): string {
-    const detail = error instanceof ApiError && error.code
-      ? `${error.code}: ${error.message}`
-      : error instanceof Error ? error.message : String(error);
+    const detail = error instanceof Error ? error.message : String(error);
     return `${action}: ${detail}`;
   }
   // Set to true when the router detects that the URL contained a stale ID,
@@ -744,7 +914,7 @@
   let surfacesOpen = $state(false);
   let currentRoute = $state<Route>(router.currentRoute);
   let globalModelOptions = $state<string[]>([]);
-  // The name each offered model's listing gives it, by catalogue key.
+  // What each offered model is called in place of its catalogue key.
   let modelNames = $state<Record<string, string>>({});
   // What each model offers someone choosing its effort, by catalogue key.
   let modelEffortChoices = $state<Record<string, EffortChoices>>({});
@@ -773,10 +943,7 @@
     // The settings catalogue marks the keys switched off globally.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
     switchedOffModels = Object.keys(settings.models).filter((id) => settings.models[id].offered === false);
-    modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
-      const name = settings.models[id].listed?.name;
-      return name ? [[id, name]] : [];
-    }));
+    modelNames = namesOfModels(Object.fromEntries(globalModelOptions.map((id) => [id, settings.models[id]])));
     modelEffortChoices = settings.model_effort_choices;
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
@@ -929,13 +1096,20 @@
         settingsRevision++;
         void refreshModelCatalogueAfterSave();
       }
-      if (event.type === "session_updated") refreshUnseenRecovery(event.session_id);
-      if (event.type === "lagged") refreshUnseenRecoveries();
+      if (event.type === "session_updated") {
+        refreshUnseenRecovery(event.session_id);
+        lookForWhatIsKept(event.session_id);
+      }
+      if (event.type === "lagged") {
+        refreshUnseenRecoveries();
+        lookForWhatIsKept();
+      }
     });
     channel.onReconnect(() => {
       settingsRevision++;
       void refreshModelCatalogueAfterSave();
       refreshUnseenRecoveries();
+      lookForWhatIsKept();
     });
     return () => channel.close();
   });
@@ -984,7 +1158,7 @@
         console.warn("Could not bring back what was written before:", error);
       }
 
-      // 4. Open the session and its scope when the URL names one.
+      // 4. Open session and its scope when the URL names one.
       await router.init();
       listenForDraftRoute = true;
       ensureDraft();
@@ -1060,16 +1234,40 @@
       </div>
     {/if}
 
-    {#if unsentElsewhere}
+    {#each unsentElsewhere as place (place.clientId)}
+      {@const sameConversation = place.conversationId === conversationStore.activeConversation?.id &&
+        currentRoute.settingsTab === null && currentRoute.settingsTopicSlug === null &&
+        currentRoute.workflowRunId === null && currentRoute.browser === null &&
+        !currentRoute.library && currentRoute.place === null}
       <div class="toast float" role="alert">
-        <span>A message you sent in another session did not go. It is kept there for you to send again.</span>
+        <span>{sameConversation
+          ? "A message you sent on another branch was not sent. It is saved there so you can send it again."
+          : "A message you sent in another session was not sent. It is saved there so you can send it again."}</span>
         <button class="text-btn" onclick={() => navigate(
-          conversationThreadPath(unsentElsewhere.conversationId, unsentElsewhere.threadId),
-        )}>Open the session</button>
+          conversationThreadPath(place.conversationId, place.threadId),
+        )}>{sameConversation ? "Open branch" : "Open session"}</button>
         <button class="icon-btn" aria-label="Dismiss notice"
-          onclick={() => (dismissedUnsent = [...dismissedUnsent, unsentElsewhere.conversationId])}><Icon name="close" /></button>
+          onclick={() => (dismissedUnsent = [...dismissedUnsent, place.clientId])}><Icon name="close" /></button>
       </div>
-    {/if}
+    {/each}
+
+    {#each rescuedNotices as notice (notice.id)}
+      {@const onNewDraft = conversationStore.activeConversation === null && currentRoute.path === "/"}
+      <div class="toast float" role="alert">
+        <span>{notice.count === 1
+          ? "A message kept for a deleted session was moved to a new conversation draft."
+          : "Messages kept for a deleted session were moved to a new conversation draft."}{notice.picturesLost
+          ? ` ${PICTURES_LOST}` : ""}</span>
+        {#if !onNewDraft}
+          <button class="text-btn" onclick={() => {
+            rescuedNotices = rescuedNotices.filter((shown) => shown.id !== notice.id);
+            startNewConversation();
+          }}>Open new conversation</button>
+        {/if}
+        <button class="icon-btn" aria-label="Dismiss notice"
+          onclick={() => (rescuedNotices = rescuedNotices.filter((shown) => shown.id !== notice.id))}><Icon name="close" /></button>
+      </div>
+    {/each}
 
     {#if notFound}
       <!--
@@ -1078,7 +1276,7 @@
         why, and says what became of it where the page knows.
       -->
       <div class="toast float" role="alert">
-        <span>{deletedElsewhere ? "The session you had open was deleted." : "That conversation no longer exists. It may have been deleted."}</span>
+        <span>{deletedElsewhere ? "The session you had open was deleted." : "That session no longer exists. It may have been deleted."}</span>
         <button class="icon-btn" aria-label="Dismiss notice" onclick={() => (notFound = false)}><Icon name="close" /></button>
       </div>
     {/if}
@@ -1134,16 +1332,19 @@
     margin-top: var(--space-2);
   }
 
-  /* Notices about something that just failed sit over the page, bottom centre. */
+  /* Notices sit at the top of the viewport so they never cover the message
+     box or its controls, including on phone screens. */
   .toasts {
     position: fixed;
-    bottom: var(--space-5);
+    top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
     left: 50%;
     translate: -50% 0;
     z-index: 100;
     display: grid;
     gap: var(--space-2);
     width: min(34rem, calc(100vw - 2rem));
+    max-height: min(40vh, 20rem);
+    overflow-y: auto;
     pointer-events: none;
   }
 

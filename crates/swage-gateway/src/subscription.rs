@@ -109,12 +109,6 @@ impl SubscriptionState {
         self.force_on || self.subscribed.contains(&channel)
     }
 
-    /// Produce the full event stream for a turn relayed to the session.
-    /// Each WebSocket applies its own subscription before sending a frame.
-    pub(crate) fn for_session_relay() -> Self {
-        Self::new(true)
-    }
-
     /// Apply the receiving connection's subscription to an ordered event.
     pub(crate) fn prepare_for_delivery(&self, event: &mut ServerEvent) -> bool {
         if let ServerEvent::TurnComplete {
@@ -503,6 +497,7 @@ mod tests {
         assert!(view.should_deliver(&ServerEvent::ToolPreparing {
             index: 1,
             tool: "file_list".into(),
+            began_ms_ago: None,
         }));
         assert!(!view.should_deliver(&argument));
         view.subscribe(&["tool_arguments".into()]);

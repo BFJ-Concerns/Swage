@@ -500,7 +500,9 @@ fn api_routes() -> Router<AppState> {
         .route("/api/surface-library", get(surface::list_library_handler))
         .route(
             "/api/surface-library/{entry_id}",
-            get(surface::get_library_entry_handler).delete(surface::delete_library_entry_handler),
+            get(surface::get_library_entry_handler)
+                .put(surface::update_library_entry_handler)
+                .delete(surface::delete_library_entry_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/save",
@@ -717,6 +719,10 @@ fn api_routes() -> Router<AppState> {
             "/api/settings/changes",
             post(handlers::settings::change_settings),
         )
+        .route(
+            "/api/settings/choices",
+            get(handlers::settings::get_settings_choices),
+        )
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
@@ -765,6 +771,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/settings/providers/{id}/models/refresh",
             post(handlers::providers::discover_provider_models),
+        )
+        .route(
+            "/api/settings/providers/{id}/models/check",
+            post(handlers::providers::check_provider_model),
         )
         .route(
             "/api/settings/provider-capabilities",

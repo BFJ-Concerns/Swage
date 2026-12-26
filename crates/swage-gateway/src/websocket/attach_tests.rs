@@ -136,6 +136,7 @@ async fn run_turn_to_its_second_passage(state: &AppState, session_id: Uuid) -> U
             turn_id,
             thread_id: Uuid::new_v4(),
             client_id: None,
+            began_ms_ago: None,
         },
         token("First passage, "),
         token("before any call. "),
@@ -296,6 +297,7 @@ async fn a_turn_that_opens_replaces_the_frames_kept_of_the_one_before() {
                 turn_id: next,
                 thread_id: Uuid::new_v4(),
                 queued_ids: Vec::new(),
+                began_ms_ago: None,
             },
         )
         .await;
@@ -765,6 +767,7 @@ async fn a_replay_carries_the_models_words_as_written_and_tool_results_masked() 
                 turn_id,
                 thread_id: Uuid::new_v4(),
                 client_id: None,
+                began_ms_ago: None,
             },
         )
         .await;

@@ -776,7 +776,7 @@ mod tests {
             ("surface_library", serde_json::json!({}), "entries"),
             (
                 "surface_library",
-                serde_json::json!({"all": true, "tag": "planning"}),
+                serde_json::json!({"tag": "planning"}),
                 "entries",
             ),
         ] {

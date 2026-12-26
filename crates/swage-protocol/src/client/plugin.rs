@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::settings_choices::SettingsCatalogue;
 use super::turn_graph::{GraphPlacement, PlacementOutcome};
 
 /// A tool a plugin provides, as the model sees it.
@@ -47,22 +48,18 @@ impl PluginSettingValue {
     }
 }
 
-/// A choice of values for a plugin setting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginSettingSelector {
-    /// An offered completion model's catalogue key, or empty for the conversation model.
-    CompletionModel,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct PluginSettingField {
     pub label: String,
     pub default: PluginSettingValue,
+    /// The catalogue the field's value is chosen from: a text field that
+    /// holds one of the values the installation offers there, or nothing.
+    /// What nothing means is the plugin's to say; for a completion model it
+    /// is the conversation's own model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selector: Option<PluginSettingSelector>,
+    pub selector: Option<SettingsCatalogue>,
 }
 
 /// A catalogue whose keys can each have their own section values.

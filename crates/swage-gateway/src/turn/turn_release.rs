@@ -236,7 +236,7 @@ async fn release_recorded(
     ) {
         state.turn_followers.finish(turn_id);
     }
-    state.turn_event_deliveries.lock().await.remove(&turn_id);
+    forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
@@ -298,6 +298,12 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
         tracing::warn!(%turn_id, %error, "a turn's events could not all reach its session");
     }
     true
+}
+
+/// Keep no more of a turn whose events its session has been sent
+/// ([`flush_turn_events`]).
+pub(crate) async fn forget_turn_events(state: &AppState, turn_id: Uuid) {
+    state.turn_event_deliveries.lock().await.remove(&turn_id);
 }
 
 /// Fail the turn for `reason`, written with the failed state in one write
@@ -549,7 +555,7 @@ pub(super) async fn refuse_queued_message(
 /// leaves reads after a reload, on a branch and in the API's poll as it did
 /// when it happened. A turn still open is failed;
 /// a failed turn keeps `error` as its explanation unless one was recorded
-/// already, and the text it was asked, `input`, when it ended before that
+/// already, and what it was asked, `input`, when it ended before that
 /// message was recorded — a turn refused at admission, say — as a message
 /// the conversation shows and the model's history leaves out. A cancelled
 /// input that never passed admission stays out of the transcript.
@@ -607,9 +613,9 @@ async fn settle_failed_turn_records(
             .iter()
             .any(|message| message.turn_id == Some(turn_id));
         // The turn records an input it admitted itself, so one recorded here
-        // never passed admission or the inbound hooks: the person sees it,
-        // and the model's history never replays it. Its attachments are
-        // what admission may have refused, so only the text is kept.
+        // never passed admission or the inbound hooks: the person sees it
+        // whole, its attachments with it, and the model's history never
+        // replays it. A view forgets its own copy once this is announced.
         if !recorded {
             state
                 .storage
@@ -617,7 +623,7 @@ async fn settle_failed_turn_records(
                     swage_storage::model::AppendMessage {
                         client_id: input.client_id,
                         thread_id: turn.thread_id,
-                        attachments: Vec::new(),
+                        attachments: super::attachment_records(&input.attachments),
                         turn_id: Some(turn_id),
                         role: swage_core::Role::User,
                         origin: input.origin,

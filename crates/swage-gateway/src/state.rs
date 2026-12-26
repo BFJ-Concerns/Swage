@@ -34,6 +34,17 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// The conversation turn that asked the gateway to restart, recorded so
+/// shutdown completes that turn cleanly and startup announces that Swage is
+/// back on its thread.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RestartRequester {
+    pub(crate) session_id: Uuid,
+    pub(crate) thread_id: Uuid,
+    pub(crate) turn_id: Uuid,
+    pub(crate) agent_id: String,
+}
+
 /// Endpoint limits shared by turn-specific adapters until the live provider
 /// is replaced. In-flight adapters retain the old connection's generation.
 #[derive(Default)]
@@ -138,8 +149,8 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
-    /// When each of `frames` was kept, in step with them: a call's start
-    /// sent again says how long ago the call began.
+    /// When each of `frames` was kept, in step with them: what began is sent
+    /// again saying how long ago it did.
     kept_at: Vec<std::time::Instant>,
     // Only unfinished calls have previews. Keep a prefix for a view which
     // expands part-way through the call, never the history of its deltas.
@@ -262,12 +273,19 @@ impl RunningTurn {
 }
 
 /// `frame` as it is sent again, `kept_for` after it was first sent: as it
-/// was, but that a call's start says how long ago the call began, since a
-/// view reading the frame now would otherwise count the call's time from
-/// the moment it attached.
+/// was, but that a beginning says how long ago it was, since a view reading
+/// the frame now would otherwise count from the moment it attached.
 fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
     let mut frame = frame.clone();
-    if let ServerEvent::ToolStart { began_ms_ago, .. } = &mut frame {
+    if let ServerEvent::TurnStarted { began_ms_ago, .. }
+    | ServerEvent::QueueDrained { began_ms_ago, .. }
+    | ServerEvent::ToolPreparing { began_ms_ago, .. }
+    | ServerEvent::ToolStart { began_ms_ago, .. }
+    | ServerEvent::ContextCompaction {
+        active: true,
+        began_ms_ago,
+    } = &mut frame
+    {
         *began_ms_ago = Some(u64::try_from(kept_for.as_millis()).unwrap_or(u64::MAX));
     }
     frame
@@ -394,6 +412,9 @@ pub struct GatewayState {
     provider_key_changes: Arc<std::sync::atomic::AtomicU64>,
     /// The order in which providers' model listings were asked for.
     pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
+    /// The checks of what each model does on its provider, waiting and
+    /// under way.
+    pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -478,6 +499,9 @@ pub struct GatewayState {
     /// wakes their tokens: each turn it cuts off then records itself
     /// interrupted, with this reason, in the same write as its partial reply.
     pub(crate) turn_interruption: Arc<std::sync::OnceLock<String>>,
+    /// The turn that asked for a gateway restart, set before shutdown stops
+    /// turns so that turn completes cleanly rather than ending interrupted.
+    pub(crate) restart_completing_turn: Arc<std::sync::OnceLock<Uuid>>,
 
     /// Record writes a stopped turn leaves running on their own once the
     /// work that started them was dropped; shutdown waits for them, so the
@@ -540,6 +564,8 @@ pub struct GatewayState {
     pub(crate) fresh_start: Option<Arc<crate::startup::FreshStart>>,
     /// Whether the stop under way is to be followed by a fresh start.
     restart_asked: Arc<AtomicBool>,
+    /// The agent turn that requested a restart, where one did.
+    restart_requester: Arc<Mutex<Option<RestartRequester>>>,
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
@@ -738,6 +764,7 @@ impl AppState {
             keys_built: Arc::default(),
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
+            model_checks: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -767,6 +794,7 @@ impl AppState {
             queue_takes_stopped: CancellationToken::new(),
             turn_endings_sealed: CancellationToken::new(),
             turn_interruption: Default::default(),
+            restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
@@ -789,6 +817,7 @@ impl AppState {
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             fresh_start: None,
             restart_asked: Arc::new(AtomicBool::new(false)),
+            restart_requester: Arc::new(Mutex::new(None)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
@@ -866,6 +895,36 @@ impl AppState {
         // Failing to send means no page is connected to be told.
         let _ = self.broadcast.send(ServerEvent::Shutdown { reason });
         self.shutdown_signal.cancel();
+    }
+
+    /// Begin a graceful restart. Connected views receive `ServerEvent::Shutdown`
+    /// once `shutdown_active_turns` finishes settling running turns, so a turn
+    /// that asked for the restart can deliver its clean completion first.
+    pub(crate) fn begin_restart(&self) {
+        self.restart_asked.store(true, Ordering::SeqCst);
+        self.shutdown_signal.cancel();
+    }
+
+    /// Record the agent turn that requested a gateway restart.
+    pub(crate) fn set_restart_requester(&self, requester: RestartRequester) {
+        let _ = self.restart_completing_turn.set(requester.turn_id);
+        *self
+            .restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(requester);
+    }
+
+    /// The agent turn that requested a gateway restart, if any.
+    pub(crate) fn restart_requester(&self) -> Option<RestartRequester> {
+        self.restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Whether `turn_id` is the turn that requested the restart under way.
+    pub(crate) fn is_restart_completing_turn(&self, turn_id: Uuid) -> bool {
+        self.restart_completing_turn.get() == Some(&turn_id)
     }
 
     /// Whether the stop under way is to be followed by a fresh start.
@@ -1003,6 +1062,15 @@ impl AppState {
         }
     }
 
+    /// Whether a turn is running in any session.
+    pub(crate) async fn runs_a_turn(&self) -> bool {
+        self.session_listeners
+            .lock()
+            .await
+            .values()
+            .any(|session| session.running_turn.is_some())
+    }
+
     /// The turn has sent its last event: its frames are kept no longer.
     pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
@@ -1120,6 +1188,7 @@ impl AppState {
     ) {
         let previous_communication = self.active_config().runtime.communication;
         let next_communication = config.runtime.communication.clone();
+        crate::old_servers::allow_configured(&config);
         *self
             .runtime_config
             .write()
@@ -1469,6 +1538,7 @@ mod tests {
             turn.keep(&ServerEvent::ToolPreparing {
                 index,
                 tool: "file_read".into(),
+                began_ms_ago: None,
             });
         }
         for (index, piece) in [(0, "a"), (1, "b"), (0, "c")] {
@@ -1486,53 +1556,69 @@ mod tests {
     }
 
     #[test]
-    fn a_call_start_sent_again_says_how_long_ago_the_call_began() {
+    fn what_began_is_sent_again_saying_how_long_ago_it_did() {
         let mut turn = RunningTurn::new(Uuid::new_v4());
-        let start = ServerEvent::ToolStart {
-            call_id: "call-1".into(),
-            tool: "shell".into(),
-            arguments: serde_json::json!({ "command": "sleep 40" }),
-            parent_call_id: None,
-            summary: None,
+        let began = [
+            ServerEvent::ToolStart {
+                call_id: "read".into(),
+                tool: "file_read".into(),
+                arguments: "{}".into(),
+                parent_call_id: None,
+                summary: None,
+                began_ms_ago: None,
+            },
+            ServerEvent::TurnStarted {
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                client_id: None,
+                began_ms_ago: None,
+            },
+            ServerEvent::QueueDrained {
+                session_id: Uuid::new_v4(),
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                queued_ids: vec![Uuid::new_v4()],
+                began_ms_ago: None,
+            },
+            ServerEvent::ContextCompaction {
+                active: true,
+                began_ms_ago: None,
+            },
+            ServerEvent::ToolPreparing {
+                index: 0,
+                tool: "file_read".into(),
+                began_ms_ago: None,
+            },
+        ];
+        let half_a_minute = std::time::Duration::from_secs(30);
+        for frame in &began {
+            turn.keep(frame);
+            let mut again = serde_json::to_value(replayed(frame, half_a_minute)).unwrap();
+            assert_eq!(
+                again.as_object_mut().unwrap().remove("began_ms_ago"),
+                Some(serde_json::json!(30_000))
+            );
+            assert_eq!(again, serde_json::to_value(frame).unwrap());
+        }
+        // The frame that ends the wait has no beginning to count from.
+        let ended = ServerEvent::ContextCompaction {
+            active: false,
             began_ms_ago: None,
         };
-        turn.keep(&start);
-        turn.keep(&ServerEvent::Token {
-            content: "Waiting.".into(),
-        });
-
-        // The frame is kept as it was sent, which is as the call began.
-        assert!(matches!(
-            &turn.frames[0],
-            ServerEvent::ToolStart {
-                began_ms_ago: None,
-                ..
-            }
-        ));
-        let again: Vec<ServerEvent> = turn.replay().collect();
-        assert_eq!(again.len(), 2);
-        assert!(
-            matches!(
-                &again[0],
-                ServerEvent::ToolStart { call_id, began_ms_ago: Some(_), .. } if call_id == "call-1"
-            ),
-            "{again:?}"
-        );
-        assert!(matches!(&again[1], ServerEvent::Token { content } if content == "Waiting."));
-
-        let half_a_minute = std::time::Duration::from_secs(30);
-        assert!(matches!(
-            replayed(&start, half_a_minute),
-            ServerEvent::ToolStart {
-                began_ms_ago: Some(30_000),
-                ..
-            }
-        ));
-        // Nothing but a call's start has a beginning to count from.
+        turn.keep(&ended);
         assert_eq!(
-            serde_json::to_value(replayed(&again[1], half_a_minute)).unwrap(),
-            serde_json::json!({ "type": "token", "content": "Waiting." })
+            serde_json::to_value(replayed(&ended, half_a_minute)).unwrap(),
+            serde_json::json!({ "type": "context_compaction", "active": false })
         );
+        let replay: Vec<ServerEvent> = turn.replay().collect();
+        assert_eq!(replay.len(), 5);
+        assert!(matches!(
+            replay[0],
+            ServerEvent::TurnStarted {
+                began_ms_ago: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1564,7 +1650,6 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
-            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {

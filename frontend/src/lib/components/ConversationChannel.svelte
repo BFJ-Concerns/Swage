@@ -253,7 +253,7 @@
   // What the person had written when the branch in view was set aside, and
   // any message of theirs it would not take, are still theirs: the composer
   // stays to hold them, though nothing can be sent from it there.
-  const ABANDONED = "This branch is abandoned and takes no more messages.";
+  const ABANDONED = "This branch is closed to new messages.";
   const heldDrafts = fromStore(drafts);
   const writtenHere = $derived.by(() => {
     if (!activeConversation) return false;
@@ -392,7 +392,7 @@
             <div class="menu float" onkeydown={(event) => { if (event.key === "Escape") closeMenu(); }}>
               {#if confirmingDelete}
                 <div class="menu-question">
-                  <p>Delete this session and its messages? The folder Swage made for its agent’s files is deleted too, unless something else uses it. Folders you attached are not touched. This cannot be undone.</p>
+                  <p>Delete this session and its messages? Its workspace folder is deleted too unless something else uses it. Attached folders are not touched. This cannot be undone.</p>
                   {#if activeStream?.isStreaming}
                     <p>The work running in it now will be stopped.</p>
                   {/if}
@@ -405,14 +405,14 @@
                 <div class="menu-actions">
                   <!-- Waits for the schedules to be read, so that a yes is to the whole question. -->
                   <button type="button" class="btn small danger" disabled={schedulesHere === undefined} onclick={() => void deleteSession()}>Delete session</button>
-                  <button type="button" class="btn small quiet" onclick={closeMenu}>Keep it</button>
+                  <button type="button" class="btn small quiet" onclick={closeMenu}>Cancel</button>
                 </div>
                 {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}
               {:else}
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
-                <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Use its browser yourself</span></button>
+                <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Open its browser</span></button>
                 {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
                 {#if onNavigate}
                   <button
@@ -510,8 +510,8 @@
     {/if}
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">
-        {ABANDONED} Switch to the main thread or another branch to carry on.
-        {#if composerShown}What you wrote here is kept, and goes with you.{/if}
+        {ABANDONED} Switch to the main thread or another branch to continue.
+        {#if composerShown}Your draft is kept and moves with you.{/if}
       </p>
     {/if}
     {#if composerShown}

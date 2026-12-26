@@ -127,7 +127,7 @@ describe("ToolCallGroup", () => {
 
     expect(header).toHaveTextContent(/Running search.*Ran read_file.*0s/);
     expect(header).toHaveAccessibleName(/Running search/);
-    expect(header).not.toHaveTextContent(/went wrong/);
+    expect(header).not.toHaveTextContent(/problem/);
 
     flushSync(() => vi.advanceTimersByTime(2_000));
 
@@ -140,8 +140,8 @@ describe("ToolCallGroup", () => {
       makeCall({ tool: "search", status: "error" }),
     ] })]);
     expect(header).toHaveTextContent("1 did not run: write");
-    expect(header).toHaveTextContent("failed: search");
-    expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 went wrong: search/);
+    expect(header).toHaveTextContent("1 problem: search");
+    expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 problem: search/);
   });
 
   it("names the failed tool while folded even though another call succeeded", () => {
@@ -151,8 +151,8 @@ describe("ToolCallGroup", () => {
     ]);
 
     expect(header).toHaveAttribute("aria-expanded", "false");
-    expect(header).toHaveTextContent("1 failed: write_file");
-    expect(header).toHaveAccessibleName(/1 went wrong: write_file/);
+    expect(header).toHaveTextContent("1 problem: write_file");
+    expect(header).toHaveAccessibleName(/1 problem: write_file/);
     expect(header).not.toHaveTextContent(/running/i);
     expect(document.body).not.toHaveTextContent("Permission denied");
 
@@ -193,7 +193,7 @@ describe("what the folded line says of a fault", () => {
   it("says the run's only call failed when the fault is that call's own", () => {
     const header = renderGroup([makeCall({ status: "error", result: "Permission denied" })]);
 
-    expect(header.querySelector(".problems")).toHaveTextContent(/^Failed: read_file$/);
+    expect(header.querySelector(".problems")).toHaveTextContent(/^Problem: read_file$/);
     expect(header.closest(".tool-run")).toHaveAttribute("data-state", "failed");
   });
 
@@ -203,7 +203,7 @@ describe("what the folded line says of a fault", () => {
     ] })]);
 
     // "Failed: search" beside "Ran delegate" would read as the outer call's failure.
-    expect(header.querySelector(".problems")).toHaveTextContent(/^1 failed: search$/);
+    expect(header.querySelector(".problems")).toHaveTextContent(/^1 problem: search$/);
     expect(header).toHaveTextContent(/Ran delegate/);
   });
 });

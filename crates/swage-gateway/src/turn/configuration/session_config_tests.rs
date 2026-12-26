@@ -160,9 +160,11 @@ async fn process_turn_uses_hot_swapped_runtime_config_for_next_turn() {
                     default_effort: None,
                     capabilities: swage_config::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
+                    served_api: None,
                 },
             )]
             .into_iter()
@@ -240,9 +242,11 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
                         listed: Default::default(),
+                        checked: Default::default(),
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 ),
                 (
@@ -256,9 +260,11 @@ fn effective_session_config_uses_known_selected_model_as_default() {
                         default_effort: None,
                         capabilities: swage_config::ModelCapabilitiesConfig::default(),
                         listed: Default::default(),
+                        checked: Default::default(),
                         missing_from_listing: false,
                         offered: true,
                         from_listing: false,
+                        served_api: None,
                     },
                 ),
             ]
@@ -347,8 +353,10 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         session_id,
         None,
         "hello".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -416,8 +424,10 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         session_id,
         None,
         "hello again".to_string(),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -460,8 +470,10 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         session_id,
         None,
         "hello after a catalogue change".to_string(),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -1031,8 +1043,10 @@ async fn a_waiting_request_runs_on_its_admitted_key_or_not_at_all() {
         session_id,
         None,
         "queued".to_string(),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -1075,14 +1089,8 @@ async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {
     let turn = tokio::spawn({
         let state = state.clone();
         async move {
-            crate::turn::process_person_turn(
-                &state,
-                session_id,
-                None,
-                TurnInput::from("hello"),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
-            )
-            .await
+            crate::turn::process_person_turn(&state, session_id, None, TurnInput::from("hello"))
+                .await
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

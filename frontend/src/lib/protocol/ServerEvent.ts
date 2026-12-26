@@ -41,7 +41,21 @@ running_turn_id?: string | null, } | { "type": "turn_replay_started", turn_id: s
 /**
  * Recognised channels from this request, in the order requested.
  */
-channels: Array<string>, } | { "type": "token", content: string, } | { "type": "reasoning", content: string, } | { "type": "context_compaction", active: boolean, } | { "type": "tool_preparing", index: number, tool: string, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
+channels: Array<string>, } | { "type": "token", content: string, } | { "type": "reasoning", content: string, } | { "type": "context_compaction", active: boolean,
+/**
+ * How long ago the preparation began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_preparing", index: number, tool: string,
+/**
+ * How long ago the model began the call, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_arguments", index: number, content: string, replace: boolean, } | { "type": "tool_preparation_ended" } | { "type": "skills_loaded", turn_id: string, names: Array<string>, } | { "type": "tool_start", call_id: string, tool: string, arguments: unknown,
 /**
  * call_id of the enclosing tool if this is a sub-tool invocation.
  *
@@ -78,7 +92,21 @@ module_id?: string | null, } | { "type": "library_updated", entry_id: string, } 
 /**
  * Correlates a WebSocket submission with its local request.
  */
-client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+client_id?: string | null,
+/**
+ * How long ago the turn began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>,
+/**
+ * How long ago the turn began, in milliseconds, on a frame sent again in a
+ * replay of the running turn, so that a view opened part-way
+ * through counts the wait from its beginning. Absent on the frame
+ * sent as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */

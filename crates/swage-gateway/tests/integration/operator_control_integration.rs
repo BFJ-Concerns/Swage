@@ -926,6 +926,14 @@ async fn operator_activity_describes_active_turn_before_newer_failure() {
 }
 
 async fn operator_run(state: &AppState, parent: Option<Uuid>) -> swage_storage::WorkflowRunRecord {
+    operator_run_given(state, parent, json!({})).await
+}
+
+async fn operator_run_given(
+    state: &AppState,
+    parent: Option<Uuid>,
+    args: serde_json::Value,
+) -> swage_storage::WorkflowRunRecord {
     state
         .storage
         .create_workflow_run(swage_storage::NewWorkflowRun {
@@ -942,7 +950,7 @@ async fn operator_run(state: &AppState, parent: Option<Uuid>) -> swage_storage::
             task: None,
             source: Some("await swage.timer('1h');".into()),
             source_hash: "operator-test".into(),
-            args: json!({}),
+            args,
             budget: json!({}),
             engine_version: "test".into(),
             dispatch_bound_agent_ids: vec![],
@@ -1146,4 +1154,142 @@ async fn operator_lists_live_runs_and_attributes_children() {
         .unwrap();
     assert_eq!(row["parent_session_id"], parent.to_string(), "{row}");
     assert_eq!(row["agent_id"], "gateway");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_tells_two_runs_of_one_workflow_and_their_workers_apart() {
+    let state = test_state();
+    let router = build_router(state.clone());
+    let long = "word ".repeat(100);
+    let mut expected = Vec::new();
+    for (args, given) in [
+        (
+            json!({"question": "Which\n birds sing at night?"}),
+            "Which birds sing at night?".to_owned(),
+        ),
+        (
+            json!({"question": "Tides", "rounds": 2, "settings": {"deep": true}, "notes": null}),
+            "question: Tides · rounds: 2 · settings: {\"deep\":true}".to_owned(),
+        ),
+        (
+            json!({"places": [{"region": "north"}]}),
+            "[{\"region\":\"north\"}]".to_owned(),
+        ),
+        (json!(long), format!("{}…", &long[..200])),
+    ] {
+        let run = operator_run_given(&state, None, args).await;
+        let turn = operator_child(
+            &state,
+            swage_storage::SessionOrigin::WorkflowWorker { run_id: run.id },
+            TurnState::Processing,
+        )
+        .await;
+        let session_id = state
+            .storage
+            .get(turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id;
+        let entry = state
+            .storage
+            .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+                run_id: run.id,
+                seq: 1,
+                kind: "agent_call".into(),
+                args_hash: "1".into(),
+                request: json!({"agent": "gateway", "label": "Synthesise findings"}),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap();
+        state
+            .storage
+            .record_workflow_call_dispatch(
+                entry.id,
+                json!({"prompt": "Work", "attempts": [{
+                    "cause": {"cause": "first"}, "opened_at": chrono::Utc::now(),
+                    "session_id": session_id, "thread_id": turn.thread_id, "turn_id": turn.id
+                }]}),
+            )
+            .await
+            .unwrap();
+        expected.push((run, session_id, given));
+    }
+
+    let (_, body) = get_json(&router, "/api/operator/overview").await;
+    let row = |list: &str, id: Uuid| {
+        body[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
+    for (run, session_id, given) in expected {
+        let listed = row("workflow_runs", run.id);
+        assert_eq!(listed["given"], given, "{body}");
+        assert_eq!(listed["started_at"], json!(run.created_at), "{body}");
+        assert_eq!(
+            row("sessions", session_id)["workflow_worker"],
+            json!({
+                "run_id": run.id,
+                "run_name": listed["name"],
+                "run_given": given,
+                "label": "Synthesise findings",
+            }),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operator_hides_a_secret_stored_since_a_run_started_whatever_its_spacing() {
+    let state = test_state();
+    let router = build_router(state.clone());
+    let key = "-----BEGIN KEY-----\nabcd  efgh\n\tijkl\n-----END KEY-----";
+    let long = "a".repeat(180);
+    let mut runs = Vec::new();
+    for (args, given) in [
+        (
+            json!(format!("Use {key} for it")),
+            "Use [REDACTED_SECRET] for it".to_owned(),
+        ),
+        (
+            json!({"host": "mill", "keys": [key, "two  spaces"]}),
+            "host: mill · keys: [REDACTED_SECRET], [REDACTED_SECRET]".to_owned(),
+        ),
+        // A secret that is a document of its own.
+        (
+            json!({"account": {"user": "mill", "pin": "8842"}}),
+            "[REDACTED_SECRET]".to_owned(),
+        ),
+        // The cut would fall within the value.
+        (
+            json!(format!("{long}{key}")),
+            format!("{long}[REDACTED_SECRET]"),
+        ),
+    ] {
+        runs.push((operator_run_given(&state, None, args).await, given));
+    }
+    // A run's record hides what was a secret when it was written.
+    state.storage.registered_secret_values().replace(vec![
+        key.into(),
+        "two  spaces".into(),
+        r#"{"pin": "8842", "user": "mill"}"#.into(),
+    ]);
+
+    let (_, body) = get_json(&router, "/api/operator/overview").await;
+    for (run, given) in runs {
+        let listed = body["workflow_runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == run.id.to_string())
+            .unwrap();
+        assert_eq!(listed["given"], given, "{body}");
+    }
 }

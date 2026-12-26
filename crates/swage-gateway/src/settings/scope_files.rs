@@ -26,7 +26,7 @@ pub(super) fn refusals(
         next.providers
             .entries
             .get(id)
-            .is_none_or(|provider| before.protocol != provider.protocol)
+            .is_none_or(|provider| !before.serves_rows_as(provider))
     });
     let model_removed = previous
         .models
@@ -197,6 +197,15 @@ mod tests {
         .unwrap()
     }
 
+    /// The provider held by hand to Chat Completions, which carries no
+    /// preference for short replies.
+    fn over_chat_completions() -> swage_protocol::client::settings::SaveSettingsRequest {
+        let mut document = settings("openai");
+        document.providers.get_mut("local").unwrap().api =
+            Some(swage_protocol::client::settings::OpenAiApi::ChatCompletions);
+        document
+    }
+
     const SHORT_REPLIES_ROW: &str = "[models.entries.brief]\nprovider_id = \"local\"\n\
         model_id = \"plain\"\n[models.entries.brief.capabilities]\nshort_replies = true\n";
 
@@ -211,7 +220,7 @@ mod tests {
         let (reached, resume) = crate::settings::config_write_pause::before_write(path);
         let save = tokio::spawn({
             let state = state.clone();
-            async move { crate::settings::save_settings(&state, settings("openai")).await }
+            async move { crate::settings::save_settings(&state, over_chat_completions()).await }
         });
         reached.await.unwrap();
         let topic = home.path().join("topics/orchard/config.toml");
@@ -238,11 +247,30 @@ mod tests {
             .unwrap();
         let broken = home.path().join("topics/orchard/config.toml");
         std::fs::create_dir_all(&broken).unwrap();
-        let refused = crate::settings::save_settings(&state, settings("openai"))
+        let refused = crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap_err()
             .to_string();
         assert!(refused.contains(&broken.display().to_string()), "{refused}");
+    }
+
+    /// Setting Chat Completions by hand on a provider whose models were
+    /// asked which API they answer is such a change, though its protocol
+    /// stays as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_api_set_by_hand_that_would_refuse_a_scope_file_is_refused() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        crate::settings::save_settings(&state, settings("openai"))
+            .await
+            .unwrap();
+        let topic = home.path().join("topics/orchard/config.toml");
+        write(&topic, SHORT_REPLIES_ROW);
+        let error = crate::settings::save_settings(&state, over_chat_completions())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&topic.display().to_string()), "{error}");
     }
 
     /// Two topics broken alike by one change are each named, against its
@@ -260,7 +288,7 @@ mod tests {
             write(file, SHORT_REPLIES_ROW);
         }
 
-        let error = crate::settings::save_settings(&state, settings("openai"))
+        let error = crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap_err()
             .to_string();
@@ -273,7 +301,7 @@ mod tests {
         );
 
         std::fs::remove_file(&orchard).unwrap();
-        let error = crate::settings::save_settings(&state, settings("openai"))
+        let error = crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap_err()
             .to_string();
@@ -296,7 +324,7 @@ mod tests {
         for file in [&topic, &agent] {
             write(file, SHORT_REPLIES_ROW);
         }
-        let error = crate::settings::save_settings(&state, settings("openai"))
+        let error = crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap_err()
             .to_string();
@@ -330,26 +358,27 @@ mod tests {
     async fn a_refusal_of_the_install_file_names_the_scope_files_too() {
         let home = SwageHomeGuard::new();
         let state = state_at(&home);
-        let with_short_replies = |protocol: &str| {
-            let mut document = settings(protocol);
-            document
-                .models
-                .get_mut("local:plain")
-                .unwrap()
-                .capabilities
-                .short_replies = Some(true);
-            document
-        };
-        crate::settings::save_settings(&state, with_short_replies("openai-responses"))
+        let with_short_replies =
+            |mut document: swage_protocol::client::settings::SaveSettingsRequest| {
+                document
+                    .models
+                    .get_mut("local:plain")
+                    .unwrap()
+                    .capabilities
+                    .short_replies = Some(true);
+                document
+            };
+        crate::settings::save_settings(&state, with_short_replies(settings("openai-responses")))
             .await
             .unwrap();
         let topic = home.path().join("topics/orchard/config.toml");
         write(&topic, SHORT_REPLIES_ROW);
 
-        let error = crate::settings::save_settings(&state, with_short_replies("openai"))
-            .await
-            .unwrap_err()
-            .to_string();
+        let error =
+            crate::settings::save_settings(&state, with_short_replies(over_chat_completions()))
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("local:plain"), "{error}");
         assert!(error.contains(&topic.display().to_string()), "{error}");
 
@@ -366,10 +395,11 @@ mod tests {
         for file in &files {
             write(file, same_row);
         }
-        let error = crate::settings::save_settings(&state, with_short_replies("openai"))
-            .await
-            .unwrap_err()
-            .to_string();
+        let error =
+            crate::settings::save_settings(&state, with_short_replies(over_chat_completions()))
+                .await
+                .unwrap_err()
+                .to_string();
         for file in &files {
             assert!(error.contains(&file.display().to_string()), "{error}");
         }
@@ -393,7 +423,7 @@ mod tests {
                 .join("config.toml"),
             SHORT_REPLIES_ROW,
         );
-        crate::settings::save_settings(&state, settings("openai"))
+        crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap();
     }
@@ -461,7 +491,7 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, row).unwrap();
 
-            let error = crate::settings::save_settings(&state, settings("openai"))
+            let error = crate::settings::save_settings(&state, over_chat_completions())
                 .await
                 .unwrap_err()
                 .to_string();
@@ -476,7 +506,7 @@ mod tests {
                 .unwrap();
             std::fs::remove_file(file).unwrap();
         }
-        crate::settings::save_settings(&state, settings("openai"))
+        crate::settings::save_settings(&state, over_chat_completions())
             .await
             .unwrap();
     }

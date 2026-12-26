@@ -263,6 +263,7 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: Some(self.model.to_owned()),
+                upstream: None,
             })
         }
     }
@@ -298,6 +299,7 @@ mod tests {
                     cost: None,
                     tool_calls: Vec::new(),
                     model: response.model,
+                    upstream: None,
                 })
         }
 

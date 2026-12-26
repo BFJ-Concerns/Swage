@@ -1792,3 +1792,57 @@ async fn queued_websocket_sends_keep_their_own_model_choices() {
         vec![("one", Some("first-model")), ("two", Some("second-model"))]
     );
 }
+
+#[tokio::test]
+async fn send_message_during_shutdown_is_refused_with_client_id_and_creates_no_turn() {
+    let (state, session_id) = crate::test_support::make_state_with_config(
+        vec![],
+        crate::test_support::with_mock_provider_entries(swage_config::ResolvedConfig::default()),
+    )
+    .await;
+    state
+        .turn_shutdown_started
+        .store(true, std::sync::atomic::Ordering::Release);
+    let client_id = Uuid::new_v4();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    dispatch_client_message(
+        &serde_json::json!({
+            "type": "send_message",
+            "client_id": client_id,
+            "content": "sent during shutdown",
+        })
+        .to_string(),
+        &state,
+        session_id,
+        tx,
+        Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(false),
+        )),
+    )
+    .await;
+    let event = rx.recv().await.expect("expected refusal event");
+    match event {
+        ServerEvent::MessageRefused {
+            client_id: got_id,
+            code,
+            message,
+        } => {
+            assert_eq!(got_id, Some(client_id));
+            assert_eq!(code, error_codes::REQUEST_FAILED);
+            assert!(message.contains("shutting down"), "{message}");
+        }
+        other => panic!("expected MessageRefused, got {other:?}"),
+    }
+    let threads = state.storage.list_by_session(session_id).await.unwrap();
+    for thread in threads {
+        assert!(
+            state
+                .storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "no turn may be created once shutdown has begun"
+        );
+    }
+}

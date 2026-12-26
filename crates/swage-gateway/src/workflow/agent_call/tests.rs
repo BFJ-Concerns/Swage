@@ -3358,6 +3358,51 @@ async fn failed_worker_persists_liveness_after_live_overlay_is_evicted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_view_opened_on_a_worker_is_given_the_turn_so_far() {
+    let (state, storage, _, topic_id) = fallback_test_state_with_tools(
+        vec![],
+        vec![Arc::new(NamedTool::new("echo")) as Arc<dyn crate::tool::Tool>],
+    )
+    .await;
+    *state.runtime_provider.write().unwrap() = crate::test_support::half_written_turn("echo");
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"return await agent("sort the entries", { tools: ["echo"] });"#.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start a run");
+    let session_id = crate::test_support::observe_until(async || {
+        storage
+            .list_recent_sessions(swage_storage::SessionListing::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|activity| activity.session)
+            .find(|session| {
+                matches!(session.origin, swage_storage::SessionOrigin::WorkflowWorker { run_id } if run_id == started.id)
+            })
+            .map(|session| session.id)
+    })
+    .await
+    .expect("the run opens a worker");
+
+    crate::test_support::open_half_written_turn(&state, session_id).await;
+    cancel_run(
+        State(state.clone()),
+        crate::config_change::RouteCaller::default(),
+        Path(started.id),
+    )
+    .await
+    .unwrap();
+    wait_for_run_state(&storage, started.id, "cancelled").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tool_start_is_worker_evidence_before_any_text() {
     let (state, storage, _, topic_id) = fallback_test_state_with_tools(
         vec![

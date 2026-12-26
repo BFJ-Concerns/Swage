@@ -137,7 +137,7 @@
       {#if problemTools.length > 0}
         <span class="problems">
           <Icon name="alert" size={0.8} />
-          {summary.soleCallFailed ? "Failed" : `${summary.problems.length} failed`}: {problemTools.join(", ")}
+          {summary.soleCallFailed ? "Problem" : `${summary.problems.length} ${summary.problems.length === 1 ? "problem" : "problems"}`}: {problemTools.join(", ")}
         </span>
       {/if}
     </span>

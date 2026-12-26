@@ -15,6 +15,7 @@ use swage_storage::store::{
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::MultiRoundMockProvider;
 
 /// Run one call of `tool` with `arguments` in a turn, Stop the turn once

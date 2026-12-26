@@ -56,6 +56,7 @@ impl LlmProvider for StubProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
