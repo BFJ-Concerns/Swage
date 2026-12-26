@@ -1762,9 +1762,10 @@ mod tests {
         );
         assert_eq!(users[0].turn_id, Some(ran));
         assert_eq!(users[3].turn_id, Some(ran));
-        assert!(
-            users[2].attachments.is_empty(),
-            "a refused row keeps only its text"
+        assert_eq!(
+            users[2].attachments.len(),
+            1,
+            "a refused message keeps its picture"
         );
         let mut causes = Vec::new();
         for refused in [&users[1], &users[2]] {
@@ -1959,8 +1960,8 @@ mod tests {
         let blocked = queue_and_drain(&state, session_id, thread.id, TurnInput::text("BLOCK this"))
             .await
             .expect_err("the hook blocks the queued input");
-        // A refused attachment fails its turn the same way, keeping only
-        // the text.
+        // A refused attachment fails its turn the same way, and stays with
+        // its message for the person to send again.
         let refused = queue_and_drain(
             &state,
             session_id,
@@ -1999,7 +2000,7 @@ mod tests {
             ]
         );
         assert_eq!(users[0].turn_id, Some(rewritten));
-        assert!(users[2].attachments.is_empty());
+        assert_eq!(users[2].attachments.len(), 1);
         for (message, error) in [(users[1], &blocked), (users[2], &refused)] {
             let turn = state
                 .storage
