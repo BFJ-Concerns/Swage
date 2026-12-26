@@ -20,6 +20,7 @@
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
   import BackgroundField from "./lib/components/BackgroundField.svelte";
+  import { fieldClearing } from "./lib/motion/hatching-field";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
@@ -1003,13 +1004,13 @@
 {#if $pairingRequired}
   <!-- Pairing reloads the page after the gateway admits the device. -->
 {:else if isInitialising}
-  <div class="splash" role="status" aria-label="Loading Swage">
+  <div class="splash reading-band" use:fieldClearing role="status" aria-label="Loading Swage">
     <p class="splash-mark">Swage</p>
     <p class="splash-note">Connecting to the gateway…</p>
   </div>
 {:else if loadError}
   <!-- Gateway unreachable at startup: say so, and offer the one thing to do. -->
-  <div class="error-screen" role="alert">
+  <div class="error-screen reading-band" use:fieldClearing role="alert">
     <h1 class="error-heading">The gateway did not answer</h1>
     <p class="error-detail">{loadError}</p>
     <button class="btn primary reactive" onclick={() => window.location.reload()}>Try again</button>
@@ -1100,6 +1101,7 @@
 <style>
   .splash,
   .error-screen {
+    position: relative;
     width: 100%;
     height: 100%;
     display: flex;

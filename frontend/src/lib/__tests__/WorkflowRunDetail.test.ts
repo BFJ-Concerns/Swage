@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 import { mount, unmount } from "svelte";
+import { renderedStyles } from "./rendered-styles";
 import WorkflowRunDetail from "../components/WorkflowRunDetail.svelte";
 import workflowRunDetailSource from "../components/WorkflowRunDetail.svelte?raw";
 import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
@@ -115,6 +116,19 @@ async function render(detail: WorkflowRunDetailResponse): Promise<void> {
 }
 
 describe("WorkflowRunDetail", () => {
+  it("keeps the journal in the centred column under the run summary", async () => {
+    await render(runWith(baseCall));
+    const style = renderedStyles();
+    try {
+      const journal = getComputedStyle(document.querySelector(".run-detail")!);
+      expect(journal.maxWidth).toBe("64rem");
+      expect(journal.marginLeft).toBe("auto");
+      expect(journal.marginRight).toBe("auto");
+    } finally {
+      style.remove();
+    }
+  });
+
   it("shows a refused call and its reason when no workers were dispatched", () => {
     const detail = runWith(baseCall);
     detail.journal[0] = {

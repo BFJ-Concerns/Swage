@@ -677,6 +677,12 @@
   }
 
   .new-topic,
+  .thread-bar,
+  .thread-notice {
+    background: var(--ground);
+  }
+
+  .new-topic,
   .thread-bar {
     flex: none;
     display: flex;
