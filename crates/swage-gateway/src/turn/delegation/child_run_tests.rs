@@ -23,6 +23,69 @@ use crate::turn::{TurnInput, process_turn};
 use crate::websocket::ServerEvent;
 
 #[tokio::test]
+async fn delegated_turn_keeps_its_own_cost() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.pricing.models.insert(
+        "worker".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 2_000_000,
+            ..Default::default()
+        },
+    );
+    let (state, session_id) = crate::test_support::make_state_with_config(vec![], config).await;
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "delegate".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap();
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
+    recorder
+        .record(
+            session_id,
+            turn.id,
+            &serde_json::json!({
+                "selection": { "model_id": "worker" }
+            }),
+        )
+        .await
+        .unwrap();
+    recorder
+        .record_event(
+            session_id,
+            AgentEvent::TurnCompleted {
+                turn_id: turn.id,
+                incomplete_reason: None,
+                incomplete_account: None,
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                cached_input: Default::default(),
+                tool_calls_count: 0,
+                structured_output: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .storage
+            .get_turn(turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_microcents,
+        Some(16)
+    );
+}
+
+#[tokio::test]
 async fn delegated_record_integrity_loss_fails_cancelled_child_turn() {
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) = make_state_with_storage(vec![], Arc::clone(&storage)).await;
@@ -491,6 +554,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                 http_status: 200,
                 request_id: Some("delegated-diagnostics".into()),
+                model: None,
                 terminal_event: Some("message_stop".into()),
                 stop_reason: Some("end_turn".into()),
                 usage: Some(swage_core::TokenUsage::new(9, 2)),

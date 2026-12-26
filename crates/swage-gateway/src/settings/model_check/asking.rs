@@ -413,7 +413,10 @@ impl<'a> Subject<'a> {
         };
         // A body that is no reply in this API can still be read as an empty
         // one, so something in it has to show that a model answered.
-        if reply.usage_reported
+        if reply
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.input_tokens.is_some() || usage.output_tokens.is_some())
             || !reply.content.trim().is_empty()
             || reply.finish_reason == FinishReason::Length
         {
@@ -545,7 +548,7 @@ impl<'a> Examination<'a> {
             .await?;
         Ok(Reply {
             text: answer.content,
-            prompt_tokens: answer.usage_reported.then_some(answer.input_tokens),
+            prompt_tokens: answer.usage.as_ref().and_then(|usage| usage.input_tokens),
             tool_calls: 0,
             upstream: answer.upstream,
         })
@@ -570,7 +573,7 @@ impl<'a> Examination<'a> {
             .await?;
         Ok(Reply {
             text: answer.content,
-            prompt_tokens: answer.usage_reported.then_some(answer.input_tokens),
+            prompt_tokens: answer.usage.as_ref().and_then(|usage| usage.input_tokens),
             tool_calls: answer.tool_calls.len(),
             upstream: answer.upstream,
         })
@@ -589,7 +592,7 @@ impl<'a> Examination<'a> {
                 while let Some(chunk) = chunks.next().await {
                     match chunk {
                         StreamChunk::NativeReasoning(reasoning) => kept.push(reasoning),
-                        StreamChunk::Usage(usage) => wrote = Some(usage.output_tokens),
+                        StreamChunk::Usage(usage) => wrote = usage.output_tokens.or(wrote),
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderClientUnavailable { message }
                         | StreamChunk::ProviderRedirected { message }

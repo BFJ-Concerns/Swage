@@ -414,12 +414,44 @@ impl AuditStore for SqliteStorage {
 
     async fn record_model_call(
         &self,
-        completion: NewAuditEvent,
+        mut completion: NewAuditEvent,
         call: NewModelCall,
-        beside: Vec<NewAuditEvent>,
+        mut beside: Vec<NewAuditEvent>,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            // A schedule or workflow can outlive a session even while
+            // its check is in flight. Recheck shared ownership in the
+            // transaction so a stale link cannot lose the whole call.
+            let cause = crate::model::MODEL_CALL_CAUSE_EVENT;
+            if beside.iter().any(|event| event.event_kind == cause) {
+                let mut stored = tx.prepare("SELECT 1 FROM sessions WHERE id = ?")?;
+                let mut surviving = Vec::new();
+                for session in completion.session_id.into_iter().chain(
+                    beside
+                        .iter()
+                        .filter(|event| event.event_kind == cause)
+                        .filter_map(|event| event.session_id),
+                ) {
+                    if stored.exists([session.to_string()])? {
+                        surviving.push(session);
+                    }
+                }
+                let Some((&owner, others)) = surviving.split_first() else {
+                    // The deletion of the last cause removes this call too.
+                    return Ok(());
+                };
+                beside.retain_mut(|event| {
+                    if event.event_kind == cause {
+                        return event.session_id.is_some_and(|id| others.contains(&id));
+                    }
+                    if event.session_id == completion.session_id {
+                        event.session_id = Some(owner);
+                    }
+                    true
+                });
+                completion.session_id = Some(owner);
+            }
             let event = insert_audit_event(&tx, completion)?;
             insert_model_call(&tx, &event, &call)?;
             for event in beside {
@@ -436,38 +468,86 @@ impl AuditStore for SqliteStorage {
     ) -> Result<ModelCallPage, StorageError> {
         self.with_conn(move |conn| {
             let mut scope: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-            let whose =
-                match &filter.sessions {
-                    Some(sessions) if sessions.is_empty() => return Ok(ModelCallPage::default()),
-                    Some(sessions) => {
-                        scope.extend(sessions.iter().map(|session| {
+            let mut predicates = Vec::new();
+            match &filter.sessions {
+                Some(sessions) if sessions.is_empty() => return Ok(ModelCallPage::default()),
+                Some(sessions) => {
+                    scope.extend(
+                        sessions.iter().map(|session| {
                             Box::new(session.to_string()) as Box<dyn rusqlite::ToSql>
-                        }));
-                        format!("session_id IN ({})", vec!["?"; sessions.len()].join(", "))
+                        }),
+                    );
+                    let ids = (1..=sessions.len())
+                        .map(|n| format!("?{n}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    predicates.push(format!("session_id IN ({ids})"));
+                    let cause = crate::model::MODEL_CALL_CAUSE_EVENT;
+                    // A continuation shares its turn's calls, never the
+                    // host's other turns. Several firings may share a turn.
+                    let links = format!(
+                        "SELECT entity_id FROM audit_events
+                        WHERE session_id IN ({ids}) AND event_kind = '{cause}'
+                        UNION ALL
+                        SELECT calls.event_id FROM call_links AS link
+                        JOIN turn_calls AS calls ON calls.turn_id = link.child
+                        WHERE link.parent IN ({ids}) AND link.kind = 'turn'"
+                    );
+                    // Keep the common case on the session index. An OR here
+                    // forces SQLite to sort a session's entire call history.
+                    if conn
+                        .prepare(&links)?
+                        .exists(rusqlite::params_from_iter(scope.iter().map(|v| v.as_ref())))?
+                    {
+                        // IN deduplicates links and excluding direct owners
+                        // makes the two sides disjoint before paging or totals.
+                        predicates.push(format!(
+                            "event_id IN ({links}) AND session_id NOT IN ({ids})"
+                        ));
                     }
-                    None => "session_id IS NULL".to_owned(),
-                };
+                }
+                None => predicates.push("session_id IS NULL".to_owned()),
+            }
+            // Put ORDER BY on the compound query itself so SQLite can
+            // merge the two reads and stop as soon as the page is full.
+            let select = |columns: &str, cursor: &str| {
+                predicates
+                    .iter()
+                    .map(|predicate| {
+                        format!("SELECT {columns} FROM model_calls WHERE {predicate} {cursor}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            };
+            let counts = select(
+                "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens",
+                "",
+            );
             let totals = conn.query_row(
                 &format!(
                     "SELECT COUNT(*),
-                            COALESCE(SUM(input_tokens), 0),
-                            COALESCE(SUM(output_tokens), 0),
-                            COALESCE(SUM(cache_read_tokens), 0),
-                            COALESCE(SUM(cache_write_tokens), 0)
-                     FROM model_calls
-                     WHERE {whose}"
+                            SUM(input_tokens),
+                            SUM(output_tokens),
+                            SUM(cache_read_tokens),
+                            SUM(cache_write_tokens)
+                     FROM ({counts})"
                 ),
                 rusqlite::params_from_iter(scope.iter().map(|value| value.as_ref())),
                 |row| {
-                    let total = |column: usize| -> rusqlite::Result<u64> {
+                    let count = |column: usize| -> rusqlite::Result<u64> {
                         Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
                     };
+                    let sum = |column: usize| -> rusqlite::Result<Option<u64>> {
+                        Ok(row
+                            .get::<_, Option<i64>>(column)?
+                            .and_then(|value| u64::try_from(value).ok()))
+                    };
                     Ok(ModelCallTotals {
-                        calls: total(0)?,
-                        input_tokens: total(1)?,
-                        output_tokens: total(2)?,
-                        cache_read_tokens: total(3)?,
-                        cache_write_tokens: total(4)?,
+                        calls: count(0)?,
+                        input_tokens: sum(1)?,
+                        output_tokens: sum(2)?,
+                        cache_read_tokens: sum(3)?,
+                        cache_write_tokens: sum(4)?,
                     })
                 },
             )?;
@@ -476,20 +556,15 @@ impl AuditStore for SqliteStorage {
             if let Some(before) = filter.before {
                 // Calls that ended in the same microsecond keep the order
                 // they were recorded in.
-                cursor = "AND (ended_at < ? OR (ended_at = ? AND rowid < \
-                              (SELECT rowid FROM model_calls WHERE event_id = ?)))";
-                let stamp = fixed_width_time(before.created_at);
-                values.push(Box::new(stamp.clone()));
-                values.push(Box::new(stamp));
+                cursor = "AND (ended_at < :stamp OR (ended_at = :stamp AND rowid < \
+                              (SELECT rowid FROM model_calls WHERE event_id = :before)))";
+                values.push(Box::new(fixed_width_time(before.created_at)));
                 values.push(Box::new(before.id));
             }
             values.push(Box::new(i64::try_from(filter.limit).unwrap_or(i64::MAX)));
+            let page = select(&format!("{MODEL_CALL_COLUMNS}, rowid AS position"), cursor);
             let mut stmt = conn.prepare(&format!(
-                "SELECT {MODEL_CALL_COLUMNS}
-                 FROM model_calls
-                 WHERE {whose} {cursor}
-                 ORDER BY ended_at DESC, rowid DESC
-                 LIMIT ?"
+                "{page} ORDER BY ended_at DESC, position DESC LIMIT ?"
             ))?;
             let calls = stmt
                 .query_map(
@@ -1199,10 +1274,10 @@ mod tests {
             first.totals,
             ModelCallTotals {
                 calls: 3,
-                input_tokens: 1300,
-                output_tokens: 70,
-                cache_read_tokens: 900,
-                cache_write_tokens: 100,
+                input_tokens: Some(1300),
+                output_tokens: Some(70),
+                cache_read_tokens: Some(900),
+                cache_write_tokens: Some(100),
             }
         );
         let unnamed = &first.calls[1];
@@ -1268,6 +1343,219 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(of_no_sessions, ModelCallPage::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_calls_of_a_continuation_include_only_the_turn_it_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let storage = SqliteStorage::open(&path).unwrap();
+        let runner = session(&storage).await;
+        let creator = session(&storage).await;
+        let host = session(&storage).await;
+        let turn = uuid::Uuid::new_v4();
+        for parent in [runner, creator] {
+            storage
+                .create_audit_event(NewAuditEvent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    session_id: Some(host),
+                    entity_kind: "turn".into(),
+                    entity_id: turn.to_string(),
+                    event_kind: "work_behind".into(),
+                    summary: "Fired".into(),
+                    metadata: serde_json::json!({"sessions":[parent]}),
+                })
+                .await
+                .unwrap();
+        }
+        for (id, turn_id) in [
+            ("before", Some(uuid::Uuid::new_v4())),
+            ("summary", Some(turn)),
+            ("reply", Some(turn)),
+            ("after", None),
+        ] {
+            storage
+                .record_model_call(
+                    completion(id, Some(host)),
+                    NewModelCall {
+                        turn_id,
+                        input_tokens: Some(5),
+                        ..call("fixture", "finished")
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let query = |sessions| ModelCallFilter {
+            sessions: Some(sessions),
+            before: None,
+            limit: 1,
+        };
+        let first = storage.list_model_calls(query(vec![runner])).await.unwrap();
+        assert_eq!(first.totals.calls, 2);
+        assert_eq!(first.totals.input_tokens, Some(10));
+        assert_eq!(first.calls[0].id, "reply");
+        assert_eq!(first.calls[0].session_id, Some(host));
+        assert_eq!(
+            storage
+                .list_sessions_set_going_by(runner)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(storage);
+        let storage = SqliteStorage::open(&path).unwrap();
+        let next = storage
+            .list_model_calls(ModelCallFilter {
+                before: Some(AuditCursor {
+                    created_at: first.calls[0].ended_at,
+                    id: "reply".into(),
+                }),
+                ..query(vec![runner, creator])
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.calls[0].id, "summary");
+        assert_eq!(next.totals, first.totals);
+        assert_eq!(
+            storage
+                .list_model_calls(query(vec![host, runner]))
+                .await
+                .unwrap()
+                .totals
+                .calls,
+            4
+        );
+        storage.delete_session(runner).await.unwrap();
+        assert_eq!(
+            storage
+                .list_model_calls(query(vec![creator]))
+                .await
+                .unwrap()
+                .totals,
+            first.totals
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_model_calls_keep_the_surviving_cause_if_another_disappears_in_flight() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let survivor = session(&storage).await;
+        let gone = session(&storage).await;
+        storage.delete_session(gone).await.unwrap();
+        for (owner, other) in [(survivor, gone), (gone, survivor)] {
+            let id = uuid::Uuid::new_v4();
+            storage
+                .record_model_call(
+                    completion(&id.to_string(), Some(owner)),
+                    call("check", "finished"),
+                    vec![NewAuditEvent::model_call_cause(id, other)],
+                )
+                .await
+                .unwrap();
+        }
+        let page = storage
+            .list_model_calls(ModelCallFilter {
+                sessions: Some(vec![survivor]),
+                before: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.calls.len(), 2);
+        assert!(
+            page.calls
+                .iter()
+                .all(|call| call.session_id == Some(survivor))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shared_model_calls_survive_each_owner_and_count_once() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let runner = session(&storage).await;
+        let creator = session(&storage).await;
+        let editor = session(&storage).await;
+        let id = uuid::Uuid::new_v4();
+        storage
+            .record_model_call(
+                completion(&id.to_string(), Some(runner)),
+                NewModelCall {
+                    input_tokens: Some(15),
+                    ..call("check", "finished")
+                },
+                vec![
+                    NewAuditEvent::model_call_cause(id, creator),
+                    NewAuditEvent::model_call_cause(id, editor),
+                ],
+            )
+            .await
+            .unwrap();
+        storage
+            .record_model_call(
+                completion("private", Some(runner)),
+                call("other", "finished"),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let scope = |sessions| ModelCallFilter {
+            sessions: Some(sessions),
+            before: None,
+            limit: 1,
+        };
+        let both = storage
+            .list_model_calls(scope(vec![runner, creator, editor]))
+            .await
+            .unwrap();
+        assert_eq!(both.totals.calls, 2);
+        assert_eq!(both.totals.input_tokens, Some(15));
+        let next = storage
+            .list_model_calls(ModelCallFilter {
+                before: Some(AuditCursor {
+                    created_at: both.calls[0].ended_at,
+                    id: both.calls[0].id.clone(),
+                }),
+                ..scope(vec![runner, creator, editor])
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.calls[0].id, id.to_string());
+        assert_eq!(next.totals, both.totals);
+        for cause in [creator, editor] {
+            let page = storage.list_model_calls(scope(vec![cause])).await.unwrap();
+            assert_eq!(page.totals.calls, 1);
+            assert_eq!(page.calls[0].id, id.to_string());
+        }
+        for owner in [runner, creator.min(editor)] {
+            storage.delete_session(owner).await.unwrap();
+            let page = storage
+                .list_model_calls(scope(vec![creator.max(editor)]))
+                .await
+                .unwrap();
+            assert_eq!(page.totals.calls, 1);
+            let successor = page.calls[0].session_id.unwrap();
+            assert_ne!(successor, owner);
+            assert!(
+                storage
+                    .list_audit_events_by_session(successor)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.id == id.to_string())
+            );
+        }
+        storage.delete_session(creator.max(editor)).await.unwrap();
+        assert!(
+            storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .iter()
+                .all(|event| event.entity_id != id.to_string())
+        );
     }
 
     /// A call and the events of its account are kept together or not at

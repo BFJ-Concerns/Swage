@@ -553,8 +553,8 @@ struct ResponseMessage {
 /// that report them use.
 #[derive(Deserialize, Debug, Default)]
 struct Usage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     /// DeepSeek's count of the prompt its cache served.
@@ -715,7 +715,7 @@ impl RoutedCacheTerms {
 
 impl Usage {
     fn token_usage(&self) -> swage_core::TokenUsage {
-        let usage = swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens);
+        let usage = swage_core::TokenUsage::reported(self.prompt_tokens, self.completion_tokens);
         let read = self
             .prompt_tokens_details
             .as_ref()
@@ -735,6 +735,7 @@ impl Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    model: Option<String>,
     /// Absent from an error frame, which carries `error` alone.
     #[serde(default)]
     choices: Vec<StreamingChoice>,
@@ -750,6 +751,7 @@ struct StreamingChunk {
 /// An error frame read for its reason alone, whatever the rest of it holds.
 #[derive(Deserialize)]
 struct ErrorFrame {
+    model: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<serde_json::Value>,
     #[serde(default)]
@@ -760,8 +762,7 @@ fn stream_usage(usage: &Usage) -> StreamChunk {
     StreamChunk::Usage(usage.token_usage())
 }
 
-/// What an error frame ends the stream with: its usage where the frame
-/// carries a whole one, then the provider's reason.
+/// Any counts reported on an error frame precede the provider's reason.
 fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
     usage
         .map(stream_usage)
@@ -1449,36 +1450,50 @@ impl OpenAiProvider {
         .next()
     }
 
-    /// `refused` carries across a stream's events: once a refusal's words
-    /// have arrived, the stream ends as a refusal whatever its finish reason.
-    /// `reasoning` gathers the stream's reasoning in the form it is sent
-    /// back in, and `inline` reads reasoning the server leaves in the reply's
-    /// text out of it.
+    fn decode_event(event: &SseEvent, late: bool) -> Result<StreamingChunk, Vec<StreamChunk>> {
+        let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                // An error frame is read for its reason even where what
+                // else it carries is not a chunk this parser takes, such as
+                // a choice without a `delta` or an unreadable `usage`.
+                if let Ok(ErrorFrame {
+                    error: Some(reason),
+                    model,
+                    usage,
+                }) = serde_json::from_str(&event.data)
+                    && !reason.is_null()
+                {
+                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
+                    return Ok(StreamingChunk {
+                        model: model.and_then(|value| value.as_str().map(str::to_owned)),
+                        choices: Vec::new(),
+                        usage,
+                        error: Some(reason),
+                    });
+                }
+                if late {
+                    return Err(Vec::new());
+                }
+                return Err(vec![StreamChunk::Error {
+                    message: format!("failed to parse OpenAI SSE payload: {error}"),
+                }]);
+            }
+        };
+
+        Ok(chunk)
+    }
+
     /// What an event after the finish event adds to the reply: the
     /// reasoning the finished choice sends late, usage, or the provider's
     /// failure, which ends the read without undoing the reply. Its content,
     /// tool calls and any further finish are not the reply's, and a frame
     /// that cannot be read adds nothing.
     fn parse_late_event_chunks(
-        event: &SseEvent,
+        chunk: StreamingChunk,
         reasoning: &mut ChatReasoning,
         inline: &mut InlineThinking,
     ) -> Vec<StreamChunk> {
-        let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) else {
-            return match serde_json::from_str(&event.data) {
-                Ok(ErrorFrame {
-                    error: Some(reason),
-                    usage,
-                }) if !reason.is_null() => {
-                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    error_frame_chunks(&reason, usage.as_ref())
-                }
-                _ => Vec::new(),
-            };
-        };
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
-        }
         let mut chunks = Vec::new();
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
@@ -1491,6 +1506,7 @@ impl OpenAiProvider {
         chunks
     }
 
+    #[cfg(test)]
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
@@ -1498,33 +1514,27 @@ impl OpenAiProvider {
         reasoning: &mut ChatReasoning,
         inline: &mut InlineThinking,
     ) -> Vec<StreamChunk> {
-        let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                // An error frame is read for its reason even where what
-                // else it carries is not a chunk this parser takes, such as
-                // a choice without a `delta` or a `usage` with one count.
-                if let Ok(ErrorFrame {
-                    error: Some(reason),
-                    usage,
-                }) = serde_json::from_str(&event.data)
-                    && !reason.is_null()
-                {
-                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    return error_frame_chunks(&reason, usage.as_ref());
-                }
-                return vec![StreamChunk::Error {
-                    message: format!("failed to parse OpenAI SSE payload: {error}"),
-                }];
-            }
-        };
-
-        // An error frame ends the stream with the provider's reason, whatever
-        // else it carries: a choice beside it finishes as an error, not a reply.
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
+        match Self::decode_event(event, false) {
+            Ok(chunk) => match &chunk.error {
+                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
+            },
+            Err(chunks) => chunks,
         }
+    }
 
+    /// `refused` carries across a stream's events: once a refusal's words
+    /// have arrived, the stream ends as a refusal whatever its finish reason.
+    /// `reasoning` gathers the stream's reasoning in the form it is sent
+    /// back in, and `inline` reads reasoning the server leaves in the reply's
+    /// text out of it.
+    fn reply_chunks(
+        chunk: StreamingChunk,
+        tool_acc: &mut ToolCallAccumulator,
+        refused: &mut bool,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
         // Usage information may arrive in a chunk with empty choices (e.g. the
         // final chunk from OpenAI when stream_options.include_usage is set), or
         // alongside the terminal choice.
@@ -1879,15 +1889,10 @@ impl LlmProvider for OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
-
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
             content,
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason,
             provider_stop_reason: None,
             cost: None,
@@ -1916,9 +1921,6 @@ impl LlmProvider for OpenAiProvider {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
-
         let tool_calls = choice
             .message
             .tool_calls
@@ -1930,9 +1932,7 @@ impl LlmProvider for OpenAiProvider {
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason,
             cost: None,
             tool_calls,
@@ -1951,6 +1951,7 @@ impl LlmProvider for OpenAiProvider {
         // The endpoint's words are kept as the stream's reason; any echo of
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
+        let model_key = api_key.clone();
         let without_key = move |chunk: StreamChunk| match chunk {
             StreamChunk::Error { message } => StreamChunk::Error {
                 message: crate::provider::without_key(&message, api_key.as_deref()),
@@ -1991,8 +1992,9 @@ impl LlmProvider for OpenAiProvider {
             let mut inline_thinking = InlineThinking::default();
             let mut output = ModelOutputWitness::default();
 
+            let mut serving_model = None;
             let mut finish = None;
-            let mut usage = crate::provider::ReportedUsage::default();
+            let mut usage = crate::usage::ReportedUsage::default();
 
             let mut ended = false;
             // Heard at the finish event, the provider's last word: what
@@ -2016,20 +2018,51 @@ impl LlmProvider for OpenAiProvider {
                         ended = true;
                         reply_pieces(inline_thinking.finish()).collect()
                     }
-                    // The provider's last word is in: what follows it adds
-                    // the finished choice's late reasoning and usage alone.
-                    Some(Ok(event)) if finish.is_some() => OpenAiProvider::parse_late_event_chunks(
-                        &event,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
-                    Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
-                        &event,
-                        &mut tool_acc,
-                        &mut refused,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
+                    Some(Ok(event)) => match Self::decode_event(&event, finish.is_some()) {
+                        Ok(mut chunk) => {
+                            // A router may name the model only on the final usage
+                            // frame. Keep the last name it actually supplied.
+                            if let Some(model) =
+                                chunk.model.take().filter(|name| !name.trim().is_empty())
+                                && serving_model.as_ref() != Some(&model)
+                            {
+                                serving_model = Some(crate::provider::without_key(
+                                    &model,
+                                    model_key.as_deref(),
+                                ));
+                                let witness = swage_core::ProviderResponseWitness {
+                                    model: serving_model.clone(),
+                                    http_status: metadata.status,
+                                    request_id: metadata.request_id.clone(),
+                                    ..Default::default()
+                                };
+                                if tx
+                                    .send(StreamChunk::ProviderResponseWitness(witness))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if let Some(error) = &chunk.error {
+                                error_frame_chunks(error, chunk.usage.as_ref())
+                            } else if finish.is_some() {
+                                OpenAiProvider::parse_late_event_chunks(
+                                    chunk,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            } else {
+                                OpenAiProvider::reply_chunks(
+                                    chunk,
+                                    &mut tool_acc,
+                                    &mut refused,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            }
+                        }
+                        Err(chunks) => chunks,
+                    },
                     Some(Err(error)) => vec![crate::http::failure_chunk(error)],
                     None => {
                         ended = true;
@@ -2198,7 +2231,7 @@ mod tests {
         let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
         drop(server);
         let usage_position = chunks.iter().position(|chunk| matches!(
-            chunk, StreamChunk::Usage(usage) if usage.input_tokens == 9916 && usage.output_tokens == 6
+            chunk, StreamChunk::Usage(usage) if usage.input_tokens == Some(9916) && usage.output_tokens == Some(6)
         )).expect("captured provider counts must reach the caller");
         let done_position = chunks
             .iter()
@@ -2284,6 +2317,38 @@ mod tests {
         let chunks = provider.stream(empty_completion_request()).collect().await;
         drop(server);
         chunks
+    }
+
+    #[tokio::test]
+    async fn chat_stream_keeps_the_serving_model_even_on_a_late_usage_frame() {
+        let chunks = streamed(&[
+            "data: {\"model\":\"router\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            "data: {\"model\":\"served\",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n".into(),
+        ]).await;
+        let models: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(witness) => witness.model.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["router", "served"]);
+        assert_eq!(reply_of(&chunks), "hello");
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn failed_chat_calls_keep_the_model_before_usage_and_error() {
+        for choices in ["[]", "[{}]"] {
+            let chunks = streamed(&[format!(
+                "data: {{\"model\":\"served-test-key\",\"choices\":{choices},\"error\":{{\"message\":\"failed\"}},\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}}}\n\n"
+            )]).await;
+            assert!(
+                matches!(&chunks[..], [.., StreamChunk::ProviderResponseWitness(witness), StreamChunk::Usage(usage), StreamChunk::Error { .. }]
+                if witness.model.as_deref() == Some("served-REDACTED") && usage.input_tokens == Some(5) && usage.output_tokens == Some(1)),
+                "{chunks:?}"
+            );
+        }
     }
 
     fn reply_of(chunks: &[StreamChunk]) -> String {
@@ -2771,7 +2836,7 @@ mod tests {
         );
         assert!(
             chunks.iter().any(|chunk| matches!(chunk,
-                StreamChunk::Usage(usage) if usage.input_tokens == 4 && usage.output_tokens == 2)),
+                StreamChunk::Usage(usage) if usage.input_tokens == Some(4) && usage.output_tokens == Some(2))),
             "{chunks:?}"
         );
         assert!(
@@ -2793,7 +2858,7 @@ mod tests {
         ])
         .await;
         assert!(
-            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == 10 && usage.output_tokens == 5),
+            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)),
             "{chunks:?}"
         );
     }
@@ -4546,7 +4611,7 @@ mod tests {
         let chunk = OpenAiProvider::parse_stream_event(&event, &mut acc);
         assert!(matches!(
             chunk,
-            Some(StreamChunk::Usage(usage)) if usage.input_tokens == 10 && usage.output_tokens == 5
+            Some(StreamChunk::Usage(usage)) if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
     }
 
@@ -4572,7 +4637,7 @@ mod tests {
                 StreamChunk::Done {
                     finish_reason: Some(FinishReason::Stop)
                 }
-            ] if usage.input_tokens == 10 && usage.output_tokens == 5
+            ] if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
     }
 
@@ -4642,8 +4707,8 @@ mod tests {
         for data in [
             // A choice with no `delta` beside the error.
             r#"{"error":{"message":"upstream overloaded"},"choices":[{"index":0,"finish_reason":"error"}]}"#,
-            // A usage with one count.
-            r#"{"error":{"message":"upstream overloaded"},"usage":{"prompt_tokens":12}}"#,
+            // An unreadable usage object.
+            r#"{"error":{"message":"upstream overloaded"},"usage":{"prompt_tokens":"unknown"}}"#,
         ] {
             let chunks = OpenAiProvider::parse_stream_event_chunks(
                 &SseEvent {
@@ -4719,7 +4784,7 @@ mod tests {
             response.choices[0].message.content.as_deref(),
             Some("Hello!")
         );
-        assert_eq!(response.usage.unwrap().prompt_tokens, 10);
+        assert_eq!(response.usage.unwrap().prompt_tokens, Some(10));
     }
 
     #[test]

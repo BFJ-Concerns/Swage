@@ -271,31 +271,53 @@ fn can_be_asked(protocol: &Protocol) -> bool {
 /// request can be made to it, and have the rest found out later. Returns
 /// `config` with what was found, where something was.
 ///
-/// The requests are made as the work of `session`, or where it is `None`
-/// of the session the caller runs in.
+/// The requests belong to the supplied sessions, or to the caller's
+/// current attribution if none was supplied.
 pub(crate) async fn before_use(
     state: &AppState,
     config: &ResolvedConfig,
     key: &str,
-    session: Option<Uuid>,
+    sessions: Option<Vec<Uuid>>,
 ) -> Option<ResolvedConfig> {
     if !state.model_checks.started.load(Ordering::Acquire) {
         return None;
     }
     let target = Target::of(config, key)?;
-    let session = session
-        .or_else(|| {
-            swage_provider::attribution::current_attribution()
-                .map(|attribution| attribution.session_id)
-        })
-        .or_else(|| swage_provider::attribution::current_purpose()?.caused_by);
+    let sessions = match sessions {
+        Some(sessions) => sessions,
+        None => {
+            let mut causes = swage_provider::attribution::current_purpose()
+                .map(|purpose| purpose.causing_sessions().to_vec())
+                .unwrap_or_default();
+            if let Some(attribution) = swage_provider::attribution::current_attribution()
+                && (causes.is_empty() || causes.first() == Some(&attribution.session_id))
+            {
+                if causes.is_empty() {
+                    causes.push(attribution.session_id);
+                }
+                // A check has no turn of its own, so a continuation's
+                // initiating sessions must travel with it explicitly.
+                if let Some(turn) = attribution.turn_id {
+                    match crate::work_behind::kept(state, crate::work_behind::TURN, turn).await {
+                        Ok(Some(work)) => causes.extend(work.sessions),
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%turn, %error, "could not read what started a model check")
+                        }
+                    }
+                }
+            }
+            causes
+        }
+    };
     let served = if target.endpoint.asks_which_api() && target.known_api().is_none() {
         // A task of its own, so that a turn stopped meanwhile leaves the
         // answer to the next.
         let asked = {
             let (state, config, target) = (state.clone(), config.clone(), target.clone());
             let tracker = state.model_checks.under_way.clone();
-            tracker.spawn(async move { api_for_use(&state, &config, &target, session).await })
+            let sessions = sessions.clone();
+            tracker.spawn(async move { api_for_use(&state, &config, &target, sessions).await })
         };
         asked.await.ok().flatten().map(|api| {
             let mut config = config.clone();
@@ -311,7 +333,7 @@ pub(crate) async fn before_use(
     } else {
         None
     };
-    queue(state, target, session);
+    queue(state, target, sessions);
     served
 }
 
@@ -320,7 +342,7 @@ async fn api_for_use(
     state: &AppState,
     config: &ResolvedConfig,
     target: &Target,
-    session: Option<Uuid>,
+    sessions: Vec<Uuid>,
 ) -> Option<OpenAiApi> {
     let checks = &state.model_checks;
     let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
@@ -339,9 +361,9 @@ async fn api_for_use(
     let answered = tokio::select! {
         () = checks.stopping.cancelled() => return None,
         answered = made_for(
-            MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, session),
+            MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
             async {
-                let wording = Wording::chosen(state, config, session).await?;
+                let wording = Wording::chosen(state, config, sessions.first().copied()).await?;
                 which_api(state, config, &target.endpoint, &target.model, wording, &sent).await
             },
         ) => answered,
@@ -411,7 +433,7 @@ async fn keep_for(
 }
 
 /// Have what is still open about a model found out once no turn is running.
-fn queue(state: &AppState, target: Target, session: Option<Uuid>) {
+fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
     let checks = &state.model_checks;
     if !checks.started.load(Ordering::Acquire) {
         return;
@@ -439,7 +461,7 @@ fn queue(state: &AppState, target: Target, session: Option<Uuid>) {
         let checked = async {
             let _singly = checks.by_itself.lock().await;
             when_quiet(&state).await;
-            check(&state, &target, false, session).await
+            check(&state, &target, false, sessions).await
         };
         let outcome = tokio::select! {
             () = checks.stopping.cancelled() => None,
@@ -504,7 +526,7 @@ pub(crate) fn queue_newly_chosen(
         }
     }
     for target in chosen.into_iter().filter_map(|key| Target::of(after, key)) {
-        queue(state, target, None);
+        queue(state, target, Vec::new());
     }
 }
 
@@ -546,7 +568,7 @@ pub async fn check_model(
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = check(&state, &target, true, session) => checked,
+                checked = check(&state, &target, true, session.into_iter().collect()) => checked,
             }
         })
         .await
@@ -559,7 +581,7 @@ async fn check(
     state: &AppState,
     target: &Target,
     all: bool,
-    session: Option<Uuid>,
+    sessions: Vec<Uuid>,
 ) -> Result<ModelCheckResponse, ApiError> {
     let checks = &state.model_checks;
     let checking = checks.held(target, |held| Arc::clone(&held.checking));
@@ -574,9 +596,9 @@ async fn check(
     };
     let sent = AtomicU32::new(0);
     let examined = made_for(
-        MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, session),
+        MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
         async {
-            let wording = Wording::chosen(state, &config, session).await?;
+            let wording = Wording::chosen(state, &config, sessions.first().copied()).await?;
             Box::pin(examine(state, &config, &target, all, wording, &sent)).await
         },
     )
@@ -704,6 +726,6 @@ pub(super) mod tests {
         config: &ResolvedConfig,
         asked: &Asked,
     ) -> Option<OpenAiApi> {
-        super::api_for_use(state, config, &asked.0, None).await
+        super::api_for_use(state, config, &asked.0, Vec::new()).await
     }
 }

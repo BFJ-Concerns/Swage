@@ -454,19 +454,25 @@ impl SessionStore for SqliteStorage {
         session_id: Uuid,
     ) -> Result<Vec<Session>, StorageError> {
         self.with_conn(|conn| {
-            // The work is followed down through sessions and workflow runs
-            // alike. A run composed from another records no dispatching
-            // session of its own and belongs to its parent's chain; one
-            // that records its own is reached through that session.
+            // The work is followed down through sessions, schedules and
+            // workflow runs alike. Stored lineage (`started_in.sessions`)
+            // and `work_behind` audit events keep descendants, fresh
+            // schedule sessions and workflow runs reachable even after an
+            // intermediate delegated session is deleted.
             let mut stmt = conn.prepare(&format!(
                 "WITH RECURSIVE work(kind, id) AS (
-                     SELECT 'session', ?1
+                     SELECT 'session', id FROM sessions WHERE id = ?1
                      UNION
                      SELECT 'session', below.id
                        FROM work JOIN sessions AS below
                          ON work.kind = 'session'
                         AND below.origin_source_id = work.id
                         AND below.origin_kind IN ('delegation', 'memory_curation')
+                     UNION
+                     SELECT links.kind, links.child
+                       FROM work JOIN call_links AS links
+                         ON work.kind = 'session' AND links.parent = work.id
+                        AND links.kind IN ('session', 'run')
                      UNION
                      SELECT 'run', run.id
                        FROM work JOIN workflow_runs AS run
@@ -1938,6 +1944,168 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "a session that is not stored has nothing listed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_sessions_set_going_by_follows_fresh_schedules_and_survives_deleted_delegation() {
+        use crate::model::{NewAuditEvent, NewSession, SessionOrigin};
+        use crate::store::{AuditStore, WorkflowStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let storage = SqliteStorage::open(&path).unwrap();
+        let topic_id = storage.general_scope().await.unwrap().id;
+
+        let conversation = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Direct,
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        let delegated = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Delegation {
+                    parent_session_id: conversation,
+                },
+                metadata: Some(serde_json::json!({
+                    "started_in": { "sessions": [conversation] }
+                })),
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        let grandchild = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Delegation {
+                    parent_session_id: delegated,
+                },
+                metadata: Some(serde_json::json!({
+                    "started_in": { "sessions": [delegated, conversation] }
+                })),
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        // Workflow run dispatched by `delegated`, whose work_behind survives its deletion.
+        let run = storage
+            .create_workflow_run(crate::model::NewWorkflowRun {
+                dispatching_session_id: Some(delegated),
+                ..crate::fixtures::new_workflow_run(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "workflow_run".into(),
+                entity_id: run.to_string(),
+                event_kind: "work_behind".into(),
+                summary: "work behind workflow run".into(),
+                metadata: serde_json::json!({
+                    "sessions": [delegated, conversation],
+                    "runs": [],
+                    "whole": true,
+                }),
+            })
+            .await
+            .unwrap();
+        let worker = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::WorkflowWorker { run_id: run },
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+
+        // Fresh session opened by a schedule that `conversation` created or ran.
+        let schedule_id = Uuid::new_v4();
+        let fresh_schedule_session = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::ScheduleRun { schedule_id },
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+        storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: Some(fresh_schedule_session),
+                entity_kind: "session".into(),
+                entity_id: fresh_schedule_session.to_string(),
+                event_kind: "work_behind".into(),
+                summary: "work behind fresh schedule session".into(),
+                metadata: serde_json::json!({
+                    "sessions": [conversation],
+                    "runs": [],
+                    "whole": true,
+                }),
+            })
+            .await
+            .unwrap();
+
+        // A direct conversation an agent opened for the person is not swept in.
+        let opened_direct = storage
+            .create_session(NewSession {
+                origin: SessionOrigin::Direct,
+                metadata: Some(serde_json::json!({
+                    "opened_in_work": { "sessions": [conversation] }
+                })),
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap()
+            .id;
+
+        // Delete the middle delegated session.
+        assert!(storage.delete_session(delegated).await.unwrap());
+
+        let listed: Vec<Uuid> = storage
+            .list_sessions_set_going_by(conversation)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+
+        drop(storage);
+        let reopened = SqliteStorage::open(&path).unwrap();
+        let after_restart: Vec<_> = reopened
+            .list_sessions_set_going_by(conversation)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(listed, after_restart);
+        assert_eq!(listed[0], conversation);
+        assert!(
+            listed.contains(&grandchild),
+            "grandchild survives parent deletion: {listed:?}"
+        );
+        assert!(
+            listed.contains(&worker),
+            "worker of deleted delegate's run survives: {listed:?}"
+        );
+        assert!(
+            listed.contains(&fresh_schedule_session),
+            "fresh schedule session is listed: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&delegated),
+            "deleted session is not listed"
+        );
+        assert!(
+            !listed.contains(&opened_direct),
+            "direct conversation opened for the person is not listed"
         );
     }
 }

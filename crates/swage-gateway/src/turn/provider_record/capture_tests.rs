@@ -30,6 +30,7 @@ fn provider_response_witness_is_appended_without_content_fields() {
         swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 0)),
@@ -61,6 +62,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     let witness = swage_core::ProviderResponseWitness {
         http_status: 200,
         request_id: Some("request-3".into()),
+        model: None,
         terminal_event: Some("message_stop".into()),
         stop_reason: Some("end_turn".into()),
         usage: Some(swage_core::TokenUsage::new(11, 7)),
@@ -190,6 +192,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         round: 1,
         witness: swage_core::ProviderResponseWitness {
             http_status: 200,
+            model: Some(format!("served-{secret}")),
             stop_reason: Some(format!("blocked because of {secret}")),
             ..Default::default()
         },
@@ -244,6 +247,10 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     )
     .await;
     assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["model"],
+        "served-[REDACTED_SECRET]"
+    );
+    assert_eq!(
         visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
         "blocked because of [REDACTED_SECRET]"
     );
@@ -257,6 +264,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         ProviderSnapshotCapturePath::Ordinary,
     )
     .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["model"].is_null());
     assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
     assert_eq!(
         visible["provider_visible"]["capture_errors"][0]["kind"],
@@ -308,7 +316,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider_id: None,
         contributed_output: false,
         provider: "anthropic".into(),
-        model_id: "m".into(),
+        model_id: format!("served-{secret}"),
         route_id: "direct".into(),
         destination: Some(ProviderAttemptDestination {
             url: format!("https://proxy.example/v1/messages?key={secret}"),
@@ -337,6 +345,10 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     );
     assert!(!report.to_string().contains(secret));
 
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "served-[REDACTED_SECRET]"
+    );
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -352,6 +364,11 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         report["provider_visible"]["requests"][0]["request"],
         request
     );
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
     assert_eq!(report["provider_attempts"][0]["request"], request);
     assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");

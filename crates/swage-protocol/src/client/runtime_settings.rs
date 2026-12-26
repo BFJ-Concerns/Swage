@@ -526,6 +526,39 @@ impl CachedInput {
 }
 
 impl PricingConfig {
+    /// Price only when every possible split of the reported input
+    /// between ordinary, read, short and long tokens costs the same.
+    pub fn reported_cost(&self, model: &str, usage: &crate::provider::TokenUsage) -> Option<i64> {
+        let prices = self.models.get(model)?;
+        let input = usage.input_tokens?;
+        let output = usage.output_tokens?;
+        let ordinary = prices.input_price_per_mtok;
+        let read = prices.cache_read_price_per_mtok.unwrap_or(ordinary);
+        let write = prices.cache_write_price_per_mtok.unwrap_or(ordinary);
+        let long = prices.cache_write_long_price_per_mtok.unwrap_or(write);
+
+        // Even without a total write count, each reported long write
+        // accounts for one written token.
+        let mut cached = CachedInput::of(usage);
+        if usage.cache_write_input_tokens.is_none() {
+            cached.written = cached.written_for_longer;
+        }
+        let remaining = input
+            .checked_sub(cached.read)?
+            .checked_sub(cached.written)?;
+        if cached.written_for_longer > cached.written
+            || (remaining > 0 && usage.cache_read_input_tokens.is_none() && read != ordinary)
+            || (remaining > 0 && usage.cache_write_input_tokens.is_none() && write != ordinary)
+            || (usage.cache_write_long_input_tokens.is_none()
+                && long != write
+                && (cached.written > 0
+                    || (remaining > 0 && usage.cache_write_input_tokens.is_none())))
+        {
+            return None;
+        }
+        self.compute_cost_with_cache(model, input, output, cached)
+    }
+
     /// The cost of a call in microcents, none of its input cached, or
     /// `None` for a model with no price.
     pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {

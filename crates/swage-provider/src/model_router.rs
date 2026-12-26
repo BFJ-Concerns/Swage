@@ -256,9 +256,7 @@ mod tests {
             }
             Ok(CompletionResponse {
                 content: self.model.to_owned(),
-                input_tokens: 1,
-                output_tokens: 1,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
@@ -292,9 +290,7 @@ mod tests {
             self.answer(request.model)
                 .map(|response| ToolCompletionResponse {
                     content: response.content,
-                    input_tokens: response.input_tokens,
-                    output_tokens: response.output_tokens,
-                    usage_reported: true,
+                    usage: response.usage,
                     finish_reason: response.finish_reason,
                     cost: None,
                     tool_calls: Vec::new(),

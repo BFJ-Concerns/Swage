@@ -378,6 +378,7 @@ async fn invoke_control(
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
         completion_caller: super::completion::CompletionCaller {
+            causes: work.sessions.clone(),
             kind: "reply_control",
             name: target.declaration.name.clone(),
             turn_id: None,

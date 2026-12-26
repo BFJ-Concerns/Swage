@@ -604,9 +604,7 @@ mod tests {
     fn ok_response() -> CompletionResponse {
         CompletionResponse {
             content: "ok".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

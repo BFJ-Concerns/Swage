@@ -94,9 +94,7 @@ impl LlmProvider for CompactionStreamingProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
             content: "summary from compacted history".to_string(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -189,9 +187,7 @@ impl LlmProvider for NativeCountCompactionProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
             content: "brief".to_string(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -785,6 +781,43 @@ async fn streaming_turn_ignores_reasoning_chunks_in_visible_response() {
             ..
         } if content == "private thought" && details["kind"] == "summary"
     )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_usage_stays_partial_in_the_turn_and_its_completion_event() {
+    for usage in [
+        TokenUsage::reported(None, Some(0)),
+        TokenUsage::reported(Some(7), None),
+    ] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let provider = Arc::new(StreamingProvider::new(vec![vec![
+            StreamChunk::Usage(usage.clone()),
+            StreamChunk::Delta {
+                content: "answer".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]]));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reply = agent
+            .process_turn_streaming(
+                test_request(topic.id, session.id, thread.id, "Hello", None),
+                tx,
+            )
+            .await
+            .unwrap();
+        let turn = storage.get_turn(reply.turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.input_tokens, usage.input_tokens.map(i64::from));
+        assert_eq!(turn.output_tokens, usage.output_tokens.map(i64::from));
+        assert!(drain_events(rx).iter().any(|event| matches!(event,AgentEvent::TurnCompleted {input_tokens,output_tokens,..} if *input_tokens == usage.input_tokens && *output_tokens == usage.output_tokens)));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1585,6 +1618,7 @@ async fn provider_anomaly_fails_before_output_schema_retry() {
         StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-empty".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(TokenUsage::new(11, 0)),

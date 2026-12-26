@@ -1615,6 +1615,7 @@ async fn run_body(
     // Read as it fires and kept with what the firing starts, since the
     // schedule may be gone before that has finished.
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
+    let fired_sessions = fired_in.sessions.clone();
     behind.add(fired_in);
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
@@ -1649,16 +1650,28 @@ async fn run_body(
     };
 
     if let Some(gate) = &schedule.gate {
-        let decision = run_gate_check(state, schedule, gate, script_output.as_deref())
-            .await
-            .map_err(|error| RunFailure {
-                // Fail closed: an unreachable gate fails the run visibly
-                // rather than silently waking the main model. The next
-                // occurrence tries again.
-                message: format!("gate check failed: {error}"),
-                output: None,
-                delivery_attempted: false,
-            })?;
+        let mut gate_sessions = fired_sessions;
+        for session_id in &behind.sessions {
+            if !gate_sessions.contains(session_id) {
+                gate_sessions.push(*session_id);
+            }
+        }
+        let decision = run_gate_check(
+            state,
+            schedule,
+            gate,
+            script_output.as_deref(),
+            &gate_sessions,
+        )
+        .await
+        .map_err(|error| RunFailure {
+            // Fail closed: an unreachable gate fails the run visibly
+            // rather than silently waking the main model. The next
+            // occurrence tries again.
+            message: format!("gate check failed: {error}"),
+            output: None,
+            delivery_attempted: false,
+        })?;
 
         record_gate_decision(state, schedule, run.id, &decision).await?;
 
@@ -2717,6 +2730,7 @@ async fn run_gate_check(
     schedule: &Schedule,
     gate: &GateConfig,
     script_output: Option<&str>,
+    caused_by: &[Uuid],
 ) -> Result<GateDecision, GatewayError> {
     let config = state.active_config();
     let (entry_key, model_id) =
@@ -2733,32 +2747,38 @@ async fn run_gate_check(
     digest.script_output = script_output.map(|output| excerpt(output, SCRIPT_EXCERPT_CHARS));
     let prompt = build_gate_prompt(schedule, gate, &digest);
     // The check runs before any turn of the schedule's, so in no session:
-    // a schedule that keeps returning to one conversation has its checks
-    // recorded as that conversation's.
-    let returns_to = match &schedule.session_policy {
-        SessionPolicy::Continuation { session_id } => Some(*session_id),
-        SessionPolicy::Fresh { .. } => None,
-    };
-    let made_for = crate::model_calls::outside_a_session(
+    // keep it with the target conversation and every cause of this firing,
+    // even if the check decides against starting a conversation.
+    let mut candidates = Vec::with_capacity(caused_by.len() + 1);
+    if let SessionPolicy::Continuation { session_id } = &schedule.session_policy {
+        candidates.push(*session_id);
+    }
+    for session_id in caused_by {
+        if !candidates.contains(session_id) {
+            candidates.push(*session_id);
+        }
+    }
+    let made_for = crate::model_calls::outside_a_session_for_any(
         state,
         swage_provider::attribution::ModelCallPurpose::ScheduleCheck,
-        returns_to,
+        &candidates,
     )
     .await;
-    let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
-    let response = swage_provider::attribution::made_for(
-        made_for,
-        provider.complete(CompletionRequest {
-            effort: None,
-            messages: vec![ChatMessage::new(Role::User, prompt)],
-            model: Some(model_id),
-            max_tokens: Some(GATE_MAX_TOKENS),
-            temperature: None,
-            stop_sequences: None,
-            metadata: None,
-            tool_definitions: Vec::new(),
-        }),
-    )
+    let response = swage_provider::attribution::made_for(made_for, async {
+        let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
+        provider
+            .complete(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, prompt)],
+                model: Some(model_id),
+                max_tokens: Some(GATE_MAX_TOKENS),
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: Vec::new(),
+            })
+            .await
+    })
     .await
     .map_err(|error| GatewayError::ValidationError(format!("gate model call failed: {error}")))?;
 

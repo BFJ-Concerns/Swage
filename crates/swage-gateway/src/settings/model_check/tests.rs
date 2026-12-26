@@ -435,6 +435,51 @@ fn found(answer: Option<swage_config::Checked<bool>>) -> Option<bool> {
     answer.expect("the check asked for this").answer
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn immediate_and_queued_model_checks_inherit_all_the_schedule_checks_causes() {
+    use swage_provider::attribution::{MadeFor, made_for};
+    use swage_storage::{ModelCallFilter, SessionStore};
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let topic = gateway.storage.general_scope().await.unwrap().id;
+    let mut sessions = vec![];
+    for _ in 0..2 {
+        sessions.push(
+            gateway
+                .storage
+                .create_session(swage_storage::fixtures::new_session(topic))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    gateway.state.model_checks.start();
+    let check =
+        MadeFor::outside_a_session(ModelCallPurpose::ScheduleCheck, sessions.iter().copied());
+    made_for(check, gateway.use_model())
+        .await
+        .expect("the API was found");
+    gateway.state.model_checks.drained().await;
+    assert!(endpoint.asked() > 1);
+    for sessions in [vec![sessions[0]], vec![sessions[1]], sessions] {
+        let page = gateway
+            .storage
+            .list_model_calls(ModelCallFilter {
+                sessions: Some(sessions),
+                before: None,
+                limit: 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.calls.len(), endpoint.asked());
+    }
+    assert!(gateway.recorded().await.is_empty());
+}
+
 /// The first use of a model asks which API its endpoint answers, the reply
 /// is made in that one, and the next use asks nothing.
 #[tokio::test(flavor = "multi_thread")]

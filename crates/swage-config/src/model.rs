@@ -3096,6 +3096,51 @@ mod tests {
     }
 
     #[test]
+    fn reported_cost_requires_only_cache_counts_that_can_change_the_bill() {
+        use swage_protocol::provider::TokenUsage;
+
+        let mut config = PricingConfig::default();
+        config.models.insert(
+            "m".into(),
+            ModelPricing {
+                input_price_per_mtok: 10_000_000,
+                cache_read_price_per_mtok: Some(1_000_000),
+                cache_write_price_per_mtok: Some(12_000_000),
+                cache_write_long_price_per_mtok: Some(20_000_000),
+                ..Default::default()
+            },
+        );
+        let price = |input, read, written, long| {
+            config.reported_cost(
+                "m",
+                &TokenUsage::new(input, 0).with_cache(read, written, long),
+            )
+        };
+        assert_eq!(price(1_000_000, None, None, None), None);
+        assert_eq!(price(1_000_000, None, Some(0), None), None);
+        assert_eq!(price(1_000_000, Some(0), None, None), None);
+        assert_eq!(price(1_000_000, Some(0), Some(0), None), Some(10_000_000));
+        assert_eq!(price(100, Some(10), Some(50), None), None);
+        assert_eq!(price(100, Some(10), Some(50), Some(0)), Some(1010));
+        assert_eq!(price(100, Some(10), Some(50), Some(20)), Some(1170));
+        assert_eq!(price(100, Some(100), None, None), Some(100));
+        assert_eq!(price(100, None, None, Some(100)), Some(2000));
+        assert_eq!(price(0, None, None, None), Some(0));
+        assert_eq!(price(100, Some(100), Some(1), None), None);
+        let model = config.models.get_mut("m").unwrap();
+        model.cache_read_price_per_mtok = None;
+        model.cache_write_price_per_mtok = None;
+        let usage = TokenUsage::new(100, 0);
+        assert_eq!(config.reported_cost("m", &usage), None);
+        config
+            .models
+            .get_mut("m")
+            .unwrap()
+            .cache_write_long_price_per_mtok = None;
+        assert_eq!(config.reported_cost("m", &usage), Some(1000));
+    }
+
+    #[test]
     fn cached_input_is_priced_at_the_models_cache_prices() {
         use swage_protocol::client::runtime_settings::CachedInput;
 

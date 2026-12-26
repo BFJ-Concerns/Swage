@@ -416,8 +416,11 @@ impl GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
-        let provider =
-            crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let provider = crate::model_calls::checking_for(
+            std::iter::once(session.id).chain(self.work.sessions.iter().copied()),
+            crate::startup::conversation_completion_provider(&self.state, &self.config),
+        )
+        .await;
         let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
@@ -455,6 +458,10 @@ impl GatewayDelegatedContextAssembler {
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
+        if !end_hooks.is_empty() {
+            crate::completion_record::turn_cost::wait_for_hooks(turn_id);
+        }
+        let gateway = self.state.clone();
         let ends = Arc::clone(&self.state.child_turn_ends);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
@@ -462,11 +469,7 @@ impl GatewayDelegatedContextAssembler {
                     return;
                 }
                 let telling = tokio::spawn(async move {
-                    crate::plugin::slot::observe(
-                        &end_hooks,
-                        "turn_end",
-                        serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                    ).await;
+                    super::observe_turn_end(&gateway, &end_hooks, session_id, turn_id, state).await;
                 });
                 if let Err(error) = telling.await {
                     tracing::warn!(%turn_id, %error, "child end-hook task failed");
@@ -974,7 +977,35 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             }) {
                 crate::service::announce_appended_message(&self.state, session_id, message);
             }
-            return Ok(());
+        }
+        // A delegated turn sends its events to this recorder instead of
+        // the ordinary projection loop. Price its rounds and auxiliary calls together.
+        if let AgentEvent::TurnCompleted {
+            turn_id,
+            input_tokens,
+            output_tokens,
+            cached_input,
+            ..
+        } = &event
+        {
+            let prices = self.state.active_config().runtime.pricing;
+            if !prices.models.is_empty()
+                && let Some(snapshot) = self.state.storage.get_snapshot(*turn_id).await?
+            {
+                let report: serde_json::Value = serde_json::from_str(&snapshot)
+                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+                if let Some(cost) = super::projection::compute_turn_cost(
+                    *turn_id,
+                    &report,
+                    &prices,
+                    report["selection"]["model_id"].as_str(),
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input,
+                ) {
+                    self.state.storage.update_cost(*turn_id, cost).await?;
+                }
+            }
         }
         if let AgentEvent::RecordIntegrityLost { turn_id, reason } = &event {
             // Constitutive record loss (record_durability.rs): the child has
@@ -1159,6 +1190,7 @@ pub(crate) async fn track_delegated_session(
                         }
                     };
                     state.child_turn_ends.watch(turn_id);
+                    let _costs = crate::completion_record::turn_cost::TurnCosts::watch(turn_id);
                     let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }
@@ -1843,14 +1875,17 @@ impl DelegationHandler for GatewayDelegationHandler {
             &self.state,
             &target_resolved,
             &selection.model_key,
-            None,
+            Some(work.sessions.clone()),
         )
         .await
         {
             target_resolved = found;
         }
-        let child_provider =
-            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
+        let child_provider = crate::model_calls::checking_for(
+            work.sessions.iter().copied(),
+            crate::startup::conversation_completion_provider(&self.state, &target_resolved),
+        )
+        .await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.

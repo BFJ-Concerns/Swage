@@ -1026,3 +1026,87 @@ async fn deleting_a_conversation_ends_a_hook_still_running_after_its_turn() {
             .is_none()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_hook_completions_settle_the_turn_cost_after_the_reply() {
+    use swage_core::{StreamChunk, TokenUsage};
+    for (held, fails, expected) in [
+        (false, false, Some(13)),
+        (true, false, Some(13)),
+        (false, true, None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let mut config = three_model_config();
+        for name in ["first-upstream", "mock-model"] {
+            config.runtime.pricing.models.insert(
+                name.into(),
+                swage_config::ModelPricing {
+                    input_price_per_mtok: 1_000_000,
+                    output_price_per_mtok: 1_000_000,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut chunks = crate::test_support::provider_witness_chunks();
+        chunks.insert(1, StreamChunk::Usage(TokenUsage::new(9, 2)));
+        let provider = if fails {
+            crate::test_support::MockProvider::with_failing_completions(chunks)
+        } else {
+            crate::test_support::MockProvider::new(chunks)
+        };
+        let recording = crate::completion_record::RecordingProvider::new(
+            Arc::new(provider),
+            storage.clone(),
+            crate::secret::SecretManager::new(storage.clone()),
+        );
+        let (state, session_id) =
+            gateway_for_hooks(root.path(), Arc::new(recording), config, storage).await;
+        attach_end_hook(
+            &state,
+            root.path(),
+            r#"await swage.complete({ messages: [{ role: "user", content: event.turnId }] });"#,
+        )
+        .await;
+        let session = state
+            .storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let turn_id = crate::automated_turn::create_placeholder_turn(
+            &state,
+            session_id,
+            &session.agent_id,
+            "Run me",
+        )
+        .await
+        .unwrap();
+        let end = HeldTurnEnd::default();
+        let mut input = TurnInput::text("Run me");
+        if held {
+            input = input.with_turn_end_held(end.clone());
+        }
+        crate::automated_turn::run_placeholder_turn(&state, session_id, input, turn_id)
+            .await
+            .unwrap();
+        if held {
+            assert_eq!(
+                state
+                    .storage
+                    .get_turn(turn_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .cost_microcents,
+                None
+            );
+            let graph = state.turn_graph.served(Some(session.topic_id)).await;
+            end.tell(&state, session_id, turn_id, graph, ModelFrom::Session)
+                .await;
+        }
+        let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Completed);
+        assert_eq!(turn.cost_microcents, expected, "held={held} fails={fails}");
+    }
+}

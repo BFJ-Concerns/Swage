@@ -419,8 +419,9 @@ pub struct UsageAggregate {
     pub input_tokens: i64,
     #[ts(type = "number")]
     pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Unknown if any included turn has no recorded cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -433,8 +434,9 @@ pub struct RunUsage {
     pub input_tokens: i64,
     #[ts(type = "number")]
     pub output_tokens: i64,
-    #[ts(type = "number")]
-    pub cost_microcents: i64,
+    /// Unknown if any included turn has no recorded cost.
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -721,15 +723,22 @@ pub struct ModelCallSession {
 pub struct ModelCallTotals {
     #[ts(type = "number")]
     pub calls: u64,
-    /// The input of the calls whose provider reported their usage.
-    #[ts(type = "number")]
-    pub input_tokens: u64,
-    #[ts(type = "number")]
-    pub output_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_read_tokens: u64,
-    #[ts(type = "number")]
-    pub cache_write_tokens: u64,
+    /// The input of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<u64>,
+    /// The output of the calls whose provider reported their usage; absent
+    /// where none did.
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<u64>,
+    /// Of the input, what the prompt cache served; absent where no call
+    /// reported cache reads.
+    #[ts(optional, type = "number | null")]
+    pub cache_read_tokens: Option<u64>,
+    /// Of the input, what was written to the prompt cache; absent where no
+    /// call reported cache writes.
+    #[ts(optional, type = "number | null")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Turns among the sessions a list of model calls covers that ran in a
