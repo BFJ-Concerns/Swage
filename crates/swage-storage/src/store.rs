@@ -1783,8 +1783,9 @@ pub trait PluginStore: Send + Sync {
 
     /// Change the grant and record its old and new IDs in one transaction,
     /// with who changed it. An agent's grant is refused unless the secret is
-    /// a managed one of an agent's as the grant is written. A person's grant
-    /// of what an agent had granted makes the grant the person's.
+    /// one an agent stored in Swage or the person's store. Check as the grant
+    /// is written. A person's grant of what an agent had granted makes
+    /// the grant the person's.
     async fn set_plugin_secret_grant(
         &self,
         declaration: &PluginSecretDeclaration,

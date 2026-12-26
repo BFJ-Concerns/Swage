@@ -32,7 +32,7 @@ impl PluginService {
     }
 
     /// Grant or revoke one declared secret, recorded as `caller`'s change.
-    /// An agent grants only a managed secret of an agent's
+    /// An agent grants only a secret an agent stored in either password store
     /// ([`AGENT_OWNER`]), which the store checks as it writes the grant: a
     /// plugin's code reads what it is granted, and an agent may install the
     /// plugin it grants to.
@@ -105,7 +105,7 @@ impl PluginService {
             PluginSecretGrantChange::NotAnAgentsSecret => {
                 Err(PluginServiceError::Refused(format!(
                     "`secret_id` names no stored secret, or one an agent may not grant. An \
-                     agent grants a plugin only a managed secret owned by \"{AGENT_OWNER}\", \
+                     agent grants a plugin only a secret owned by \"{AGENT_OWNER}\", \
                      which is one an agent stored, until the person gives it a value \
                      themselves: from then it is theirs. Any other secret is the person's to \
                      grant on the Plugins page."
