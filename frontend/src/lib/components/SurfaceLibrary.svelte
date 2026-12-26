@@ -371,10 +371,18 @@
     padding: var(--space-4) 0;
   }
 
+  /* The form takes a row of its own under the entry. Its width is the
+     row's, so that it wraps there, and its fields keep to the measure: a
+     form no wider than the measure fits beside the entry's text on a wide
+     page and squeezes it to a few letters a line. */
   .entry-edit {
-    flex-basis: 100%;
+    flex: none;
+    width: 100%;
     display: grid;
     gap: var(--space-3);
+  }
+
+  .entry-edit > * {
     max-width: var(--measure);
   }
 
