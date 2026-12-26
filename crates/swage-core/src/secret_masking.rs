@@ -187,10 +187,14 @@ impl Drop for HeldSecretValue {
 /// `values` as the set holds them: those long enough to mask, longest first
 /// so that a value containing another is masked whole. A key file ends in a
 /// line ending that is lost where the key is quoted, so the set holds each
-/// without it.
+/// without it if that still masks the value. Otherwise only the complete
+/// spelling qualifies, just as the warning in the login list says.
 fn masked_values(mut values: Vec<String>) -> Vec<String> {
     for value in &mut values {
-        value.truncate(value.trim_end_matches(['\r', '\n']).len());
+        let trimmed = value.trim_end_matches(['\r', '\n']);
+        if is_long_enough_to_mask(trimmed) {
+            value.truncate(trimmed.len());
+        }
     }
     values.retain(|value| is_long_enough_to_mask(value));
     values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -1465,6 +1469,20 @@ mod tests {
         );
         assert!(values.holds_any("a third value"));
         assert!(!values.holds_any("a battery staple"));
+    }
+
+    #[test]
+    fn a_fourth_character_that_ends_the_line_still_counts() {
+        let values = RegisteredSecretValues::default();
+        for secret in ["abc\n", "éü\r\n"] {
+            assert!(is_long_enough_to_mask(secret));
+            assert!(!values.covers(secret));
+            values.replace(vec![secret.into()]);
+            assert!(values.covers(secret));
+            let mut text = format!("abc éü {secret}end");
+            assert!(values.mask(&mut text));
+            assert_eq!(text, "abc éü [REDACTED_SECRET]end");
+        }
     }
 
     #[test]
