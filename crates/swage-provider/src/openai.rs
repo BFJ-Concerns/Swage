@@ -505,7 +505,9 @@ struct OpenAiFunctionDef {
 /// Top-level response from POST /chat/completions.
 #[derive(Deserialize, Debug)]
 struct ChatCompletionsResponse {
+    #[serde(default)]
     choices: Vec<Choice>,
+    error: Option<serde_json::Value>,
     #[serde(default)]
     usage: Option<Usage>,
     model: Option<String>,
@@ -855,25 +857,55 @@ impl Refusals {
 
 impl ChatCompletionsRequest {
     fn template_refused(&self, error: &ProviderError) -> bool {
-        let ProviderError::HttpError {
-            status: 400 | 422,
-            body,
-        } = error
-        else {
-            return false;
+        let body = match error {
+            ProviderError::HttpError {
+                status: 400 | 422,
+                body,
+            } => body.as_str(),
+            ProviderError::InvalidResponse(message) => return self.refuses_layout(message),
+            _ => match crate::http::server_error_body(error) {
+                Some(body) => body,
+                None => return false,
+            },
         };
-        let text = body.to_ascii_lowercase();
-        self.messages.iter().skip(1).any(|m| m.role == "system")
-            && (text.contains("system message") || text.contains("system role"))
-            && [
-                "beginning",
-                "first",
-                "only one",
-                "single system",
-                "multiple system",
-            ]
-            .iter()
-            .any(|phrase| text.contains(phrase))
+        // Match the diagnostic, never an echoed request or model output.
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let message = parsed.as_ref().map_or(body, |value| {
+            let error = value.get("error").unwrap_or(value);
+            error["message"]
+                .as_str()
+                .or_else(|| error["detail"].as_str())
+                .or_else(|| error.as_str())
+                .unwrap_or_default()
+        });
+        self.refuses_layout(message)
+    }
+
+    fn refuses_layout(&self, message: &str) -> bool {
+        if !self.messages.iter().skip(1).any(|m| m.role == "system") {
+            return false;
+        }
+        let text = message.to_ascii_lowercase();
+        ["system message", "system role"].iter().any(|role| {
+            text.split_once(role).is_some_and(|(before, after)| {
+                let after = after.strip_prefix('s').unwrap_or(after);
+                before.ends_with("only one ")
+                    || before.ends_with("multiple ")
+                    || before.ends_with("single ")
+                    || [
+                        " must ",
+                        " should ",
+                        " is only allowed ",
+                        " are only allowed ",
+                    ]
+                    .iter()
+                    .any(|prefix| {
+                        after.strip_prefix(prefix).is_some_and(|rule| {
+                            rule.contains("first") || rule.contains("beginning")
+                        })
+                    })
+            })
+        })
     }
 }
 
@@ -935,6 +967,14 @@ impl OpenAiProvider {
                 },
             )
             .await?;
+        if response.choices.is_empty()
+            && let Some(error) = &response.error
+        {
+            let message = stream_error_message(error);
+            return Err(ProviderError::InvalidResponse(
+                crate::provider::without_key(&message, self.config.api_key.as_deref()),
+            ));
+        }
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -2092,6 +2132,15 @@ impl LlmProvider for OpenAiProvider {
                 }
             };
             let departure = crate::call_wrapper::StreamDeparture::default();
+            let resend_here = || {
+                provider.single_system.remember(&body.model);
+                if let Some(correction) = correction {
+                    correction();
+                    false
+                } else {
+                    true
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(
                     ProviderCallPurpose::Round,
@@ -2104,13 +2153,8 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    if body.template_refused(&e) {
-                        provider.single_system.remember(&body.model);
-                        if let Some(correction) = correction {
-                            correction();
-                        } else {
-                            return crate::retry::resend_stream(&provider, request, tx).await;
-                        }
+                    if body.template_refused(&e) && resend_here() {
+                        return crate::retry::resend_stream(&provider, request, tx).await;
                     }
                     return departure.fail(&tx, without_key(crate::http::failure_chunk(e)));
                 }
@@ -2241,14 +2285,24 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            read_on
-                .end(
-                    &tx,
+            // A server can accept the HTTP request and report its template
+            // error in the stream. Honour a wrapper stop before resending,
+            // and never replay a reply that has already produced output.
+            let terminal = read_on
+                .settle(
                     sse_stream.as_mut(),
                     without_key(terminal),
                     metadata.wrapped.as_ref(),
                 )
                 .await;
+            if !output.saw_output
+                && let StreamChunk::Error { message } = &terminal
+                && body.refuses_layout(message)
+                && resend_here()
+            {
+                return crate::retry::resend_stream(&provider, request, tx).await;
+            }
+            let _ = tx.send(terminal);
         })
     }
 }
@@ -3351,6 +3405,160 @@ mod tests {
         assert_ne!(id, crate::test_support::FOREIGN_CALL_ID);
         assert!(id.len() <= 40);
         assert_eq!(messages[3]["tool_call_id"], id);
+    }
+
+    const TEMPLATE_ERROR: &str = r#"{"error":{"code":500,"message":"While executing CallExpression at line 85, column 32: Error: Jinja Exception: System message must be at the beginning.","type":"server_error"}}"#;
+
+    const HELLO_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}"#;
+
+    fn two_system_messages() -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "A"),
+                ChatMessage::new(Role::System, "B"),
+                ChatMessage::new(Role::User, "Hi"),
+            ],
+            ..empty_completion_request()
+        }
+    }
+
+    #[test]
+    fn only_a_layout_diagnostic_changes_the_template() {
+        let provider = OpenAiProvider::from_config(local_provider_config());
+        let body = provider.build_request(&two_system_messages(), false);
+        let refused = |status, reason: &str| {
+            body.template_refused(&crate::http::map_http_error(
+                "local",
+                status,
+                reason.into(),
+                None,
+            ))
+        };
+        for status in [400, 422, 500, 502, 503, 504] {
+            assert!(refused(status, TEMPLATE_ERROR));
+            assert!(refused(status, "Only one system message is allowed"));
+            assert!(!refused(status, "The first system message is too long"));
+            assert!(!refused(status, "Service unavailable"));
+            assert!(!refused(
+                status,
+                r#"{"error":{"message":"Invalid request","input":"System message must be first"}}"#
+            ));
+        }
+        for status in [401, 429, 529] {
+            assert!(!refused(status, TEMPLATE_ERROR));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_template_error_after_output_does_not_change_or_repeat_the_request() {
+        let server = crate::test_support::serve_sse_once(format!(
+            "{}data: {TEMPLATE_ERROR}\n\n",
+            content_frame("Started")
+        ));
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, true);
+        let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+        assert_eq!(reply_of(&chunks), "Started");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("System message"))
+        );
+        assert_eq!(original, provider.provider_request_snapshot(&request, true));
+    }
+
+    async fn correct_template(stream_first: bool, status: &'static str) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = crate::test_support::serve_requests(3, move |body| {
+            let stream = body["stream"] == true;
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert_eq!(body["messages"][1]["role"], "system");
+                if stream && status == "200 OK" {
+                    return (
+                        status,
+                        "text/event-stream",
+                        format!("data: {TEMPLATE_ERROR}\n\n"),
+                    );
+                }
+                return (status, "application/json", TEMPLATE_ERROR.into());
+            }
+            assert_eq!(
+                body["messages"],
+                serde_json::json!([
+                    {"role":"system","content":"A\n\nB"}, {"role":"user","content":"Hi"}
+                ])
+            );
+            if stream {
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    content_frame("Hello") + STOP_FRAMES,
+                )
+            } else {
+                ("200 OK", "application/json", HELLO_REPLY.into())
+            }
+        });
+        let provider = crate::retry::RetryProvider::new(
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url())),
+            crate::retry::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        );
+        for stream in [stream_first, !stream_first] {
+            let request = two_system_messages();
+            if stream {
+                let chunks: Vec<_> = provider.stream(request).collect().await;
+                assert_eq!(reply_of(&chunks), "Hello", "{chunks:?}");
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+            } else {
+                assert_eq!(provider.complete(request).await.unwrap().content, "Hello");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_template_correction_keeps_tool_definitions() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            assert_eq!(body["tools"][0]["function"]["name"], "search");
+            if body["messages"][1]["role"] == "system" {
+                return (
+                    "500 Internal Server Error",
+                    "application/json",
+                    TEMPLATE_ERROR.into(),
+                );
+            }
+            assert_eq!(body["messages"][0]["content"], "A\n\nB");
+            ("200 OK", "application/json", HELLO_REPLY.into())
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let reply = provider.complete_with_tools(ToolCompletionRequest {
+            messages: two_system_messages().messages,
+            model: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![serde_json::json!({"name":"search","description":"Search","parameters":{"type":"object"}})],
+        }).await.unwrap();
+        assert_eq!(reply.content, "Hello");
+    }
+
+    #[tokio::test]
+    async fn template_server_error_whole() {
+        correct_template(false, "500 Internal Server Error").await;
+    }
+
+    #[tokio::test]
+    async fn template_server_error_stream() {
+        correct_template(true, "500 Internal Server Error").await;
+    }
+
+    #[tokio::test]
+    async fn template_server_error_in_successful_response() {
+        correct_template(true, "200 OK").await;
+        correct_template(false, "200 OK").await;
     }
 
     #[tokio::test]

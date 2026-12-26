@@ -128,12 +128,15 @@ struct ResponsesReasoning {
 
 impl ResponsesRequest {
     fn summary_refused(&self, error: &ProviderError) -> bool {
-        let ProviderError::HttpError {
-            status: 400 | 403 | 422,
-            body,
-        } = error
-        else {
-            return false;
+        let (body, server_error) = match error {
+            ProviderError::HttpError {
+                status: 400 | 403 | 422,
+                body,
+            } => (body.as_str(), false),
+            _ => match crate::http::server_error_body(error) {
+                Some(body) => (body, true),
+                None => return false,
+            },
         };
         let Some(reasoning) = self.reasoning.as_ref().filter(|r| r.summary.is_some()) else {
             return false;
@@ -147,8 +150,8 @@ impl ResponsesRequest {
             .map(|value| value.get("error").unwrap_or(value));
         let param = error.and_then(|e| e["param"].as_str()).unwrap_or_default();
         match param {
-            "reasoning.summary" | "summary" => return true,
-            "reasoning" | "" => {}
+            "reasoning.summary" | "summary" if !server_error => return true,
+            "reasoning.summary" | "summary" | "reasoning" | "" => {}
             _ => return false,
         }
         // Structured validation errors often echo the input. Only a path
@@ -171,7 +174,7 @@ impl ResponsesRequest {
             });
         }
         let text = error
-            .map_or(body.as_str(), |e| {
+            .map_or(body, |e| {
                 e["message"]
                     .as_str()
                     .or_else(|| e["detail"].as_str())
@@ -185,6 +188,28 @@ impl ResponsesRequest {
             text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .any(|word| word == key)
         };
+        // A server failure must explicitly reject the field. Merely
+        // mentioning it must not disable summaries on later requests.
+        let rejected = [
+            "unsupported",
+            "not supported",
+            "unknown",
+            "unrecognized",
+            "unrecognised",
+            "unexpected",
+            "invalid",
+            "extra_forbidden",
+            "not permitted",
+            "not allowed",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase));
+        if server_error {
+            return rejected
+                && (text.contains("reasoning.summary")
+                    || matches!(param, "reasoning.summary" | "summary")
+                    || (param == "reasoning" && names("summary")));
+        }
         if text.contains("reasoning summaries")
             || text.contains("summaries of reasoning")
             || names("reasoning_summary")
@@ -203,21 +228,7 @@ impl ResponsesRequest {
         {
             return true;
         }
-        (summary || parent)
-            && [
-                "unsupported",
-                "not supported",
-                "unknown",
-                "unrecognized",
-                "unrecognised",
-                "unexpected",
-                "invalid",
-                "extra_forbidden",
-                "not permitted",
-                "not allowed",
-            ]
-            .iter()
-            .any(|phrase| text.contains(phrase))
+        (summary || parent) && rejected
     }
 }
 
@@ -1889,13 +1900,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_drops_only_the_summary_on_streams_and_whole_replies() {
-        for stream in [true, false] {
-            let server = crate::test_support::serve_requests(2, |body| {
+        for (stream, status) in [
+            (true, "400 Bad Request"),
+            (false, "400 Bad Request"),
+            (true, "500 Internal Server Error"),
+            (false, "500 Internal Server Error"),
+        ] {
+            let server = crate::test_support::serve_requests(2, move |body| {
                 assert_eq!(body["reasoning"]["effort"], "low");
                 assert_eq!(body["include"][0], "reasoning.encrypted_content");
                 if body["reasoning"]["summary"] == "auto" {
                     return (
-                        "400 Bad Request",
+                        status,
                         "application/json",
                         r#"{"error":{"param":"reasoning","message":"Unrecognized key(s) in object: 'summary'"}}"#.into(),
                     );
@@ -2064,10 +2080,12 @@ mod tests {
             status: 400,
             body: "Unsupported parameter reasoning.effort".into()
         }));
-        assert!(!body.summary_refused(&ProviderError::HttpError {
-            status: 500,
-            body: "reasoning.summary".into()
-        }));
+        assert!(!body.summary_refused(&crate::http::map_http_error(
+            "local",
+            500,
+            "reasoning.summary".into(),
+            None
+        )));
         assert!(!body.summary_refused(&ProviderError::HttpError {
             status: 422,
             body: r#"{"detail":[{"loc":["body","input"],"input":"unsupported reasoning.summary"}]}"#.into()
