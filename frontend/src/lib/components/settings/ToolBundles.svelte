@@ -38,6 +38,9 @@
   function nameProblem(name: string, renaming?: string): string | null {
     if (name === "") return "A bundle needs a name.";
     if (/[*?[]/.test(name)) return "Choose a bundle name without pattern characters (*, ? or [).";
+    if (renaming && !known && rules.some((list) => list.includes(renaming))) {
+      return "Wait for the tool list or try loading it again before renaming this bundle. A tool may share either name.";
+    }
     if (renaming && tools.some((tool) => tool.value === name)
         && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
       return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;

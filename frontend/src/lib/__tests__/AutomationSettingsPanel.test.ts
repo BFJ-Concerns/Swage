@@ -202,3 +202,21 @@ it("refuses a bundle rename that would grant another tool", () => {
   expect(field.value).toBe("research");
   expect(document.querySelector('[role="alert"]')).toHaveTextContent("would change access");
 });
+
+for (const list of ["allow", "deny"] as const) {
+  it.each([["shell", "research"], ["research", "shell"]])(`protects ${list} rules when renaming %s to %s without a catalogue`, (from, to) => {
+    const settings = emptySettings();
+    settings.tools.require_approval = [];
+    settings.tools[list] = [from];
+    settings.tools.bundles = { [from]: ["web_search"] };
+    component = mount(AutomationSettingsPanel, { target: document.body, props: { settings, choices: null } });
+    flushSync();
+    const field = document.querySelector<HTMLInputElement>(`[aria-label="Name of the bundle ${from}"]`)!;
+    field.value = to;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    expect(field.value).toBe(from);
+    expect(document.querySelector('[role="alert"]')).toHaveTextContent("tool list");
+    expect(settings.tools[list]).toEqual([from]);
+  });
+}
