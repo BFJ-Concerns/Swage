@@ -85,7 +85,7 @@
           {/each}
         </select>
         {#if automatic && defaultModel}
-          <p class="setting-note automatic-default">Chosen automatically from available models. Select a model to keep your own choice.</p>
+          <p class="setting-note automatic-default">Chosen automatically from available models, and replaced if it stops being offered. Select a model to keep your own choice.</p>
         {/if}
       {:else}
         <p class="settings-empty">No models yet. Add a provider below and its models appear here.</p>

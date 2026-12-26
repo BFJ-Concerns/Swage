@@ -65,11 +65,12 @@ describe("CommandsPanel", () => {
   });
 
   it.each([
-    { topicId: "topic-1", message: "No commands for this topic." },
-    { topicId: null, message: "No commands for General." },
-  ])("shows '$message' without a selected detail", async ({ topicId, message }) => {
+    { topicId: "topic-1", generalName: undefined, message: "No commands for this topic." },
+    { topicId: null, generalName: undefined, message: "No commands for General." },
+    { topicId: null, generalName: "Everyday", message: "No commands for Everyday." },
+  ])("shows '$message' without a selected detail", async ({ topicId, generalName, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(CommandsPanel, { target: document.body, props: { topicId } });
+    component = mount(CommandsPanel, { target: document.body, props: { topicId, ...(generalName ? { generalName } : {}) } });
     await vi.waitFor(() => expect(document.querySelector('section[aria-label="Available commands"]')?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();

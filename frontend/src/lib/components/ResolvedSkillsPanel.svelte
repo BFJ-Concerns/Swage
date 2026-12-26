@@ -10,9 +10,10 @@
   interface Props {
     topicId: string | null;
     presentation: Presentation;
+    generalName?: string;
   }
 
-  let { topicId, presentation }: Props = $props();
+  let { topicId, presentation, generalName = "General" }: Props = $props();
   let skills = $state<SkillItem[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -83,7 +84,7 @@
   {:else if error}
     <p class="catalogue-state error" role="alert">{error}</p>
   {:else if skills.length === 0}
-    <p class="catalogue-state">No {resourceName} for {topicId ? "this topic" : "General"}.</p>
+    <p class="catalogue-state">No {resourceName} for {topicId ? "this topic" : generalName}.</p>
   {:else}
     <div class="catalogue-list" role="list" aria-label={listLabel}>
       {#each skills as skill (skill.name)}

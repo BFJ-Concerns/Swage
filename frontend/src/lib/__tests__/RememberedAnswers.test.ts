@@ -102,7 +102,7 @@ it("says whose work an agent's answer leaves out", async () => {
   component = mount(RememberedAnswers, { target: document.body, props: {} });
   await settle();
   expect(lines()).toEqual([
-    "Run shell everywhere, except in the work of the agent that answered: the session “Review the queue” and the sessions it started or came from",
-    "Run shell everywhere, except in the work of the agent that answered: session s2 and the sessions it started or came from",
+    "Run shell everywhere, except in the work of the agent that answered (the session “Review the queue” and every other session in the same work tree)",
+    "Run shell everywhere, except in the work of the agent that answered (session s2 and every other session in the same work tree)",
   ]);
 });

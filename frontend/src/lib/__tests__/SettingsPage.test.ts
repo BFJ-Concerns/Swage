@@ -2284,7 +2284,7 @@ describe("SettingsPage", () => {
     settings.default_model_automatic = true;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
-    expect(document.querySelector(".automatic-default")?.textContent).toBe("Chosen automatically from available models. Select a model to keep your own choice.");
+    expect(document.querySelector(".automatic-default")?.textContent).toBe("Chosen automatically from available models, and replaced if it stops being offered. Select a model to keep your own choice.");
 
     choose(document.querySelector<HTMLSelectElement>("#default-model")!, settings.default_model);
     await waitForSaveCall();

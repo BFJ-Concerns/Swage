@@ -68,7 +68,7 @@ it("says what each tool a rule names does, and which entry the installation does
     .map((entry) => entry.querySelector(".what")!.textContent!.replace(/\s+/g, " ").trim());
 
   expect(entries("Tool allow rules")).toEqual([
-    "* All standard tools (excludes sensitive tools that must be named explicitly).",
+    "* All standard tools (excludes sensitive tools, which must be granted by name or through a bundle).",
     "research Stands for web_search, web_fetch.",
   ]);
   expect(entries("Tool deny rules")).toEqual([

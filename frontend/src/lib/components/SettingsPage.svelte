@@ -718,9 +718,9 @@
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
     {:else if tab === "commands"}
-      <CommandsPanel topicId={scopeTopicId} />
+      <CommandsPanel topicId={scopeTopicId} {generalName} />
     {:else if tab === "skills"}
-      <SkillsPanel topicId={scopeTopicId} />
+      <SkillsPanel topicId={scopeTopicId} {generalName} />
     {:else if tab === "memory"}
       <MemoryPanel {topics} {generalName} page={memoryPage} />
     {:else if tab === "plugins"}

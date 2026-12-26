@@ -132,7 +132,7 @@
           {#if selected.description}<div><dt>What it is for</dt><dd>{selected.description}</dd></div>{/if}
           <div><dt>Instructions</dt><dd>{selected.instructions || "None"}</dd></div>
           <div><dt>Model</dt><dd>{selected.model_id ? nameWithKey(selected.model_id, selected.model_catalogue?.offered ?? {}) : "Default model (or the parent session's model when delegated)"}</dd></div>
-          {#if selected.light_work}<div><dt>Work</dt><dd>{selected.model_id ? "Light work (overridden by its own model)" : "Light work (uses the Light work model when set)"}</dd></div>{/if}
+          {#if selected.light_work}<div><dt>Work</dt><dd>{selected.model_id ? "Light work (overridden by its own model)" : "Light work (delegated runs use the Light work model when set)"}</dd></div>{/if}
           <div><dt>Tool permissions</dt><dd>{#if selected.tool_permissions == null}Installation default{:else}<pre>{formatted(selected.tool_permissions)}</pre>{/if}</dd></div>
           {#if selected.tools_without_effect?.length}<div><dt>Tools it does not get</dt><dd>Named above, but not given to this agent:<ToolsWithoutEffect tools={selected.tools_without_effect} /></dd></div>{/if}
           <div><dt>Skills</dt><dd>{selected.skills.length ? selected.skills.join(", ") : "None"}</dd></div>

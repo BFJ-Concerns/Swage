@@ -50,9 +50,11 @@
     deleteTopic?: (topicId: string) => Promise<unknown>;
     /** What each model is called in place of its catalogue key. */
     modelNames?: Record<string, string>;
+    /** The default topic's current display name. */
+    generalName?: string;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {} }: Props = $props();
+  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {}, generalName = "General" }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -66,7 +68,7 @@
   // Where a library surface was saved from, by name.
   function savedFrom(entry: LibraryEntrySummary): string {
     if (entry.origin_topic_deleted) return "a topic since deleted";
-    if (!entry.origin_topic_id) return topic?.isGeneral ? "this topic" : "General";
+    if (!entry.origin_topic_id) return topic?.isGeneral ? "this topic" : generalName;
     return entry.origin_topic_id === topic?.id ? "this topic" : "another topic";
   }
 
@@ -562,7 +564,7 @@
                 {#if workspace.is_missing}
                   <div class="missing-workspace">
                     {#if workspace.leads_to}
-                      <p class="notice warning"><span>This path now points to <span class="path">{workspace.leads_to}</span>, not the folder you attached. Agents cannot access it until you update the path below.{workspace.permissions.includes("write") ? "" : " Files there stay read-only."}</span></p>
+                      <p class="notice warning"><span>This path now points to <span class="path">{workspace.leads_to}</span>, not the folder you attached. Agents cannot access it until you update the path below or approve an agent's request to relink it.{workspace.permissions.includes("write") ? "" : " Files there stay read-only."}</span></p>
                     {:else}
                       <p class="notice warning"><span>This folder is no longer at this path. Enter its new path if it moved.</span></p>
                     {/if}

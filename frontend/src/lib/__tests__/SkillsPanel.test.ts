@@ -82,11 +82,12 @@ describe("SkillsPanel", () => {
   });
 
   it.each([
-    { topicId: "topic-1", message: "No skills for this topic." },
-    { topicId: null, message: "No skills for General." },
-  ])("shows an empty result without a selected detail ($message)", async ({ topicId, message }) => {
+    { topicId: "topic-1", generalName: undefined, message: "No skills for this topic." },
+    { topicId: null, generalName: undefined, message: "No skills for General." },
+    { topicId: null, generalName: "Everyday", message: "No skills for Everyday." },
+  ])("shows an empty result without a selected detail ($message)", async ({ topicId, generalName, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(SkillsPanel, { target: document.body, props: { topicId } });
+    component = mount(SkillsPanel, { target: document.body, props: { topicId, ...(generalName ? { generalName } : {}) } });
     const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
     await vi.waitFor(() => expect(catalogue?.textContent?.trim()).toBe(message));
 
