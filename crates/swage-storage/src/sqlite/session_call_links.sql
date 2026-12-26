@@ -10,10 +10,10 @@ CREATE TEMP VIEW session_ancestors AS
 
 CREATE TEMP VIEW firing_ancestors AS
     SELECT e.id AS source, ancestor.value AS parent,
-           CASE e.entity_kind WHEN 'workflow_run' THEN 'run' ELSE 'session' END AS kind,
+           CASE e.entity_kind WHEN 'workflow_run' THEN 'run' ELSE e.entity_kind END AS kind,
            e.entity_id AS child
     FROM main.audit_events AS e, json_each(e.metadata_json, '$.sessions') AS ancestor
-    WHERE e.entity_kind IN ('session', 'workflow_run') AND e.event_kind = 'work_behind'
+    WHERE e.entity_kind IN ('session', 'workflow_run', 'turn') AND e.event_kind = 'work_behind'
       AND json_type(e.metadata_json, '$.sessions') = 'array' AND ancestor.type = 'text';
 
 CREATE TEMP TABLE call_links (
@@ -28,6 +28,33 @@ CREATE INDEX temp.call_links_parent ON call_links(parent, kind, child);
 
 INSERT OR IGNORE INTO call_links SELECT 'sessions', * FROM session_ancestors;
 INSERT OR IGNORE INTO call_links SELECT 'audit_events', * FROM firing_ancestors;
+
+-- A continued conversation keeps its own unrelated calls. Index just
+-- the calls on turns another session set going. The turn's work is
+-- recorded before the turn starts, including when a queued brief runs.
+CREATE INDEX temp.caused_turns ON call_links(child) WHERE kind = 'turn';
+CREATE TEMP TABLE turn_calls (
+    turn_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (turn_id, event_id)
+) WITHOUT ROWID;
+INSERT INTO turn_calls
+    SELECT turn_id, event_id FROM main.model_calls
+    WHERE session_id IN (
+        SELECT e.session_id FROM call_links AS link
+        JOIN main.audit_events AS e ON e.id = link.source WHERE link.kind = 'turn'
+    ) AND turn_id IN (SELECT child FROM call_links WHERE kind = 'turn');
+
+CREATE TEMP TRIGGER turn_call_added AFTER INSERT ON main.model_calls
+WHEN NEW.turn_id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM call_links WHERE kind = 'turn' AND child = NEW.turn_id
+) BEGIN
+    INSERT INTO turn_calls VALUES (NEW.turn_id, NEW.event_id);
+END;
+CREATE TEMP TRIGGER turn_call_removed AFTER DELETE ON main.model_calls
+WHEN OLD.turn_id IS NOT NULL BEGIN
+    DELETE FROM turn_calls WHERE turn_id = OLD.turn_id AND event_id = OLD.event_id;
+END;
 
 CREATE TEMP TRIGGER session_links_added AFTER INSERT ON main.sessions
 WHEN NEW.origin_kind != 'direct' BEGIN

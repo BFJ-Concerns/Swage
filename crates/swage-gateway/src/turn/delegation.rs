@@ -1836,7 +1836,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             &self.state,
             &target_resolved,
             &selection.model_key,
-            None,
+            Some(work.sessions.clone()),
         )
         .await
         {

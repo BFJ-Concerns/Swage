@@ -271,26 +271,27 @@ fn can_be_asked(protocol: &Protocol) -> bool {
 /// request can be made to it, and have the rest found out later. Returns
 /// `config` with what was found, where something was.
 ///
-/// The requests are made as the work of `session`, or where it is `None`
-/// of the session the caller runs in.
+/// The requests belong to the supplied sessions, or to the caller's
+/// current attribution if none was supplied.
 pub(crate) async fn before_use(
     state: &AppState,
     config: &ResolvedConfig,
     key: &str,
-    session: Option<Uuid>,
+    sessions: Option<Vec<Uuid>>,
 ) -> Option<ResolvedConfig> {
     if !state.model_checks.started.load(Ordering::Acquire) {
         return None;
     }
     let target = Target::of(config, key)?;
-    let sessions = match session
-        .or_else(|| swage_provider::attribution::current_attribution().map(|a| a.session_id))
-    {
-        Some(session) => vec![session],
-        None => swage_provider::attribution::current_purpose()
-            .map(|purpose| purpose.causing_sessions().to_vec())
-            .unwrap_or_default(),
-    };
+    let sessions = sessions.unwrap_or_else(|| {
+        if let Some(attribution) = swage_provider::attribution::current_attribution() {
+            vec![attribution.session_id]
+        } else {
+            swage_provider::attribution::current_purpose()
+                .map(|purpose| purpose.causing_sessions().to_vec())
+                .unwrap_or_default()
+        }
+    });
     let served = if target.endpoint.asks_which_api() && target.known_api().is_none() {
         // A task of its own, so that a turn stopped meanwhile leaves the
         // answer to the next.

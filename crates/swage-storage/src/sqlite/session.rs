@@ -472,6 +472,7 @@ impl SessionStore for SqliteStorage {
                      SELECT links.kind, links.child
                        FROM work JOIN call_links AS links
                          ON work.kind = 'session' AND links.parent = work.id
+                        AND links.kind IN ('session', 'run')
                      UNION
                      SELECT 'run', run.id
                        FROM work JOIN workflow_runs AS run

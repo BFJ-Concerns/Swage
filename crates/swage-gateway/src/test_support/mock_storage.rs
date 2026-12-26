@@ -5167,11 +5167,32 @@ impl swage_storage::store::AuditStore for MockStorage {
             .filter(|call| match (&filter.sessions, call.session_id) {
                 (Some(sessions), Some(session)) => {
                     sessions.contains(&session)
-                        || db.audit_events.iter().any(|event| {
-                            event.event_kind == swage_storage::model::MODEL_CALL_CAUSE_EVENT
-                                && event.entity_id == call.id
-                                && event.session_id.is_some_and(|id| sessions.contains(&id))
-                        })
+                        || db
+                            .audit_events
+                            .iter()
+                            .any(|event| match event.event_kind.as_str() {
+                                swage_storage::model::MODEL_CALL_CAUSE_EVENT => {
+                                    event.entity_id == call.id
+                                        && event.session_id.is_some_and(|id| sessions.contains(&id))
+                                }
+                                crate::work_behind::EVENT_KIND
+                                    if event.entity_kind == crate::work_behind::TURN =>
+                                {
+                                    event.session_id == Some(session)
+                                        && call
+                                            .call
+                                            .turn_id
+                                            .is_some_and(|id| id.to_string() == event.entity_id)
+                                        && event.metadata["sessions"].as_array().is_some_and(
+                                            |parents| {
+                                                sessions.iter().any(|id| {
+                                                    parents.contains(&serde_json::json!(id))
+                                                })
+                                            },
+                                        )
+                                }
+                                _ => false,
+                            })
                 }
                 (None, None) => true,
                 _ => false,

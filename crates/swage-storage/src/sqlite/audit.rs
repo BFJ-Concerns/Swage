@@ -483,9 +483,15 @@ impl AuditStore for SqliteStorage {
                         .join(", ");
                     predicates.push(format!("session_id IN ({ids})"));
                     let cause = crate::model::MODEL_CALL_CAUSE_EVENT;
+                    // A continuation shares its turn's calls, never the
+                    // host's other turns. Several firings may share a turn.
                     let links = format!(
                         "SELECT entity_id FROM audit_events
-                        WHERE session_id IN ({ids}) AND event_kind = '{cause}'"
+                        WHERE session_id IN ({ids}) AND event_kind = '{cause}'
+                        UNION ALL
+                        SELECT calls.event_id FROM call_links AS link
+                        JOIN turn_calls AS calls ON calls.turn_id = link.child
+                        WHERE link.parent IN ({ids}) AND link.kind = 'turn'"
                     );
                     // Keep the common case on the session index. An OR here
                     // forces SQLite to sort a session's entire call history.
@@ -1337,6 +1343,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(of_no_sessions, ModelCallPage::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn model_calls_of_a_continuation_include_only_the_turn_it_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let storage = SqliteStorage::open(&path).unwrap();
+        let runner = session(&storage).await;
+        let creator = session(&storage).await;
+        let host = session(&storage).await;
+        let turn = uuid::Uuid::new_v4();
+        for parent in [runner, creator] {
+            storage
+                .create_audit_event(NewAuditEvent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    session_id: Some(host),
+                    entity_kind: "turn".into(),
+                    entity_id: turn.to_string(),
+                    event_kind: "work_behind".into(),
+                    summary: "Fired".into(),
+                    metadata: serde_json::json!({"sessions":[parent]}),
+                })
+                .await
+                .unwrap();
+        }
+        for (id, turn_id) in [
+            ("before", Some(uuid::Uuid::new_v4())),
+            ("summary", Some(turn)),
+            ("reply", Some(turn)),
+            ("after", None),
+        ] {
+            storage
+                .record_model_call(
+                    completion(id, Some(host)),
+                    NewModelCall {
+                        turn_id,
+                        input_tokens: Some(5),
+                        ..call("fixture", "finished")
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        let query = |sessions| ModelCallFilter {
+            sessions: Some(sessions),
+            before: None,
+            limit: 1,
+        };
+        let first = storage.list_model_calls(query(vec![runner])).await.unwrap();
+        assert_eq!(first.totals.calls, 2);
+        assert_eq!(first.totals.input_tokens, Some(10));
+        assert_eq!(first.calls[0].id, "reply");
+        assert_eq!(first.calls[0].session_id, Some(host));
+        assert_eq!(
+            storage
+                .list_sessions_set_going_by(runner)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(storage);
+        let storage = SqliteStorage::open(&path).unwrap();
+        let next = storage
+            .list_model_calls(ModelCallFilter {
+                before: Some(AuditCursor {
+                    created_at: first.calls[0].ended_at,
+                    id: "reply".into(),
+                }),
+                ..query(vec![runner, creator])
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.calls[0].id, "summary");
+        assert_eq!(next.totals, first.totals);
+        assert_eq!(
+            storage
+                .list_model_calls(query(vec![host, runner]))
+                .await
+                .unwrap()
+                .totals
+                .calls,
+            4
+        );
+        storage.delete_session(runner).await.unwrap();
+        assert_eq!(
+            storage
+                .list_model_calls(query(vec![creator]))
+                .await
+                .unwrap()
+                .totals,
+            first.totals
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

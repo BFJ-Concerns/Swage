@@ -971,7 +971,7 @@ async fn coordinate_turn(
                 state,
                 &config,
                 &model_key,
-                Some(session_id),
+                Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()),
             )
         }) => found,
     };
