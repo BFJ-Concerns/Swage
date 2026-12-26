@@ -224,16 +224,20 @@ met with it.
 
 ### Older servers
 
-A server with nothing newer than TLS 1.2 and its older algorithms (RSA or
-finite-field Diffie-Hellman key exchange, CBC cipher suites, SHA-1
-signatures) connects with nothing to set, as it does for the programs on a
-current Windows, Debian or Ubuntu. Swage asks for its usual algorithms first
-and for the older ones only when a server has none of those, so a server that
-is brought up to date is met on its new algorithms from the next connection.
+Swage connects with nothing to set to any server that a current Windows,
+Debian or Ubuntu would connect to for the programs it runs. That includes one
+with nothing newer than TLS 1.0 or 1.1, and one with only older algorithms:
+RSA or finite-field Diffie-Hellman key exchange, AES-CCM or CBC cipher suites,
+or SHA-1 signatures. Swage asks for its usual algorithms first and for the
+older ones only when a server has none of those, so a server that is brought
+up to date is met on its new algorithms from the next connection. Someone on
+the network between can stop a connection from being made, but can't bring a
+server down to an older TLS version than the newest it has.
 
-A server too old even for those systems, such as one that has only TLS 1.0 or
-1.1, is refused, and the error says what it offers. You can have Swage connect
-to it all the same:
+A server too old even for those systems is refused, and the error says what it
+offers. That is one whose only cipher suites use RC4, for instance, or whose
+key is an RSA one shorter than 1024 bits. You can have Swage connect to it all
+the same:
 
 1. Open **Settings → Tools** and find **Old servers**.
 2. Add the server on a line of its own, as `printer.example`, or as

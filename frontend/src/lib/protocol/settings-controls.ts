@@ -166,7 +166,7 @@ export const settingsControls = [
     "fields": {
       "old_servers": {
         "default": [],
-        "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+        "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Most old servers, including those with only TLS 1.0 or 1.1, need no line here: add one when an error says that Swage refused it as too old. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
         "items": {
           "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
           "type": "string"

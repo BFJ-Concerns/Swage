@@ -388,7 +388,7 @@ async fn an_older_session_is_described_with_no_group_where_it_has_none() {
 
 #[tokio::test]
 async fn a_server_too_old_to_connect_to_is_refused_before_any_wrapper_is_asked() {
-    let peer = test_peer::old::serve(test_peer::old::OldPeer::tls10()).await;
+    let peer = test_peer::old::serve(test_peer::old::OldPeer::rc4()).await;
     let checking = Checking::trusting(test_peer::trusting(&[&peer.root]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
     let error = send(
@@ -405,7 +405,9 @@ async fn a_server_too_old_to_connect_to_is_refused_before_any_wrapper_is_asked()
     };
     assert_eq!(error.stage, ConnectionStage::Opening);
     assert!(
-        error.message.contains("the best it offers is TLS 1.0"),
+        error
+            .message
+            .contains("the best it offers is the TLS_RSA_WITH_RC4_128_SHA cipher suite"),
         "{error}"
     );
     assert!(checking.told.lock().unwrap().is_empty());

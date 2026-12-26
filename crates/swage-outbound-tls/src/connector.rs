@@ -4,7 +4,9 @@
 //! fails that handshake as an old one does is it dialled again and asked in
 //! the older ways ([`crate::old_ways`]):
 //!
-//! 1. on what a current mainstream operating system accepts by default;
+//! 1. on what a current mainstream operating system accepts by default, from
+//!    TLS 1.0 up. A server that then exchanges too short a finite-field key is
+//!    asked once more for another key exchange;
 //! 2. where the server has nothing of that either, on whatever this OpenSSL
 //!    speaks. What this makes is kept only for a server a person has allowed
 //!    ([`crate::allow_old_servers`]). For any other it is closed with nothing
@@ -13,11 +15,14 @@
 //! Each of those hellos still offers everything rustls did, ahead of the old,
 //! so a failure somebody between Swage and the server brought about gains
 //! them nothing: a server that has better chooses it, and that session is
-//! dropped and the first failure told ([`Session::is_old`]). One kind of
-//! server is an exception. A server that has only TLS 1.2, and itself prefers
-//! an old suite to a strong one it also has, chooses the old one when it is
-//! offered both. Such a server is met on the strong suite while its first
-//! handshake is let through.
+//! dropped and the first failure told ([`Session::is_old`]). The version is
+//! no different: every hello offers TLS 1.3 and 1.2 with whatever is older,
+//! none is ever sent that leaves them out, and a hello altered on its way to
+//! leave them out fails the handshake. One kind of server is an exception. A
+//! server that itself prefers an old suite to a strong one it also has, in
+//! the newest version it has, chooses the old one when it is offered both.
+//! Such a server is met on the strong suite while its first handshake is let
+//! through.
 //!
 //! Nothing is remembered of a server between connections, so one that is
 //! brought up to date is met on its new algorithms the next time.
@@ -82,8 +87,8 @@ impl Connector {
     /// A secured connection to `host` on `port`, its peer verified as `host`.
     ///
     /// `dial` opens a connection to the server with nothing yet sent on it.
-    /// It is called once, and up to twice more for a server that is or seems
-    /// old.
+    /// It is called once, and up to three times more for a server that is or
+    /// seems old.
     pub async fn connect<S, E, Dialling>(
         &self,
         host: &str,
@@ -111,7 +116,7 @@ impl Connector {
         // shows it was the server's age.
         for terms in [Terms::CurrentSystems, Terms::Anything] {
             let stream = dial().await.map_err(ConnectError::Dial)?;
-            let old = match self.old_ways.handshake(terms, host, stream).await {
+            let mut old = match self.old_ways.handshake(terms, host, stream).await {
                 Ok(old) => old,
                 Err(OldWaysError::Refused(error)) => {
                     tracing::debug!(host, port, ?terms, error, "no older TLS session either");
@@ -125,6 +130,15 @@ impl Connector {
                     break;
                 }
             };
+            if old.session().has_short_finite_field() {
+                let without = Terms::CurrentSystemsWithoutFiniteFields;
+                let stream = dial().await.map_err(ConnectError::Dial)?;
+                if let Ok(other) = self.old_ways.handshake(without, host, stream).await
+                    && other.session().beyond_current().is_empty()
+                {
+                    old = other;
+                }
+            }
             if !old.session().is_old() {
                 break;
             }
