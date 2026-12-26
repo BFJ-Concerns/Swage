@@ -7,8 +7,8 @@ import type { ServerEvent } from "../types";
 
 type MountedComponent = ReturnType<typeof mount>;
 
-function runDetail(state: string, holds: unknown[] = []) {
-  return { run: { id: "run-1", state }, journal: [], holds };
+function runDetail(state: string, open_decisions = 0) {
+  return { state, open_decisions };
 }
 
 function answering(...bodies: (object | null)[]) {
@@ -57,7 +57,7 @@ describe("WorkflowRunStanding", () => {
     component = mount(WorkflowRunStanding, { target: document.body, props: { runId: "run-1", channelFactory: signals.factory } });
     await vi.waitFor(() => expect(document.querySelector(".standing")?.textContent).toBe("Failed"));
     expect(document.querySelector(".standing")?.classList.contains("trouble")).toBe(true);
-    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/workflow-runs/run-1", { method: "GET" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/workflow-runs/run-1/standing", { method: "GET" });
     expect(signals.close).toHaveBeenCalledOnce();
   });
 
@@ -65,7 +65,7 @@ describe("WorkflowRunStanding", () => {
     vi.useFakeTimers();
     const fetch = answering(
       runDetail("running"),
-      runDetail("parked", [{ id: "hold-1", run_id: "run-1", seq: 1, content: "Ship?", verdicts: ["ship", "hold"], state: "open", raised_at: "2026-09-02T10:00:00Z", rejections: [] }]),
+      runDetail("parked", 1),
       runDetail("completed"),
     );
     const signals = channel();
@@ -93,6 +93,17 @@ describe("WorkflowRunStanding", () => {
     await vi.waitFor(() => expect(document.querySelector(".standing")?.textContent).toBe("No longer kept"));
     flushSync();
     expect(signals.close).toHaveBeenCalledOnce();
+  });
+
+  it("lets the person end the run left going after Stop", async () => {
+    const fetch = answering(runDetail("running"), {}, runDetail("cancelled"));
+    component = mount(WorkflowRunStanding, { target: document.body, props: { runId: "run-1", notice: true, channelFactory: channel().factory } });
+    await vi.waitFor(() => expect(document.querySelector("button")?.textContent).toBe("Cancel run"));
+    expect(document.querySelector("a")?.getAttribute("href")).toBe("/workflow-runs/run-1");
+    document.querySelector("button")!.click();
+    await vi.waitFor(() => expect(document.querySelector(".standing")?.textContent).toBe("Cancelled"));
+    expect(fetch.mock.calls[1][0]).toBe("/api/workflow-runs/run-1/cancel");
+    expect(document.querySelector("button")).toBeNull();
   });
 
   it("closes its subscription when the card goes", async () => {

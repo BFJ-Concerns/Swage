@@ -114,6 +114,62 @@ pub(crate) async fn deliver_on_arrival(
     .await
 }
 
+/// A run can end on an idle thread, or during another reply. At boot
+/// recover any notices left between recording the ending and delivery.
+pub(crate) async fn deliver_workflow_arrivals(state: &AppState, run_id: Option<Uuid>) {
+    let pending = match state.storage.pending_workflow_notices(None, run_id).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(%error, "could not find workflow notices waiting for delivery");
+            return;
+        }
+    };
+    let threads: std::collections::HashSet<_> =
+        pending.into_iter().map(|notice| notice.thread_id).collect();
+    for thread in threads {
+        if let Err(error) = deliver_on_arrival(state, thread).await {
+            tracing::warn!(%error, %thread, "could not deliver a workflow notice");
+        }
+    }
+}
+
+async fn deliver_workflow_notices(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    thread_id: Uuid,
+) -> Result<(), GatewayError> {
+    // Re-read under the same thread gate as detached workers. The message
+    // and its run link are written together, so a retry sees the receipt.
+    for notice in state
+        .storage
+        .pending_workflow_notices(Some(thread_id), None)
+        .await?
+    {
+        let id = notice.run_id;
+        let content = match notice.state.as_str() {
+            "completed" => format!("Workflow run {id} finished."),
+            "failed" => format!("Workflow run {id} failed."),
+            "cancelled" => format!("Workflow run {id} was cancelled."),
+            _ => format!("The reply was stopped. Workflow run {id} was still in progress."),
+        };
+        crate::service::record_platform_message(
+            state,
+            PlatformMessage {
+                session_id,
+                thread_id,
+                turn_id: notice.stopped_turn,
+                origin: MessageOrigin::Workflow,
+                content,
+                agent_id: agent_id.to_owned(),
+            },
+            Some(id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn deliver_waiting(
     state: &AppState,
     session_id: Uuid,
@@ -125,6 +181,12 @@ async fn deliver_waiting(
     // read makes its own delivery once the gate is free.
     let turns = state.storage.list_turns_by_thread(thread_id).await?;
     let turn_running = turns.last().is_some_and(|turn| !turn.state.is_terminal());
+    if (!turn_running || matches!(point, DeliveryPoint::Turn(_)))
+        && let Err(error) = deliver_workflow_notices(state, session_id, agent_id, thread_id).await
+    {
+        // Retry on the next delivery without holding up delegated results.
+        tracing::warn!(%error, %thread_id, "could not deliver workflow notices");
+    }
     let pending_results = swage_agent::mailbox::pending_results(&state.storage, agent_id)
         .await
         .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;

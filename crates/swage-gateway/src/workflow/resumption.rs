@@ -434,6 +434,7 @@ pub(crate) fn spawn_workflow_wake_loop(
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        crate::turn::deliver_workflow_arrivals(&state, None).await;
         loop {
             resume_owed_workflow_runs(&state).await;
             tokio::select! {

@@ -189,6 +189,19 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
     .expect("list open holds");
     assert_eq!(listed["holds"].as_array().expect("holds").len(), 1);
     let hold_id = listed["holds"][0]["id"].as_str().expect("hold id");
+    let status = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        Some(started.id),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["runs"][0]["holds"][0]["id"], hold_id);
+    assert_eq!(
+        storage.workflow_run_standing(started.id).await.unwrap(),
+        Some(("parked".into(), 1))
+    );
     assert_eq!(listed["holds"][0]["content"], "Ship the release?");
     assert_eq!(
         listed["holds"][0]["verdicts"],
@@ -202,6 +215,7 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
             "hold_id": hold_id,
             "verdict": "ship",
             "agent_id": "spoofed",
+            "note": "  Checks passed  ",
         }),
         &context,
     )
@@ -222,6 +236,7 @@ async fn a_held_run_parks_until_an_agent_answers_it_through_the_tool() {
     let hold = &detail.holds[0];
     assert!(matches!(hold.state, WorkflowRunHoldState::Answered));
     assert_eq!(hold.verdict.as_deref(), Some("ship"));
+    assert_eq!(hold.note.as_deref(), Some("Checks passed"));
     let answered_by = hold.answered_by.as_ref().expect("answering source");
     assert_eq!(answered_by.surface, "agent");
     assert_eq!(answered_by.agent_id.as_deref(), Some("decider"));

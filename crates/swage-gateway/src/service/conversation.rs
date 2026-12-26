@@ -55,6 +55,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
         client_id: message.client_id,

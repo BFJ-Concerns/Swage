@@ -92,7 +92,8 @@ use super::{
     workflow::{
         AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
         PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
-        WorkflowRunListResponse, WorkflowScriptDetail, WorkflowScriptListResponse,
+        WorkflowRunListResponse, WorkflowRunStanding, WorkflowScriptDetail,
+        WorkflowScriptListResponse,
     },
 };
 
@@ -100,6 +101,7 @@ use super::{
 pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
+pub const WORKFLOW_RUN_STANDING_PATH: &str = "/api/workflow-runs/{id}/standing";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_HOLDS_PATH: &str = "/api/workflow-runs/{id}/holds";
@@ -1068,6 +1070,23 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<WorkflowRunDetailResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_workflow_run_standing",
+            method: Method::Get,
+            path: WORKFLOW_RUN_STANDING_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the state and number of open decisions on a workflow run.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowRunStanding>(),
             },
         },
         Route {

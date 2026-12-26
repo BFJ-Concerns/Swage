@@ -688,6 +688,7 @@ fn message_appended_serialises_the_recorded_view() {
     let event = ServerEvent::MessageAppended {
         session_id,
         message: swage_protocol::client::conversation::MessageView {
+            workflow_run_id: None,
             id: message_id,
             position: 0,
             client_id: None,
@@ -721,6 +722,7 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
     let event = ServerEvent::MessageAppended {
         session_id: mine,
         message: swage_protocol::client::conversation::MessageView {
+            workflow_run_id: None,
             id: Uuid::new_v4(),
             position: 0,
             client_id: None,

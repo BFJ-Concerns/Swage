@@ -132,6 +132,7 @@ pub fn new_message(
 /// when history is rebuilt; a replayed tool result needs its call's id set.
 pub fn message(thread_id: Uuid, role: Role, content: impl Into<String>, position: i32) -> Message {
     Message {
+        workflow_run_id: None,
         id: Uuid::new_v4(),
         client_id: None,
         thread_id,

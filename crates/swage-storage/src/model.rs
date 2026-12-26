@@ -1879,6 +1879,8 @@ pub enum QueuedMessageRefusal {
 /// that the full conversation history can be reconstructed in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     pub id: Uuid,
     /// The submitting client's correlation ID, preserved on branch copies.
     pub client_id: Option<Uuid>,
@@ -3298,6 +3300,16 @@ pub struct WorkflowCatalogueScope {
     pub agent_id: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkflowNotice {
+    pub thread_id: Uuid,
+    pub run_id: Uuid,
+    pub state: String,
+    /// A notice of continuing work belongs to the cancelled turn. A later
+    /// ending stands on its own.
+    pub stopped_turn: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub id: Uuid,
@@ -4016,6 +4028,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             turn_id: Some(Uuid::new_v4()),
             agent_id: "agent-1".to_string(),
@@ -4044,6 +4057,7 @@ mod tests {
         let thread_id = Uuid::new_v4();
         let now = Utc::now();
         let msg = Message {
+            workflow_run_id: None,
             id,
             origin: MessageOrigin::User,
             agent_id: "agent-1".to_string(),

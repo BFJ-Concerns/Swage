@@ -220,6 +220,7 @@ pub struct ClientSurface {
     post_workflow_run_event_request: workflow::PostWorkflowRunEventRequest,
     post_workflow_run_event_response: workflow::PostWorkflowRunEventResponse,
     workflow_decision_event_payload: workflow::WorkflowDecisionEventPayload,
+    workflow_run_standing: workflow::WorkflowRunStanding,
     workflow_run_detail: workflow::WorkflowRunDetailResponse,
     workflow_run_list_query: workflow::WorkflowRunListQuery,
     workflow_run_list: workflow::WorkflowRunListResponse,

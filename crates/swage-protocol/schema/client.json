@@ -80,6 +80,13 @@
           "format": "uuid",
           "type": "string"
         },
+        "note": {
+          "description": "Anything the answerer wants the script to read beside the verdict.\nIt plays no part in whether the answer is accepted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "verdict": {
           "type": "string"
         }
@@ -6213,6 +6220,14 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "workflow_run_id": {
+          "description": "The run a workflow notice links to, even if its starting call never returned.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -16379,6 +16394,13 @@
             "null"
           ]
         },
+        "served_family": {
+          "description": "The vendor family of the model that answered, as the call recorded it\nwhen it settled. Absent where that model's name says no family and\nfor a call recorded before the family was kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "served_model": {
           "type": [
             "string",
@@ -17232,6 +17254,13 @@
                 "null"
               ]
             },
+            "served_family": {
+              "description": "The vendor family of the model that answered, where its name says\none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "served_model": {
               "type": [
                 "string",
@@ -17717,6 +17746,14 @@
             "kind": {
               "const": "hold",
               "type": "string"
+            },
+            "note": {
+              "default": null,
+              "description": "What the answerer said beside the verdict. Absent from a hold\nanswered before notes were kept.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "verdict": {
               "type": [
@@ -18572,6 +18609,13 @@
           "format": "uuid",
           "type": "string"
         },
+        "note": {
+          "description": "What the answerer said beside the verdict, where they said anything.\nThe script receives it with the verdict.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "raised_at": {
           "format": "date-time",
           "type": "string"
@@ -18766,6 +18810,23 @@
       "required": [
         "roles",
         "role_families"
+      ],
+      "type": "object"
+    },
+    "WorkflowRunStanding": {
+      "properties": {
+        "open_decisions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/WorkflowRunState"
+        }
+      },
+      "required": [
+        "state",
+        "open_decisions"
       ],
       "type": "object"
     },
@@ -18981,6 +19042,13 @@
           ]
         },
         "run_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worker_id": {
           "format": "uuid",
           "type": [
             "string",
@@ -20196,6 +20264,9 @@
     "workflow_run_list_query": {
       "$ref": "#/$defs/WorkflowRunListQuery"
     },
+    "workflow_run_standing": {
+      "$ref": "#/$defs/WorkflowRunStanding"
+    },
     "workflow_run_start_result": {
       "$ref": "#/$defs/WorkflowRunStartResult"
     },
@@ -20392,6 +20463,7 @@
     "post_workflow_run_event_request",
     "post_workflow_run_event_response",
     "workflow_decision_event_payload",
+    "workflow_run_standing",
     "workflow_run_detail",
     "workflow_run_list_query",
     "workflow_run_list",

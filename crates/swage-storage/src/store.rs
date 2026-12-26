@@ -2164,7 +2164,31 @@ pub trait WorkflowStore: Send + Sync {
     async fn create_workflow_run(
         &self,
         run: NewWorkflowRun,
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.create_workflow_run_for_turn(run, None).await
+    }
+
+    async fn create_workflow_run_for_turn(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
     ) -> Result<WorkflowRunRecord, StorageError>;
+
+    /// Undelivered notices for a thread at a turn boundary, a single run
+    /// on arrival, or all threads on recovery.
+    async fn pending_workflow_notices(
+        &self,
+        thread_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError>;
+
+    async fn append_workflow_notice(
+        &self,
+        run_id: Uuid,
+        message: crate::model::AppendMessage,
+    ) -> Result<crate::model::Message, StorageError>;
+    /// What a conversation card needs, without loading worker instructions or results.
+    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -4525,11 +4549,32 @@ mod tests {
         ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
             unimplemented!()
         }
-        async fn create_workflow_run(
+        async fn create_workflow_run_for_turn(
             &self,
             _: NewWorkflowRun,
+            _: Option<Uuid>,
         ) -> Result<WorkflowRunRecord, StorageError> {
             unimplemented!()
+        }
+        async fn pending_workflow_notices(
+            &self,
+            _: Option<Uuid>,
+            _: Option<Uuid>,
+        ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn append_workflow_notice(
+            &self,
+            _: Uuid,
+            _: crate::model::AppendMessage,
+        ) -> Result<crate::model::Message, StorageError> {
+            unimplemented!()
+        }
+        async fn workflow_run_standing(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<(String, u32)>, StorageError> {
+            Ok(None)
         }
         async fn get_workflow_run(
             &self,

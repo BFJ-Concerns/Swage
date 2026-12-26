@@ -1045,6 +1045,13 @@ pub struct WorkflowJournalEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
+pub struct WorkflowRunStanding {
+    pub state: WorkflowRunState,
+    pub open_decisions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct WorkflowRunDetailResponse {
     pub run: WorkflowRun,
     /// The recorded timer deadline when a timer can wake this parked run.
@@ -1172,6 +1179,8 @@ pub struct WorkflowRunEndingNotice {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

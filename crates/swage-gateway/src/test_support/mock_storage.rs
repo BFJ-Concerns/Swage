@@ -309,11 +309,29 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run(
+    async fn create_workflow_run_for_turn(
         &self,
         _: swage_storage::NewWorkflowRun,
+        _: Option<Uuid>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
+    }
+    async fn pending_workflow_notices(
+        &self,
+        _: Option<Uuid>,
+        _: Option<Uuid>,
+    ) -> Result<Vec<swage_storage::model::WorkflowNotice>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn append_workflow_notice(
+        &self,
+        _: Uuid,
+        _: swage_storage::model::AppendMessage,
+    ) -> Result<swage_storage::model::Message, StorageError> {
+        unimplemented!()
+    }
+    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+        Ok(None)
     }
     async fn get_workflow_run(
         &self,
@@ -3078,6 +3096,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             db.messages.push(swage_storage::Message {
+                workflow_run_id: message.workflow_run_id,
                 id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -4078,6 +4097,7 @@ impl MessageStore for MockStorage {
             .max()
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
+            workflow_run_id: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,

@@ -131,7 +131,14 @@ impl Tool for WorkflowHoldTool {
                     AnswerWorkflowRunHoldRequest {
                         hold_id,
                         verdict,
-                        note: None,
+                        note: params
+                            .get("note")
+                            .map(|note| {
+                                note.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| invalid("'note' must be text"))
+                            })
+                            .transpose()?,
                     },
                     Some(session.topic_id),
                     RunEventSource {

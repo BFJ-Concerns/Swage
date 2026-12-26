@@ -3,9 +3,17 @@ import * as generated from "../protocol/client";
 import type { WorkflowDecisionEventPayload } from "../protocol/WorkflowDecisionEventPayload";
 
 /** Let stale run links render the absent state. */
+export async function fetchWorkflowRunStanding(runId: string) {
+  return readRun(() => generated.getWorkflowRunStanding(runId));
+}
+
 export async function fetchWorkflowRun(runId: string) {
+  return readRun(() => generated.getWorkflowRun(runId));
+}
+
+async function readRun<T>(read: () => Promise<T>) {
   try {
-    return await generated.getWorkflowRun(runId);
+    return await read();
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) return null;
     throw error;

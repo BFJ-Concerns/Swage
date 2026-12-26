@@ -8,7 +8,7 @@
   gateway signals that the run changed, until the run has ended.
 -->
 <script lang="ts">
-  import { fetchWorkflowRun } from "../api/workflow-runs";
+  import { fetchWorkflowRunStanding, cancelWorkflowRun } from "../api/workflow-runs";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import { runStanding, type RunStanding } from "../workflow-decisions";
 
@@ -18,15 +18,35 @@
 
   interface Props {
     runId: string;
+    notice?: boolean;
     channelFactory?: () => WorkSurfaceChannel;
   }
 
-  let { runId, channelFactory = openSharedWorkSurfaceChannel }: Props = $props();
+  let { runId, notice = false, channelFactory = openSharedWorkSurfaceChannel }: Props = $props();
 
   let standing = $state<RunStanding | null>(null);
   let absent = $state(false);
 
+  let cancelling = $state(false);
+  let cancelError = $state("");
+  let refresh = $state(0);
+
+  async function cancel() {
+    if (cancelling) return;
+    cancelling = true;
+    cancelError = "";
+    try {
+      await cancelWorkflowRun(runId);
+      refresh++;
+    } catch (error) {
+      cancelError = error instanceof Error ? error.message : String(error);
+    } finally {
+      cancelling = false;
+    }
+  }
+
   $effect(() => {
+    void refresh;
     const watched = runId;
     standing = null;
     absent = false;
@@ -51,7 +71,7 @@
       }
       reading = true;
       try {
-        const detail = await fetchWorkflowRun(watched);
+        const detail = await fetchWorkflowRunStanding(watched);
         if (disposed) return;
         if (detail === null) {
           absent = true;
@@ -63,8 +83,10 @@
         // An ended run stays as it ended, so there is nothing left to watch.
         if (standing.ended) stopWatching();
       } catch {
-        // A read that failed leaves the last standing in place; the next
-        // signal or reconnection reads again.
+        // The last signal may have been the ending.
+        if (!disposed && !timer) {
+          timer = setTimeout(() => { timer = undefined; void read(); }, 15_000);
+        }
       } finally {
         reading = false;
         if (changedDuringRead && !disposed) {
@@ -96,13 +118,20 @@
   });
 </script>
 
+{#if notice}<a href={`/workflow-runs/${runId}`}>Open run</a>{/if}
 {#if standing}
   <span class="standing {standing.tone}" aria-live="polite">{standing.label}</span>
+  {#if notice && !standing.ended}
+    <button type="button" class="btn small" disabled={cancelling} onclick={cancel}>{cancelling ? "Cancelling…" : "Cancel run"}</button>
+    {#if cancelError}<span role="alert">{cancelError}</span>{/if}
+  {/if}
 {:else if absent}
   <span class="standing">No longer kept</span>
 {/if}
 
 <style>
+  button { margin-inline-start: var(--space-2); }
+
   .standing::before {
     content: " · ";
   }

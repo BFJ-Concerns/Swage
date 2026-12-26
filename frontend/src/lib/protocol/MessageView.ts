@@ -6,6 +6,10 @@ import type { TurnState } from "./TurnState";
 
 export type MessageView = {
 /**
+ * The run a workflow notice links to, even if its starting call never returned.
+ */
+workflow_run_id?: string | null,
+/**
  * The message's own identity — what a branch is taken from.
  */
 id: string,

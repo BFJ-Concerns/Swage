@@ -37,6 +37,7 @@ pub trait WorkflowLauncher: Send + Sync {
 }
 
 pub struct GatewayWorkflowLauncher {
+    starting_turn: Option<Uuid>,
     state: AppState,
     /// How long a call that waits holds for its run to settle.
     wait_limit: std::time::Duration,
@@ -46,8 +47,14 @@ impl GatewayWorkflowLauncher {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
+            starting_turn: None,
             wait_limit: std::time::Duration::from_secs(600),
         }
+    }
+
+    pub(crate) fn with_starting_turn(mut self, turn_id: Option<Uuid>) -> Self {
+        self.starting_turn = turn_id;
+        self
     }
 
     #[cfg(test)]
@@ -183,6 +190,7 @@ impl GatewayWorkflowLauncher {
             self.state.clone(),
             session.topic_id,
             Some(session.id),
+            self.starting_turn,
             script_version_id,
             inline_identity,
             source,

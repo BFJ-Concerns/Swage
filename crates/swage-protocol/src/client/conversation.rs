@@ -508,6 +508,9 @@ impl std::str::FromStr for MessageOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The run a workflow notice links to, even if its starting call never returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     /// The message's own identity — what a branch is taken from.
     pub id: Uuid,
     /// The recorded message number within its thread.

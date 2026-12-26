@@ -116,11 +116,14 @@ async fn an_agent_answers_a_run_in_another_topic_and_it_is_recorded_as_the_agent
     tool.execute(answer(&run, hold, "maybe"), &context)
         .await
         .expect_err("not one of the hold's verdicts");
+    let mut approved = answer(&run, hold, "ship");
+    approved["body"]["note"] = json!("Approved by the owner");
     let answered = tool
-        .execute(answer(&run, hold, "ship"), &context)
+        .execute(approved, &context)
         .await
         .expect("the hold is answered");
     assert_eq!(answered["hold"]["verdict"], "ship");
+    assert_eq!(answered["hold"]["note"], "Approved by the owner");
     assert_eq!(answered["hold"]["answered_by"]["surface"], "agent");
     assert_eq!(
         answered["hold"]["answered_by"]["session_id"],

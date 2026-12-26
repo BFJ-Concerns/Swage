@@ -128,15 +128,15 @@ describe("runStanding", () => {
     ["running", "Running", "going", false],
     ["parked", "Waiting", "waiting", false],
   ] as [WorkflowRunState, string, string, boolean][])("a %s run reads %s", (state, label, tone, ended) => {
-    expect(runStanding(detail(state))).toEqual({ label, tone, ended });
+    expect(runStanding({state, open_decisions: 0})).toEqual({ label, tone, ended });
   });
 
   it("says a run is waiting for a decision whether or not other work in it is going", () => {
-    expect(runStanding(detail("running", [], [hold("open")])).label).toBe("Waiting for a decision");
-    expect(runStanding(detail("parked", [asked("verify-1")], [hold("open")])).label).toBe("Waiting for 2 decisions");
+    expect(runStanding({state: "running", open_decisions: 1}).label).toBe("Waiting for a decision");
+    expect(runStanding({state: "parked", open_decisions: 2}).label).toBe("Waiting for 2 decisions");
   });
 
   it("counts no decision already answered", () => {
-    expect(runStanding(detail("parked", [], [hold("answered", { verdict: "ship" })])).label).toBe("Waiting");
+    expect(runStanding({state: "parked", open_decisions: 0}).label).toBe("Waiting");
   });
 });

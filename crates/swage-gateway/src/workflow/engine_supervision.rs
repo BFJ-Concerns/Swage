@@ -418,6 +418,7 @@ async fn write_ending_until_written(
 
 /// Tell open views a run has ended, with the record as it now stands.
 pub(super) async fn announce_ending(state: &AppState, run_id: Uuid) {
+    crate::turn::deliver_workflow_arrivals(state, Some(run_id)).await;
     match state.storage.get_workflow_run(run_id).await {
         Ok(Some(record)) => match run_wire(record) {
             Ok(run) => {

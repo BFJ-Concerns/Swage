@@ -16,6 +16,13 @@ journal, so a run that the gateway stopped part-way picks up where it left
 off when it resumes, without repeating finished work. The live budget
 reads are the exception; see [Budget reads](#budget-reads).
 
+When your agent starts a run, its card in the conversation follows its
+progress. **Stop** ends the reply and leaves the run going. If you want to
+end that run too, choose **Cancel run** beside the notice. When a run ends
+after the reply, Swage adds a message with a link to the run. It does not
+start another reply. The run page names the model that answered each
+worker call where Swage recorded one.
+
 ## Run lifecycle
 
 A run progresses through these states:
@@ -760,6 +767,7 @@ An agent can answer with one of two tools:
   the agent's own work started. A wildcard never grants it: see [Tools a
   wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
 
+Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 

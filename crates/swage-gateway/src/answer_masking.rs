@@ -295,6 +295,7 @@ mod tests {
             model_replay_truncated: Some(false),
         };
         let mut message = MessageView {
+            workflow_run_id: None,
             id: Uuid::new_v4(),
             position: 1,
             client_id: None,

@@ -705,3 +705,146 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     deliver_on_arrival(&state, parent_thread).await.unwrap();
     assert_eq!(notice_of("Early answer.").await, Some(Some(first_turn)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_notices_survive_a_stop_and_report_the_ending_once_to_the_starting_thread() {
+    use swage_storage::WorkflowStore;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = async || {
+        ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    };
+    let original = thread().await;
+    let sibling = thread().await;
+    let root = tempfile::tempdir().unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let mut signals = state.broadcast.subscribe();
+    let mut seen = 0;
+    for (reply, ending) in [
+        (TurnState::Cancelled, "cancelled"),
+        (TurnState::Completed, "failed"),
+        (TurnState::Completed, "completed"),
+    ] {
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: original,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("Research".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_workflow_run_for_turn(
+                swage_storage::NewWorkflowRun {
+                    dispatching_session_id: Some(session.id),
+                    ..swage_storage::fixtures::new_workflow_run(topic.id)
+                },
+                Some(turn.id),
+            )
+            .await
+            .unwrap();
+        deliver_workflow_arrivals(&state, Some(run.id)).await;
+        assert_eq!(
+            storage
+                .list_messages_by_thread(original)
+                .await
+                .unwrap()
+                .len(),
+            seen
+        );
+        storage
+            .update_turn_state(turn.id, reply.clone())
+            .await
+            .unwrap();
+        deliver_on_arrival(&state, sibling).await.unwrap();
+        deliver_detached_results(
+            &state,
+            session.id,
+            &session.agent_id,
+            original,
+            DeliveryPoint::Turn(turn.id),
+        )
+        .await
+        .unwrap();
+        if reply == TurnState::Cancelled {
+            seen += 1;
+            let messages = storage.list_messages_by_thread(original).await.unwrap();
+            let notice = messages.last().unwrap();
+            assert_eq!(notice.turn_id, Some(turn.id));
+            assert_eq!(notice.workflow_run_id, Some(run.id));
+            assert!(notice.content.contains("still in progress"));
+            assert_eq!(
+                storage
+                    .get_workflow_run(run.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "running"
+            );
+        }
+        assert_eq!(
+            storage
+                .list_messages_by_thread(original)
+                .await
+                .unwrap()
+                .len(),
+            seen
+        );
+        storage
+            .update_workflow_run_state(run.id, ending, None, None, None)
+            .await
+            .unwrap();
+        tokio::join!(
+            deliver_workflow_arrivals(&state, None),
+            deliver_workflow_arrivals(&state, Some(run.id))
+        );
+        seen += 1;
+        let messages = storage.list_messages_by_thread(original).await.unwrap();
+        assert_eq!(messages.len(), seen);
+        let notice = messages.last().unwrap();
+        assert!(notice.delivered);
+        assert_eq!(notice.origin, MessageOrigin::Workflow);
+        assert_eq!(notice.workflow_run_id, Some(run.id));
+        assert_eq!(notice.turn_id, None);
+        assert!(notice.content.contains(if ending == "completed" {
+            "finished"
+        } else {
+            ending
+        }));
+        assert!(std::iter::from_fn(|| signals.try_recv().ok()).any(|event| matches!(event,
+            crate::websocket::ServerEvent::MessageAppended { session_id, message }
+            if session_id == session.id && message.id == notice.id && message.workflow_run_id == Some(run.id))));
+    }
+    assert!(
+        storage
+            .list_messages_by_thread(sibling)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage.list_turns_by_thread(original).await.unwrap().len(),
+        3
+    );
+}

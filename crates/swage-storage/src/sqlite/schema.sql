@@ -432,6 +432,7 @@ CREATE TRIGGER trg_audit_payload_released
     END;
 
 CREATE TABLE messages (
+    workflow_run_id TEXT,
     id           TEXT    NOT NULL PRIMARY KEY,
     client_id    TEXT,
     thread_id    TEXT    NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -1367,8 +1368,12 @@ CREATE TABLE "workflow_runs" (
     -- of { detected_at, run_state } entries written by the boot that
     -- found it running or parked with no gateway alive to serve it.
     interruptions_json   TEXT NOT NULL DEFAULT '[]',
-    dispatching_session_id TEXT
+    dispatching_session_id TEXT,
+    dispatching_turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL
 );
+
+CREATE INDEX idx_messages_workflow_run ON messages(workflow_run_id, thread_id) WHERE workflow_run_id IS NOT NULL;
+CREATE INDEX idx_workflow_runs_dispatch_turn ON workflow_runs(dispatching_turn_id) WHERE dispatching_turn_id IS NOT NULL;
 
 CREATE INDEX idx_workflow_runs_topic_created
         ON workflow_runs(topic_id, created_at DESC);

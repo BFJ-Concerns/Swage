@@ -801,10 +801,21 @@ async fn run_accounts_inspection_reads_an_outstanding_provider_round() {
             .expect("rounds"),
     )
     .expect("json");
-    let status =
-        crate::tool::workflow_run_status::status_for_session(&state, session.id, Some(started.id))
-            .await
-            .expect("status");
+    let status = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        Some(started.id),
+        Some(
+            detail
+                .journal
+                .iter()
+                .find(|entry| entry.agent_call.is_some())
+                .unwrap()
+                .id,
+        ),
+    )
+    .await
+    .expect("status");
     let account =
         crate::tool::workflow_run_account::account_for_run(&state, session.id, started.id)
             .await
@@ -908,10 +919,21 @@ async fn review_fix_3_live_worker_liveness() {
             .expect("rounds"),
     )
     .expect("json");
-    let status =
-        crate::tool::workflow_run_status::status_for_session(&state, session.id, Some(started.id))
-            .await
-            .expect("status");
+    let status = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        Some(started.id),
+        Some(
+            detail
+                .journal
+                .iter()
+                .find(|entry| entry.agent_call.is_some())
+                .unwrap()
+                .id,
+        ),
+    )
+    .await
+    .expect("status");
     let account =
         crate::tool::workflow_run_account::account_for_run(&state, session.id, started.id)
             .await
@@ -949,7 +971,7 @@ async fn review_fix_3_live_worker_liveness() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn review_fix_3_overview_omits_worker_bodies() {
+async fn only_an_explicit_worker_read_returns_its_instructions_and_output() {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let session = storage
@@ -1006,13 +1028,19 @@ async fn review_fix_3_overview_omits_worker_bodies() {
         None,
         root.path().to_path_buf(),
     );
-    let overview = crate::tool::workflow_run_status::status_for_session(&state, session.id, None)
-        .await
-        .unwrap();
-    let named =
-        crate::tool::workflow_run_status::status_for_session(&state, session.id, Some(run_id))
+    let overview =
+        crate::tool::workflow_run_status::status_for_session(&state, session.id, None, None)
             .await
             .unwrap();
+    let named = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        Some(run_id),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(overview["runs"][0]["workers"], named["runs"][0]["workers"]);
     let workers = overview["runs"][0]["workers"].as_array().unwrap();
     assert_eq!(workers.len(), 2);
     for compact in workers {
@@ -1030,13 +1058,33 @@ async fn review_fix_3_overview_omits_worker_bodies() {
         );
     }
     assert_eq!(workers[1]["status"], "completed");
+    assert_eq!(workers[1]["id"], entry.id.to_string());
+    let selected = crate::tool::workflow_run_status::status_for_session(
+        &state,
+        session.id,
+        Some(run_id),
+        Some(entry.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected["runs"][0]["workers"].as_array().unwrap().len(), 1);
     assert!(
-        named["runs"][0]["workers"][1]["request"]
+        crate::tool::workflow_run_status::status_for_session(
+            &state,
+            session.id,
+            Some(run_id),
+            Some(Uuid::new_v4())
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        selected["runs"][0]["workers"][0]["request"]
             .to_string()
             .contains("private worker prompt")
     );
     assert_eq!(
-        named["runs"][0]["workers"][1]["result"]["output"],
+        selected["runs"][0]["workers"][0]["result"]["output"],
         "private worker result"
     );
 }

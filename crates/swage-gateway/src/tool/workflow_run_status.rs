@@ -40,7 +40,7 @@ fn event_value(event: &WorkflowRunEventRecord) -> Value {
 async fn run_value(
     state: &AppState,
     run: &WorkflowRunRecord,
-    detailed: bool,
+    worker_id: Option<Uuid>,
 ) -> Result<Value, String> {
     let pending = state
         .storage
@@ -52,12 +52,39 @@ async fn run_value(
         .list_workflow_journal(run.id)
         .await
         .map_err(|error| error.to_string())?;
-    let workers = crate::workflow::journal_with_live_workers(state, run.id, entries, detailed)
-        .await?
-        .into_iter()
-        .filter(|entry| entry.agent_call.is_some())
+    let waiting_for = entries
+        .iter()
+        .filter(|entry| entry.kind == "await_event" && entry.status == "started")
+        .filter_map(|entry| entry.request.get("kinds").and_then(Value::as_array))
+        .flatten()
+        .cloned()
         .collect::<Vec<_>>();
-    let workers = if detailed {
+    let holds = state
+        .storage
+        .list_workflow_run_holds(run.id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|hold| hold.state == "open")
+        .map(|hold| json!({"id": hold.id, "content": hold.content, "verdicts": hold.verdicts}))
+        .collect::<Vec<_>>();
+    let entries = entries
+        .into_iter()
+        .filter(|entry| entry.kind == "agent_call" && worker_id.is_none_or(|id| entry.id == id))
+        .collect();
+    let workers =
+        crate::workflow::journal_with_live_workers(state, run.id, entries, worker_id.is_some())
+            .await?
+            .into_iter()
+            .filter(|entry| entry.agent_call.is_some())
+            .collect::<Vec<_>>();
+    let workers = if let Some(id) = worker_id {
+        if workers.is_empty() {
+            return Err(format!(
+                "worker {id} was not found in workflow run {}",
+                run.id
+            ));
+        }
         serde_json::to_value(workers)
     } else {
         serde_json::to_value(
@@ -80,6 +107,9 @@ async fn run_value(
     .map_err(|error| error.to_string())?;
     Ok(json!({
         "workers": workers,
+        "holds": holds,
+        "awaited_event_kinds": waiting_for,
+        "timer_wake_at": run.timer_wake_at,
         "run_id": run.id,
         "script_name": run.script_name,
         "carrying_skill": run.carrying_skill,
@@ -101,6 +131,7 @@ pub async fn status_for_session(
     state: &AppState,
     session_id: Uuid,
     run_id: Option<Uuid>,
+    worker_id: Option<Uuid>,
 ) -> Result<Value, String> {
     let session = state
         .storage
@@ -132,7 +163,7 @@ pub async fn status_for_session(
 
     let mut values = Vec::with_capacity(runs.len());
     for run in &runs {
-        values.push(run_value(state, run, run_id.is_some()).await?);
+        values.push(run_value(state, run, worker_id).await?);
     }
     let mut ended = state
         .storage
@@ -217,10 +248,18 @@ impl Tool for WorkflowRunStatusTool {
     }
 
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
-        parse_run_id(params.get("run_id")).map(|_| ())
+        let run_id = parse_run_id(params.get("run_id"))?;
+        if run_id.is_none() && params.get("worker_id").is_some_and(|id| !id.is_null()) {
+            return Err(ToolError::InvalidParameters {
+                name: WORKFLOW_RUN_STATUS_TOOL.into(),
+                message: "worker_id requires run_id".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn execute(&self, mut params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+        self.validate_call(&params)?;
         let invalid = |message: String| ToolError::InvalidParameters {
             name: WORKFLOW_RUN_STATUS_TOOL.into(),
             message,
@@ -259,7 +298,7 @@ impl Tool for WorkflowRunStatusTool {
                 .await
                 .map_err(|error| invalid(error.to_string()))?;
         }
-        status_for_session(state, session_id, run_id)
+        status_for_session(state, session_id, run_id, request.worker_id)
             .await
             .map_err(|message| ToolError::ExecutionFailed {
                 name: WORKFLOW_RUN_STATUS_TOOL.into(),
@@ -323,6 +362,18 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("omit `run_id`"), "{message}");
+    }
+
+    #[test]
+    fn a_worker_read_must_name_its_run() {
+        let worker_id = Uuid::new_v4();
+        for run_id in [Value::Null, json!("  ")] {
+            assert!(
+                WorkflowRunStatusTool
+                    .validate_call(&json!({"run_id":run_id,"worker_id":worker_id}))
+                    .is_err()
+            );
+        }
     }
 
     fn context_for(

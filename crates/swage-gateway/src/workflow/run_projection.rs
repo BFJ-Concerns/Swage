@@ -8,7 +8,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::{
     WorkflowBudget, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunHandover,
     WorkflowRunHoldState, WorkflowRunInterruption, WorkflowRunListQuery, WorkflowRunListResponse,
-    WorkflowRunModelBindings, WorkflowRunState, WorkflowRunTerminalAccount,
+    WorkflowRunModelBindings, WorkflowRunStanding, WorkflowRunState, WorkflowRunTerminalAccount,
 };
 use swage_storage::WorkflowRunRecord;
 use uuid::Uuid;
@@ -116,6 +116,22 @@ pub(crate) fn ending_notice(
         state: run_state(&run.state)?,
         completed_at: run.completed_at,
     })
+}
+
+pub async fn get_run_standing(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<WorkflowRunStanding>, ApiError> {
+    let (state, open_decisions) = state
+        .storage
+        .workflow_run_standing(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::not_found("workflow run", id))?;
+    Ok(Json(WorkflowRunStanding {
+        state: run_state(&state)?,
+        open_decisions,
+    }))
 }
 
 pub async fn get_run(

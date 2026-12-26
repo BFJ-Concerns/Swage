@@ -854,6 +854,11 @@
             {/if}
           {/each}
         {/if}
+        {#if message.workflow_run_id}
+          {#key message.workflow_run_id}
+            <WorkflowRunStanding runId={message.workflow_run_id} notice />
+          {/key}
+        {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}

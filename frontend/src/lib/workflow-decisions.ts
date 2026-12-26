@@ -11,6 +11,7 @@ import { DECISION_ANSWER, DECISION_NEEDED } from "./api/workflow-runs";
 import type { WorkflowJournalEntry } from "./protocol/WorkflowJournalEntry";
 import type { WorkflowRunDetailResponse } from "./protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEventSource } from "./protocol/WorkflowRunEventSource";
+import type { WorkflowRunStanding } from "./protocol/WorkflowRunStanding";
 import type { WorkflowRunState } from "./protocol/WorkflowRunState";
 
 export interface RefusedAnswer {
@@ -156,8 +157,7 @@ export interface RunStanding {
 }
 
 /** How a run stands, in a word or two, for a card that links to it. */
-export function runStanding(detail: WorkflowRunDetailResponse): RunStanding {
-  const state = detail.run.state;
+export function runStanding({state, open_decisions: waiting}: WorkflowRunStanding): RunStanding {
   switch (state) {
     case "completed":
       return { label: "Finished", tone: "done", ended: true };
@@ -169,7 +169,6 @@ export function runStanding(detail: WorkflowRunDetailResponse): RunStanding {
       return { label: "Interrupted", tone: "trouble", ended: false };
     case "running":
     case "parked": {
-      const waiting = runDecisions(detail).filter((decision) => decision.state === "open").length;
       if (waiting > 0) {
         return { label: waiting === 1 ? "Waiting for a decision" : `Waiting for ${waiting} decisions`, tone: "waiting", ended: false };
       }

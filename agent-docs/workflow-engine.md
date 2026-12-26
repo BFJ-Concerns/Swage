@@ -17,8 +17,9 @@ States: `running`, `completed`, `failed`, `cancelled`, `interrupted`,
 |---|---|---|
 | `POST /api/topics/{id}/workflow-runs` | `{source, args, budget?}`: inline JavaScript source, JSON arguments and optional `WorkflowBudget`. | `WorkflowRun`, including the new run's `id`. |
 | `POST /api/workflow-scripts/{id}/runs` | `{args, budget?}`: JSON arguments and optional `WorkflowBudget`. | `WorkflowRun` for the saved or carried script. |
+| `GET /api/workflow-runs/{id}/standing` | None | `WorkflowRunStanding` with `state` and `open_decisions` only. |
 | `GET /api/workflow-runs/{id}` | None | `WorkflowRunDetailResponse`. Read `run.state` and, when present, `run.final_output`, `run.error_message`, `run.handover` and `run.terminal_account`. The response also includes `journal`, `timer_wake_at`, `wake_metrics`, `holds` and `hold_metrics`. |
-| `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
+| `POST /api/workflow-runs/{id}/holds` | `{hold_id, verdict, note?}`: an open hold of this run and one of its `verdicts`. | `AnswerWorkflowRunHoldResponse`. A verdict outside the set is refused with 422 and kept in the hold's `rejections`; a hold of another run is 404. |
 | `POST /api/workflow-runs/{id}/events` | `{kind, payload}`: a namespaced kind and JSON. | `PostWorkflowRunEventResponse`. |
 
 For an argument-free script send `"args": {}`. The `workflow_run` tool
@@ -871,7 +872,12 @@ run's holds, and choosing an option posts `decision.answer` with
 the question answered once an `await_event` entry records a
 `decision.answer` with that nonce and an offered verdict, which is what the
 shipped scripts accept. The card a conversation draws for a run
-(`WorkflowRunStanding.svelte`) reads the same module for how the run stands.
+(`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
+open holds and unanswered script decisions without loading worker bodies.
+A run started by `workflow_run` records its starting turn. The thread's
+detached result delivery reports a run left going on cancellation and an
+ending after the reply. Each notice carries `workflow_run_id` and serves
+as its own delivery receipt.
 
 ### Awaiting events
 
@@ -896,7 +902,7 @@ for each verdict and a field for a note, and shows the answer once it is
 given (`WorkflowRunView.svelte`, reading `workflow-decisions.ts`); an
 agent granted the `workflow_hold` tool lists the open holds in its topic
 (`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
-the set), the answering session recorded; the script names no decider.
+the set, optionally with a text `note`), the answering session recorded; the script names no decider.
 `POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
 answers one in any topic, for the person's client and for an agent granted
 `workflow_question`, and takes an optional `note`, kept in
