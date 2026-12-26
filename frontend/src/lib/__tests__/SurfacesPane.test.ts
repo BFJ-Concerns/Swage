@@ -1138,7 +1138,25 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     // To the library, to Settings, or the pane hidden: it is gone.
     unmount(component!);
     show(store);
+    await settled();
     expect(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value).toBe("# Half written");
+    expect(field("Note on this module")?.value).toBe("Check the dates");
+    // The note was asked for before. Shown again, it takes the keyboard from nowhere.
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("gives the keyboard to a note as it is asked for, and again when it is asked for a second time", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    show(store);
+    button("Add note").click();
+    await settled();
+    expect(document.activeElement).toBe(field("Note on this module"));
+    type(field("Note on this module")!, "Check the dates");
+    field("Note on this module")!.blur();
+
+    button("Add note").click();
+    await settled();
+    expect(document.activeElement).toBe(field("Note on this module"));
     expect(field("Note on this module")?.value).toBe("Check the dates");
   });
 

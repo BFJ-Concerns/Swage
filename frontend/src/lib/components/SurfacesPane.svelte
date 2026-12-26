@@ -432,9 +432,30 @@
 
   // --- Notes ---
 
+  // The module whose note the person has just asked to leave. Its box takes
+  // the keyboard as it appears. A note that was already being written when
+  // its surface came back on show takes it from nowhere.
+  let noteAsked: string | null = null;
+
   function startNote(surfaceId: string, moduleId: string): void {
     // Asking again for a note already begun leaves what is in it.
-    if (!store.drafts.onSurface(surfaceId).notes[moduleId]) store.drafts.notes.open(surfaceId, moduleId, writing());
+    const box = document.getElementById(noteBoxId(moduleId));
+    if (box) {
+      box.focus();
+      return;
+    }
+    noteAsked = moduleId;
+    store.drafts.notes.open(surfaceId, moduleId, writing());
+  }
+
+  function noteBoxId(moduleId: string): string {
+    return `surface-note-${moduleId}`;
+  }
+
+  function takeKeyboardIfAsked(box: HTMLInputElement, moduleId: string): void {
+    if (noteAsked !== moduleId) return;
+    noteAsked = null;
+    box.focus();
   }
 
   async function saveNote(surfaceId: string, moduleId: string): Promise<void> {
@@ -793,13 +814,13 @@
                 void saveNote(surface.id, module.id);
               }}
             >
-              <!-- svelte-ignore a11y_autofocus -->
               <input
                 class="input"
+                id={noteBoxId(module.id)}
                 aria-label="Note on this module"
                 placeholder="Note on this module"
                 bind:value={() => note.text, (text: string) => store.drafts.notes.change(surface.id, module.id, { text })}
-                autofocus
+                use:takeKeyboardIfAsked={module.id}
               />
               <button type="submit" class="btn small primary" disabled={note.saving || !note.text.trim()}>Save note</button>
               <button type="button" class="btn small quiet" onclick={() => store.drafts.notes.close(surface.id, module.id)}>Cancel</button>
