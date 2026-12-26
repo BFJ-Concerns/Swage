@@ -37,8 +37,8 @@ no need to poll for it.
 
 Use `workflow_run_status` to see what needs attention. Give the run's `id`
 as `run_id` for one run in any state, or omit it for all unfinished runs in
-this topic. With `run_id` you can also give one of `event_seq`,
-`before_event_seq` or `worker_id` per call.
+this topic. `event_seq`, `before_event_seq`, `worker_id` and
+`before_worker_seq` each require `run_id`. Give at most one per call.
 
 Each run's `pending_events` shows up to five summaries, newest first.
 `pending_event_count` counts all pending events. Only small payloads from
@@ -58,10 +58,16 @@ up to five previews and `open_hold_count` gives the total. A large hold shows
 only `id` and `details_omitted: true`. Use `workflow_hold` with
 `action: "list"` for the full set of open questions and verdicts in this topic.
 
-`runs[].workers` shows activity without instructions or output by default.
-For one worker's full request and any result, give both `run_id` and
-`worker_id` (the UUID from `workers[].id`). Only that worker's journal
-entry comes back in the run's `workers` array.
+By default, `runs[].workers` shows up to five recent workers in ascending
+journal sequence order, without instructions or output. `worker_count` and
+`active_worker_count` cover the whole run.
+
+- For one worker's full journal entry, pass its `workers[].id` as `worker_id`.
+  To inspect the earliest outstanding worker even outside this page, use
+  `oldest_active_worker_id` as `worker_id`. In either case, `workers` contains
+  only that entry, including the request and any result.
+- For older workers, pass the page's `next_before_worker_seq` integer as
+  `before_worker_seq`. A null value on a summary page means it is the last.
 
 `ended_runs` lists endings this session has yet to acknowledge. Send up to
 100 of their `run_id` values in `acknowledge_run_ids` once dealt with.
