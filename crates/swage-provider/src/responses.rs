@@ -1846,7 +1846,7 @@ mod tests {
             )
         });
         let provider = ResponsesProvider::from_config(
-            ProviderConfig::keyless("gpt-5", server.base_url())
+            ProviderConfig::keyless("openai/gpt-5", server.base_url())
                 .with_reasoning_replay(Some(ReasoningReplay::Off)),
         );
         let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
@@ -2245,6 +2245,41 @@ mod tests {
         }
         for category in ["vendor_dynamic_context", "vendor_tool_material"] {
             assert!(register.contains(category), "register omits {category}");
+        }
+    }
+
+    #[test]
+    fn gateway_names_keep_their_route_and_request_the_same_reasoning() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        for (model, reasons) in [
+            ("openai/gpt-5.5", true),
+            ("openai/gpt-6.2-sol", true),
+            ("openai/o3", true),
+            ("openai/gpt-4o", false),
+            ("another/gpt-5.5", false),
+        ] {
+            let request = CompletionRequest {
+                model: Some(model.into()),
+                ..empty_completion_request()
+            };
+            let body = provider.provider_request_snapshot(&request, true);
+            let body = &body["body"];
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                provider.effort_capability(model).is_some(),
+                reasons,
+                "{model}"
+            );
+            if reasons {
+                assert_eq!(body["reasoning"], serde_json::json!({"summary":"auto"}));
+                assert_eq!(
+                    body["include"],
+                    serde_json::json!(["reasoning.encrypted_content"])
+                );
+            } else {
+                assert!(body.get("reasoning").is_none());
+                assert!(body.get("include").is_none());
+            }
         }
     }
 

@@ -150,6 +150,9 @@ pub fn openai_effort_capability() -> EffortCapability {
 /// own declaration governs.
 pub fn is_openai_reasoning_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
+    // Gateways can qualify OpenAI's ids. Ignore only that vendor's
+    // prefix for recognition, keeping the full id for routing and replay.
+    let model = model.strip_prefix("openai/").unwrap_or(&model);
     model.starts_with("gpt-5")
         || model == "gpt-6"
         || model.starts_with("gpt-6.")

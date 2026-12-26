@@ -3675,6 +3675,8 @@ mod tests {
         let provider = OpenAiProvider::from_config(local_provider_config());
         assert!(provider.effort_capability("gpt-5.6-terra").is_some());
         assert!(provider.effort_capability("o3-mini").is_some());
+        assert!(provider.effort_capability("openai/o3-mini").is_some());
+        assert!(provider.effort_capability("openai/gpt-4o").is_none());
         assert!(provider.effort_capability("llama-3.3-70b").is_none());
         assert!(provider.effort_capability("qwen-3").is_none());
     }
