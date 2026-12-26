@@ -362,7 +362,7 @@ test("hides the old conversation while opening a destination and ignores an over
   try {
     await page.goBack();
     await slowReadStarted;
-    await expect(page.getByText("Opening the conversation…")).toBeVisible();
+    await expect(page.getByText("Opening session…")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
     await expect(page.getByLabel("Your message")).toHaveCount(0);
 
@@ -1876,9 +1876,9 @@ test("tells the person in another session of a message refused where they sent i
   await latestSession(page, "the other conversation").click();
   await expect(page.getByLabel("Your message").getByText("the other conversation", { exact: true })).toBeVisible();
   leave();
-  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session did not go." });
+  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session was not sent." });
   await expect(notice).toBeVisible();
-  await notice.getByRole("button", { name: "Open the session", exact: true }).click();
+  await notice.getByRole("button", { name: "Open session", exact: true }).click();
   await expect(composer).toHaveValue(followUp);
   await expect(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
   await expect(notice).toHaveCount(0);

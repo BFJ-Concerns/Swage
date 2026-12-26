@@ -371,7 +371,7 @@
     // The address named a branch this conversation does not have: its main
     // thread is shown, and the person is told why.
     if (sourceThread && conversationStore.branchIdFor(id, sourceThread) !== (conversationStore.activeThreadId ?? null)) {
-      actionError = "Could not open conversation branch";
+      actionError = "Could not open branch";
     }
     if (currentRoute.surfaceId) surfacesOpen = true;
     pendingStart = null;
@@ -468,7 +468,7 @@
       return { status: "created", id };
     } catch (err) {
       if (generation !== scopeGeneration) return { status: "superseded" };
-      actionError = describeActionError("Could not create conversation", err);
+      actionError = describeActionError("Could not create session", err);
       return { status: "failed" };
     }
   }
@@ -583,7 +583,7 @@
       deletingSessions.delete(id);
       // Something else deleted it first: it is gone all the same.
       if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
-      else actionError = describeActionError("Could not delete conversation", error);
+      else actionError = describeActionError("Could not delete session", error);
       return;
     }
     deletingSessions.delete(id);
@@ -716,7 +716,7 @@
     },
     onRouteChange: handleRouteChange,
     onNavigationError: (error) => {
-      actionError = describeActionError("Could not open conversation", error);
+      actionError = describeActionError("Could not open session", error);
     },
   });
 
@@ -729,9 +729,7 @@
   let actionError = $state<string | null>(null);
 
   function describeActionError(action: string, error: unknown): string {
-    const detail = error instanceof ApiError && error.code
-      ? `${error.code}: ${error.message}`
-      : error instanceof Error ? error.message : String(error);
+    const detail = error instanceof Error ? error.message : String(error);
     return `${action}: ${detail}`;
   }
   // Set to true when the router detects that the URL contained a stale ID,
@@ -1062,10 +1060,10 @@
 
     {#if unsentElsewhere}
       <div class="toast float" role="alert">
-        <span>A message you sent in another session did not go. It is kept there for you to send again.</span>
+        <span>A message you sent in another session was not sent. It is saved there so you can send it again.</span>
         <button class="text-btn" onclick={() => navigate(
           conversationThreadPath(unsentElsewhere.conversationId, unsentElsewhere.threadId),
-        )}>Open the session</button>
+        )}>Open session</button>
         <button class="icon-btn" aria-label="Dismiss notice"
           onclick={() => (dismissedUnsent = [...dismissedUnsent, unsentElsewhere.conversationId])}><Icon name="close" /></button>
       </div>
@@ -1078,7 +1076,7 @@
         why, and says what became of it where the page knows.
       -->
       <div class="toast float" role="alert">
-        <span>{deletedElsewhere ? "The session you had open was deleted." : "That conversation no longer exists. It may have been deleted."}</span>
+        <span>{deletedElsewhere ? "The session you had open was deleted." : "That session no longer exists. It may have been deleted."}</span>
         <button class="icon-btn" aria-label="Dismiss notice" onclick={() => (notFound = false)}><Icon name="close" /></button>
       </div>
     {/if}

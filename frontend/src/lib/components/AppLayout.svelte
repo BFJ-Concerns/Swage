@@ -305,7 +305,7 @@
 </script>
 
 <div class="shell" class:has-index={place === "sessions" || place === "settings"} class:has-surfaces={showSurfaces} class:index-open={indexOpen}>
-  <a class="skip-link" href="#main">Skip to the main content</a>
+  <a class="skip-link" href="#main">Skip to main content</a>
 
   <nav class="spine" aria-label="Places">
     <svg class="brand" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -369,7 +369,7 @@
     </aside>
   {/if}
   {#if indexOpen}
-    <button type="button" class="index-scrim" aria-label="Close the list" onclick={() => (indexOpen = false)}></button>
+    <button type="button" class="index-scrim" aria-label="Close list" onclick={() => (indexOpen = false)}></button>
   {/if}
 
   <div class="page" id="main" tabindex="-1">
@@ -459,7 +459,7 @@
           {/if}
         </main>
       {:else if openingConversation}
-        <main class="opening"><p role="status">Opening the conversation…</p></main>
+        <main class="opening"><p role="status">Opening session…</p></main>
       {:else}
         <main class="conversation reading-band" use:fieldClearing>
           <ConversationChannel

@@ -38,10 +38,10 @@
     <form class="pairing-dialog" onsubmit={pair}>
       <h2 id="pairing-title">Pair this device</h2>
       <p>
-        This gateway can be reached over the network, so it only lets in devices
-        it has been paired with. On the machine the gateway runs on, or inside
-        its container if it runs in one, run <code>swage gateway pair</code> and
-        type the code it prints here within ten minutes. This device is then remembered and is not asked again.
+        This gateway is reachable over the network, so devices must pair before
+        connecting. Run <code>swage gateway pair</code> on the gateway's machine
+        (or inside its container) and enter the code here within ten minutes.
+        This device will be remembered.
       </p>
       <label>
         Pairing code

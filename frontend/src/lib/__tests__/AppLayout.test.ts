@@ -659,7 +659,7 @@ describe("AppLayout shell navigation", () => {
 
     expect(
       Array.from(document.querySelectorAll('[role="status"]')).some(
-        (status) => status.textContent === "Opening the conversation…",
+        (status) => status.textContent === "Opening session…",
       ),
     ).toBe(true);
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();

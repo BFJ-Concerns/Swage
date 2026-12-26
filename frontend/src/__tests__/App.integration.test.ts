@@ -1146,7 +1146,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
     await chooseDraftTopic("proj-default");
@@ -1237,7 +1237,7 @@ describe("App", () => {
     );
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(
       websocketHarness.clientFor(deletedConversation.id)?.connect,
@@ -1319,7 +1319,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
   });

@@ -1339,7 +1339,7 @@ describe("ambient channel control path", () => {
       expect(unsent()!.textContent).toContain("Written, and no word since");
       // The one the record holds is no longer kept, and nothing is said of it.
       await vi.waitFor(() => expect(shelf.kept.has("sent:arrived")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
     });
 
     it("says so where one that may have gone did not arrive in a session not in view", async () => {
@@ -1348,8 +1348,8 @@ describe("ambient channel control path", () => {
         "sent:lost": { ...sent, client_id: "lost", conversation_id: "conv-2", content: "Lost in the other session", state: "written" },
       });
 
-      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session did not go."));
-      flushSync(() => button("Open the session")!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
+      flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       const unsent = () => document.querySelector('[aria-label="Waiting message"]');
       await vi.waitFor(() => expect(unsent()?.textContent).toContain("Lost in the other session"));
@@ -1365,13 +1365,13 @@ describe("ambient channel control path", () => {
       });
 
       await vi.waitFor(() => expect(document.body.textContent).toContain(
-        "A message you sent in another session did not go. It is kept there for you to send again.",
+        "A message you sent in another session was not sent. It is saved there so you can send it again.",
       ));
-      flushSync(() => button("Open the session")!.click());
+      flushSync(() => button("Open session")!.click());
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Refused in the other session"));
       expect(document.body.textContent).toContain("The chosen model is switched off in Settings.");
-      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
     });
  
     it("offers nothing back for a session that has been deleted since", async () => {
@@ -1390,7 +1390,7 @@ describe("ambient channel control path", () => {
 
       // The session still there has its message back; the deleted one says nothing.
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Never left the page"));
-      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
       expect(shelf.kept.has("sent:gone")).toBe(false);
     });
 
@@ -1412,7 +1412,7 @@ describe("ambient channel control path", () => {
       flushSync(() => button("Delete session")!.click());
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
-      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+      expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
     });
   });
 
@@ -1682,7 +1682,7 @@ describe("ambient channel control path", () => {
     button("New session", sessionIndex)!.click();
     await sendDraft();
     await vi.waitFor(() => {
-      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("validation_error: Choose an available agent");
+      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("Could not create session: Choose an available agent");
     });
     expect(document.querySelector<HTMLTextAreaElement>(composer)?.value).toBe("First message");
     expect(window.location.pathname).toBe("/");
@@ -1693,7 +1693,7 @@ describe("ambient channel control path", () => {
     vi.mocked(getConversation).mockRejectedValueOnce(new ApiError(404, "not_found", "Conversation missing"));
     selectSession("Ledger migration");
     await vi.waitFor(() => {
-      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("not_found: Conversation missing");
+      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("Could not open session: Conversation missing");
     });
     expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1");
     expect(sessionRow("Release checklist review")?.getAttribute("aria-current")).toBe("true");
@@ -1707,7 +1707,7 @@ describe("ambient channel control path", () => {
     vi.mocked(getConversation).mockRejectedValueOnce(new ApiError(503, "internal_error", "Conversation temporarily unavailable"));
     component = mount(App, { target: document.body });
     await vi.waitFor(() => {
-      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("internal_error: Conversation temporarily unavailable");
+      expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("Could not open session: Conversation temporarily unavailable");
     });
     expect(document.body.textContent).not.toContain("The gateway did not answer");
     expect(document.querySelector(`${sessionRegion} h1`)?.textContent).toBe("New session");

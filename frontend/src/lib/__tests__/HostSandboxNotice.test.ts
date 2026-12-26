@@ -103,10 +103,10 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   show(missing);
   await settle();
   const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain("asks before it runs without isolation");
-  expect(text).toContain("lets that conversation's later attended turns do the same without asking");
+  expect(text).toContain("turns ask before running without isolation");
+  expect(text).toContain("allowing once lets later attended turns in that session do the same");
   expect(text).toContain("unless a topic or agent sets otherwise");
-  expect(text).toContain("as far as this machine's kernel supports it");
+  expect(text).toContain("where the kernel supports it");
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {
@@ -114,7 +114,7 @@ it("says turns run without asking where the install's configuration permits it",
   await settle();
   const text = document.body.textContent ?? "";
   expect(text).toContain("without asking");
-  expect(text).not.toContain("asks before");
+  expect(text).not.toContain("ask before");
 });
 
 it("keeps a save made while its own reading was still on its way", async () => {
