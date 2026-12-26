@@ -340,7 +340,16 @@ impl SecretManager {
     /// answers are masked for afterwards.
     fn answer_with(&self, record: SecretRecord, value: Option<String>) -> SecretResponse {
         let shown = value.filter(|_| !self.caller.caller().made_by_an_agent());
-        secret_response(record, shown)
+        SecretResponse {
+            revealed_value: shown,
+            ..self.shown(record)
+        }
+    }
+
+    /// `record` as the person is shown it, without its value.
+    pub(crate) fn shown(&self, record: SecretRecord) -> SecretResponse {
+        let in_own_store = other_store::keeps(&self.store, &record);
+        secret_response(record, in_own_store)
     }
 
     /// Make `change`, which gives the secret `id` the value `value`, masked
@@ -392,7 +401,10 @@ impl SecretManager {
         self.store_value(id, Some(value.to_owned()), async {
             other_store::save(&self.store, id, &name, value).await?;
             match self.storage.create_secret(login).await {
-                Ok(record) => Ok(record),
+                Ok(record) => {
+                    self.storage.registered_secret_values().keep_read(id, value);
+                    Ok(record)
+                }
                 Err(error) => {
                     if let Err(left) = other_store::remove(&self.store, id, &name).await {
                         tracing::warn!(%left, "a login that was not listed is still in the person's password store");
@@ -436,6 +448,7 @@ impl SecretManager {
         let record = if elsewhere && let Some(value) = prepared.value.take() {
             prepared.backend_kind = COMMAND_BACKEND.into();
             prepared.external_reference = Some(self.store.read_command.clone());
+            other_store::note_keeping(&self.store, &mut prepared.metadata);
             self.store_in_the_persons_store(prepared, &value).await?
         } else {
             self.store_secret(prepared).await?
@@ -724,7 +737,7 @@ impl SecretManager {
         Ok(SecretListResponse {
             secrets: records
                 .into_iter()
-                .map(|record| secret_response(record, None))
+                .map(|record| self.shown(record))
                 .collect(),
             problems,
             managed_backend: managed_secret_encryption_diagnostics(),
@@ -743,7 +756,7 @@ impl SecretManager {
                     id: id.to_string(),
                 })
             })?;
-        Ok(secret_response(record, None))
+        Ok(self.shown(record))
     }
 
     pub async fn rotate_secret(
@@ -763,9 +776,12 @@ impl SecretManager {
                     .into(),
             ));
         }
-        let metadata = request
+        let mut metadata = request
             .metadata
             .unwrap_or_else(|| existing.metadata.clone());
+        if elsewhere {
+            other_store::note_keeping(&self.store, &mut metadata);
+        }
         let mut rotation = SecretRotation {
             value: request.value.clone(),
             value_replaced_elsewhere: false,
@@ -787,6 +803,7 @@ impl SecretManager {
             .store_value(id, request.value.clone(), async {
                 if let Some(value) = &saved_elsewhere {
                     other_store::save(&self.store, id, &existing.name, value).await?;
+                    self.storage.registered_secret_values().keep_read(id, value);
                 }
                 self.storage
                     .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
@@ -815,7 +832,7 @@ impl SecretManager {
         self.audit_secret_event(&record, "revoked", "secret revoked")
             .await?;
         self.refresh_registered_values().await;
-        Ok(secret_response(record, None))
+        Ok(self.shown(record))
     }
 
     pub async fn restore_secret(&self, id: Uuid) -> Result<SecretResponse, GatewayError> {
@@ -830,7 +847,7 @@ impl SecretManager {
         self.audit_secret_event(&record, "restored", "secret restored")
             .await?;
         self.refresh_registered_values().await;
-        Ok(secret_response(record, None))
+        Ok(self.shown(record))
     }
 
     /// Read a secret as something using it would and say whether that works,
@@ -1091,9 +1108,14 @@ impl SecretManager {
             .filter(|record| record.status == "active" && record.owner_kind != HARNESS_OWNER)
         {
             // Reading one from the person's password store runs their command,
-            // which waits until something uses the login.
+            // which waits until something uses the login. What came of the last
+            // time stands until then.
             let read = if record.backend_kind == COMMAND_BACKEND {
-                match self.storage.registered_secret_values().last_read(record.id) {
+                let known = self.storage.registered_secret_values();
+                match known.last_read(record.id) {
+                    _ if known.is_unread(record.id) => Err(GatewayError::RuntimeError(
+                        "its command did not print it".into(),
+                    )),
                     Some(value) => Ok(BackendValue {
                         value,
                         observed_at: None,
@@ -1283,7 +1305,7 @@ impl SecretManager {
                 if record.external_reference.as_deref() == Some(path.as_str())
                     && record.metadata == metadata =>
             {
-                Ok(secret_response(record, None))
+                Ok(self.shown(record))
             }
             Some(record) => {
                 self.rotate_secret(
@@ -1357,10 +1379,18 @@ impl SecretManager {
                 })
             }
             FILE_BACKEND => read_file_backend(record).await,
-            COMMAND_BACKEND => Ok(BackendValue {
-                value: other_store::read(record).await?,
-                observed_at: None,
-            }),
+            COMMAND_BACKEND => {
+                let read = other_store::read(record).await;
+                if read.is_err() {
+                    self.storage
+                        .registered_secret_values()
+                        .note_unread(record.id);
+                }
+                Ok(BackendValue {
+                    value: read?,
+                    observed_at: None,
+                })
+            }
             other => Err(GatewayError::ValidationError(format!(
                 "unsupported secret backend '{other}'"
             ))),
@@ -1544,6 +1574,12 @@ fn unreadable_detail(record: &SecretRecord) -> String {
             "Swage cannot read it, so what uses it may not work: the file {from} is missing, \
              cannot be opened, or does not hold the value where this secret looks for it."
         ),
+        COMMAND_BACKEND => format!(
+            "Swage could not read it when it last tried, so what uses it may not work: the \
+             command that reads it from your password store did not print it. Run the command \
+             yourself on the machine Swage runs on to see what it says: {}",
+            other_store::read_by_hand(record)
+        ),
         _ => "Swage cannot read it, so what uses it may not work: it was stored under another \
               encryption key, or what was stored is damaged. Give it its value again, or put the \
               earlier key back and restart Swage."
@@ -1665,11 +1701,11 @@ pub(crate) fn site_scope_origin(scope_id: Option<&str>) -> Result<String, Gatewa
         })
 }
 
-pub(crate) fn secret_response(
-    record: SecretRecord,
-    revealed_value: Option<String>,
-) -> SecretResponse {
+/// `record` as it is answered with, without its value. `in_own_store` says
+/// that the person's password store keeps it.
+fn secret_response(record: SecretRecord, in_own_store: bool) -> SecretResponse {
     SecretResponse {
+        in_own_store,
         presented_by_swage: presented_by_swage(&record.material_kind).map(str::to_owned),
         details: record.details,
         last_used_at: record.last_used_at,
@@ -1687,7 +1723,7 @@ pub(crate) fn secret_response(
         created_at: record.created_at,
         updated_at: record.updated_at,
         revoked_at: record.revoked_at,
-        revealed_value,
+        revealed_value: None,
     }
 }
 
@@ -2891,5 +2927,232 @@ pub(crate) mod tests {
         before.read_other_stores().await;
         assert_eq!(reads(), 1);
         assert!(masked.holds_any("it printed the-value"));
+    }
+
+    /// What nobody notices until a login fails is on the page: a value that
+    /// the person's store no longer prints, and one too short to blank.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_in_the_persons_store_can_need_attention() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let file = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage).storing_in(&LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("cat {file}"),
+            remove_command: format!("rm {file}"),
+        });
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        manager
+            .create_secret(CreateSecretRequest {
+                value: Some("ab1".into()),
+                ..login("short")
+            })
+            .await
+            .unwrap();
+        let problems = async || {
+            let mut problems: Vec<_> = manager
+                .list_secrets()
+                .await
+                .unwrap()
+                .problems
+                .into_iter()
+                .map(|problem| (problem.name, problem.kind))
+                .collect();
+            problems.sort_by(|a, b| a.0.cmp(&b.0));
+            problems
+        };
+        let short = ("short".to_owned(), SecretProblemKind::TooShortToHide);
+        assert_eq!(problems().await, std::slice::from_ref(&short));
+
+        let kept = root.path().join(mail.id.to_string());
+        std::fs::rename(&kept, root.path().join("away")).unwrap();
+        manager.resolve(&mail.reference).await.unwrap_err();
+        let unreadable = ("mail".to_owned(), SecretProblemKind::Unreadable);
+        assert_eq!(problems().await, [unreadable, short.clone()]);
+
+        std::fs::rename(root.path().join("away"), &kept).unwrap();
+        manager.resolve(&mail.reference).await.unwrap();
+        assert_eq!(problems().await, [short]);
+    }
+
+    /// The command that reads can stay as it was while the others go to
+    /// another store, which has nothing under the login's id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_command_to_remove_with_is_not_taken_to_reach_an_older_login() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let file = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let before = LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("cat {file}"),
+            remove_command: format!("rm {file}"),
+        };
+        let first = SecretManager::new(storage.clone()).storing_in(&before);
+        let mail = first.create_secret(login("mail")).await.unwrap();
+        let second = SecretManager::new(storage).storing_in(&LoginsConfig {
+            remove_command: "true".into(),
+            ..before
+        });
+        let removed = second.remove_secret(mail.id).await.unwrap();
+        assert!(root.path().join(mail.id.to_string()).exists());
+        assert!(removed.value_left_in.is_some(), "the person is told");
+    }
+
+    /// As when it runs out of time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_is_given_up_on_leaves_nothing_of_its_own_running() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let started = root.path().join("started");
+        let manager = SecretManager::new(Arc::new(SqliteStorage::in_memory().unwrap())).storing_in(
+            &LoginsConfig {
+                save_command: format!("sleep 60 & echo $! > '{}'; wait", started.display()),
+                read_command: "true".into(),
+                remove_command: "true".into(),
+            },
+        );
+        let child = {
+            let saving = manager.create_secret(login("mail"));
+            tokio::pin!(saving);
+            loop {
+                let written = std::fs::read_to_string(&started).unwrap_or_default();
+                if let Ok(id) = written.trim().parse::<u32>() {
+                    break id;
+                }
+                tokio::select! {
+                    saved = &mut saving => panic!("it waits for its child: {saved:?}"),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                }
+            }
+        };
+        let running = || {
+            // One that has ended and that nobody has waited for is still listed.
+            std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        for _ in 0..100 {
+            if !running() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the command's child is still running");
+    }
+
+    /// A schedule that runs once is over as soon as it has fired, and the run
+    /// it fired is what asks for the login.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_is_stored_for_a_one_off_schedule_while_its_run_is_at_work() {
+        use swage_storage::model::{NewSchedule, NewScheduleRun, ScheduleRunUpdate};
+        use swage_storage::{ScheduleRunState, ScheduleRunTrigger, ScheduleStore, TopicStore};
+
+        let _guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let general = storage.general_scope().await.unwrap();
+        let schedule = storage
+            .create_schedule(NewSchedule {
+                id: Uuid::new_v4(),
+                message: "send it".into(),
+                status: swage_storage::ScheduleStatus::Completed,
+                kind: swage_storage::ScheduleKind::OneShot,
+                expression: "2026-12-24T12:00:00Z".into(),
+                session_policy: swage_storage::SessionPolicy::Fresh {
+                    topic_id: Some(general.id),
+                    agent_id: "agent".into(),
+                },
+                creator: swage_storage::ScheduleCreator::User,
+                delivery_routing: json!({}),
+                gate: None,
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule.id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap();
+        let kept_for_it = |name| {
+            let mut request = login(name);
+            request.details.kept_until = Some(KeptUntil::Schedule {
+                schedule_id: schedule.id,
+            });
+            request
+        };
+        manager.create_secret(kept_for_it("mail")).await.unwrap();
+        storage
+            .update_schedule_run(
+                run.id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        manager
+            .create_secret(kept_for_it("post"))
+            .await
+            .expect_err("nothing of it will run again");
+    }
+
+    /// What was allowed about a login is kept with that login, under the name
+    /// it has now, and goes with nothing else of the name it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_name_keeps_what_was_allowed_about_the_login_that_has_it() {
+        use swage_protocol::client::question::{QuestionSubject, RememberedAnswer, RememberedFor};
+        use swage_storage::ApprovalStore;
+
+        let _guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        let key = manager
+            .create_secret(CreateSecretRequest {
+                name: "mail".into(),
+                ..scoped("provider_key", "global", None)
+            })
+            .await
+            .unwrap();
+        let record = storage.get_secret(mail.id).await.unwrap().unwrap();
+        storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject: QuestionSubject::for_resource(&crate::login::resource(&record)),
+                    remembered_for: RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        for (id, name) in [(key.id, "the provider"), (mail.id, "post")] {
+            manager
+                .change_secret(
+                    id,
+                    ChangeSecretRequest {
+                        name: name.into(),
+                        details: LoginDetails::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let kept = storage.every_remembered_answer().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        let record = storage.get_secret(mail.id).await.unwrap().unwrap();
+        assert_eq!(record.name, "post");
+        assert_eq!(
+            kept[0].answer.subject,
+            QuestionSubject::for_resource(&crate::login::resource(&record))
+        );
     }
 }

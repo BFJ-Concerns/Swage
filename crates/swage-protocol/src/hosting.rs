@@ -1420,6 +1420,11 @@ pub struct SecretResponse {
     /// the command line run there. Absent for a managed secret, whose value
     /// the gateway holds.
     pub external_reference: Option<String>,
+    /// Whether its value is in the person's own password store, where the
+    /// commands they have set now replace and remove it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub in_own_store: bool,
     #[ts(type = "unknown")]
     pub metadata: Value,
     pub status: String,

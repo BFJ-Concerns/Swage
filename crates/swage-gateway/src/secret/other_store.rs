@@ -20,6 +20,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use swage_core::GatewayError;
 use swage_protocol::client::runtime_settings::LoginsConfig;
 use swage_storage::SecretRecord;
@@ -35,12 +36,33 @@ pub(super) fn is_set(store: &LoginsConfig) -> bool {
     !store.save_command.trim().is_empty()
 }
 
+/// The `metadata` key under which a login says which commands replace and
+/// remove it in the store it was saved in.
+const KEPT_WITH: &str = "kept_with";
+
+/// Say in a login's `metadata` that `store` is the one that keeps it.
+pub(super) fn note_keeping(store: &LoginsConfig, metadata: &mut Value) {
+    if !metadata.is_object() {
+        *metadata = json!({});
+    }
+    metadata[KEPT_WITH] = kept_with(store);
+}
+
+fn kept_with(store: &LoginsConfig) -> Value {
+    json!({
+        "save_command": store.save_command,
+        "remove_command": store.remove_command,
+    })
+}
+
 /// Whether `record` is a login the `[logins]` store keeps, so that Swage may
-/// replace and remove it there.
+/// replace and remove it there. One saved before any of the three commands was
+/// changed may be in another store.
 pub(super) fn keeps(store: &LoginsConfig, record: &SecretRecord) -> bool {
     is_set(store)
         && record.backend_kind == super::COMMAND_BACKEND
         && record.external_reference.as_deref() == Some(store.read_command.as_str())
+        && record.metadata.get(KEPT_WITH) == Some(&kept_with(store))
 }
 
 /// Read a command-backed secret: what its command prints, without the line
@@ -88,6 +110,20 @@ pub(super) async fn remove(store: &LoginsConfig, id: Uuid, name: &str) -> Result
     Ok(())
 }
 
+/// A command's process group, stopped whole when this is dropped with the
+/// command still running: it took too long, or nobody waits for it now.
+struct CommandGroup(Option<u32>);
+
+impl Drop for CommandGroup {
+    fn drop(&mut self) {
+        if let Some(group) = self.0.and_then(|id| libc::pid_t::try_from(id).ok()) {
+            // Safety: the call takes no pointer. The command leads the group
+            // and has not been waited for, so its id is still its own.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+    }
+}
+
 /// Run one of the person's commands for the login `id`, with `input` on its
 /// standard input, and return what it prints. A failure says how the command
 /// ended and leaves out what it printed, which could hold the value.
@@ -106,6 +142,8 @@ async fn run(
     };
     let mut process = tokio::process::Command::new("sh");
     process.arg("-c").arg(command);
+    // A group of its own, so that what the command started goes with it.
+    process.process_group(0);
     swage_sandbox::construct_environment(
         &mut process,
         swage_sandbox::CommandPlacement::OperatorAccount,
@@ -123,6 +161,7 @@ async fn run(
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| failed(format!("its command could not be started ({error})")))?;
+    let group = child.id();
     let stdin = child.stdin.take();
     let written = async {
         if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -136,7 +175,10 @@ async fn run(
         let ((), output) = tokio::join!(written, child.wait_with_output());
         output
     };
-    let output = tokio::time::timeout(TIME_LIMIT, finished)
+    tokio::pin!(finished);
+    // Goes before the command itself does, while the id is still the group's.
+    let mut group = CommandGroup(group);
+    let output = tokio::time::timeout(TIME_LIMIT, &mut finished)
         .await
         .map_err(|_| {
             failed(format!(
@@ -145,6 +187,7 @@ async fn run(
             ))
         })?
         .map_err(|error| failed(format!("its command could not be followed ({error})")))?;
+    group.0 = None;
     if !output.status.success() {
         return Err(failed(format!("its command ended with {}", output.status)));
     }

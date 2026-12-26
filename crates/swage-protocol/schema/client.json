@@ -10360,8 +10360,15 @@
           "type": "object"
         },
         {
-          "description": "A stored login, by the name the person gave it.",
+          "description": "A stored login. It is known by `id`, the id of its entry among the\nstored secrets, and shown by the name the person gave it, which another\nlogin may have later. Text that names one has no id until the name is\nlooked up, and a login with none is one nobody has.",
           "properties": {
+            "id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "login",
               "type": "string"
@@ -11802,6 +11809,11 @@
         "id": {
           "format": "uuid",
           "type": "string"
+        },
+        "in_own_store": {
+          "default": false,
+          "description": "Whether its value is in the person's own password store, where the\ncommands they have set now replace and remove it.",
+          "type": "boolean"
         },
         "last_used_at": {
           "description": "When its value was last read to be used, by whatever used it.",

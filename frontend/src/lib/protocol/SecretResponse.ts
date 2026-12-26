@@ -8,7 +8,12 @@ export type SecretResponse = { id: string, name: string, material_kind: string, 
  * the command line run there. Absent for a managed secret, whose value
  * the gateway holds.
  */
-external_reference?: string | null, metadata: unknown, status: string, created_at: string, updated_at: string, revoked_at?: string | null, details: LoginDetails,
+external_reference?: string | null,
+/**
+ * Whether its value is in the person's own password store, where the
+ * commands they have set now replace and remove it.
+ */
+in_own_store?: boolean, metadata: unknown, status: string, created_at: string, updated_at: string, revoked_at?: string | null, details: LoginDetails,
 /**
  * When its value was last read to be used, by whatever used it.
  */

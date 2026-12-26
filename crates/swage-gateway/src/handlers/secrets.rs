@@ -78,7 +78,9 @@ pub async fn get_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(state.secret_manager.get_secret(id).await?))
+    let logins = &state.active_config().runtime.logins;
+    let secrets = state.secret_manager.as_ref().clone().storing_in(logins);
+    Ok(Json(secrets.get_secret(id).await?))
 }
 
 /// `PUT /api/secrets/:id/details` — change what a secret is listed as and what

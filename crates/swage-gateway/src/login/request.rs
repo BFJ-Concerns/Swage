@@ -30,7 +30,7 @@ use super::admits;
 use crate::config_change::ConfigChangeCaller;
 use crate::secret::{
     GLOBAL_SCOPE, MANAGED_BACKEND, PERSON_OWNER, SITE_SCOPE, SecretManager, is_login,
-    presented_by_swage, same_login_name, secret_response, site_scope_origin,
+    presented_by_swage, same_login_name, site_scope_origin,
 };
 use crate::service::announce_session_updated;
 use crate::state::AppState;
@@ -121,11 +121,12 @@ pub(crate) async fn list_waiting(
         return Ok(Vec::new());
     }
     let usable = state.secret_manager.usable_logins().await?;
+    let secrets = SecretManager::for_changes(state, ConfigChangeCaller::OPERATOR_HTTP);
     Ok(requests
         .into_iter()
         .map(|request| WaitingLoginRequest {
             already_stored: openable(&usable, &request.name)
-                .map(|login| secret_response(login.clone(), None)),
+                .map(|login| secrets.shown(login.clone())),
             request,
         })
         .collect())
