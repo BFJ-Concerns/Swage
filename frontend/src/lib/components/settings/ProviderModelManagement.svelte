@@ -76,9 +76,9 @@
 
   // A diagnosis assignment names a catalogue key or one of its aliases.
   // The gateway refuses the whole save if that model is switched off.
-  const requiredModels = $derived.by(() => {
+  const allRequired = $derived.by(() => {
     const required = new Map<string, string>();
-    for (const [key, model] of matchingModels) {
+    for (const [key, model] of models) {
       if (model.offered === false) continue;
       const names = (name?: string | null) => name && (key === name || model.aliases.includes(name));
       const roles = [];
@@ -88,6 +88,16 @@
     }
     return required;
   });
+  const requiredModels = $derived(new Map(matchingModels.flatMap(([key]) =>
+    allRequired.has(key) ? [[key, allRequired.get(key)!] as const] : [])));
+
+  function offerOnly(key: string): void {
+    for (const [other, model] of models) {
+      const offer = other === key || allRequired.has(other);
+      if (offer !== (model.offered !== false)) model.offered = offer;
+    }
+  }
+
   const switchable = $derived(matchingModels.filter(([key]) => !requiredModels.has(key)));
   const matchingOfferedCount = $derived(switchable.filter(([, model]) => model.offered !== false).length);
   const switchedTogether = $derived(needle
@@ -356,6 +366,12 @@
             {#if model.missing_from_listing}<span class="tag warn fact-strong" title="When last read, the provider's listing did not name this model. It keeps what the listing said of it before, until it is removed.">Not in the provider's listing</span>{/if}
             {#if customised(model)}<span class="tag" title="Something is set on this model here, over what its listing and provider give.">Customised</span>{/if}
           </div>
+          {#if models.length > 1 && (offeredCount > 1 || !offered)}
+            <button type="button" class="btn small quiet"
+              aria-label={`Offer only ${modelKey} from ${providerName}${allRequired.size ? " and keep required models" : ""}`}
+              title="Switch off all other models from this provider, including those outside the search. Required models stay on."
+              onclick={() => offerOnly(modelKey)}>{allRequired.size ? "Keep this and required models" : "Offer only this"}</button>
+          {/if}
           {#if !isDefault || automaticDefault}
             <button
               type="button"

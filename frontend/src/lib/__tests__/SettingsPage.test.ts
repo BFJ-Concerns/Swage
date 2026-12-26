@@ -963,6 +963,23 @@ describe("SettingsPage", () => {
     return settings;
   }
 
+  it("offers one search result in a single save while keeping required models outside the search", async () => {
+    const settings = providerListing(35);
+    settings.context.diagnosis_reader_model = "proxy/listed-34";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    type(document.querySelector<HTMLInputElement>('input[type="search"]')!, "listed-01");
+    await flushUi();
+    buttonLabelled("Offer only proxy/listed-01 from Homelab proxy and keep required models").click();
+    await waitForSaveCall();
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(Object.keys(sent.models).filter(key => sent.models[key].offered !== false).sort())
+      .toEqual(["proxy/listed-01", "proxy/listed-34"]);
+  });
+
   it("keeps diagnosis models offered by key and alias, even outside the drawn rows", async () => {
     const settings = providerListing(35);
     settings.context.diagnosis_reader_model = "proxy/listed-00";
