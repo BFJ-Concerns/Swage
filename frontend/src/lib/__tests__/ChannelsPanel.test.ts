@@ -119,7 +119,7 @@ describe("Channels settings", () => {
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
     listedCodes = [];
     clickButton("Refresh");
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No unredeemed link codes."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No pending link codes."));
     expect(document.querySelector("code")).toBeNull();
     expect(document.body.textContent).not.toContain(code);
     expect(fetchSpy).toHaveBeenCalledTimes(9);
@@ -133,7 +133,7 @@ describe("Channels settings", () => {
     clickButton("Refresh");
     await vi.waitFor(() => expect(document.querySelector('[aria-label="Channel inventory"] [role="alert"] span')?.textContent).toBe("channel service unavailable"));
     expect(document.querySelector("code")).toBeNull();
-    clickButton("Try again");
+    clickButton("Reload");
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe(`/link ${code}`));
     expect(document.querySelector('[aria-label="Channel inventory"] [role="alert"]')).toBeNull();
   });
@@ -148,10 +148,10 @@ describe("Channel linking controls", () => {
     const fetchSpy = mockLists();
     openChannels(topicId);
     await vi.waitFor(() => expect(linkDestination()).toBe(
-      `A link code ties a chat on a messaging service to Swage. New codes link chats to ${scopeName}.`,
+      `Link a chat on a messaging service to ${scopeName}.`,
     ));
     fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "scoped-code", expires_at: expiry }));
-    clickButton("Issue link code");
+    clickButton("Create link code");
     await vi.waitFor(() => expect(fetchSpy.mock.calls.some(([, options]) => options?.method === "POST")).toBe(true));
     const [, options] = fetchSpy.mock.calls.find(([, options]) => options?.method === "POST")!;
     expect(JSON.parse(options!.body as string)).toEqual({
@@ -163,7 +163,7 @@ describe("Channel linking controls", () => {
   it("changes the destination and issues in the topic chosen in settings", async () => {
     const fetchSpy = mockLists(() => [], () => [{ ...link, topic_id: topic.id }]);
     openChannels();
-    await vi.waitFor(() => expect(linkDestination()).toContain("New codes link chats to General."));
+    await vi.waitFor(() => expect(linkDestination()).toContain("Link a chat on a messaging service to General."));
 
     const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Whose settings are shown"]');
     expect(scope).toHaveAccessibleName("Whose settings are shown");
@@ -171,13 +171,13 @@ describe("Channel linking controls", () => {
     const topicOption = Array.from(scope!.options).find((option) => option.textContent === "The topic Witness links");
     expect(topicOption?.value).toBe(topic.id);
     selectOption(scope!, topicOption!.value);
-    expect(linkDestination()).toContain("New codes link chats to Witness links.");
+    expect(linkDestination()).toContain("Link a chat on a messaging service to Witness links.");
     const linkedChat = document.querySelector('[aria-label="Channel links"] article');
     const topicLabel = Array.from(linkedChat?.querySelectorAll("dt") ?? []).find((label) => label.textContent === "Topic");
     expect(topicLabel?.nextElementSibling?.textContent).toBe("Witness links");
 
     fetchSpy.mockImplementationOnce(async () => Response.json({ integration: "telegram", link_code: "chosen-topic-code", expires_at: expiry, topic_id: topic.id }));
-    clickButton("Issue link code");
+    clickButton("Create link code");
     await vi.waitFor(() => expect(document.querySelector("code")?.textContent).toBe("/link chosen-topic-code"));
     const issued = document.querySelector('[aria-label="Unredeemed link codes"] article');
     expect(issued?.textContent).toContain("link your chat to Witness links.");

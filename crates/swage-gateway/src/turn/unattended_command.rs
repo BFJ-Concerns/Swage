@@ -22,8 +22,7 @@ use super::{
     GatewayDispatcherRequest, GatewayError, ResolvedToolRoot, Uuid,
     build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
     load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
-    resolve_swage_root, resolve_turn_admission_config, session_tool_output_directory,
-    shutdown_sandbox_guard,
+    resolve_swage_root, resolve_turn_admission_config, shutdown_sandbox_guard,
 };
 use crate::tool_executor::GatewayToolContext;
 use crate::work_behind::Behind;
@@ -248,7 +247,7 @@ async fn resolve(
                 state,
                 session.agent_id.clone(),
                 &config,
-                None,
+                session.metadata.as_ref(),
                 &topic,
                 session.id,
                 session.active_workspace_attachment_id,
@@ -257,12 +256,6 @@ async fn resolve(
             if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
                 agent_config = in_placement(agent_config, path);
             }
-            agent_config.tool_output_directory = Some(session_tool_output_directory(
-                &state.config_root,
-                &topic.location(),
-                session.id,
-                session.metadata.as_ref(),
-            ));
             Ok(Resolved {
                 topic,
                 folder: session.id,

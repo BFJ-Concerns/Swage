@@ -51,21 +51,30 @@ pub(crate) async fn delete_conversation(
         .get_session(id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id })?;
-    let own_folders = folders::of_session(state, &session).await;
+
+    let scope = state
+        .topic_store
+        .get(session.topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound {
+            id: session.topic_id,
+        })?
+        .location();
     let attached = folders::attached_folders(state).await?;
     let schedules_deleted = schedules_running_in(
         state,
         |policy| matches!(policy, SessionPolicy::Continuation { session_id } if *session_id == id),
     )
     .await?;
-    let mut stopped_work = stop_work(state, id).await;
+    let mut stopped_work = stop_work(state, id, "conversation").await?;
+    let own_folders = folders::of_session(&state.config_root, &scope, &session);
     ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .delete_conversation(id)
         .await?;
     // A schedule's run working in it ended with it.
     crate::schedule::notify_schedules_changed(state);
-    stopped_work |= stop_work(state, id).await;
+    stopped_work |= stop_work(state, id, "conversation").await?;
     state.turn_ownership.forget_stopped(id);
     let folders = folders::remove(state, own_folders, &HashSet::from([id]), &attached).await;
     let deletion = ConversationDeletionResponse {
@@ -180,6 +189,12 @@ pub(crate) async fn remove_topic(
             }
             other => other,
         })?;
+    let scope = state
+        .topic_store
+        .get(id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound { id })?
+        .location();
     // A folder a person attached to the topic is theirs after it has gone.
     let attached = folders::attached_folders(state).await?;
     let mut own_folders: HashMap<Uuid, Vec<PathBuf>> = HashMap::new();
@@ -193,10 +208,13 @@ pub(crate) async fn remove_topic(
         let unstopped = stop_workflow_runs(state, id, caller, &mut workflow_runs_stopped).await?;
         let in_topic = state.storage.list_by_topic(id).await?;
         for session in &in_topic {
-            if stop_work(state, session.id).await {
+            if stop_work(state, session.id, "topic").await? {
                 conversations_stopped.insert(session.id);
             }
-            own_folders.insert(session.id, folders::of_session(state, session).await);
+            own_folders.insert(
+                session.id,
+                folders::of_session(&state.config_root, &scope, session),
+            );
         }
         let in_topic: HashSet<Uuid> = in_topic.iter().map(|session| session.id).collect();
         let schedules = schedules_running_in(state, |policy| match policy {
@@ -221,7 +239,7 @@ pub(crate) async fn remove_topic(
         // A page open on a conversation reads it again on this, as it does
         // for one deleted by itself, and finds it gone.
         crate::service::announce_session_updated(&state.broadcast, *session_id);
-        if stop_work(state, *session_id).await {
+        if stop_work(state, *session_id, "topic").await? {
             conversations_stopped.insert(*session_id);
         }
         state.turn_ownership.forget_stopped(*session_id);
@@ -232,7 +250,8 @@ pub(crate) async fn remove_topic(
         .filter_map(|session_id| own_folders.remove(session_id))
         .flatten()
         .collect();
-    let folders = folders::remove(state, own_folders, &deleted, &attached).await;
+    let mut folders = folders::remove(state, own_folders, &deleted, &attached).await;
+    folders::report_topic(&state.config_root, &scope, &mut folders);
     Ok(TopicDeletionResponse {
         conversations_deleted: u32::try_from(sessions.len()).unwrap_or(u32::MAX),
         conversations_stopped: conversations_stopped.into_iter().collect(),
@@ -281,10 +300,38 @@ async fn stop_workflow_runs(
 /// Stop every turn and reply control running in a conversation, wait for
 /// each to end, and stop its plugin processes. Returns whether any work was
 /// running there.
-async fn stop_work(state: &AppState, session_id: Uuid) -> bool {
+async fn stop_work(
+    state: &AppState,
+    session_id: Uuid,
+    deleting: &'static str,
+) -> Result<bool, GatewayError> {
     // A turn's Stop leaves the hooks told of its end running, and the turn
     // is not over until they are.
     let _closed = state.plugin_invocations.close_session(session_id);
+    // Record only the ID and reason outside the session, before a follower
+    // can see cancellation and before deletion takes the turn itself.
+    let reason = format!("The reply was stopped to delete the {deleting}.");
+    let mut recorded = Ok(());
+    let turn = state
+        .turn_ownership
+        .session(session_id)
+        .stop(reason.clone().into(), async |turn_id| {
+            recorded = state
+                .storage
+                .create_audit_event(swage_storage::NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: None,
+                    entity_kind: "turn".into(),
+                    entity_id: turn_id.to_string(),
+                    event_kind: DELETION_STOP.into(),
+                    summary: reason.clone(),
+                    metadata: json!({}),
+                })
+                .await
+                .map(|_| ());
+            crate::turn::record_questions_stopped(state, turn_id, &reason).await;
+        })
+        .await;
     let stopped = state
         .session_authority
         .transition(session_id)
@@ -292,7 +339,27 @@ async fn stop_work(state: &AppState, session_id: Uuid) -> bool {
         .stop_and_drain()
         .await;
     state.plugins.stop_session(session_id).await;
-    stopped > 0
+    recorded?;
+    Ok(turn.is_some() || stopped > 0)
+}
+
+const DELETION_STOP: &str = "stopped_for_deletion";
+
+pub(crate) async fn stop_reason(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<Option<String>, GatewayError> {
+    let events = state
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some(DELETION_STOP.into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await?;
+    Ok(events.into_iter().next().map(|event| event.summary))
 }
 
 #[cfg(test)]

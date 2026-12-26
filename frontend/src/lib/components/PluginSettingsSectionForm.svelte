@@ -79,7 +79,7 @@
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        loadError = err instanceof Error ? err.message : "Failed to load the plugin's settings.";
+        loadError = err instanceof Error ? err.message : "Could not load plugin settings.";
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -145,7 +145,7 @@
         saved = true;
       }
     } catch (err: unknown) {
-      error = err instanceof Error ? err.message : "Failed to save the plugin's settings.";
+      error = err instanceof Error ? err.message : "Could not save plugin settings.";
       reread &&= loadGeneration === generation;
     } finally {
       saving = false;
@@ -164,10 +164,10 @@
 >
   <h3 class:catalogue-key={catalogueKey !== undefined}>{heading}</h3>
   {#if loading}
-    <p class="meta" aria-live="polite">Reading the settings…</p>
+    <p class="meta" aria-live="polite">Loading settings…</p>
   {:else if revision !== null}
     {#if catalogueKey !== undefined}
-      <p class="meta">{overridden ? "Set for this one" : "Follows the default"}</p>
+      <p class="meta">{overridden ? "Overridden for this model" : "Uses default"}</p>
     {/if}
     {#each fields as [name, field] (name)}
       {#if field.selector}
@@ -227,11 +227,11 @@
     {/if}
     <div class="actions">
       <button type="submit" class="btn small primary" disabled={saving || invalidIntegers.length > 0}>
-        {saving ? "Saving…" : catalogueKey === undefined ? "Save" : "Save for this one"}
+        {saving ? "Saving…" : catalogueKey === undefined ? "Save" : "Save override"}
       </button>
       {#if overridden}
         <button type="button" class="btn small" disabled={saving} onclick={() => void save(true)}>
-          Follow the default
+          Use default
         </button>
       {/if}
       {#if saved}<span class="meta" role="status">Saved for revision {revision}</span>{/if}

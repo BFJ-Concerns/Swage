@@ -1710,9 +1710,10 @@ refused.
 
 Plugin packages add locations by their `variant_of` declarations:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
 the names of the plugins that share the function and, for a slot, the filler
-the turn graph names, which is its default. The same `enabled` and
+the turn graph names, which is its default. A web action also has the
+default `built_in`, which serves when the location is absent. The same `enabled` and
 `forced_variant` keys apply.
 
 `prompts.request_judge` is read from the install's settings alone; a topic's

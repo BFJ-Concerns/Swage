@@ -1711,9 +1711,10 @@ refused.
 
 Plugin packages add locations by their `variant_of` declarations:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
 the names of the plugins that share the function and, for a slot, the filler
-the turn graph names, which is its default. The same `enabled` and
+the turn graph names, which is its default. A web action also has the
+default `built_in`, which serves when the location is absent. The same `enabled` and
 `forced_variant` keys apply.
 
 `prompts.request_judge` is read from the install's settings alone; a topic's
@@ -2069,9 +2070,12 @@ answer not scoped to a deleted session allows a location in it, where a link
 stands in its place, or where something is mounted in it, which on Linux is
 read from `/proc/self/mountinfo` so that a folder bound from the same
 filesystem counts. A link
-inside a removed folder is unlinked and never followed. The folder a
-session's helpers work in is named for the delegating turn, is not the
-session's own, and stays. A topic's own directory `topics/<slug>` stays too.
+inside a removed folder is unlinked and never followed. A helper without a workspace or placement
+works in its own recorded output directory across calls. Deleting a topic
+lists remaining work folders (including schedule scripts) under
+`scratch/topics/<slug>/sessions` and the topic's own directory
+`topics/<slug>` in `folders_kept`. Its settings, agents and memory stay
+there. New topics skip slugs already on disk.
 
 Each deleted session is announced with `session_updated` once its row is
 gone, for a topic's deletion as for a session's own. A page open on one reads
@@ -5972,7 +5976,7 @@ swage.provide.tool("echo", async (params, context) => {
 The top-level `variant_of` array lists the shared function locations this
 revision implements. Omit it for a package with no shared functions.
 The location names are `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
+`reply_controls.<name>`, `web_actions.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
 `provider_wrappers.<name>`. A session chooses independently at each location.
 
 ### Plugin process messages
