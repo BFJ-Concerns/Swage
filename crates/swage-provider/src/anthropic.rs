@@ -2936,6 +2936,24 @@ mod tests {
     }
 
     #[test]
+    fn off_only_effort_never_turns_a_named_level_into_disabled_thinking() {
+        let provider = AnthropicProvider::new("key", "claude-opus-5");
+        for level in Effort::ALL {
+            let resolved = swage_core::resolve_effort(level, &EffortCapability::OffOnly);
+            let body = serde_json::to_value(
+                provider.build_request_for_completion(&effort_request(Some(resolved)), false),
+            )
+            .unwrap();
+            if level == Effort::Off {
+                assert_eq!(body["thinking"]["type"], "disabled");
+            } else {
+                assert!(body.get("thinking").is_none(), "{level}: {body}");
+            }
+            assert!(body.get("output_config").is_none());
+        }
+    }
+
+    #[test]
     fn effort_capability_is_declared_for_claude_models_only() {
         let provider = AnthropicProvider::new("key", "claude-opus-5");
         assert!(provider.effort_capability("claude-opus-5").is_some());

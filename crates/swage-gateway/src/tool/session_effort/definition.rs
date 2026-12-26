@@ -8,13 +8,15 @@ pub(super) const DESCRIPTION: &str = "Read or change the reasoning effort of thi
      `read` returns `effort`, the level chosen for the session, or null where none is chosen; \
      `model`, the id of the model the session's next turn runs on, as `model_list` gives it; \
      `model_default_effort`, the level a turn on that model takes while the session has none \
-     chosen, or null where the model has no default and such a turn's requests carry no effort \
-     setting; `effort_levels`, the levels that model is served at as asked, lowest first, as \
-     `model_list` gives them, with `effort_switches_reasoning: true` beside them for a model \
-     whose reasoning is only on or off; and `change_costs_cache`, whether a change of effort \
-     costs this session its provider's prompt cache, as set out below. Where nothing describes \
-     that model, as when it has since been removed from Settings, `model_default_effort` and \
-     `effort_levels` are null.\n\n\
+     chosen, or null if no effort setting would be sent by default; \
+     `effort_levels`, the levels the model serves as asked, lowest first, as in `model_list`; \
+     and `change_costs_cache`, whether a change of effort costs this session its provider's \
+     prompt cache. Where nothing describes the model, as when it has since been removed \
+     from Settings, `model_default_effort` and `effort_levels` are null.\n\n\
+     When `effort_levels` holds only `off`, an explicit `off` disables reasoning. With \
+     `effort_switches_reasoning: true` beside that list, any other level turns reasoning \
+     on at the model's own depth. Without that flag, Swage omits any other requested \
+     level and the model uses its own default.\n\n\
      `set` chooses a level for the session, or with `effort: null` clears its choice so that \
      its turns take the model's default again. It returns what `read` returns as things then \
      stand, with `previous_effort`, what was chosen before the call, and `status`: `changed`, \
@@ -62,7 +64,7 @@ pub(super) fn parameters() -> Value {
             "effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For set: the level this session's turns ask for from its next turn on, or null for the model's default. The levels run from off, lowest, to max, highest. Null clears the session's own choice, so that each turn takes the default effort of whichever model serves it, which the result gives as `model_default_effort` for the session's present model. Choose a level from `effort_levels` as read returns it. A level outside that list is kept as given and served as `model_list` describes: at the nearest listed level below it, or at the lowest where none is below, with `off` never counting as either. Where the list is empty the model takes no effort setting and its requests carry none, whatever is chosen here. On a model that read gives with `effort_switches_reasoning: true`, which takes no level, `off` runs the session with reasoning off and every other level runs it with reasoning on, at a depth the model chooses."
+                "description": "For set, give null to clear the session's choice and use `model_default_effort`, or choose a level from `effort_levels`. For an on/off switch, give any level above `off` to turn reasoning on. The session keeps the level you choose even when Swage omits or adjusts it. An empty list means no effort setting is sent. Where reasoning levels are listed, an unlisted level falls back to the nearest lower reasoning level or, failing that, the lowest. Swage never substitutes `off` for another level."
             }
         },
         "required": ["action"],

@@ -20,28 +20,28 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     title: "Models",
     pages: [
-      { tab: "providers", title: "Providers", summary: "The services that run models, their keys, and the models each one offers." },
-      { tab: "generation", title: "Generation", summary: "Named sets of generation limits, and which models use them." },
-      { tab: "voice", title: "Voice", summary: "The models that turn speech into text and text into speech." },
+      { tab: "providers", title: "Providers", summary: "Model providers, API keys, and offered models." },
+      { tab: "generation", title: "Generation", summary: "Reusable token, temperature, and stop-sequence presets for models." },
+      { tab: "voice", title: "Voice", summary: "Speech-to-text and text-to-speech models." },
     ],
   },
   {
     title: "Agents",
     pages: [
-      { tab: "agents", title: "Agents", summary: "The agents a session can run as, and what each may use." },
+      { tab: "agents", title: "Agents", summary: "Available agents, their instructions, and what each may use." },
       { tab: "skills", title: "Skills", summary: "Instructions an agent loads when a task calls for them." },
       { tab: "commands", title: "Commands", summary: "Saved prompts started by typing a slash in the composer." },
       { tab: "memory", title: "Memory", summary: "What Swage remembers about you and each topic." },
-      { tab: "plugins", title: "Plugins", summary: "Installed plugins, what each is granted, and where it is switched on." },
-      { tab: "turn-graph", title: "Turn graph", summary: "The steps a turn runs through, and which plugin serves each." },
+      { tab: "plugins", title: "Plugins", summary: "Installed plugins, their permissions, and where each is enabled." },
+      { tab: "turn-graph", title: "Turn graph", summary: "The steps in each turn and which plugins run in them." },
     ],
   },
   {
     title: "Tools and safety",
     pages: [
-      { tab: "tools", title: "Tools", summary: "Web search, the tools agents are offered, how long a question waits, what a turn is given, and old servers Swage may connect to." },
+      { tab: "tools", title: "Tools", summary: "Web search, available tools, approval timeouts, context limits, and legacy servers." },
       { tab: "security", title: "Security", summary: "The sandbox, what an agent must ask before doing, and the passwords kept for websites." },
-      { tab: "recovery", title: "Recovery", summary: "Exports of this install's records, for restoring it elsewhere." },
+      { tab: "recovery", title: "Recovery", summary: "Export installation records for backup or restore." },
     ],
   },
   {
@@ -54,8 +54,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     title: "Display",
     pages: [
-      { tab: "appearance", title: "Appearance", summary: "Theme, spacing and how conversations are drawn." },
-      { tab: "accessibility", title: "Accessibility", summary: "Movement, contrast and text." },
+      { tab: "appearance", title: "Appearance", summary: "Theme, spacing, and reply formatting." },
+      { tab: "accessibility", title: "Accessibility", summary: "Motion, contrast, and text." },
     ],
   },
 ];
