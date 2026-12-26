@@ -360,7 +360,12 @@ impl Tool for AgentDefinitionTool {
          definition falls back to the configuration's defaults, except where a topic's \
          definition is deleted and a global one has the same id: the global one then governs \
          that session, and stands as the starting agent wherever the deleted one was \
-         chosen. `list` returns every \
+         chosen. A schedule that ran as the deleted agent, with no global one left to run as, \
+         stays in place but none of its runs will start. The answer lists each such schedule, \
+         by `id` and `message`, in `schedules_that_no_longer_run`, which is absent where there \
+         are none. Tell the person which they are: each can run again once an agent with the \
+         same id exists, or can be removed and made anew for another agent with `schedule`. \
+         `list` returns every \
          definition this session's topic can see, the shipped ones included. Each row's \
          `selectable` says whether the new-session picker offers it, and `is_default` marks \
          the one new conversations in this topic start with.\n\n\

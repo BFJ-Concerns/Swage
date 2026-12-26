@@ -215,8 +215,8 @@ impl Tool for ScheduleTool {
     fn description(&self) -> &str {
         "Create and manage standing schedules — recurring or one-off background work the \
          gateway runs on its own clock, whether or not this conversation is still open. Set \
-         `action` to create, list, update, pause, resume, remove, run_now, stop_script \
-         or runs.\n\n\
+         `action` to create, list, update, pause, resume, remove, run_now, stop_script, \
+         send_again or runs.\n\n\
          You choose where each run executes with `session` (required on create). Almost always \
          set it to `fresh`: every run gets its own new session, opened with just the task and the \
          previous run's outcome — a clean, minimal context each time, not the entire history of \
@@ -244,7 +244,7 @@ impl Tool for ScheduleTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "runs"],
+                    "enum": ["create", "list", "update", "pause", "resume", "remove", "run_now", "stop_script", "send_again", "runs"],
                     "description": "create: define a new schedule. list: return every schedule \
                                     with its status, next run time, and creator. update: change an \
                                     existing schedule's task, timing, script, or gate (a gate may name files under the session's workspace to look at before deciding). pause: stop future \
@@ -263,14 +263,31 @@ impl Tool for ScheduleTool {
                                     any later run starts the script again unless you pause or \
                                     change the schedule. Returns `status` (`stopped`), `schedule_id` \
                                     and `run_id`; refused when the schedule is running no \
-                                    script, which may have just ended. runs: return the \
-                                    schedule's recorded runs with their outcomes."
+                                    script, which may have just ended. send_again: send what the \
+                                    run named by `run_id` kept to each destination it did not \
+                                    reach, without running the agent or the script again, as \
+                                    run_now would. It goes where that run was to send it, so a \
+                                    change made to `routing` since then does not redirect it. \
+                                    Returns the run; refused when nothing that run sent is still \
+                                    waiting to arrive. Where a destination still cannot be \
+                                    reached, the call fails with the reason; any other has been \
+                                    sent to all the same, and another send_again goes only to \
+                                    what is left. runs: return the schedule's recorded runs with \
+                                    their outcomes, and in each one's `deliveries` whether what it sent \
+                                    reached each destination, with the `problem` where it did not."
                 },
                 "schedule_id": {
                     "type": "string",
                     "description": "The schedule's UUID, from a create result or a list entry. \
                                     Required for update, pause, resume, remove, run_now, \
-                                    stop_script and runs; ignored otherwise."
+                                    stop_script, send_again and runs; ignored otherwise."
+                },
+                "run_id": {
+                    "type": "string",
+                    "description": "The UUID of the run whose output to send again: a run's `id` \
+                                    from `runs`, or `undelivered.run_id` on a schedule from \
+                                    `list`, which is there while the latest run with anything to \
+                                    send has not reached every destination. Required for send_again; ignored otherwise."
                 },
                 "message": {
                     "type": "string",
@@ -436,8 +453,13 @@ impl Tool for ScheduleTool {
                 "routing": {
                     "type": "object",
                     "description": "Where each completed run's output should go. Use channel for \
-                                    a known conversation, local_storage to retain output locally, \
-                                    or webhook to send it to an HTTPS endpoint. Schedules have no \
+                                    a chat, local_storage to retain output locally, or webhook to \
+                                    send it to an HTTPS endpoint. The action `list` returns the \
+                                    chats the person has linked under `linked_chats`, and the \
+                                    `target` of each can be given as a destination as it stands, \
+                                    so look there before asking the person for a chat id. One \
+                                    whose integration is dev_dm or dev_thread is for development, \
+                                    and nothing sent to it reaches anybody. Schedules have no \
                                     originating channel, so deliver_to_origin defaults to false. \
                                     home_target names one primary destination; explicit_targets \
                                     is an object whose freely chosen labels name additional \
@@ -512,7 +534,7 @@ impl Tool for ScheduleTool {
                 SCHEDULE_TOOL,
                 format!(
                     "unknown action '{other}': use create, list, update, pause, resume, remove, \
-                     run_now, stop_script, or runs"
+                     run_now, stop_script, send_again, or runs"
                 ),
             )),
         }
