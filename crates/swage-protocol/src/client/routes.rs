@@ -368,6 +368,12 @@ fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter
     parameters
 }
 
+pub const SEARCH_CONVERSATIONS_SUMMARY: &str = "Find `query.text` (required, literal, \
+    case-insensitive) in messages from people and agents and in tool results across all topics \
+    and general conversations, including archived conversations and branches. Each match shows \
+    a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the \
+    next page, pass `next_cursor` as `query.cursor`.";
+
 /// Every route on the client surface, in registration order.
 ///
 /// Adding a route is one entry here beside its handler: the OpenAPI
@@ -940,7 +946,9 @@ pub fn routes() -> Vec<Route> {
                 kind: ParameterType::Uuid,
             }],
             query_parameters: vec![],
-            summary: "Read one thread with its messages and, for a branch, its lineage.",
+            summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
+                      To read just a search match and nearby messages, also pass its `message_id` \
+                      as `query.around_message_id`.",
             request_optional: false,
 
             request: None,
