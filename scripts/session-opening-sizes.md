@@ -4,7 +4,7 @@ The size of each part of a new session's first request, in tokens as the gateway
 estimates them. `just measure-opening --parts` takes the figures again; write them
 over these, and `git diff` sets the two beside each other.
 
-Taken on 25 December 2026, on Linux, from a data root made for the
+Taken on 26 December 2026, on Linux, from a data root made for the
 measurement, with no search service set up:
 
 - **Fresh install**: the shipped settings.
@@ -21,30 +21,30 @@ which each count the start of a request.
 
 | Part | What it holds | Fresh install | Everything on |
 |---|---|---:|---:|
-| orientation | what Swage is, where the session is, the skills it can load | 1,296 | 2,164 |
+| orientation | what Swage is, where the session is, the skills it can load | 1,311 | 2,178 |
 | working_norms | how to work | 202 | 202 |
 | memory | the index of what is remembered, empty here | 450 | 450 |
 | prompts | instructions and guidance files, none here | 0 | 0 |
 | skills | skills in use, none here | 0 | 0 |
 | history | the words "Hello." and the time they were sent | 36 | 36 |
-| tool definitions | 54 tools, each below | 37,514 | 37,514 |
-| **everything** | | 39,489 | 40,357 |
+| tool definitions | 55 tools, each below | 39,328 | 39,328 |
+| **everything** | | 41,318 | 42,185 |
 
 ## The tools
 
 | Tool | Fresh install | Everything on |
 |---|---:|---:|
-| `model_provider` | 5,111 | 5,111 |
-| `topic` | 2,409 | 2,409 |
+| `model_provider` | 5,249 | 5,249 |
+| `schedule` | 2,829 | 2,829 |
+| `topic` | 2,442 | 2,442 |
 | `agent_definition` | 2,292 | 2,292 |
-| `conversation` | 1,944 | 1,944 |
-| `schedule` | 1,875 | 1,875 |
+| `conversation` | 1,975 | 1,975 |
+| `surface` | 1,448 | 1,448 |
 | `plugin_package` | 1,425 | 1,425 |
-| `surface` | 1,337 | 1,337 |
 | `session_effort` | 1,163 | 1,163 |
+| `surface_write` | 1,060 | 1,060 |
 | `workflow` | 1,025 | 1,025 |
 | `remembered_answer` | 1,013 | 1,013 |
-| `surface_write` | 1,003 | 1,003 |
 | `recovery_export` | 918 | 918 |
 | `skill` | 908 | 908 |
 | `browser_act` | 880 | 880 |
@@ -60,14 +60,15 @@ which each count the start of a request.
 | `model_list` | 499 | 499 |
 | `file_list` | 441 | 441 |
 | `url_fetch` | 431 | 431 |
+| `browser_hand_over` | 417 | 417 |
 | `memory_save` | 405 | 405 |
 | `file_read` | 397 | 397 |
+| `surface_library` | 384 | 384 |
 | `knowledge_record` | 369 | 369 |
 | `memory_edit` | 355 | 355 |
 | `web_search` | 320 | 320 |
 | `tool_result_read` | 319 | 319 |
 | `workflow_run_status` | 314 | 314 |
-| `surface_library` | 311 | 311 |
 | `file_write` | 294 | 294 |
 | `wake_me_later` | 282 | 282 |
 | `run_event_post` | 281 | 281 |
