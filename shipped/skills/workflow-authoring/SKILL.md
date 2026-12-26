@@ -35,11 +35,30 @@ ending, including a failure, reaches the starting conversation like a
 delegated result. It needs no new user message and starts no turn. There's
 no need to poll for it.
 
-Use `workflow_run_status` to see what needs attention. An open hold needs
-an answer (*Decisions* below). A script asking for an event needs the kind
-and payload it specifies (*Events* below). Give the run's `id` as `run_id`
-for one run in any state, or omit it for all unfinished runs in this topic.
-Either way `runs[].workers` shows activity without instructions or output.
+Use `workflow_run_status` to see what needs attention. Give the run's `id`
+as `run_id` for one run in any state, or omit it for all unfinished runs in
+this topic. With `run_id` you can also give one of `event_seq`,
+`before_event_seq` or `worker_id` per call.
+
+Each run's `pending_events` shows up to five summaries, newest first.
+`pending_event_count` counts all pending events. Only small payloads from
+the script's `decision.needed` events appear inline. Other summaries show
+`payload_omitted: true`. Reading an event here leaves it pending.
+
+- To read one complete event, pass its integer `seq` as `event_seq`.
+  `pending_events` then contains only that event. For the script's latest
+  pending question, `latest_decision_seq` gives you its `seq` even if the
+  question is outside this page. A script asking for an event needs the
+  kind and payload it specifies (*Events* below).
+- For older summaries, pass the page's `next_before_event_seq` integer as
+  `before_event_seq`. A null value on a summary page means it is the last.
+
+An open hold needs an answer (*Decisions* below). Each run's `holds` shows
+up to five previews and `open_hold_count` gives the total. A large hold shows
+only `id` and `details_omitted: true`. Use `workflow_hold` with
+`action: "list"` for the full set of open questions and verdicts in this topic.
+
+`runs[].workers` shows activity without instructions or output by default.
 For one worker's full request and any result, give both `run_id` and
 `worker_id` (the UUID from `workers[].id`). Only that worker's journal
 entry comes back in the run's `workers` array.
