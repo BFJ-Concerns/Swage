@@ -18,8 +18,8 @@
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
-    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, moveDraft, removeDraftPictures,
-    UNSTARTED_SESSION, writeDraftText,
+    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, keepTogether, moveDraft,
+    removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
     type DraftPicture,
   } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
@@ -163,18 +163,22 @@
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
   function restoreSend(send: RefusedSend): void {
-    if (!sessionId) return;
-    refusal = { sessionId, threadId, reason: send.reason };
+    const session = sessionId;
+    if (!session) return;
+    refusal = { sessionId: session, threadId, reason: send.reason };
     const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
     }));
-    appendToDraft(
-      draftKey,
-      send.content,
-      pictures,
-      send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
-    );
-    store?.takeRefusedSend?.(sessionId, send.client_id);
+    // The message goes from the browser only as the draft is kept there.
+    keepTogether(() => {
+      appendToDraft(
+        draftKey,
+        send.content,
+        pictures,
+        send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
+      );
+      store?.takeRefusedSend?.(session, send.client_id);
+    });
   }
 
   $effect(() => {

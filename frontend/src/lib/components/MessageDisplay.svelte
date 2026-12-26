@@ -95,6 +95,7 @@
 
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
+  import { keepTogether } from "../stores/drafts";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -1059,9 +1060,12 @@
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
-                    retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
-                  }
+                  if (sendBlockedReason?.()) return;
+                  keepTogether(() => {
+                    if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
+                      retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
+                    }
+                  });
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"

@@ -1,14 +1,44 @@
 // @vitest-environment jsdom
-import { IDBFactory } from "fake-indexeddb";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { forgetWhatIsKept, openShelf } from "../kept-in-browser";
 
+const PENDING = "swage-kept-pending:";
+
+/** What is set down for the browser's database and not yet in it, by key. */
+function pending(): string[] {
+  return Object.keys(localStorage).filter((key) => key.startsWith(PENDING)).map((key) => key.slice(PENDING.length));
+}
+
 // Writes land when their transaction completes, which the shelf does not
-// make its callers wait for: it then clears them from its journal, however
-// long a busy machine takes over it.
+// make its callers wait for: it then clears what it set down of them,
+// however long a busy machine takes over it.
 async function written(): Promise<void> {
-  await vi.waitFor(() => expect(localStorage.getItem("swage-kept-pending")).toBeNull(), { timeout: 4_000 });
+  await vi.waitFor(() => expect(pending()).toEqual([]), { timeout: 4_000 });
+}
+
+/**
+ * Have the browser's database take no write, as one with no room left does,
+ * and as one does whose page is reloaded before it has written. `make` asks
+ * for the writes; the database takes them again once they have failed.
+ */
+async function withNoRoom(make: () => void | Promise<void>): Promise<void> {
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const refuse = function (this: { transaction: IDBTransaction }): IDBRequest {
+    this.transaction.abort();
+    return {} as IDBRequest;
+  };
+  const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refuse);
+  const remove = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(refuse);
+  try {
+    await make();
+    await vi.waitFor(() => expect(warned).toHaveBeenCalled(), { timeout: 4_000 });
+  } finally {
+    put.mockRestore();
+    remove.mockRestore();
+    warned.mockRestore();
+  }
 }
 
 describe("what the browser keeps for a person", () => {
@@ -52,8 +82,10 @@ describe("what the browser keeps for a person", () => {
     const first = await openShelf("this install");
     first!.put("draft-text:conv-1", "written before the pairing");
     await written();
+    await withNoRoom(() => first!.put("draft-text:conv-2", "not yet in the browser's database"));
 
     await forgetWhatIsKept();
+    expect(pending()).toEqual([]);
 
     const paired = await openShelf("this install");
     expect(await paired!.entries()).toEqual(new Map());
@@ -95,89 +127,37 @@ describe("what the browser keeps for a person", () => {
     ]));
   });
 
-  it("replays a cleared draft from the synchronous journal when a reload cuts off IndexedDB", async () => {
-    const first = await openShelf("this install");
-    first!.put("draft-text:conv-1", "Name one garden flower.");
+  it("leaves a cleared draft cleared where the page is reloaded before the browser has written it", async () => {
+    const shelf = await openShelf("this install");
+    shelf!.put("draft-text:conv-1", "Name one garden flower.");
     await written();
-
-    // Remove the draft and immediately reload without awaiting IndexedDB commit.
-    // Simulate IndexedDB aborting the in-flight delete by leaving the old
-    // value in IndexedDB while the synchronous localStorage journal still holds
-    // the removal.
-    const beforeRemove = await openShelf("this install");
-    const journalBefore = localStorage.getItem("swage-kept-pending");
-    expect(journalBefore).toBeNull();
-    beforeRemove!.remove("draft-text:conv-1");
-    const journalDuringSend = localStorage.getItem("swage-kept-pending");
-    expect(journalDuringSend).not.toBeNull();
-    // Restore the stale IndexedDB row to emulate an aborted transaction on reload.
-    await written();
-    first!.put("draft-text:conv-1", "Name one garden flower.");
-    await written();
-    localStorage.setItem("swage-kept-pending", journalDuringSend!);
+    await withNoRoom(() => shelf!.remove("draft-text:conv-1"));
 
     const reloaded = await openShelf("this install");
     expect(await reloaded!.get("draft-text:conv-1")).toBeUndefined();
     expect(await reloaded!.entries()).toEqual(new Map());
+    // It is written on that opening, and is no longer waiting to be.
+    await written();
+    expect(await reloaded!.entries()).toEqual(new Map());
   });
 
-  it("preserves a large retry picture verbatim across an immediate reload without substituting the draft picture", async () => {
-    const first = await openShelf("this install");
-    const composerPicture = { id: "draft-pic", name: "composer.png", url: "data:image/png;base64,Q09NUE9TRVI=" };
-    first!.put("draft-pictures:conv-1", [composerPicture]);
-    await written();
-
-    const retryUrl = `data:image/png;base64,${"A".repeat(300_000)}`;
-    const retrySend = {
-      client_id: "retry-large",
-      conversation_id: "conv-1",
-      thread_id: null,
-      content: "Retry with large picture",
-      attachments: [{ kind: "image_url", url: retryUrl }],
-      retry_of: "failed-turn-1",
-      timestamp: "2026-12-26T00:00:00Z",
-      state: "written",
-    };
-    first!.put("sent:retry-large", retrySend);
-
-    // Snapshot the synchronous journal before IndexedDB commits, then abort
-    // the IndexedDB write by removing the record after it lands and restoring
-    // the pending journal snapshot (emulating an immediate reload cutting off IDB).
-    const indexSnapshot = localStorage.getItem("swage-kept-pending");
-    const valueSnapshot = localStorage.getItem("swage-kept-pending-v:sent:retry-large");
-    expect(indexSnapshot).not.toBeNull();
-    expect(valueSnapshot).not.toBeNull();
-    await written();
-    first!.remove("sent:retry-large");
-    await written();
-    localStorage.setItem("swage-kept-pending", indexSnapshot!);
-    localStorage.setItem("swage-kept-pending-v:sent:retry-large", valueSnapshot!);
+  it.each([
+    ["a message sent again", "sent:retry-large", {
+      client_id: "retry-large", conversation_id: "conv-1", thread_id: null, content: "Retry with large picture",
+      attachments: [{ kind: "image_url", url: `data:image/png;base64,${"A".repeat(300_000)}` }],
+      retry_of: "failed-turn-1", timestamp: "2026-12-26T00:00:00Z", state: "written",
+    }],
+    ["a draft", "draft-pictures:conv-1", [
+      { id: "p-1", name: "big.png", url: `data:image/png;base64,${"B".repeat(300_000)}` },
+    ]],
+  ])("has the whole of a large picture of %s after an immediate reload", async (_whose, key, value) => {
+    const shelf = await openShelf("this install");
+    await withNoRoom(() => shelf!.put(key, value));
 
     const reloaded = await openShelf("this install");
-    const replayed = await reloaded!.get("sent:retry-large") as typeof retrySend;
-    expect(replayed).toEqual(retrySend);
-    expect(replayed.attachments[0].url).toBe(retryUrl);
-    expect(localStorage.getItem("swage-kept-pending")).toBeNull();
-    expect(localStorage.getItem("swage-kept-pending-v:sent:retry-large")).toBeNull();
-  });
-
-  it("preserves a large draft picture across an immediate reload", async () => {
-    const first = await openShelf("this install");
-    const largeDraftPic = [{ id: "p-1", name: "big.png", url: `data:image/png;base64,${"B".repeat(300_000)}` }];
-    first!.put("draft-pictures:conv-1", largeDraftPic);
-
-    const indexSnapshot = localStorage.getItem("swage-kept-pending");
-    const valueSnapshot = localStorage.getItem("swage-kept-pending-v:draft-pictures:conv-1");
-    expect(indexSnapshot).not.toBeNull();
-    expect(valueSnapshot).not.toBeNull();
+    expect(await reloaded!.get(key)).toEqual(value);
     await written();
-    first!.remove("draft-pictures:conv-1");
-    await written();
-    localStorage.setItem("swage-kept-pending", indexSnapshot!);
-    localStorage.setItem("swage-kept-pending-v:draft-pictures:conv-1", valueSnapshot!);
-
-    const reloaded = await openShelf("this install");
-    expect(await reloaded!.get("draft-pictures:conv-1")).toEqual(largeDraftPic);
+    expect(await reloaded!.get(key)).toEqual(value);
   });
 
   // A picture that alone is more than the browser's quick store holds.
@@ -187,45 +167,99 @@ describe("what the browser keeps for a person", () => {
   };
 
   it("keeps the words of a message whose picture is too large to keep at once, and says what it left out", async () => {
-    const first = await openShelf("this install");
-    first!.put("sent:big", oversized, ["attachments"]);
-    const journal = localStorage.getItem("swage-kept-pending");
-    // The reload cut off the browser's database before it had written.
-    vi.stubGlobal("indexedDB", new IDBFactory());
-    const claimed = await openShelf("this install");
-    expect(await claimed!.get("sent:big")).toBeUndefined();
-    localStorage.setItem("swage-kept-pending", journal!);
+    const shelf = await openShelf("this install");
+    await withNoRoom(() => shelf!.put("sent:big", oversized, ["attachments"]));
 
     const { attachments: _picture, ...words } = oversized;
     expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...words, left_out: ["attachments"] });
   });
 
   it("keeps the picture too where only the last change to its message was cut off", async () => {
-    const first = await openShelf("this install");
-    first!.put("sent:big", oversized, ["attachments"]);
+    const shelf = await openShelf("this install");
+    shelf!.put("sent:big", oversized, ["attachments"]);
     await written();
-    first!.put("sent:big", { ...oversized, state: "written" }, ["attachments"]);
-    const journal = localStorage.getItem("swage-kept-pending");
-    await written();
-    first!.put("sent:big", oversized, ["attachments"]);
-    await written();
-    localStorage.setItem("swage-kept-pending", journal!);
+    await withNoRoom(() => shelf!.put("sent:big", { ...oversized, state: "written" }, ["attachments"]));
 
-    expect(await (await openShelf("this install"))!.get("sent:big")).toEqual({ ...oversized, state: "written" });
+    const reloaded = await openShelf("this install");
+    expect(await reloaded!.get("sent:big")).toEqual({ ...oversized, state: "written" });
+    await written();
+    expect(await reloaded!.get("sent:big")).toEqual({ ...oversized, state: "written" });
   });
 
-  it("keeps the words where a picture just fits and leaves the journal no room", async () => {
+  it("still opens, and reads everything, where the browser has no room to write", async () => {
     const shelf = await openShelf("this install");
-    // Ten characters short of all that the test's localStorage holds.
-    const slot = "swage-kept-pending-v:sent:big";
-    const withPicture = (url: string) => ({ ...oversized, attachments: [{ kind: "image_url", url }] });
-    const around = slot.length + JSON.stringify(withPicture("")).length;
-    shelf!.put("sent:big", withPicture("C".repeat(5_000_000 - around - 10)), ["attachments"]);
-    const entry = JSON.parse(localStorage.getItem("swage-kept-pending")!).entries["sent:big"];
-    expect(entry.op).toBe("put_partly");
-    expect(entry.value.content).toBe(oversized.content);
-    expect(localStorage.getItem(slot)).toBeNull();
+    shelf!.put("draft-text:conv-1", "written while there was room");
+    shelf!.put("sent:send-1", { content: "sent while there was room" });
     await written();
-    expect(localStorage.getItem("swage-kept-pending")).toBeNull();
+
+    await withNoRoom(async () => {
+      shelf!.put("draft-text:conv-2", "written once it was full");
+      await vi.waitFor(() => expect(console.warn).toHaveBeenCalled(), { timeout: 4_000 });
+
+      const everything = new Map<string, unknown>([
+        ["draft-text:conv-1", "written while there was room"],
+        ["draft-text:conv-2", "written once it was full"],
+        ["sent:send-1", { content: "sent while there was room" }],
+      ]);
+      // However often the page is opened, and whatever that tries to write.
+      for (let opening = 0; opening < 2; opening += 1) {
+        const opened = await openShelf("this install");
+        expect(opened).not.toBeNull();
+        expect(await opened!.entries()).toEqual(everything);
+        expect(await opened!.get("draft-text:conv-2")).toBe("written once it was full");
+      }
+    });
+    expect(pending()).toEqual(["draft-text:conv-2"]);
+
+    // With room again, the next opening writes what was waiting.
+    const opened = await openShelf("this install");
+    await written();
+    expect(await opened!.get("draft-text:conv-2")).toBe("written once it was full");
+  });
+
+  it("leaves what another tab has set down where it is", async () => {
+    const here = await openShelf("this install");
+    const there = await openShelf("this install");
+    await withNoRoom(() => there!.put("draft-text:conv-2", "written in the other tab"));
+
+    here!.put("draft-text:conv-1", "written in this one");
+    await vi.waitFor(() => expect(pending()).toEqual(["draft-text:conv-2"]), { timeout: 4_000 });
+    expect(await here!.get("draft-text:conv-2")).toBe("written in the other tab");
+  });
+
+  it("puts nothing older over a change made while an earlier one is written again", async () => {
+    const shelf = await openShelf("this install");
+    await withNoRoom(() => shelf!.put("draft-text:conv-1", "cut off"));
+
+    const reloaded = await openShelf("this install");
+    reloaded!.put("draft-text:conv-1", "typed since");
+    await written();
+    expect(await reloaded!.get("draft-text:conv-1")).toBe("typed since");
+  });
+
+  it("moves what one record gives up into another whole, or leaves it where it was", async () => {
+    const shelf = await openShelf("this install");
+    shelf!.put("sent:small", { content: "A few words" });
+    shelf!.put("sent:big", oversized);
+    await written();
+    await withNoRoom(() => {
+      shelf!.together!(() => {
+        shelf!.put("draft-text:conv-1", "A few words");
+        shelf!.remove("sent:small");
+      });
+    });
+    // The picture is too large to set down, and the message holds the only copy.
+    await withNoRoom(() => {
+      shelf!.together!(() => {
+        shelf!.put("draft-text:conv-2", oversized.content);
+        shelf!.put("draft-pictures:conv-2", oversized.attachments);
+        shelf!.remove("sent:big");
+      });
+    });
+
+    expect(await (await openShelf("this install"))!.entries()).toEqual(new Map<string, unknown>([
+      ["draft-text:conv-1", "A few words"],
+      ["sent:big", oversized],
+    ]));
   });
 });
