@@ -265,3 +265,69 @@ describe("a running call's time", () => {
     expect(controlledPanel(header)!.querySelector(".elapsed")).toHaveTextContent("32s");
   });
 });
+
+describe("what the reader opens inside a run that opened by itself", () => {
+  const thought = (text: string) => ({ type: "reasoning" as const, text });
+  const made = (call: ToolCallView) => ({ type: "tool_call" as const, call });
+
+  function renderThinking(
+    entries: ReturnType<typeof thought | typeof made>[],
+    openGroups: Map<string, boolean>,
+    thinking: boolean,
+  ): HTMLButtonElement {
+    if (component) void unmount(component);
+    component = mount(ToolCallGroup, {
+      target: document.body,
+      props: { entries, thinking, live: thinking, foldKey: "turn-1/0" },
+      context: new Map<symbol, unknown>([[TOOL_GROUP_OPEN_CONTEXT, openGroups]]),
+    });
+    return document.querySelector<HTMLButtonElement>("button[aria-expanded][aria-controls]")!;
+  }
+
+  const entries = [thought("First, the file."), made(makeCall()), thought("Now the answer.")];
+
+  it("closes with the thinking that opened it while the reader has opened nothing in it", () => {
+    const openGroups = new Map<string, boolean>();
+    expect(renderThinking(entries, openGroups, true)).toHaveAttribute("aria-expanded", "true");
+
+    expect(renderThinking(entries, openGroups, false)).toHaveAttribute("aria-expanded", "false");
+    expect(openGroups.has("turn-1/0")).toBe(false);
+  });
+
+  it("stays open around a call whose details the reader opened", () => {
+    const openGroups = new Map<string, boolean>();
+    const thinkingHeader = renderThinking(entries, openGroups, true);
+    const row = controlledPanel(thinkingHeader)!.querySelector<HTMLButtonElement>(".tool-header")!;
+
+    flushSync(() => row.click());
+
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(openGroups.get("turn-1/0")).toBe(true);
+    // Answer text arrives and the thinking is over: the run is still open.
+    const settledHeader = renderThinking(entries, openGroups, false);
+    expect(settledHeader).toHaveAttribute("aria-expanded", "true");
+    expect(controlledPanel(settledHeader)).toHaveTextContent("read_file");
+  });
+
+  it("stays open around a reasoning passage the reader opened", () => {
+    const openGroups = new Map<string, boolean>();
+    const thinkingHeader = renderThinking(entries, openGroups, true);
+    const earlier = controlledPanel(thinkingHeader)!.querySelector<HTMLElement>("details summary")!;
+
+    flushSync(() => earlier.click());
+
+    expect(openGroups.get("turn-1/0")).toBe(true);
+    expect(renderThinking(entries, openGroups, false)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("leaves a run the reader closed as closed, whatever they had opened in it", () => {
+    const openGroups = new Map<string, boolean>();
+    const header = renderThinking(entries, openGroups, true);
+    flushSync(() => controlledPanel(header)!.querySelector<HTMLButtonElement>(".tool-header")!.click());
+
+    flushSync(() => header.click());
+
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(openGroups.get("turn-1/0")).toBe(false);
+  });
+});

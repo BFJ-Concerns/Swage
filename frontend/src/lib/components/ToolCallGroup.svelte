@@ -9,9 +9,9 @@
 </script>
 
 <script lang="ts">
-  import { getContext, untrack } from "svelte";
+  import { getContext, setContext, untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ToolCallDisplay, { OPENED_INSIDE_CONTEXT } from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
   import {
     didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
@@ -48,6 +48,16 @@
     choice = !open;
     if (key) openGroups?.set(key, choice);
   }
+
+  // What the reader opens inside a run that opened by itself is theirs to
+  // go on reading: the run stays open around it once the thinking that
+  // opened it is over.
+  function keepOpenAroundReadersChoice(): void {
+    if (choice !== undefined || !open) return;
+    choice = true;
+    if (key) openGroups?.set(key, true);
+  }
+  setContext(OPENED_INSIDE_CONTEXT, keepOpenAroundReadersChoice);
 
   const summary = $derived(summariseToolRun(calls, live));
   const runState = $derived(summary.running ? "running" : (summary.problems.length || summary.didNotRun.length) ? "failed" : "done");
@@ -151,7 +161,10 @@
           <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1}
             nested={calls.length > 0}
             initial={passageKey ? openGroups?.get(passageKey) : undefined}
-            remember={(expanded) => { if (passageKey) openGroups?.set(passageKey, expanded); }} />
+            remember={(expanded) => {
+              if (expanded) keepOpenAroundReadersChoice();
+              if (passageKey) openGroups?.set(passageKey, expanded);
+            }} />
         {:else}
           {@const toolCall = entry.call}
           {#key toolCall.call_id}

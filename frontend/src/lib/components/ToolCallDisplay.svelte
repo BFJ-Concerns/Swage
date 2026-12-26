@@ -17,6 +17,8 @@
 
   export const RESULT_HREF_CONTEXT = Symbol("result-href");
   export const TOOL_CALL_OPEN_CONTEXT = Symbol("tool-call-open-state");
+  /** Called when the reader opens something inside a call, by whatever is drawn around the call. */
+  export const OPENED_INSIDE_CONTEXT = Symbol("opened-inside");
 </script>
 
 <script lang="ts">
@@ -61,7 +63,10 @@
   // chooses, a call that went wrong shows them and any other does not.
   let detailChoice = $state<boolean | undefined>(readInitialOpen()?.detail);
 
+  const openedInside = getContext<(() => void) | undefined>(OPENED_INSIDE_CONTEXT);
+
   function rememberOpen(field: keyof ToolCallOpenState, value: boolean): void {
+    if (value) openedInside?.();
     if (!openStates) return;
     const prev: ToolCallOpenState = openStates.get(openKey) ?? {
       result: false,
