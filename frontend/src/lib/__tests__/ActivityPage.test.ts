@@ -521,7 +521,7 @@ describe("ActivityPage", () => {
     const elsewhere = sectionHeaded("Set up elsewhere").textContent;
     expect(elsewhere).toContain("Nothing is scheduled.");
     expect(elsewhere).toContain("No channel is set up.");
-    expect(elsewhere).toContain("No other device is attached.");
+    expect(elsewhere).toContain("No devices connected.");
   });
 
   it("states the gateway's health and names what counts against it, with where to mend it", async () => {

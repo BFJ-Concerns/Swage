@@ -90,7 +90,7 @@ describe("ModelCalls", () => {
     expect(own[5]).toContain("Served from cache");
     expect(own[5]).toContain("1,800 read from cache, 150 written to cache");
     expect(own.slice(6, 8)).toEqual(["$0.0123", "finished"]);
-    const totals = document.querySelector('[aria-label="What the calls came to"]')?.textContent?.replace(/\s+/g, " ");
+    const totals = document.querySelector('[aria-label="Call totals"]')?.textContent?.replace(/\s+/g, " ");
     expect(totals).toContain("3 calls");
     expect(totals).toContain("4,000 tokens in");
     expect(totals).toContain("1,800 read from cache, 150 written to cache");
@@ -220,10 +220,10 @@ describe("ModelCalls", () => {
     component = mount(ModelCalls, { target: document.body, props: { onNavigate: navigate } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls outside a session."));
 
-    const input = document.querySelector<HTMLInputElement>('form[aria-label="Whose model calls"] input')!;
+    const input = document.querySelector<HTMLInputElement>('form[aria-label="Filter model calls by session"] input')!;
     input.value = ` ${SESSION} `;
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector<HTMLFormElement>('form[aria-label="Whose model calls"]')!
+    document.querySelector<HTMLFormElement>('form[aria-label="Filter model calls by session"]')!
       .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 
     await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls for this session."));

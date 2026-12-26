@@ -1030,7 +1030,7 @@ describe("ambient channel control path", () => {
         return;
       }
 
-      expect(document.body.textContent).toContain("This branch is abandoned");
+      expect(document.body.textContent).toContain("This branch is closed to new messages.");
 
       const threads = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
       function selectThread(threadId: string) {

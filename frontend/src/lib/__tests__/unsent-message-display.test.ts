@@ -93,7 +93,7 @@ describe("a message that waits for its connection", () => {
     const [waiting] = rows("Waiting message");
     expect(heading(waiting)).toBe("You not sent yet");
     expect(waiting.querySelector(".waiting-note")?.textContent).toBe(
-      "This message has not been sent yet. It goes as soon as it can, and comes back to you to send again if it cannot.",
+      "Not sent yet. It will send when connected, or return to your draft if it cannot.",
     );
 
     flushSync(() => streaming.messagesWritten("conv-1", [lastSent()]));

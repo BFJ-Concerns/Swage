@@ -140,7 +140,7 @@ describe("ToolCallGroup", () => {
       makeCall({ tool: "search", status: "error" }),
     ] })]);
     expect(header).toHaveTextContent("1 did not run: write");
-    expect(header).toHaveTextContent("failed: search");
+    expect(header).toHaveTextContent("Failed: search");
     expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 failed: search/);
   });
 

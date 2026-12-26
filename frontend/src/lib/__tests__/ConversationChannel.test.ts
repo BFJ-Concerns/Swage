@@ -288,7 +288,7 @@ describe("ConversationChannel thread controls", () => {
 
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("closed to new messages");
   });
 
   it("keeps what was being written when the branch in view is set aside, and sends nothing from there", () => {
@@ -300,7 +300,7 @@ describe("ConversationChannel thread controls", () => {
     const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');
     expect(field?.value).toBe("written before the branch was set aside");
     expect(document.querySelector('[aria-label="Attachments"]')?.textContent).toContain("chart.png");
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("What you wrote here is kept");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Your draft is kept and moves with you.");
     expect(buttonWithText("Send")?.disabled).toBe(true);
 
     // Clearing the field does not take it from under the person.
@@ -517,8 +517,8 @@ describe("ConversationChannel session header controls", () => {
     const question = document.querySelector(".menu-question")!;
     // What a yes deletes, what it may leave, and what it never touches.
     expect(question.textContent).toContain("Delete this session and its messages?");
-    expect(question.textContent).toContain("The folder Swage made for its agent’s files is deleted too, unless something else uses it.");
-    expect(question.textContent).toContain("Folders you attached are not touched.");
+    expect(question.textContent).toContain("Its workspace folder is deleted too unless something else uses it.");
+    expect(question.textContent).toContain("Attached folders are not touched.");
     expect(question.textContent).toContain("This cannot be undone.");
     // Nothing runs in it and no schedule does, so neither is spoken of.
     expect(question.textContent).not.toContain("stopped");

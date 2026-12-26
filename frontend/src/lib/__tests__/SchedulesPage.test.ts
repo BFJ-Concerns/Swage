@@ -270,8 +270,8 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
 
-    expect(fact(scheduleItem("Review the queue."), "Made by")).toBe("you");
-    expect(fact(scheduleItem("Agent sweep."), "Made by")).toBe("the agent researcher");
+    expect(fact(scheduleItem("Review the queue."), "Created by")).toBe("you");
+    expect(fact(scheduleItem("Agent sweep."), "Created by")).toBe("the agent researcher");
   });
 
   it("names agents by their display names where their definitions are known", async () => {
@@ -293,7 +293,7 @@ describe("SchedulesPage", () => {
 
     const item = scheduleItem("Review the queue.");
     expect(fact(item, "Where")).toBe("A new session each time, in General, as Assistant");
-    expect(fact(item, "Made by")).toBe("the agent Researcher");
+    expect(fact(item, "Created by")).toBe("the agent Researcher");
   });
 
   it("shows the complete fresh-session target from another selected topic", async () => {
@@ -327,7 +327,7 @@ describe("SchedulesPage", () => {
     // schedule is being viewed from a different topic.
     const item = scheduleItem("Review the queue.");
     expect(fact(item, "Where")).toBe("A new session each time, in Research, as researcher");
-    expect(fact(item, "Made by")).toBe("the agent gateway");
+    expect(fact(item, "Created by")).toBe("the agent gateway");
   });
 
   it("says a fresh-session target's topic no longer exists when it is not among the topics", async () => {
@@ -553,7 +553,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
     const confirm = item.querySelector('[role="group"][aria-label="Delete this schedule"]');
-    expect(confirm?.textContent).toContain("Delete it and the record of its runs?");
+    expect(confirm?.textContent).toContain("Delete this schedule and its run history?");
 
     buttonIn(confirm!, "Cancel")!.click();
     await flushUi();
@@ -642,7 +642,7 @@ describe("SchedulesPage", () => {
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(document.querySelector("form [role='alert']")?.textContent).toContain(
-      "Write what the agent is asked to do.",
+      "Enter instructions for the agent.",
     );
   });
 
@@ -720,7 +720,7 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("Name the model that makes the check, or switch the check off.");
+    expect(document.body.textContent).toContain("Enter a model for the check, or turn the check off.");
   });
 
   it("makes a schedule whose script can wake the agent or be the whole job", async () => {
@@ -740,7 +740,7 @@ describe("SchedulesPage", () => {
     buttonContaining("Create schedule").click();
     await flushUi();
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
-    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Write the script, or switch it off.");
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Enter a script, or turn it off.");
 
     setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
     setFieldValue(fieldLabelled("Time limit in seconds"), "30");
@@ -893,11 +893,11 @@ describe("SchedulesPage", () => {
 
     expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id);
     expect(controls()).toEqual([]);
-    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule goes on as before");
+    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule remains active.");
     const run = item.querySelector("ol li")!;
     expect(run.textContent).toContain("Stopped");
     expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);
-    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, was stopped before it finished`);
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, stopped before finishing`);
     expect(item.querySelector(".notice.error")).toBeNull();
   });
 

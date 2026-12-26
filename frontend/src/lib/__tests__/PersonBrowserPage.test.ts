@@ -125,7 +125,7 @@ describe("a page as controls", () => {
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(input, "correct-horse");
     press(input, "Enter");
-    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("did not reach the page"));
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("Could not send input to the page."));
     await new Promise((resolve) => setTimeout(resolve, 0));
     flushSync();
     expect(input.value).toBe("correct-horse");
@@ -198,7 +198,7 @@ describe("a page as controls", () => {
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(answer(), "Ada");
     button("OK").click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("That did not reach the page."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not send input to the page."));
     expect(answer().value).toBe("Ada");
     // The next question is there before the first is known to be answered.
     let taken = () => {};
@@ -246,7 +246,7 @@ describe("a page as a picture", () => {
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(input, "battery");
     button("Send").click();
-    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("did not reach the page"));
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("Could not send input to the page."));
     await vi.waitFor(() => expect(input.value).toBe("battery"));
   });
 });

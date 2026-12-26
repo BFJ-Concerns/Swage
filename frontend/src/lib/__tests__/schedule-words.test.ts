@@ -117,7 +117,7 @@ describe("script words", () => {
     ["wake_agent", "woke agent"],
     ["done", "completed"],
     ["failed", "failed"],
-    ["stopped", "was stopped before it finished"],
+    ["stopped", "stopped before finishing"],
     [null, "still running"],
   ] as const)("says when a script last ran and that it came to %s", (result, words) => {
     expect(scriptRunWords({ ...SCRIPT_RUN, result })).toBe(`${localMoment(AT)}, ${words}`);
@@ -178,7 +178,7 @@ describe("run words", () => {
 
   it("explains a failure with no recorded error", () => {
     expect(runOutcomeWords({ ...RUN, state: "failed", error_message: null })).toBe(
-      "The run failed and recorded no reason.",
+      "The run failed with no reason recorded.",
     );
   });
 
@@ -204,7 +204,7 @@ describe("run words", () => {
 
   it("explains a run skipped because the previous run was still going", () => {
     expect(runOutcomeWords({ ...RUN, state: "skipped", skip_reason: "overlap" })).toBe(
-      "The run before it was still going.",
+      "Previous run was still running.",
     );
   });
 

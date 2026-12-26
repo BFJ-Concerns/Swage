@@ -155,13 +155,14 @@
         Until then, turns run without isolation without asking, unless a topic or
         agent sets otherwise.
       {:else}
-        Until then, turns ask before running without isolation (allowing once
-        lets later attended turns in that session do the same). Unattended and
-        delegated work fails unless a topic or agent sets otherwise.
+        Until then, unless a topic or agent sets otherwise, turns ask before
+        running without isolation (allowing once lets later attended turns in
+        that session do the same), and unattended or delegated work fails.
       {/if}
-      Without isolation, Landlock still restricts writes to the turn's writable
-      folders and blocks access to this gateway and your local sockets, where
-      the kernel supports it; a kernel without Landlock enforces neither.
+      Without isolation, Landlock still restricts shell and Python writes to the
+      turn's writable folders and blocks them from this gateway and your
+      session's local sockets, as far as this machine's kernel supports it; a
+      kernel without Landlock enforces neither.
     </p>
     {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">

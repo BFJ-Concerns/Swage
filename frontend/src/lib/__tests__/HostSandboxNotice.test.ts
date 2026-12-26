@@ -106,7 +106,7 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   expect(text).toContain("turns ask before running without isolation");
   expect(text).toContain("allowing once lets later attended turns in that session do the same");
   expect(text).toContain("unless a topic or agent sets otherwise");
-  expect(text).toContain("where the kernel supports it");
+  expect(text).toContain("as far as this machine's kernel supports it");
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {

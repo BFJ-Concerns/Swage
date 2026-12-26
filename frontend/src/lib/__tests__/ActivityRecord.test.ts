@@ -154,7 +154,7 @@ describe("ActivityRecord", () => {
     const kindInput = inputLabelled(form, "Event type");
     kindInput.value = "surface_annotation_created";
     kindInput.dispatchEvent(new Event("input", { bubbles: true }));
-    const sessionInput = inputLabelled(form, "Session id");
+    const sessionInput = inputLabelled(form, "Session ID");
     sessionInput.value = " session-1 ";
     sessionInput.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();

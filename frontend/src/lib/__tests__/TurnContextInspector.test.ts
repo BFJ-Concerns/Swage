@@ -458,7 +458,7 @@ it("shows the tools the turn was sent, and those its agent names without being g
   const tools = document.querySelector('[aria-label="Tool settings"]')!;
   expect(tools.textContent).toContain("Sent to the model: file_read, shell");
   expect(tools.querySelector("li")?.textContent).toBe(
-    "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools.",
+    "settings: not allowed on this installation. Add it to Tool allow rules under Settings → Tools.",
   );
 });
 

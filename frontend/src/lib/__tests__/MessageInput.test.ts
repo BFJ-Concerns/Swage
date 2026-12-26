@@ -766,16 +766,16 @@ describe("MessageInput", () => {
       { served_default: "off" as const, levels: ["off", "low", "high"] as Effort[], words: "Reasoning off" },
       { served_default: "low" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "On" },
       { served_default: "off" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "Reasoning off" },
-      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "not known" },
-      { levels: ["low", "high"] as Effort[], words: "not known" },
+      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "unknown" },
+      { levels: ["low", "high"] as Effort[], words: "unknown" },
     ])("names what the model's default comes to: $words", ({ words, ...described }) => {
       mountEffort(undefined, {
         modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: null, effortChoices: { described },
       });
       expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model default (${words})`);
-      const says = effortMenu()!.title.includes("Nothing says what this model's default is");
-      expect(says).toBe(words === "not known");
+      const says = effortMenu()!.title.includes("This model's default is unknown");
+      expect(says).toBe(words === "unknown");
     });
 
     it("says that no effort is sent only while the menu stands on a default nothing names", () => {
@@ -1293,7 +1293,7 @@ describe("MessageInput", () => {
   it("offers Queue alongside Stop when a running turn has a text draft", () => {
     const store = mountComponent(makeStreamingStore(true));
     flushSync();
-    expect(textarea().placeholder).toBe("Write the next message. It is sent when this turn ends.");
+    expect(textarea().placeholder).toBe("Write the next message (sends when this turn ends).");
     expect(button("Stop")).toBeDefined();
     expect(button("Send")).toBeUndefined();
     expect(button("Queue")).toBeUndefined();
