@@ -858,7 +858,7 @@ async fn record_once(
 /// once it is not. The record never leaves it out unsaid.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_record_names_a_message_still_being_taken_in_after_its_view_has_gone() {
-    let (state, session_id, _root) = state_with_session().await;
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
     state
         .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
         .await;
