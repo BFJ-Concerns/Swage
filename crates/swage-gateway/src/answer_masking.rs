@@ -21,6 +21,7 @@ use swage_protocol::client::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
         ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessagePart,
         MessageView, QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
+        ToolInvocation,
     },
     turn::{SubmitTurnResponse, TurnIsolationView, TurnListResponse, TurnPollResponse},
 };
@@ -97,6 +98,9 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
+    for notice in &mut message.step_failure_notices {
+        mask_record_text(notice, secrets);
+    }
     swage_storage::mask_message_attachments(&mut message.attachments, secrets);
     let mut text_part_count = 0usize;
     for part in &mut message.parts {
@@ -117,6 +121,7 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 mask_record_text(&mut call.tool, secrets);
                 mask_optional_text(&mut call.summary, secrets);
                 mask_payload(&mut call.arguments, secrets);
+                mask_admitted_call(&mut call.admitted_as, secrets);
                 mask_optional_payload(&mut call.result, secrets);
             }
         }
@@ -140,6 +145,13 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
                 message.parts.push(MessagePart::Text { text: joined });
             }
         }
+    }
+}
+
+fn mask_admitted_call(admitted_as: &mut Option<ToolInvocation>, secrets: &[String]) {
+    if let Some(call) = admitted_as {
+        mask_record_text(&mut call.tool, secrets);
+        mask_payload(&mut call.arguments, secrets);
     }
 }
 
@@ -318,13 +330,14 @@ mod tests {
                 },
             ],
             failure_message: None,
-            step_failure_notices: Vec::new(),
+            step_failure_notices: vec!["Skipped top-secret-value".into()],
             timestamp: chrono::Utc::now(),
         };
 
         mask_message(&mut message, &["top-secret-value".into()]);
 
         assert_eq!(message.content, "Prefix [REDACTED_SECRET] suffix.");
+        assert_eq!(message.step_failure_notices, ["Skipped [REDACTED_SECRET]"]);
         assert_eq!(message.parts.len(), 2);
         assert!(matches!(message.parts[0], MessagePart::ToolCall { .. }));
         assert!(matches!(
