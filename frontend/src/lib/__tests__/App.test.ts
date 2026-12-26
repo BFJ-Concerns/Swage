@@ -1277,15 +1277,24 @@ describe("ambient channel control path", () => {
   });
 
   describe("what the browser kept from before the page was reloaded", () => {
-    function shelfHolding(records: Record<string, unknown>): Shelf & { kept: Map<string, unknown> } {
+    function shelfHolding(records: Record<string, unknown>): Shelf & {
+      kept: Map<string, unknown>;
+      changeElsewhere(key: string, value: unknown): void;
+    } {
       const kept = new Map(Object.entries(records));
+      const listeners: Array<(key: string) => void> = [];
       return {
         kept,
         entries: async () => new Map(kept),
         get: async (key) => kept.get(key),
         put: (key, value) => { kept.set(key, value); },
         remove: (key) => { kept.delete(key); },
-        onChangedElsewhere: () => {},
+        onChangedElsewhere: (listener) => { listeners.push(listener); },
+        changeElsewhere(key, value) {
+          if (value === undefined) kept.delete(key);
+          else kept.set(key, value);
+          for (const listener of listeners) listener(key);
+        },
       };
     }
     const sent = { thread_id: null, timestamp: "2026-08-29T10:00:05Z" };
@@ -1544,6 +1553,92 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toContain(
         "Written carefully before delete",
       ));
+    });
+
+    it("rescues a returned message when its off-screen conversation is deleted elsewhere", async () => {
+      const signal = mockSessionSignal();
+      const shelf = await mountWith({
+        "sent:offscreen-returned": {
+          ...sent,
+          client_id: "offscreen-returned",
+          conversation_id: "conv-2",
+          content: "Returned in conv-2 before external delete",
+          attachments: [{ kind: "image_url", url: "data:image/png;base64,aGVsbG8=" }],
+          state: "returned",
+          reason: "Model switched off.",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session did not go."));
+
+      // An agent or another window deletes conv-2 while conv-1 is open here.
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-2") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      ));
+      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+      expect(shelf.kept.has("sent:offscreen-returned")).toBe(false);
+
+      flushSync(() => button("Open new conversation")!.click());
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toContain(
+        "Returned in conv-2 before external delete",
+      ));
+    });
+
+    it("rescues a kept message at startup when its conversation was already deleted elsewhere", async () => {
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-gone") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+
+      const shelf = await mountWith({
+        "sent:gone-at-startup": {
+          ...sent,
+          client_id: "gone-at-startup",
+          conversation_id: "conv-gone",
+          content: "Kept before conv-gone vanished",
+          state: "returned",
+          reason: "Gateway stopped.",
+        },
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      ));
+      expect(shelf.kept.has("sent:gone-at-startup")).toBe(false);
+      flushSync(() => button("Open new conversation")!.click());
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toContain(
+        "Kept before conv-gone vanished",
+      ));
+    });
+
+    it("drops a returned message and its notice when another tab removes it, without restoring it on open", async () => {
+      const shelf = await mountWith({
+        "sent:handled-in-tab-1": {
+          ...sent,
+          client_id: "handled-in-tab-1",
+          conversation_id: "conv-2",
+          content: "Already handled in tab 1",
+          state: "returned",
+          reason: "Model switched off.",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session did not go."));
+
+      // Tab 1 opened conv-2, restored and sent/cleared the message, removing its sent: key.
+      shelf.changeElsewhere("sent:handled-in-tab-1", undefined);
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain("A message you sent in another session did not go."));
+
+      // Opening conv-2 in this tab must not restore the already-handled message.
+      selectSession("Ledger migration");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
     });
   });
 

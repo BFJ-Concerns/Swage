@@ -4,14 +4,14 @@
 // Every message sent from the page enters this ledger on Send and stays here,
 // and in the browser's shelf, until one of three explicit endings happens:
 //
-//   1. `accountedFor`: the gateway confirmed receipt by `client_id`
-//      (turn_started, request_recorded, message_queued, queued_message_sent,
-//      message_appended, or a read conversation/thread record).
+//   1. `accountedFor`: the gateway confirmed the message is durably stored by
+//      `client_id` (request_recorded, message_queued, queued_message_sent,
+//      message_appended, live turn output, or a read conversation/thread record).
 //   2. `takenByPerson`: the person took a given-back message into their
-//      draft, cleared it, or explicitly sent it again.
+//      draft, cleared it, or explicitly sent it again (here or in another tab).
 //   3. `conversationDeleted`: the conversation itself is confirmed gone
 //      (optionally rescuing unsent messages into a draft first when deleted
-//      from another window).
+//      elsewhere).
 //
 // Nothing else — not a shutdown frame, not another turn replaying, not a
 // stream resetting — can ever drop a kept send from memory or from storage.
@@ -139,6 +139,11 @@ export interface KeptSendsLedger {
   conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
   /** Take up sends kept by this browser from before a reload. */
   takeUp(kept: readonly KeptSend[], pageClosedReason: string): WaitingSend[];
+  /**
+   * Synchronise one kept send after another tab changed or removed its
+   * browser record. Returns true when this ledger removed `clientId`.
+   */
+  syncFromStorage(clientId: string, read: () => Promise<unknown>): Promise<boolean>;
 }
 
 function toKeptSend(send: TrackedSend): KeptSend {
@@ -190,8 +195,18 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
   const persisted = new Map<string, string>();
   // Conversations confirmed deleted: nothing further is kept for them.
   const gone = new Set<string>();
+  // Monotonic per-clientId revision so an older async cross-tab storage read
+  // can never overwrite a newer local change.
+  const revisions = new Map<string, number>();
+
+  function bumpRevision(clientId: string): number {
+    const next = (revisions.get(clientId) ?? 0) + 1;
+    revisions.set(clientId, next);
+    return next;
+  }
 
   function syncPut(send: TrackedSend): void {
+    bumpRevision(send.client_id);
     if (!storage) return;
     const record = toKeptSend(send);
     const sig = shelfSignature(record);
@@ -201,6 +216,7 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
   }
 
   function syncRemove(clientId: string): void {
+    bumpRevision(clientId);
     persisted.delete(clientId);
     storage?.remove(clientId);
   }
@@ -426,6 +442,7 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
           return [...current, tracked];
         });
         if (!added) continue;
+        bumpRevision(tracked.client_id);
         if (tracked.state === "written") {
           waiting.push(toWaitingSend(tracked));
         } else {
@@ -433,6 +450,54 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
         }
       }
       return waiting;
+    },
+
+    async syncFromStorage(clientId, read) {
+      const revision = bumpRevision(clientId);
+      let value: unknown;
+      try {
+        value = await read();
+      } catch {
+        return false;
+      }
+      if (revisions.get(clientId) !== revision) return false;
+      if (value === undefined) {
+        let removed = false;
+        byConversation.update((all) => {
+          for (const [conversationId, sends] of all) {
+            if (!sends.some((send) => send.client_id === clientId)) continue;
+            removed = true;
+            const remaining = sends.filter((send) => send.client_id !== clientId);
+            const updated = new Map(all);
+            if (remaining.length === 0) updated.delete(conversationId);
+            else updated.set(conversationId, remaining);
+            return updated;
+          }
+          return all;
+        });
+        if (removed) persisted.delete(clientId);
+        return removed;
+      }
+      if (isKeptSend(value) && value.state === "returned") {
+        byConversation.update((all) => {
+          const current = all.get(value.conversation_id);
+          if (!current) return all;
+          const index = current.findIndex((send) => send.client_id === clientId);
+          if (index < 0) return all;
+          const existing = current[index]!;
+          if (existing.state === "returned" && existing.reason === value.reason) return all;
+          const next: TrackedSend = {
+            ...existing,
+            state: "returned",
+            reason: value.reason ?? existing.reason,
+          };
+          const updated = new Map(all);
+          updated.set(value.conversation_id, current.map((send, i) => (i === index ? next : send)));
+          persisted.set(clientId, shelfSignature(value));
+          return updated;
+        });
+      }
+      return false;
     },
   };
 }

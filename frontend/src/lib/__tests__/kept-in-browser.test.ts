@@ -119,4 +119,63 @@ describe("what the browser keeps for a person", () => {
     expect(await reloaded!.get("draft-text:conv-1")).toBeUndefined();
     expect(await reloaded!.entries()).toEqual(new Map());
   });
+
+  it("preserves a large retry picture verbatim across an immediate reload without substituting the draft picture", async () => {
+    const first = await openShelf("this install");
+    const composerPicture = { id: "draft-pic", name: "composer.png", url: "data:image/png;base64,Q09NUE9TRVI=" };
+    first!.put("draft-pictures:conv-1", [composerPicture]);
+    await written();
+
+    const retryUrl = `data:image/png;base64,${"A".repeat(300_000)}`;
+    const retrySend = {
+      client_id: "retry-large",
+      conversation_id: "conv-1",
+      thread_id: null,
+      content: "Retry with large picture",
+      attachments: [{ kind: "image_url", url: retryUrl }],
+      retry_of: "failed-turn-1",
+      timestamp: "2026-12-26T00:00:00Z",
+      state: "written",
+    };
+    first!.put("sent:retry-large", retrySend);
+
+    // Snapshot the synchronous journal before IndexedDB commits, then abort
+    // the IndexedDB write by removing the record after it lands and restoring
+    // the pending journal snapshot (emulating an immediate reload cutting off IDB).
+    const indexSnapshot = localStorage.getItem("swage-kept-pending");
+    const valueSnapshot = localStorage.getItem("swage-kept-pending-v:sent:retry-large");
+    expect(indexSnapshot).not.toBeNull();
+    expect(valueSnapshot).not.toBeNull();
+    await written();
+    first!.remove("sent:retry-large");
+    await written();
+    localStorage.setItem("swage-kept-pending", indexSnapshot!);
+    localStorage.setItem("swage-kept-pending-v:sent:retry-large", valueSnapshot!);
+
+    const reloaded = await openShelf("this install");
+    const replayed = await reloaded!.get("sent:retry-large") as typeof retrySend;
+    expect(replayed).toEqual(retrySend);
+    expect(replayed.attachments[0].url).toBe(retryUrl);
+    expect(localStorage.getItem("swage-kept-pending")).toBeNull();
+    expect(localStorage.getItem("swage-kept-pending-v:sent:retry-large")).toBeNull();
+  });
+
+  it("preserves a large draft picture across an immediate reload", async () => {
+    const first = await openShelf("this install");
+    const largeDraftPic = [{ id: "p-1", name: "big.png", url: `data:image/png;base64,${"B".repeat(300_000)}` }];
+    first!.put("draft-pictures:conv-1", largeDraftPic);
+
+    const indexSnapshot = localStorage.getItem("swage-kept-pending");
+    const valueSnapshot = localStorage.getItem("swage-kept-pending-v:draft-pictures:conv-1");
+    expect(indexSnapshot).not.toBeNull();
+    expect(valueSnapshot).not.toBeNull();
+    await written();
+    first!.remove("draft-pictures:conv-1");
+    await written();
+    localStorage.setItem("swage-kept-pending", indexSnapshot!);
+    localStorage.setItem("swage-kept-pending-v:draft-pictures:conv-1", valueSnapshot!);
+
+    const reloaded = await openShelf("this install");
+    expect(await reloaded!.get("draft-pictures:conv-1")).toEqual(largeDraftPic);
+  });
 });

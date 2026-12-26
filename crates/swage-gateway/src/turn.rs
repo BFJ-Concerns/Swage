@@ -1519,22 +1519,25 @@ async fn coordinate_turn(
             }),
         )
         .await?;
-        // A request with a client ID already has an optimistic row. Send
-        // uncorrelated user requests on the ordered session relay, when
-        // this entry point publishes live conversation events.
+        // Publish every recorded user request on the ordered session relay as
+        // soon as storage holds it and its attachments, so clients know the
+        // gateway has durably kept the message before it can be forgotten
+        // locally (and before any later interruption or shutdown).
         let publish_session_request = origin == swage_storage::MessageOrigin::User
-            && client_id.is_none()
             && state
                 .turn_event_deliveries
                 .lock()
                 .await
                 .contains_key(&prepared_turn_id);
         if origin != swage_storage::MessageOrigin::User || publish_session_request {
-            let view = crate::service::message_view(
+            let mut view = crate::service::message_view(
                 recorded,
                 crate::service::pending_turn_state(),
                 Vec::new(),
             )?;
+            if content != before_inbound.canonical_content {
+                view.submitted_content = Some(content.clone());
+            }
             if publish_session_request {
                 let _ = ws_tx.send(ServerEvent::RequestRecorded {
                     session_id,

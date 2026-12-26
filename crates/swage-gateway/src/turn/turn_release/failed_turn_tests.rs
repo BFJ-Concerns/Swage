@@ -984,7 +984,7 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
     .expect("the provider's failure ends the turn, not the request");
 
     let message = std::iter::from_fn(|| events.try_recv().ok())
-        .find_map(|event| match event {
+        .filter_map(|event| match event {
             ServerEvent::RequestRecorded { message, .. }
                 if message.client_id == Some(client_id) =>
             {
@@ -992,6 +992,7 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
             }
             _ => None,
         })
+        .last()
         .expect("the client learns what its request became");
     assert_eq!(message.content, "Hello");
     assert!(message.turn_id.is_some());

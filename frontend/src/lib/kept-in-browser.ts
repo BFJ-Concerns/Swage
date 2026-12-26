@@ -28,10 +28,11 @@ const STORE = "kept";
 const OWNER = "owner";
 const CHANNEL = "swage-kept";
 const JOURNAL_KEY = "swage-kept-pending";
-// Upper bound on a single value serialised into the synchronous journal.
-// Large images already sit in IndexedDB under their draft key and are
-// resolved from there if needed during replay.
-const JOURNAL_VALUE_LIMIT = 256_000;
+const JOURNAL_VALUE_PREFIX = "swage-kept-pending-v:";
+// Small values sit inline in the index; larger values (such as pictures on a
+// sent message or draft) sit in their own localStorage key so one oversized
+// write can never drop other journaled operations or lose attachments.
+const JOURNAL_INLINE_LIMIT = 32_768;
 
 export type ShelfOp =
   | { readonly type: "put"; readonly key: string; readonly value: unknown }
@@ -59,12 +60,7 @@ export interface Shelf {
 type JournalEntry =
   | { readonly seq: number; readonly op: "remove" }
   | { readonly seq: number; readonly op: "put"; readonly value: unknown }
-  | {
-    readonly seq: number;
-    readonly op: "put_with_draft_pictures";
-    readonly value: Record<string, unknown>;
-    readonly picturesKey: string;
-  };
+  | { readonly seq: number; readonly op: "put_external" };
 
 interface PendingJournal {
   owner: string;
@@ -97,12 +93,38 @@ function loadJournal(): PendingJournal | null {
   }
 }
 
+function removeExternalJournalValue(key: string): void {
+  const storage = readLocalStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(JOURNAL_VALUE_PREFIX + key);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
+function clearAllExternalJournalValues(): void {
+  const storage = readLocalStorage();
+  if (!storage) return;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      if (key?.startsWith(JOURNAL_VALUE_PREFIX)) toRemove.push(key);
+    }
+    for (const key of toRemove) storage.removeItem(key);
+  } catch {
+    // Ignore storage cleanup errors.
+  }
+}
+
 function saveJournal(journal: PendingJournal | null): void {
   const storage = readLocalStorage();
   if (!storage) return;
   try {
     if (!journal || Object.keys(journal.entries).length === 0) {
       storage.removeItem(JOURNAL_KEY);
+      clearAllExternalJournalValues();
     } else {
       storage.setItem(JOURNAL_KEY, JSON.stringify(journal));
     }
@@ -112,34 +134,45 @@ function saveJournal(journal: PendingJournal | null): void {
 }
 
 function makeJournalEntry(seq: number, op: ShelfOp): JournalEntry | null {
-  if (op.type === "remove") return { seq, op: "remove" };
+  if (op.type === "remove") {
+    removeExternalJournalValue(op.key);
+    return { seq, op: "remove" };
+  }
   try {
     const serialised = JSON.stringify(op.value);
-    if (serialised !== undefined && serialised.length <= JOURNAL_VALUE_LIMIT) {
+    if (serialised === undefined) return null;
+    if (serialised.length <= JOURNAL_INLINE_LIMIT) {
+      removeExternalJournalValue(op.key);
       return { seq, op: "put", value: op.value };
     }
-    // Large kept send with picture attachments: the pictures already live in
-    // IndexedDB under `draft-pictures:<conversation_id>`, so store the send
-    // without inline data URLs and resolve them from IndexedDB on replay.
-    if (op.key.startsWith("sent:") && typeof op.value === "object" && op.value !== null) {
-      const record = op.value as Record<string, unknown>;
-      if (typeof record.conversation_id === "string" && Array.isArray(record.attachments)) {
-        const { attachments: _attachments, ...withoutAttachments } = record;
-        const compact = JSON.stringify(withoutAttachments);
-        if (compact !== undefined && compact.length <= JOURNAL_VALUE_LIMIT) {
-          return {
-            seq,
-            op: "put_with_draft_pictures",
-            value: withoutAttachments,
-            picturesKey: `draft-pictures:${record.conversation_id}`,
-          };
-        }
-      }
+    // Store large values (such as picture attachments on a send, retry, or
+    // draft) verbatim in their own localStorage slot so replay never loses or
+    // substitutes attachments and a quota error on one key never blocks the rest.
+    const storage = readLocalStorage();
+    if (!storage) return null;
+    try {
+      storage.setItem(JOURNAL_VALUE_PREFIX + op.key, serialised);
+      return { seq, op: "put_external" };
+    } catch {
+      removeExternalJournalValue(op.key);
+      return null;
     }
   } catch {
     // Unserialisable values skip the synchronous journal.
   }
   return null;
+}
+
+function readExternalJournalValue(key: string): { ok: true; value: unknown } | { ok: false } {
+  const storage = readLocalStorage();
+  if (!storage) return { ok: false };
+  try {
+    const raw = storage.getItem(JOURNAL_VALUE_PREFIX + key);
+    if (raw === null) return { ok: false };
+    return { ok: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function settled<T>(request: IDBRequest<T>): Promise<T> {
@@ -234,35 +267,14 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       const pending = loadJournal();
       if (pending && pending.owner === keptFor) {
         const entries = Object.entries(pending.entries);
-        // Resolve any referenced draft pictures before writing, so the write
-        // transaction issues all puts and deletes without awaiting mid-tx.
-        const resolvedPictures = new Map<string, unknown>();
-        const pictureKeys = entries.flatMap(([, entry]) =>
-          entry.op === "put_with_draft_pictures" ? [entry.picturesKey] : []);
-        if (pictureKeys.length > 0) {
-          const readTx = database.transaction(STORE, "readonly").objectStore(STORE);
-          await Promise.all(pictureKeys.map(async (picturesKey) => {
-            resolvedPictures.set(picturesKey, await settled(readTx.get(picturesKey)));
-          }));
-        }
         const replay = database.transaction(STORE, "readwrite");
         const replayStore = replay.objectStore(STORE);
         for (const [key, entry] of entries) {
           if (entry.op === "put") {
             replayStore.put(entry.value, key);
-          } else if (entry.op === "put_with_draft_pictures") {
-            const pictures = resolvedPictures.get(entry.picturesKey);
-            const attachments = Array.isArray(pictures)
-              ? pictures.flatMap((picture) =>
-                typeof picture === "object" && picture !== null &&
-                  typeof (picture as { url?: unknown }).url === "string"
-                  ? [{ kind: "image_url", url: (picture as { url: string }).url }]
-                  : [])
-              : [];
-            replayStore.put(
-              attachments.length ? { ...entry.value, attachments } : entry.value,
-              key,
-            );
+          } else if (entry.op === "put_external") {
+            const loaded = readExternalJournalValue(key);
+            if (loaded.ok) replayStore.put(loaded.value, key);
           }
         }
         for (const [key, entry] of entries) {
@@ -301,6 +313,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       let changed = false;
       for (const [key, seq] of recorded) {
         if (journal.entries[key]?.seq === seq) {
+          if (journal.entries[key]?.op === "put_external") removeExternalJournalValue(key);
           delete journal.entries[key];
           changed = true;
         }

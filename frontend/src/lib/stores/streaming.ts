@@ -330,6 +330,8 @@ export function createStreamingStore(
    * record can say whether it arrived.
    */
   takeUpKeptSends(kept: readonly KeptSend[]): WaitingSend[];
+  /** Synchronise a kept send after another tab changed or removed its storage record. */
+  syncKeptSendFromStorage(clientId: string, read: () => Promise<unknown>): Promise<boolean>;
   /**
    * The conversation is gone, and what was sent there with it: none of it
    * waits, is offered back or is kept in the browser from here on.
@@ -438,9 +440,9 @@ export function createStreamingStore(
     const pendingRequestState = fromStore(pendingRequestStore);
     const trackedStore = conversationId ? ledger.forConversation(conversationId) : writable<readonly TrackedSend[]>([]);
     const waitingSendsDerived = derived(
-      [trackedStore, pendingRequestStore, turnIdStore],
-      ([sends, request, runningTurnId]) => {
-        const inlineId = request && !request.queued && !runningTurnId ? request.message.client_id : null;
+      [trackedStore, pendingRequestStore],
+      ([sends, request]) => {
+        const inlineId = request && !request.queued ? request.message.client_id : null;
         return sends
           .filter((send) => send.state !== "returned" && send.client_id !== inlineId)
           .map(toWaitingSend);
@@ -590,17 +592,30 @@ export function createStreamingStore(
   }
 
   /**
-   * Release an unacknowledged first message from the inline optimistic slot
+   * Whether `stream`'s inline pending request has not yet been durably
+   * recorded by the gateway (still held in the kept-sends ledger).
+   */
+  function isUnrecordedPending(conversationId: string | null, stream: InternalStreamState): boolean {
+    const request = stream.pendingRequest;
+    if (!request || request.queued) return false;
+    if (conversationId) return ledger.get(conversationId, request.message.client_id) !== undefined;
+    return !stream.runningTurnId;
+  }
+
+  /**
+   * Release an unrecorded first message from the inline optimistic slot
    * without forgetting it: it stays in the kept-sends ledger and surfaces in
-   * `waitingSends` until the gateway answers for it or it is given back.
+   * `waitingSends` until the gateway confirms it in storage or it is given back.
    */
   function demoteUnansweredRequest(conversationId: string | null, stream: InternalStreamState): void {
     const request = stream.pendingRequest;
-    if (!request || request.queued || stream.runningTurnId) return;
+    if (!request || request.queued) return;
+    if (!isUnrecordedPending(conversationId, stream)) return;
     if (conversationId) {
       options?.conversationStore?.discardOptimisticRequest?.(request.message.client_id, conversationId);
     }
     stream.pendingRequest = undefined;
+    stream.runningTurnId = null;
   }
 
   /**
@@ -896,6 +911,19 @@ export function createStreamingStore(
           case "attached":
             // A new socket: a replay the last one did not finish is void.
             stream.replay = null;
+            // If this tab held an unrecorded request whose turn is no longer
+            // running on the gateway (e.g. shutdown or crash during admission
+            // before storage recorded the message), clear its turn id so
+            // reconnect recovery checks the record and gives it back if absent.
+            if (
+              ownerId &&
+              stream.runningTurnId &&
+              event.running_turn_id !== stream.runningTurnId &&
+              isUnrecordedPending(ownerId, stream) &&
+              !hasReplyOutput(get(stream.partsStore))
+            ) {
+              stream.runningTurnId = null;
+            }
             break;
 
           case "turn_replay_started":
@@ -963,15 +991,14 @@ export function createStreamingStore(
             if (event.type === "shutdown" && !get(stream.isStreamingStore)) break;
             if (
               event.type === "shutdown" &&
-              stream.pendingRequest &&
-              !stream.pendingRequest.queued &&
-              !stream.runningTurnId &&
+              isUnrecordedPending(ownerId, stream) &&
               !hasReplyOutput(get(stream.partsStore))
             ) {
-              // The gateway announced shutdown before ever answering for this
-              // first message. Do not settle it as an interrupted turn or
-              // forget it: demote it to waiting sends so reconnect or reload
-              // checks the record and gives it back if it did not arrive.
+              // The gateway announced shutdown before confirming this request
+              // in storage (even if turn_started already arrived). Do not
+              // settle it as interrupted or forget it: demote it to waiting
+              // sends so reconnect or reload checks the record and gives it
+              // back with its attachments if it did not land.
               demoteUnansweredRequest(ownerId, stream);
               setStreamActive(ownerId, stream, false);
               stream.turnStartedAtStore.set(null);
@@ -1058,6 +1085,19 @@ export function createStreamingStore(
                 failure_message: explanation,
                 tool_calls: [],
               }, ownerId);
+              break;
+            }
+            if (
+              event.type === "turn_interrupted" &&
+              isUnrecordedPending(ownerId, stream) &&
+              !hasReplyOutput(get(stream.partsStore))
+            ) {
+              // The turn was interrupted during admission before storage
+              // recorded the request and its attachments (no request_recorded
+              // arrived). Demote the send back to waitingSends instead of
+              // forgetting it so record verification gives it back if absent.
+              demoteUnansweredRequest(ownerId, stream);
+              finishStream(ownerId, stream);
               break;
             }
             const settled = state === "cancelled"
@@ -1215,15 +1255,16 @@ export function createStreamingStore(
               break;
             }
             if (stream.recoveredTurnId === event.turn_id) {
-              if (ownerId) ledger.accountedFor(ownerId, [event.client_id]);
               break;
             }
             {
               // A message sent while the previous turn ran started this one:
               // it shows as the request, as a message sent to an idle session does.
+              // Do not forget the kept send yet: TurnStarted precedes admission
+              // and storage, so the ledger holds it until request_recorded,
+              // live reply output, or the conversation record confirms it.
               const tracked = ownerId ? ledger.get(ownerId, event.client_id) : undefined;
               const isInlinePending = stream.pendingRequest?.message.client_id === event.client_id;
-              if (ownerId) ledger.accountedFor(ownerId, [event.client_id]);
               if (tracked && !isInlinePending) {
                 demoteUnansweredRequest(ownerId, stream);
                 const message = {
@@ -1448,6 +1489,10 @@ export function createStreamingStore(
     takeUpKeptSends(kept): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
       return ledger.takeUp(kept, NOT_SENT_PAGE_CLOSED);
+    },
+
+    syncKeptSendFromStorage(clientId, read): Promise<boolean> {
+      return ledger.syncFromStorage(clientId, read);
     },
 
     forgetSends(conversationId, rescue): void {

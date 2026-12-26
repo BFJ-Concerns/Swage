@@ -18,7 +18,8 @@
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
-    addDraftPictures, draftOf, drafts, moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
+    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, moveDraft, removeDraftPictures,
+    UNSTARTED_SESSION, writeDraftText,
     type DraftPicture,
   } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
@@ -159,31 +160,22 @@
   let pendingReads = $state(0);
   let sending = $state(false);
   let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
-  // Preserves `retry_of` when a refused retry is restored into the draft and
-  // sent again on the same session and thread.
-  let pendingRetry = $state<{ sessionId: string; threadId: string | null; retryOf: string } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
     refusal = { sessionId, threadId, reason: send.reason };
-    if (send.retry_of) pendingRetry = { sessionId, threadId, retryOf: send.retry_of };
-    writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
-    addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
+    const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
-    })));
+    }));
+    appendToDraft(
+      draftKey,
+      send.content,
+      pictures,
+      send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
+    );
     store?.takeRefusedSend?.(sessionId, send.client_id);
   }
-
-  $effect(() => {
-    if (pendingRetry && (
-      pendingRetry.sessionId !== sessionId ||
-      pendingRetry.threadId !== threadId ||
-      (!content && images.length === 0)
-    )) {
-      pendingRetry = null;
-    }
-  });
 
   $effect(() => {
     const send = refusedHere[0];
@@ -729,14 +721,12 @@
     const sentFrom = draftKey;
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
-    const retryOf = pendingRetry && pendingRetry.sessionId === sessionId && pendingRetry.threadId === threadId
-      ? pendingRetry.retryOf
-      : undefined;
+    const retryOf = draft.retry && draft.retry.threadId === threadId ? draft.retry.turnId : undefined;
     const clearSentDraft = () => {
       removeDraftPictures(sentFrom, sentImages);
       if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
+      clearDraftRetry(sentFrom);
       refusal = null;
-      pendingRetry = null;
       textarea?.focus();
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));

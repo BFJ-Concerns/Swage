@@ -213,12 +213,7 @@
   // What this browser keeps for the person between visits to the page:
   // opened at startup, and null until then and where it keeps nothing.
   let shelf: Shelf | null = null;
-  let stopDeleteNoticeWatch: (() => void) | null = null;
-  onDestroy(() => stopDeleteNoticeWatch?.());
   const KEPT_SEND = "sent:";
-  // Sessions currently being deleted in another tab of this same browser:
-  // their drafts were deleted by the person, not lost to an outside delete.
-  const deletingSessionsElsewhere = new Set<string>();
 
   streamingStore = createStreamingStore({
     conversationStore,
@@ -257,7 +252,11 @@
       event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
     if (turnEnded) {
       for (const send of streamingStore.streamFor(conversationId).waitingSends) {
-        if (!send.unconfirmed && waitingSendsBeforeReconnect.has(send.client_id)) void lookForSend(conversationId, send);
+        if (send.unconfirmed) continue;
+        // An unrecorded send demoted when its turn was interrupted during
+        // admission must be verified against the conversation record right away.
+        if (event.type === "turn_interrupted") waitingSendsBeforeReconnect.add(send.client_id);
+        if (waitingSendsBeforeReconnect.has(send.client_id)) void lookForSend(conversationId, send);
       }
     }
     if (recordedEnding && (
@@ -289,15 +288,21 @@
     if (!keptFor) return;
     shelf = await openShelf(keptFor);
     if (!shelf) return;
-    stopDeleteNoticeWatch?.();
-    stopDeleteNoticeWatch = shelf.onNotice?.("deleting-session", (payload) => {
-      const notice = payload as { id?: unknown; active?: unknown } | null;
-      if (typeof notice?.id !== "string") return;
-      if (notice.active) deletingSessionsElsewhere.add(notice.id);
-      else deletingSessionsElsewhere.delete(notice.id);
-    }) ?? null;
-    await keepDrafts(shelf);
-    const kept = [...await shelf.entries()].flatMap(([key, value]) =>
+    const activeShelf = shelf;
+    // Keep the kept-sends ledger in sync with other tabs: when another tab
+    // restores, clears, resends, confirms, or deletes a kept send, drop it
+    // here too so notices disappear and switching to its session never brings
+    // it back a second time.
+    activeShelf.onChangedElsewhere((key) => {
+      if (!key.startsWith(KEPT_SEND)) return;
+      const clientId = key.slice(KEPT_SEND.length);
+      if (!clientId) return;
+      void streamingStore.syncKeptSendFromStorage(clientId, () => activeShelf.get(key)).then((removed) => {
+        if (removed) waitingSendsBeforeReconnect.delete(clientId);
+      });
+    });
+    await keepDrafts(activeShelf);
+    const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
       key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
     if (kept.length > 0) void reconcileKeptSendsAtStartup(kept);
   }
@@ -317,8 +322,10 @@
         record = await getConversation(id);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) {
-          for (const send of sends) shelf?.remove(KEPT_SEND + send.client_id);
-          streamingStore.forgetSends(id);
+          // Bring them through the ledger first so every removal passes
+          // through the single decision point and rescues them before clearing.
+          streamingStore.takeUpKeptSends(sends);
+          sessionDeleted(id);
           return;
         }
         console.warn("Could not read the record of a conversation with a message kept for it:", error);
@@ -341,18 +348,30 @@
   // Whether a message written to a connection now gone arrived is in its
   // thread's record, read here whichever session the page shows.
   async function lookForSend(conversationId: string, send: WaitingSend, read?: ConversationDetail): Promise<void> {
+    let record: ConversationDetail;
     try {
-      const record = read ?? await getConversation(conversationId);
+      record = read ?? await getConversation(conversationId);
+    } catch (error) {
+      // Its conversation is gone: rescue any kept messages and draft through
+      // the single deletion path. Any other failure leaves it to be checked
+      // again when the conversation is opened or signalled.
+      if (error instanceof ApiError && error.status === 404) sessionDeleted(conversationId);
+      else console.warn("Could not look for a sent message in its conversation's record:", error);
+      return;
+    }
+    try {
       const messages = send.thread_id === null ? record.messages : (await getThread(send.thread_id)).messages;
       streamingStore.reconcileWaitingSends(
         conversationId, send.thread_id, messages, record.queued, new Set([send.client_id]),
       );
     } catch (error) {
-      // Its conversation is gone, and the message with it. Any other
-      // failure leaves it to be looked for when the conversation is opened
-      // or signalled again.
-      if (error instanceof ApiError && error.status === 404) streamingStore.forgetSends(conversationId);
-      else console.warn("Could not look for a sent message in its conversation's record:", error);
+      if (error instanceof ApiError && error.status === 404) {
+        streamingStore.reconcileWaitingSends(
+          conversationId, send.thread_id, [], record.queued, new Set([send.client_id]),
+        );
+      } else {
+        console.warn("Could not look for a sent message in its thread's record:", error);
+      }
     }
   }
 
@@ -382,7 +401,14 @@
         try {
           const toCheck = streamingStore.unansweredWrittenSends(id)
             .filter(({ send }) => waitingSendsBeforeReconnect.has(send.client_id));
-          const record = await getConversation(id);
+          let record: ConversationDetail;
+          try {
+            record = await getConversation(id);
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
+            else console.warn("Could not check kept messages in conversation record:", error);
+            return;
+          }
           const threads = new Map<string | null, WaitingSend[]>();
           for (const { send } of toCheck) {
             const list = threads.get(send.thread_id) ?? [];
@@ -390,14 +416,20 @@
             threads.set(send.thread_id, list);
           }
           for (const [threadId, sends] of threads) {
-            const messages = threadId === null ? record.messages : (await getThread(threadId)).messages;
+            let messages: MessageView[];
+            try {
+              messages = threadId === null ? record.messages : (await getThread(threadId)).messages;
+            } catch (error) {
+              if (error instanceof ApiError && error.status === 404) messages = [];
+              else {
+                console.warn("Could not check kept messages in thread record:", error);
+                continue;
+              }
+            }
             streamingStore.reconcileWaitingSends(
               id, threadId, messages, record.queued, new Set(sends.map((send) => send.client_id)),
             );
           }
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 404) streamingStore.forgetSends(id);
-          else console.warn("Could not check kept messages in conversation record:", error);
         } finally {
           pendingSendLookups.delete(id);
           if (pendingSendLookupStale.delete(id)) void lookForPendingSends(id);
@@ -600,6 +632,10 @@
   // once the deleted thing has gone from view. Each stays until dismissed.
   let deletionNotices = $state<{ id: number; deleted: "session" | "topic"; lines: string[] }[]>([]);
   let deletionNoticeCount = 0;
+  // Notices for unsent/given-back messages rescued from a conversation that
+  // was deleted off-screen elsewhere, so the person knows where to find them.
+  let rescuedNotices = $state<{ id: number; count: number }[]>([]);
+  let rescuedNoticeCount = 0;
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
@@ -617,34 +653,30 @@
     streamingStore.forgetSends(id, rescue);
   }
 
-  // A session open here, or one whose work is followed from here, was
-  // deleted somewhere else: by the person in another tab, or by an agent
-  // deleting it or its topic. This tab learns of it from a read the gateway
-  // answers with "not found" after its signal, or from a socket that can no
-  // longer be opened. The session leaves the view by the route a session
-  // that no longer exists takes, which says here that it was deleted.
+  // A session open here, or one holding kept sends or drafts off-screen, was
+  // deleted somewhere else: in another window, or by an agent deleting it or
+  // its topic. This tab learns of it from a read the gateway answers with
+  // "not found", or from a socket that can no longer be opened. The person did
+  // not delete it in this tab, so its draft and any kept sends are rescued
+  // into the unstarted session's draft before the deleted session is forgotten.
   function sessionDeleted(id: string): void {
     const open = conversationStore.activeConversation;
     if (deletingSessions.has(id)) return;
     if (open?.id === id && open.topic_id && deletingTopics.has(open.topic_id)) return;
-    const deletedByAnotherTabHere = deletingSessionsElsewhere.delete(id);
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
-    if (inViewHere && !deletedByAnotherTabHere) {
-      // The person did not delete it here: keep both their draft and any
-      // message just given back or still unsent by moving them into the
-      // session about to start before forgetting the deleted session.
-      moveDraft(id, UNSTARTED_SESSION);
-      forgetSession(id, (sends) => {
-        for (const send of sends) {
-          const pictures = (send.attachments ?? []).map(({ url }, index) => ({
-            name: `Attachment ${index + 1}`, url,
-          }));
-          appendToDraft(UNSTARTED_SESSION, send.content, pictures);
-        }
-      });
-    } else {
-      forgetSession(id);
-      if (deletedByAnotherTabHere) discardDraft(id);
+    moveDraft(id, UNSTARTED_SESSION);
+    let rescuedCount = 0;
+    forgetSession(id, (sends) => {
+      rescuedCount = sends.length;
+      for (const send of sends) {
+        const pictures = (send.attachments ?? []).map(({ url }, index) => ({
+          name: `Attachment ${index + 1}`, url,
+        }));
+        appendToDraft(UNSTARTED_SESSION, send.content, pictures);
+      }
+    });
+    if (!inViewHere && rescuedCount > 0) {
+      rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount }];
     }
     if (!inViewHere) return;
     router.conversationDeleted(id);
@@ -679,40 +711,40 @@
     let answer;
     try {
       answer = await topicStore.deleteTopic(topicId);
+      const forgotten = new Set<string>();
+      const clearDeleted = (id: string) => {
+        if (forgotten.has(id)) return;
+        forgotten.add(id);
+        forgetSession(id);
+        discardDraft(id);
+      };
+      for (const id of answer.conversations_stopped) clearDeleted(id);
+      if (scopeLoadedFor === topicId) {
+        for (const summary of conversationStore.conversations) clearDeleted(summary.id);
+      }
+      const open = conversationStore.activeConversation;
+      if (open?.topic_id === topicId) {
+        clearDeleted(open.id);
+        scopeGeneration += 1;
+        connectionStore.deselect?.();
+        conversationStore.clearActiveConversation();
+      }
+      // Idle sessions in the deleted topic may also hold kept sends or drafts:
+      // check any remaining kept conversations so no notice points to a gone session.
+      const candidates = new Set<string>([
+        ...streamingStore.keptConversationIds(),
+        ...draftConversationIds(),
+      ]);
+      await Promise.all([...candidates].filter((id) => !forgotten.has(id)).map(async (id) => {
+        try {
+          await getConversation(id);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 404) clearDeleted(id);
+        }
+      }));
     } finally {
       deletingTopics.delete(topicId);
     }
-    const forgotten = new Set<string>();
-    const clearDeleted = (id: string) => {
-      if (forgotten.has(id)) return;
-      forgotten.add(id);
-      forgetSession(id);
-      discardDraft(id);
-    };
-    for (const id of answer.conversations_stopped) clearDeleted(id);
-    if (scopeLoadedFor === topicId) {
-      for (const summary of conversationStore.conversations) clearDeleted(summary.id);
-    }
-    const open = conversationStore.activeConversation;
-    if (open?.topic_id === topicId) {
-      clearDeleted(open.id);
-      scopeGeneration += 1;
-      connectionStore.deselect?.();
-      conversationStore.clearActiveConversation();
-    }
-    // Idle sessions in the deleted topic may also hold kept sends or drafts:
-    // check any remaining kept conversations so no notice points to a gone session.
-    const candidates = new Set<string>([
-      ...streamingStore.keptConversationIds(),
-      ...draftConversationIds(),
-    ]);
-    await Promise.all([...candidates].filter((id) => !forgotten.has(id)).map(async (id) => {
-      try {
-        await getConversation(id);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) clearDeleted(id);
-      }
-    }));
     tellDeletionOutcome("topic", answer);
     await leaveDeletedScope(false);
   }
@@ -721,15 +753,24 @@
     actionError = null;
     let answer;
     deletingSessions.add(id);
-    shelf?.notify?.("deleting-session", { id, active: true });
     try {
       answer = await conversationStore.deleteConversation(id);
     } catch (error) {
       deletingSessions.delete(id);
-      shelf?.notify?.("deleting-session", { id, active: false });
-      // Something else deleted it first: it is gone all the same.
-      if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
-      else actionError = describeActionError("Could not delete conversation", error);
+      // Something else deleted it first: the person asked to delete it here,
+      // so clear its state without rescuing its draft or kept sends.
+      if (error instanceof ApiError && error.status === 404) {
+        forgetSession(id);
+        discardDraft(id);
+        const inViewHere = conversationStore.activeConversation?.id === id || currentRoute.conversationId === id;
+        if (inViewHere) {
+          router.conversationDeleted(id);
+          void conversationStore.refreshConversations!();
+          void leaveDeletedScope(true);
+        }
+      } else {
+        actionError = describeActionError("Could not delete conversation", error);
+      }
       return;
     }
     deletingSessions.delete(id);
@@ -1224,6 +1265,23 @@
         )}>{sameConversation ? "Open the branch" : "Open the session"}</button>
         <button class="icon-btn" aria-label="Dismiss notice"
           onclick={() => (dismissedUnsent = [...dismissedUnsent, place.clientId])}><Icon name="close" /></button>
+      </div>
+    {/each}
+
+    {#each rescuedNotices as notice (notice.id)}
+      {@const onNewDraft = conversationStore.activeConversation === null && currentRoute.path === "/"}
+      <div class="toast float" role="alert">
+        <span>{notice.count === 1
+          ? "A message kept for a deleted session was moved to a new conversation draft."
+          : "Messages kept for a deleted session were moved to a new conversation draft."}</span>
+        {#if !onNewDraft}
+          <button class="text-btn" onclick={() => {
+            rescuedNotices = rescuedNotices.filter((shown) => shown.id !== notice.id);
+            startNewConversation();
+          }}>Open new conversation</button>
+        {/if}
+        <button class="icon-btn" aria-label="Dismiss notice"
+          onclick={() => (rescuedNotices = rescuedNotices.filter((shown) => shown.id !== notice.id))}><Icon name="close" /></button>
       </div>
     {/each}
 
