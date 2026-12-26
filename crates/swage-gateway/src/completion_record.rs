@@ -45,6 +45,8 @@
 //! the adapter left it out, and the event says which messages carried it
 //! and why the model serving the request does not take it.
 
+pub(crate) mod turn_cost;
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -133,6 +135,7 @@ impl RecordingProvider {
         mut account: CompletionAccount,
         messages: &[ChatMessage],
     ) -> PendingCompletion {
+        account.charge = turn_cost::started(&account);
         account.provider_id = self.configured_provider_id().map(str::to_owned);
         account.left_out_reasoning = self.refused_reasoning.as_ref().and_then(|refused| {
             let messages: Vec<usize> = messages
@@ -162,6 +165,7 @@ struct CompletionRecorder {
 /// What one completion was asked for and what it returned, gathered as it
 /// runs.
 struct CompletionAccount {
+    charge: Option<turn_cost::Call>,
     attribution: Option<CompletionAttribution>,
     /// What the call is for, where whoever asked for it said.
     made_for: Option<MadeFor>,
@@ -213,6 +217,7 @@ impl CompletionAccount {
     ) -> Self {
         let model = model.unwrap_or_else(|| provider.model_id()).to_owned();
         Self {
+            charge: None,
             attribution: current_attribution(),
             made_for: current_purpose(),
             requested_model: model.clone(),
@@ -732,6 +737,7 @@ impl PendingCompletion {
 
     fn finish(&mut self) {
         if let Some(account) = self.account.take() {
+            turn_cost::ended(&account);
             self.recorder.record_detached(account);
         }
     }
@@ -1232,6 +1238,67 @@ mod tests {
             "completion fixture-model cut off at its length limit, \
              for a summary of earlier conversation"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_cost_includes_non_reply_calls_before_their_audit_writes_finish() {
+        use swage_provider::attribution::{ModelCallPurpose, made_for};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        let session_id = stored_session(&storage).await;
+        let turn = Uuid::new_v4();
+        let _watch = turn_cost::TurnCosts::watch(turn);
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "fixture-model".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        COMPLETION_ATTRIBUTION
+            .scope(
+                CompletionAttribution {
+                    session_id,
+                    turn_id: Some(turn),
+                },
+                async {
+                    for purpose in [
+                        ModelCallPurpose::ConversationSummary,
+                        ModelCallPurpose::StallDiagnosis,
+                        ModelCallPurpose::DelegationBrief,
+                        ModelCallPurpose::Plugin,
+                    ] {
+                        made_for(MadeFor::purpose(purpose), provider.complete(request(None)))
+                            .await
+                            .unwrap();
+                    }
+                    let mut stream = made_for(MadeFor::purpose(ModelCallPurpose::Reply), async {
+                        provider.stream(request(None))
+                    })
+                    .await;
+                    assert_eq!(turn_cost::total(turn, &prices, None, || Some(12)), None);
+                    while stream.next().await.is_some() {}
+                },
+            )
+            .await;
+        // Four 40 + 8 calls. The streamed reply is counted once, whether
+        // its price came from attempts or from the completion itself.
+        assert_eq!(
+            turn_cost::total(turn, &prices, Some(16), || None),
+            Some(208)
+        );
+        assert_eq!(turn_cost::total(turn, &prices, None, || None), Some(208));
+        assert_eq!(
+            turn_cost::total(Uuid::new_v4(), &prices, Some(16), || None),
+            Some(16)
+        );
+        assert_eq!(
+            turn_cost::total(turn, &Default::default(), Some(16), || None),
+            None
+        );
+        completions(&storage, 5).await;
     }
 
     /// A streamed call names the purpose set around the code that asked

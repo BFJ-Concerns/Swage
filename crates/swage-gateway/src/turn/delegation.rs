@@ -960,7 +960,7 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             }
         }
         // A delegated turn sends its events to this recorder instead of
-        // the ordinary projection loop. Its own attempts set its price.
+        // the ordinary projection loop. Price its rounds and auxiliary calls together.
         if let AgentEvent::TurnCompleted {
             turn_id,
             input_tokens,
@@ -976,6 +976,7 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 let report: serde_json::Value = serde_json::from_str(&snapshot)
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if let Some(cost) = super::projection::compute_turn_cost(
+                    *turn_id,
                     &report,
                     &prices,
                     report["selection"]["model_id"].as_str(),
@@ -1155,6 +1156,7 @@ pub(crate) async fn track_delegated_session(
                         }
                     };
                     state.child_turn_ends.watch(turn_id);
+                    let _costs = crate::completion_record::turn_cost::TurnCosts::watch(turn_id);
                     let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }

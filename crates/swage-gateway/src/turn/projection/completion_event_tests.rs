@@ -958,6 +958,7 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
     });
 
     let cost = super::compute_turn_cost(
+        uuid::Uuid::new_v4(),
         &report_json,
         &pricing,
         Some("requested-model"),
@@ -982,6 +983,7 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         let mixed = serde_json::json!({"provider_attempts": [attempt, second]});
         assert_eq!(
             super::compute_turn_cost(
+                uuid::Uuid::new_v4(),
                 &mixed,
                 &pricing,
                 Some("requested-model"),
@@ -1008,6 +1010,7 @@ fn absent_cache_counts_do_not_establish_a_turn_price() {
     );
     let cost = |report| {
         super::compute_turn_cost(
+            uuid::Uuid::new_v4(),
             &report,
             &pricing,
             Some("model"),

@@ -955,6 +955,7 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
+    let _costs = crate::completion_record::turn_cost::TurnCosts::watch(prepared_turn_id);
     // A Stop withdraws the turn's provider calls before it cancels the turn.
     let provider_withdrawal = held.as_ref().map_or_else(
         || cancel_token.clone(),

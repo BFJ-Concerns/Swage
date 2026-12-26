@@ -95,10 +95,11 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
     }
 }
 
-/// Price a completed turn from its recorded provider attempts, each at the
-/// model that actually served that attempt, or from the turn's aggregate
-/// counts when the adapter did not record individual requests.
+/// Price the reply at each attempt's serving model, then include the
+/// other completions the turn asked for. An unknown charge anywhere
+/// leaves the whole turn unpriced.
 pub(super) fn compute_turn_cost(
+    turn_id: Uuid,
     report_json: &serde_json::Value,
     pricing_config: &PricingConfig,
     fallback_model: Option<&str>,
@@ -125,18 +126,17 @@ pub(super) fn compute_turn_cost(
             total = Some(cost.checked_add(total.unwrap_or(0))?);
         }
     }
-    if total.is_some() {
-        return total;
-    }
-    // Legacy aggregate counts cannot distinguish an omitted cache
-    // count from zero. Only rely on the counts we can establish.
-    let reported = |count| (count != 0).then_some(count);
-    let usage = swage_core::TokenUsage::reported(input_tokens, output_tokens).with_cache(
-        reported(cached_input.read),
-        reported(cached_input.written),
-        reported(cached_input.written_for_longer),
-    );
-    pricing_config.reported_cost(fallback_model?, &usage)
+    crate::completion_record::turn_cost::total(turn_id, pricing_config, total, || {
+        // Legacy aggregate counts cannot distinguish an omitted cache
+        // count from zero. Only rely on the counts we can establish.
+        let reported = |count| (count != 0).then_some(count);
+        let usage = swage_core::TokenUsage::reported(input_tokens, output_tokens).with_cache(
+            reported(cached_input.read),
+            reported(cached_input.written),
+            reported(cached_input.written_for_longer),
+        );
+        pricing_config.reported_cost(fallback_model?, &usage)
+    })
 }
 
 /// What the loop learned that the coordinator acts on after the agent
@@ -663,11 +663,8 @@ pub(super) async fn project_agent_events<T>(
                     &mut record_integrity_lost,
                 )
                 .await;
-                // Price each recorded attempt at the model that served it
-                // (covering failover, wrapper rewrites and response-named
-                // models), falling back to the turn's aggregate counts when
-                // there is no record of individual requests.
                 let cost_microcents = compute_turn_cost(
+                    turn_id,
                     report_json,
                     pricing_config,
                     Some(model_name),
@@ -690,7 +687,7 @@ pub(super) async fn project_agent_events<T>(
                     if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {
-                        "provider reported no cost and model pricing is unavailable"
+                        "a call lacks usage or pricing needed to establish the turn cost"
                     },
                 );
 

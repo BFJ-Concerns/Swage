@@ -38,7 +38,7 @@ async fn continuity_messages_route_summary_produces_succession_instead_of_fallba
         async move {
             if body["stream"] == true {
                 ([("content-type", "text/event-stream")], concat!(
-                    "event: message_start\ndata: {\"message\":{\"id\":\"msg_test\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                    "event: message_start\ndata: {\"message\":{\"id\":\"msg_test\",\"model\":\"reply\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
                     "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
                     "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Continued.\"}}\n\n",
                     "event: content_block_stop\ndata: {\"index\":0}\n\n",
@@ -55,26 +55,67 @@ async fn continuity_messages_route_summary_produces_succession_instead_of_fallba
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let storage = Arc::new(MockStorage::new());
-    let provider = swage_provider::anthropic::AnthropicProvider::from_config(
-        swage_provider::ProviderConfig::new(
-            "test-key",
-            "claude-sonnet-5-5",
-            format!("http://{address}"),
-        ),
-    );
-    let (state, session_id) =
-        make_state_with_provider_and_root(Arc::new(provider), Arc::clone(&storage), None).await;
-    seed_history_over_threshold(&storage, session_id).await;
-    run_continue_turn(&state, session_id).await;
+    for priced_summary in [true, false] {
+        let storage = Arc::new(MockStorage::new());
+        let provider = swage_provider::anthropic::AnthropicProvider::from_config(
+            swage_provider::ProviderConfig::new(
+                "test-key",
+                "claude-sonnet-5-5",
+                format!("http://{address}"),
+            ),
+        );
+        let mut config = crate::test_support::sandboxed_turn_config();
+        let rate = swage_config::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 1_000_000,
+            ..Default::default()
+        };
+        config
+            .runtime
+            .pricing
+            .models
+            .insert("reply".into(), rate.clone());
+        if priced_summary {
+            config
+                .runtime
+                .pricing
+                .models
+                .insert("claude-sonnet-5-5".into(), rate);
+        }
+        let (state, session_id) =
+            make_state_with_config_and_storage(vec![], config, storage.clone()).await;
+        let recording = crate::completion_record::RecordingProvider::new(
+            Arc::new(provider),
+            state.storage.clone(),
+            (*state.secret_manager).clone(),
+        );
+        *state.runtime_provider.write().unwrap() = Arc::new(
+            swage_provider::retry::RetryProvider::new(recording, Default::default()),
+        );
+        seed_history_over_threshold(&storage, session_id).await;
+        run_continue_turn(&state, session_id).await;
+
+        let records = only_snapshot_records(&*storage.db.lock().await);
+        assert_eq!(
+            records.len(),
+            1,
+            "one succession without fallback: {records:?}"
+        );
+        assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
+        let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.state, TurnState::Completed);
+        // The summary consumed 353 input and 304 output, the reply 10 and 2.
+        assert_eq!(
+            turn.cost_microcents,
+            priced_summary.then_some(353 + 304 + 10 + 2)
+        );
+    }
     server.abort();
-    let records = only_snapshot_records(&*storage.db.lock().await);
-    assert_eq!(
-        records.len(),
-        1,
-        "one succession without fallback: {records:?}"
-    );
-    assert_eq!(records[0]["actual_strategy"], "succession", "{records:?}");
     let requests = captured.lock().unwrap();
     assert!(requests.iter().any(|request| request["stream"] != true));
     assert!(requests.iter().any(|request| request["stream"] == true));
