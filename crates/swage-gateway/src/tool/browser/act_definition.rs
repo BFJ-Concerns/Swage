@@ -30,10 +30,17 @@ pub(super) const DESCRIPTION: &str = "Act on the page this session's browser is 
      The result is what `browser_navigate` returns: the snapshot, with new refs, and the \
      page's `url` and `title`, which show where an action that opened another page has \
      led. After a click, a selection or a scroll it can also carry a screenshot of the \
-     page under `images`, naming the file it is saved in. The call fails until \
-     `browser_navigate` has opened a page in this session. `browser_navigate` is also how \
-     to go to an address, and `browser_snapshot` reads the page again without acting on \
-     it.";
+     page under `images`, naming the file it is saved in.\n\n\
+     If the website opens a message box, the result is a snapshot of the box in place of \
+     the page, with an empty `title` and no screenshot, and other browser calls apart \
+     from `browser_snapshot` are refused until it is answered. Answer it here by clicking \
+     a button's `ref`, or when it has a textbox, typing into it and clicking OK (or \
+     setting `submit` to `true` to do both). Answering acts on the site as a button on \
+     the page does — OK can delete, send or leave a half-filled form — and returns the \
+     page as it then stands, or the next box if the website opened another.\n\n\
+     The call fails until `browser_navigate` has opened a page in this session. \
+     `browser_navigate` is also how to go to an address, and `browser_snapshot` reads the \
+     page again without acting on it.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[
     IgnoredArguments {
@@ -65,11 +72,11 @@ pub(super) fn parameters() -> Value {
             },
             "ref": {
                 "type": "string",
-                "description": "The element to act on: its ref, taken from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there. `click`, `type` and `select` need it. For `scroll` it names an element to bring into view; leave it out to scroll by `direction`."
+                "description": "The element to act on — or a button or textbox in an open message box — named by its ref from the most recent snapshot. Every `browser_*` call returns a new snapshot with new refs, and a ref from an earlier one is refused, since the element it named may no longer be there. `click`, `type` and `select` need it. For `scroll` it names an element to bring into view; leave it out to scroll by `direction`."
             },
             "text": {
                 "type": "string",
-                "description": "For `type`, the text to enter. It may be a registered secret's reference in place of a value: the secret's value is then what is entered, and it is kept out of the conversation, the record and the snapshots that follow."
+                "description": "For `type`, the text to enter, in a page field or a message box's textbox. It may be a registered secret's reference in place of a value: the secret's value is then what is entered, and it is kept out of the conversation, the record and the snapshots that follow."
             },
             "replace": {
                 "type": "boolean",
@@ -77,7 +84,7 @@ pub(super) fn parameters() -> Value {
             },
             "submit": {
                 "type": "boolean",
-                "description": "For `type`. `true` submits the form the field belongs to once the text is entered, as pressing Enter in the field would. Left out or `false`, nothing is submitted."
+                "description": "For `type`. `true` submits the form the field belongs to once the text is entered, as pressing Enter in the field would, or in a message box accepts it as clicking OK would. Left out or `false`, nothing is submitted and a message box stays open until you click a button."
             },
             "option": {
                 "type": "string",

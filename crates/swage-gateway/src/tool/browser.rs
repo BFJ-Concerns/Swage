@@ -27,6 +27,7 @@ use crate::tool_executor::GatewayToolContext;
 mod act_definition;
 mod audit;
 pub(crate) mod hand_over_definition;
+pub(crate) mod message_box_definition;
 
 pub(crate) use audit::store_browser_audit;
 use audit::{BrowserAudit, finish_audit};
@@ -86,7 +87,11 @@ impl Tool for BrowserNavigateTool {
          an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
          `browser_act` can also return a screenshot of the page under `images`, naming the \
          file it is saved in. For a page that needs no login, script or \
-         interaction, `url_fetch` is lighter."
+         interaction, `url_fetch` is lighter.\n\n\
+         If a website opens a message box, the call returns a snapshot of the box in place \
+         of the page, with an empty `title`, and the page waits until you answer it with \
+         `browser_act`. When the current page asks whether to leave, the new address opens \
+         only if you choose to leave; staying keeps the page and what was entered in it."
     }
 
     fn parameters(&self) -> Value {
@@ -352,8 +357,9 @@ impl Tool for BrowserSnapshotTool {
     fn description(&self) -> &str {
         "Return a new snapshot of the page this session's browser is on, without acting on \
          it: the text outline `browser_navigate` describes, with new refs. It shows what a \
-         page has become when it changed by itself, as when content arrives late. It fails \
-         until `browser_navigate` has opened a page in this session."
+         page has become when it changed by itself, as when content arrives late. While the \
+         website has a message box open, it returns the box and its refs in place of the \
+         page. It fails until `browser_navigate` has opened a page in this session."
     }
 
     fn parameters(&self) -> Value {
