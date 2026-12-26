@@ -80,7 +80,9 @@ export interface NewSurfaceForm {
 export interface EntryEdit {
   // The entry as the form opened on it, or as the form's last save left it.
   // A save sends only what differs from this, so what somebody else changed
-  // meanwhile in a field the person left alone is kept.
+  // meanwhile in a field the person left alone is kept. It is replaced
+  // whole and never changed in place, so a save knows by it whether the
+  // form that answers is the one it was sent from.
   from: { name: string; description: string; tags: readonly string[] };
   name: string;
   description: string;

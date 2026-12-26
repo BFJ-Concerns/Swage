@@ -1465,6 +1465,38 @@ describe("changing a library entry from the library page", () => {
     expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", description: undefined, tags: undefined });
   });
 
+  it("leaves a form opened afresh alone when the save of the one before it answers", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry();
+    type("Entry name", "Morning plan");
+    button("Save", form).click();
+    flushSync();
+    // Cancelled while the save was out, and opened again before it answered:
+    // the page still shows the entry as it was.
+    button("Cancel", form).click();
+    flushSync();
+    button("Edit").click();
+    flushSync();
+    const reopened = document.querySelector<HTMLFormElement>('form[aria-label="Edit Plan"]')!;
+    const description = reopened.querySelector<HTMLTextAreaElement>('[aria-label="Entry description"]')!;
+    description.value = "For the morning call";
+    description.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
+    await settled();
+
+    expect(reopened.isConnected).toBe(true);
+    expect(description.value).toBe("For the morning call");
+    button("Save", reopened).click();
+    await settled();
+    // The name that was saved is not sent back as it was before.
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
+  });
+
   it("closes the edit without saving on Cancel", () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry");
     onTestFinished(() => update.mockRestore());

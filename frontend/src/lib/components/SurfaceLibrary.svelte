@@ -150,11 +150,17 @@
         tags: tagsChanged ? tags : undefined,
       });
     } catch (err) {
-      changeEdit(entryId, { saving: false, error: said(err, "Could not save this change.") });
+      if (store.drafts.entries.all[entryId]?.from === sent.from) {
+        changeEdit(entryId, { saving: false, error: said(err, "Could not save this change.") });
+      }
       return;
     }
+    // The answer is for the form that sent it. One opened since, after a
+    // Cancel while the save was out, began from the entry as the page then
+    // showed it and is measured against that: this answer is none of its
+    // own, and would have its next save send the older name back.
     const held = store.drafts.entries.all[entryId];
-    if (held) {
+    if (held && held.from === sent.from) {
       const tagsAsSent = held.tags === sent.tags && held.newTags === sent.newTags;
       if (held.name === sent.name && held.description === sent.description && tagsAsSent) {
         store.drafts.entries.close(entryId);
