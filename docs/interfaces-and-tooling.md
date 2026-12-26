@@ -1743,7 +1743,7 @@ Four backends determine where a secret's value lives:
   than using the whole file's content.
 - **Command** — the secret names a command line, which the gateway runs on
   its host each time the secret is used and which prints the value. The
-  command finds the secret's id in `SWAGE_LOGIN_ID` and its name in
+  command finds the entry's id in `SWAGE_LOGIN_ID` and its name in
   `SWAGE_LOGIN_NAME`.
 
 For managed secrets, startup normally keeps the encryption key in
@@ -1811,12 +1811,21 @@ the submitted value in `revealed_value`; keep the response out of logs and
 reports. `owner_kind` is a label of your own, except `agent`, which marks a
 secret an agent stored and is refused here.
 
-`POST /api/secrets/{id}/rotate` replaces the `value`, which must be one the
-secret could have been created with. For a secret read from an environment
-variable, a file or a command, give a new `external_reference` or `metadata`
-instead: a `value` is refused. `PUT /api/secrets/{id}/details` changes its
-name and what is kept with it, and `DELETE /api/secrets/{id}` removes it with
-its value.
+`POST /api/secrets/{id}/rotate` requires a non-empty `value` of the right
+kind for a managed secret or a login with `in_own_store: true`. For the latter,
+leave out `external_reference`. A login saved with different password store
+commands can be replaced once all three original commands are back. For a
+secret registered directly with an environment variable, file or command,
+change `external_reference` or `metadata` instead. These refuse a `value`.
+
+`PUT /api/secrets/{id}/details` replaces the name and details. With the
+login's `updated_at` in the `X-Swage-Secret-Version` header, the change is
+refused if the login has changed since that reading. On `POST /api/secrets`,
+the `X-Swage-Separate-Login: 1` header refuses an addition that would
+answer a waiting request.
+`DELETE /api/secrets/{id}` removes the secret from Swage. `value_left_in`
+names the environment variable, file or command that still supplies it, or
+where to check if your password store did not confirm removal.
 
 ### Logins
 
@@ -1841,12 +1850,12 @@ conversation. For each you can say:
 - **How long it is kept**: until you remove it, to the end of a day, until
   the conversation is archived or deleted, or until a schedule has made its
   last run. A login that has reached its end cannot be used from that moment,
-  and is removed within a minute. It does not come back if you open the
-  conversation again or run the schedule again by hand.
+  and Swage checks for entries to remove every minute. It does not come
+  back if you open the conversation again or run the schedule again by hand.
 
-Two logins cannot have the same name. Removing a login deletes its value,
-unless the value is somewhere Swage does not reach: Swage then says where it
-still is.
+Two logins cannot have the same name. Removing one stops Swage using it
+and deletes a value kept in Swage. For a value stored elsewhere, Swage
+says where to check if it cannot confirm removal.
 Revoking one keeps the value and stops everything from using it until it is
 restored. You can restore it, and so can an agent you have let use the
 `secret` tool.
@@ -1859,8 +1868,9 @@ key or code you type there goes to your logins and is not part of the
 conversation: no model sees it, and it is not sent to a linked chat app. The
 agent is then told that the login is there, by its name, and goes on. It can
 also see the user name, the website and what the login is for. Its next reply
-goes where the last one went, a linked chat app included. If you had stopped
-the reply that asked, your answer does not start it again. **Don't store it**
+goes back to the chat that asked if it is still linked. The work keeps
+the permissions it had when it asked. If you stopped that work, including
+a helper or workflow, your answer does not start it again. **Don't store it**
 tells the agent no. **Later** puts the box away, and the request waits under
 Settings → Logins too.
 
@@ -1876,6 +1886,8 @@ If you talk to the agent by voice or from a linked chat app such as Telegram,
 open Swage to enter the login. A password you say or send as a message reaches
 the model and is kept in the conversation.
 
+**Add a login** leaves the waiting question and anything you typed in it
+alone. Choose a different name if adding the login would answer the question.
 A login you add in a conversation is given to that conversation's agent alone.
 Open **Who may use it, and for how long** to choose otherwise.
 
@@ -1893,8 +1905,10 @@ swage-login --username "work mail"  # the user name kept with it
 Most programs take a command to fetch a password with. In an `msmtp`
 configuration, for instance, that is `passwordeval swage-login "work mail"`.
 A name is matched whatever its capitals, and `login:work mail`, the form an
-agent sees, finds the same login. Put `--` before a name that begins with a
-hyphen: `swage-login -- "-old mail"`.
+agent sees, finds the same login. The first `login:` always introduces
+the name. For a login called `login:mail`, use `swage-login login:login:mail`.
+For one called `:mail`, use `swage-login login::mail`.
+For a name beginning with a hyphen, use `swage-login -- "-old mail"`.
 
 `swage-login` works only for a program that belongs to an agent's run on the
 machine Swage runs on, in the sandbox or out of it, whether you are in the
@@ -1928,21 +1942,33 @@ remove_command = 'pass rm --force "swage/$SWAGE_LOGIN_ID"'
 ```
 
 The gateway runs them with a shell on its host, outside the sandbox. The first
-is given the login on its standard input, and each finds the login's id in
-`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. File a login under its id,
-since you can rename it later. All three are needed, and an agent cannot change
-them. Each has a minute to finish, so a store that asks to be unlocked has time
-to be answered. One that takes longer is stopped, with everything it started.
+is given the login on its standard input, and each finds the entry's id in
+`SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. Use the entry id as the key
+in all three commands. You can rename a login, and each replacement gets a
+fresh entry id while the login keeps its name and reference. All three are
+needed, and an agent cannot change them. Each has a minute to finish, so a
+store that asks to be unlocked has time to be answered. One that takes
+longer is stopped, with everything it started.
 Swage reads a login when something uses it. It also reads them
 once as it starts, so that it can blank them in what it records. If your store
 is locked then, it asks you once, and a login Swage could not read is blanked
 from its first use. Logins stored before you set the commands stay in Swage.
 
-If you change any of the commands later, the logins you saved with the old ones
-are still read as they were. The new commands may not reach them, so when you
-remove one Swage tells you which command still reads its value. One that
-reaches its end is no longer used, and is listed under **Stored secrets that
-need attention** until you remove it.
+Swage switches to a replacement only once the new entry is saved and the
+change is recorded. Until then it uses the previous entry. If you lose the
+connection, check **Settings → Logins** for the current login. If a save was
+interrupted or removal could not be confirmed, **Stored secrets that need
+attention** shows the unused entry's id and how to find it. This can happen
+even when the entry was already gone. Swage does not keep asking you to
+unlock the store. Check the entry in your password manager, delete it there
+if present, then clear the notice in Swage. Clearing the notice leaves the
+current login alone.
+
+If you change any of the commands, Swage still reads earlier logins with
+their original command. Restore all three commands to replace a value or
+have Swage remove it from that store. Otherwise removing a login leaves its
+value there. An expired login that the current commands cannot remove stays
+listed for attention and cannot be used.
 
 ### Using a website yourself
 
@@ -2295,6 +2321,10 @@ capabilities](../README.md#optional-capabilities)). Then open **Settings →
 Channels**, choose **Issue link code**, and send the bot the `/link` command the
 page shows, in a private chat. A code works once and lasts a day. The page says
 which topic new codes link chats to, and the chat talks to **Assistant** there.
+
+Swage checks the stored token for each poll and message. Replacing,
+revoking or restoring it takes effect without a restart. A token that
+expires stops working too. Chats linked to one bot stay with that bot.
 
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
@@ -3433,7 +3463,7 @@ An agent installs, enables, removes and grants secrets to plugins through the
 | `install` | `source_path`; `scope`, `topic_id` | Installs the package at that path on the gateway host and enables it. A path outside the places the session may already read is refused: the agent lists it with `file_list` first, which asks about that place, and installs from it once the person allows it for the conversation, so the install's question can show the package |
 | `enable`, `disable` | `plugin`; `scope`, `topic_id` | Changes one scope's answer for an installed plugin |
 | `remove` | `plugin` | Takes the plugin out of the whole install and clears its enablement, secret grants and settings. A plugin Swage ships cannot be removed, only disabled |
-| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, managed, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
+| `grant_secret` | `plugin`, `revision`, `secret_name`, `secret_id` | Grants a stored secret to one the plugin asks for, so that its code can read the value. The secret must be active, kept by Swage or saved through it in your own password store, owned by `agent` (one an agent stored, until you give it a value yourself), and scoped `global` or to this plugin. On the Plugins page you can also grant an active secret in either scope that is not managed or not an agent's |
 | `revoke_secret` | `plugin`, `revision`, `secret_name` | Takes that grant away |
 
 `revision` is the plugin's revision as `list` gives it, and a call naming any

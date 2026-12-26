@@ -1607,7 +1607,7 @@ underneath is current at the next access.
 | Managed | `managed` | Encrypted at rest in the gateway's SQLite store |
 | Environment | `env` | `external_reference` names an environment variable |
 | File | `file` | `external_reference` names a file path; `metadata.json_pointer` (RFC 6901) optionally selects one field of a JSON document |
-| Command | `command` | `external_reference` is a shell command line, run on the gateway's host (`secret/other_store.rs`), whose output less its line ending is the value; `SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME` name the secret |
+| Command | `command` | `external_reference` is a shell command line, run on the gateway's host (`secret/other_store.rs`), whose output less its line ending is the value; `SWAGE_LOGIN_ID` identifies the entry and `SWAGE_LOGIN_NAME` names the secret |
 
 Startup normally creates or reuses `<data-root>/secrets/managed-secret.key`
 for managed-secret encryption; `SWAGE_MANAGED_SECRET_KEY` can supply the key
@@ -1712,17 +1712,26 @@ without it.
 `POST /api/secrets/{id}/rotate` (`RotateSecretRequest`: `value?`,
 `external_reference?`, `metadata?`) holds the secret to what creation
 checks (`validate_backing` in `secret.rs`) and changes nothing where it
-refuses. A `managed` secret needs a `value` that suits its `material_kind`;
-an `env`, `file` or `command` secret refuses a `value`, and keeps the
-`external_reference` and `metadata` the request leaves out. The exception is a
-login the `[logins]` store keeps, whose new `value` is saved there.
+refuses. A `managed` secret and a login with `in_own_store: true`
+require a non-empty `value` that suits the `material_kind`. A login saved
+through `[logins]` refuses a change of `external_reference` and can be
+replaced only while all three commands match. A directly registered
+`env`, `file` or `command` secret refuses a `value` and keeps the
+`external_reference` and `metadata` the request leaves out.
 
 `PUT /api/secrets/{id}/details` (`ChangeSecretRequest`: `name`, `details`)
 replaces the name and every detail, recorded as `changed` with both states.
+The optional `X-Swage-Secret-Version` header carries the previous
+`updated_at`. A mismatch refuses the write. The separate Add forms send
+`X-Swage-Separate-Login: 1` on `POST /api/secrets`, so a creation that would
+answer a waiting request is refused at commit.
 `DELETE /api/secrets/{id}` removes the row and its value, recorded as
 `removed`, and answers a `SecretRemovalResponse`, whose `value_left_in` says
 where the value still is for a secret read from the environment, from a file
-or with a command where any of the three `[logins]` commands has changed since.
+or with a directly registered command. It also names the password store
+entry when the commands have changed or removal is unconfirmed. A detached
+entry has a `left_in_own_store` problem with its own `secret_id` absent
+from `secrets`. A person's `DELETE` on that id clears only the notice.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
@@ -1776,7 +1785,7 @@ value is `LoginDetails`:
 |---|---|
 | `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
 | `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
-| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` removes it within a minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
+| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` checks for removals every minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
 
 `last_used_at` is written where a value is read to be used. A login's name is
 unique among logins without regard to case. An agent changes neither `agents`,
@@ -1792,12 +1801,16 @@ read, the run has none, under every preset.
 
 Marking a login with `waits_for_yes` counts in `times_marked`. It forgets every
 remembered answer about the login and ends a running turn's hold on it. A yes
-given after the mark counts.
+given after the mark counts. The mark count at the answer guards both
+recording and delivery. A browser sign-in uses a `secret` question for
+the login and origin, which grants no program access.
 
 #### Fetching one from a program
 
 `swage-login [--username] NAME` is the `swage` binary under another name
-(`login/program.rs`). It sends one `LoginFetchRequest` as a JSON line over the
+(`login/program.rs`). A leading `login:` introduces the name, so
+`login:login:mail` names `login:mail` and `login::mail` names `:mail`.
+It sends one `LoginFetchRequest` as a JSON line over the
 Unix socket in `SWAGE_LOGIN_SOCKET` and prints the answer. A turn starts one
 `LoginServer` (`login/server.rs`) with its first command, and the socket goes
 when the turn does. Bubblewrap mounts the socket and the directory that holds
@@ -1806,7 +1819,9 @@ Python worker, get the same two through `ToolContext::program_environment`.
 Commands on another device, and those a Codex, Claude Code or Antigravity
 model runs under its own confinement, get neither.
 
-`TurnAccess::fetch_login` answers (`turn/access/logins.rs`). Nobody is asked
+`TurnAccess::admit_fetch` and `finish_fetch` check permission before and
+after reading the store (`turn/access/logins.rs`). A disconnect or the end
+of a one-command grant cancels a pending read. Nobody is asked
 there: a login that waits for a yes is refused unless the call that runs the
 program named it in `needs`. A login at the `site` scope, or any scope but
 `global`, is refused. Each fetch is an `accessed` event whose
@@ -1831,11 +1846,12 @@ agent (`THE_PERSONS_ALONE`).
 A request is met by a usable login of its name, at the `global` or `site`
 scope, that the asking agent may use. `request::settle_met` settles every
 request so met whenever a login is created, generated, changed or restored,
-through whatever route. A login of the name that leaves the agent out meets
+unless a separate addition was requested. A login that leaves the agent out meets
 nothing: the list gives it to the person as `already_stored`,
 `POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
 `ask` does not mention it. The same agent asking again in the same conversation
-makes the same request.
+makes the same request unless the original work was stopped. In that case
+the new request replaces the old one under a fresh id.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
@@ -1844,10 +1860,14 @@ chats that turn answered, while they are still linked to the conversation, and
 to where its schedule sends output, though its history has been cleared since. A
 request made by a delegated agent or a workflow's worker belongs to the
 conversation that handed the work on (`resumption::conversation_of`). The
-message is attended where the turn that asked was. Nothing is queued where that
-turn, or the work it handed on, was stopped. A settled request
-answers `validation_error`. Audit events: `login_request_asked`,
-`login_request_stored`, `login_request_declined`.
+message keeps the attendance and permission limits of the work that asked.
+A stop or a missing link in the chain prevents resumption through admission.
+A settled request answers `validation_error`. The settlement, any grant and
+`pending_name` commit together. The gateway retries pending answers at
+startup and every 30 seconds. The `login_answer_queued` receipt commits
+with the queued input and prevents repeat delivery after consumption.
+The question and answer events are `login_request_asked`,
+`login_request_stored` and `login_request_declined`.
 
 `SessionLogins.svelte` is the box in a conversation, over the composer where an
 approval stands, and rereads the list on `session_updated`. The same
@@ -1866,6 +1886,14 @@ came of its last reading. Logins stored earlier stay where they are. One saved
 before any of the three commands changed is not removed at its end:
 `SecretListResponse.problems` names it as `left_in_own_store`. A command that
 runs past its minute is killed with its process group.
+
+`SWAGE_LOGIN_ID` is the entry id, initially the login id and fresh on
+each replacement. `metadata.kept_with` records it and the id of a notice
+written to `password_store_notices` before the save command starts. The
+local write switches the pointer, ownership and grants together. Only
+detached entries appear as notices. Confirmed removal clears the notice.
+An interrupted save or unconfirmed removal leaves it for manual checking
+without running another command on a later sweep or restart.
 
 ### Codex auth store registration
 
@@ -3459,7 +3487,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
