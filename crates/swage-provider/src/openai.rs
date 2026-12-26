@@ -857,7 +857,7 @@ impl OpenAiProvider {
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        let response: ChatCompletionsResponse = client
+        let mut response: ChatCompletionsResponse = client
             .post_json(
                 ProviderCallPurpose::Round,
                 CHAT_COMPLETIONS_PATH,
@@ -873,6 +873,16 @@ impl OpenAiProvider {
                 },
             )
             .await?;
+        // A relay's name can be saved as a listing key and sent back as a
+        // routing preference. Discard a name containing this request's key.
+        if let Some(key) = self.config.api_key.as_deref().filter(|key| !key.is_empty())
+            && response
+                .provider
+                .as_deref()
+                .is_some_and(|name| name.contains(key))
+        {
+            response.provider = None;
+        }
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
