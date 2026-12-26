@@ -62,6 +62,17 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
     }
 }
 
+pub(crate) fn mask_conversation_search(
+    response: &mut swage_protocol::client::conversation::ConversationSearchResponse,
+    secrets: &[String],
+) {
+    for hit in &mut response.matches {
+        mask_record_text(&mut hit.excerpt, secrets);
+        mask_record_text(&mut hit.agent_id, secrets);
+        mask_optional_text(&mut hit.tool, secrets);
+    }
+}
+
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
     if let Some(branch) = &mut response.branch {

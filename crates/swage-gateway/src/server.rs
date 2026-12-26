@@ -315,6 +315,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::conversations::list_conversations),
         )
         .route(
+            "/api/conversations/search",
+            get(handlers::conversations::search_conversations),
+        )
+        .route(
             "/api/sessions",
             get(handlers::conversations::list_recent_sessions),
         )

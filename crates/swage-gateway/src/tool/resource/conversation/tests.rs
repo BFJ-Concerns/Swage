@@ -406,3 +406,247 @@ async fn an_agent_sets_another_conversations_effort() {
         "{recorded:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_opens_the_matching_branch_of_an_archived_topic_conversation() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewTopic,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let topic = state
+        .topic_store
+        .create(NewTopic {
+            name: "Repairs".into(),
+            slug: "repairs".into(),
+        })
+        .await
+        .unwrap();
+    let store = &state.storage;
+    let session = store
+        .create_conversation_session(new_session(topic.id), None)
+        .await
+        .unwrap();
+    let root = store.list_by_session(session.id).await.unwrap()[0].id;
+    let first = store
+        .append_message(append_message(root, Role::User, "Start here"))
+        .await
+        .unwrap();
+    let branch = store
+        .create_branch_beside(root, first.id, false, None, None)
+        .await
+        .unwrap();
+    let thread = branch.child_thread_id;
+    for i in 0..10 {
+        let text = if i == 4 {
+            format!(
+                "{}Café [3] on Friday private-phrase{}",
+                "🔩".repeat(120),
+                "é".repeat(120)
+            )
+        } else {
+            format!("Step {i}")
+        };
+        store
+            .append_message(append_message(thread, Role::User, text))
+            .await
+            .unwrap();
+    }
+    store
+        .append_message(append_message(root, Role::Assistant, "CAFE 3"))
+        .await
+        .unwrap();
+    store
+        .archive_inactive_sessions(chrono::Utc::now() + chrono::Duration::days(1), &[caller])
+        .await
+        .unwrap();
+    store
+        .registered_secret_values()
+        .replace(vec!["private-phrase".into()]);
+
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("CAFÉ [3]"), &context).await.unwrap();
+    assert_eq!(page["matches"].as_array().unwrap().len(), 1);
+    let hit = &page["matches"][0];
+    assert_eq!(hit["thread_id"], json!(thread));
+    assert_eq!(hit["session_id"], json!(session.id));
+    assert_eq!(hit["topic_id"], json!(topic.id));
+    assert_eq!(hit["archived"], true);
+    assert_eq!(hit["speaker"], "user");
+    assert!(hit["timestamp"].is_string());
+    let excerpt = hit["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("Café [3] on Friday"));
+    assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+    assert!(!excerpt.contains("private-phrase"));
+    assert_eq!(
+        tool.execute(search("private-phr"), &context).await.unwrap()["matches"],
+        json!([])
+    );
+
+    let open = |id| {
+        json!({"operation":"get_thread","path":{"id":id},
+        "query":{"around_message_id":hit["message_id"]}})
+    };
+    let detail = tool.execute(open(thread), &context).await.unwrap();
+    assert_eq!(detail["branch"]["parent_thread_id"], json!(root));
+    assert_eq!(detail["messages"].as_array().unwrap().len(), 7);
+    assert_eq!(detail["messages"][3]["id"], hit["message_id"]);
+    assert_eq!(detail["messages"][0]["content"], "Step 1");
+    assert_eq!(detail["messages"][6]["content"], "Step 7");
+    assert!(!detail.to_string().contains("private-phrase"));
+    assert!(tool.execute(open(root), &context).await.is_err());
+    let whole = tool
+        .execute(
+            json!({"operation":"get_thread","path":{"id":thread}}),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(whole["messages"].as_array().unwrap().len(), 11);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_reply_and_its_visible_tool_result_only() {
+    use swage_core::Role;
+    use swage_storage::{
+        NewToolCall, NewTurn, TurnState,
+        fixtures::{append_message, new_session},
+    };
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    let turn = store
+        .create_turn(NewTurn {
+            thread_id: thread,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_tool_call(NewToolCall {
+            turn_id: turn.id,
+            agent_id: session.agent_id,
+            call_id: "lookup-1".into(),
+            tool: "lookup".into(),
+            arguments: json!({"query":"argument only"}).to_string(),
+            result: Some(json!({"lines":["Delivery\nMonday parcel-secret"]}).to_string()),
+            model_result: Some("replay only".into()),
+            execution: None,
+            status: Some("success".into()),
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 0,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
+    let mut reply = append_message(thread, Role::Assistant, "Expected Monday");
+    reply.turn_id = Some(turn.id);
+    let reply = store.append_message(reply).await.unwrap();
+    store
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    store
+        .registered_secret_values()
+        .replace(vec!["parcel-secret".into()]);
+
+    let search = |text: &str| json!({"operation":"search_conversations","query":{"text":text}});
+    let page = tool.execute(search("monday"), &context).await.unwrap();
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["speaker"], "assistant");
+    assert_eq!(hits[1]["speaker"], "tool");
+    assert_eq!(hits[1]["tool"], "lookup");
+    assert!(
+        hits[1]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("Delivery\nMonday")
+    );
+    for hit in hits {
+        assert_eq!(hit["message_id"], json!(reply.id));
+        assert!(hit.get("topic_id").is_none());
+    }
+    assert!(!page.to_string().contains("parcel-secret"));
+    for hidden in ["argument only", "replay only", "parcel-sec"] {
+        assert_eq!(
+            tool.execute(search(hidden), &context).await.unwrap()["matches"],
+            json!([])
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_resumes_after_newer_messages_arrive() {
+    use swage_core::Role;
+    use swage_storage::fixtures::{append_message, new_session};
+
+    let (state, caller) = super::super::tests::sqlite_state_with_session().await;
+    let context = context(&state, caller);
+    let tool = resource_tool("conversation");
+    let store = &state.storage;
+    let general = state.topic_store.general_scope().await.unwrap();
+    let session = store
+        .create_conversation_session(new_session(general.id), None)
+        .await
+        .unwrap();
+    let thread = store.list_by_session(session.id).await.unwrap()[0].id;
+    for i in 0..15 {
+        store
+            .append_message(append_message(thread, Role::User, format!("parcel {i}")))
+            .await
+            .unwrap();
+    }
+    let search = json!({"operation":"search_conversations","query":{"text":"parcel"}});
+    let first = tool.execute(search.clone(), &context).await.unwrap();
+    assert!(first["next_cursor"].is_string());
+    store
+        .append_message(append_message(thread, Role::User, "parcel arriving later"))
+        .await
+        .unwrap();
+    let mut next = search;
+    next["query"]["cursor"] = first["next_cursor"].clone();
+    let second = tool.execute(next.clone(), &context).await.unwrap();
+    assert!(second.get("next_cursor").is_none());
+    let excerpts: Vec<_> = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page["matches"].as_array().unwrap())
+        .map(|hit| hit["excerpt"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        excerpts,
+        (0..15)
+            .rev()
+            .map(|i| format!("parcel {i}"))
+            .collect::<Vec<_>>()
+    );
+    next["query"]["cursor"] = json!("bad cursor");
+    assert!(tool.execute(next, &context).await.is_err());
+    assert!(
+        tool.execute(
+            json!({"operation":"search_conversations","query":{"text":"  "}}),
+            &context
+        )
+        .await
+        .is_err()
+    );
+}

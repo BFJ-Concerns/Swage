@@ -3539,6 +3539,7 @@ dependencies = [
  "percent-encoding",
  "pulldown-cmark",
  "rand 0.10.2",
+ "regex",
  "reqwest",
  "rusqlite",
  "rust-embed",

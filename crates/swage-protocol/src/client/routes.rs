@@ -37,9 +37,10 @@ use super::{
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDeletionResponse,
         ConversationDetail, ConversationEffortResponse, ConversationListResponse,
-        ConversationModelResponse, ConversationResponse, ConversationThreadDetail,
-        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsQuery,
-        RecentSessionsResponse, SetConversationEffortRequest, SetConversationModelRequest,
+        ConversationModelResponse, ConversationResponse, ConversationSearchQuery,
+        ConversationSearchResponse, ConversationThreadDetail, CreateConversationBranchRequest,
+        CreateConversationRequest, RecentSessionsQuery, RecentSessionsResponse,
+        SetConversationEffortRequest, SetConversationModelRequest, ThreadQuery,
     },
     docs::{DocumentListResponse, DocumentResponse},
     host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
@@ -721,6 +722,20 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "search_conversations",
+            method: Method::Get,
+            path: "/api/conversations/search",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<ConversationSearchQuery>(),
+            summary: SEARCH_CONVERSATIONS_SUMMARY,
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<ConversationSearchResponse>(),
+            },
+        },
+        Route {
             operation_id: "list_recent_sessions",
             method: Method::Get,
             path: "/api/sessions",
@@ -945,7 +960,7 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::Uuid,
             }],
-            query_parameters: vec![],
+            query_parameters: query_parameters::<ThreadQuery>(),
             summary: "Read the whole thread and its branch lineage with `thread_id` as `path.id`. \
                       To read just a search match and nearby messages, also pass its `message_id` \
                       as `query.around_message_id`.",

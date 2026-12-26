@@ -11,8 +11,8 @@ use axum::{
 use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
-    ConversationEffortResponse, ConversationModelResponse, SetConversationEffortRequest,
-    SetConversationModelRequest,
+    ConversationEffortResponse, ConversationModelResponse, ConversationSearchQuery,
+    SetConversationEffortRequest, SetConversationModelRequest, ThreadQuery,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -301,13 +301,37 @@ pub async fn abandon_thread(
     ))
 }
 
+pub async fn search_conversations(
+    State(state): State<AppState>,
+    Query(query): Query<ConversationSearchQuery>,
+) -> Result<Response, ApiError> {
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
+    let page = svc.search_conversations(query).await?;
+    Ok(typed_response(
+        state.storage.as_ref(),
+        page,
+        crate::answer_masking::mask_conversation_search,
+    ))
+}
+
 /// `GET /api/threads/:id` — fetch a single thread with messages and lineage.
 pub async fn get_thread_detail(
     State(state): State<AppState>,
+    Query(query): Query<ThreadQuery>,
     Path(thread_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone());
-    let resp = svc.get_thread_detail(thread_id).await?;
+    let mut resp = svc.get_thread_detail(thread_id).await?;
+    if let Some(id) = query.around_message_id {
+        let index = resp
+            .messages
+            .iter()
+            .position(|message| message.id == id)
+            .ok_or_else(|| ApiError::not_found("message", id))?;
+        const NEIGHBOURS: usize = 3;
+        resp.messages.truncate(index + NEIGHBOURS + 1);
+        resp.messages.drain(..index.saturating_sub(NEIGHBOURS));
+    }
     Ok(typed_response(
         state.storage.as_ref(),
         resp,

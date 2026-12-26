@@ -199,6 +199,11 @@ fn typescript_bindings_are_regenerated() {
     client::conversation::CreateConversationRequest::export_all(&cfg)
         .expect("export create conversation request");
     client::conversation::ConversationDetail::export_all(&cfg).expect("export conversation detail");
+    client::conversation::ConversationSearchQuery::export_all(&cfg)
+        .expect("export conversation search query");
+    client::conversation::ConversationSearchResponse::export_all(&cfg)
+        .expect("export conversation matches");
+    client::conversation::ThreadQuery::export_all(&cfg).expect("export thread query");
     client::conversation::ConversationThreadDetail::export_all(&cfg)
         .expect("export conversation thread");
     client::context::TurnContextResponse::export_all(&cfg).expect("export turn context");
