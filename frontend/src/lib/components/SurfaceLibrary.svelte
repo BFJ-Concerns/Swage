@@ -4,17 +4,18 @@
   Each entry carries the name, description and tags written when it was
   saved; the catalogue never carries content. From a session, an entry is
   added as a new surface of that session (with its saved content inside the
-  entry's origin topic, the bare shape elsewhere). From the front door the
-  catalogue is read-only: an entry needs a session to be added to. Entries
+  entry's origin topic, the bare shape elsewhere). Entries
   can be removed here; removal leaves every surface seeded from the entry
-  untouched.
+  untouched. An entry's name, description and tags can be changed here too:
+  the entry stays the one it was, with what it saved.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { deleteLibraryEntry } from "../api/surfaces";
+  import { onDestroy, onMount } from "svelte";
+  import { deleteLibraryEntry, updateLibraryEntry } from "../api/surfaces";
   import { momentWords } from "../schedule-words";
   import Icon from "./Icon.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
+  import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import type { Topic } from "../types";
 
   interface Props {
@@ -40,9 +41,23 @@
   let busyEntryId = $state<string | null>(null);
   let pendingRemove = $state<string | null>(null);
   let error = $state<string | null>(null);
+  // The entry whose name, description and tags are being changed, if any.
+  let editing = $state.raw<LibraryEntrySummary | null>(null);
+  let editName = $state("");
+  let editDescription = $state("");
+  let editTags = $state("");
 
   onMount(() => {
+    // A read that fails is said on the page, from the store's own account of it.
     void store.refreshLibrary();
+  });
+
+  // The person left the library. A surface still being added is added, and
+  // is in the session's list when they go there; it does not take them out
+  // of where they went.
+  let left = false;
+  onDestroy(() => {
+    left = true;
   });
 
   const entries = $derived.by(() => {
@@ -62,12 +77,54 @@
     error = null;
     try {
       const surface = await store.createSurface(sessionId, name, entryId);
-      if (surface) onSurfaceAdded?.(surface.id);
+      if (!surface || left || surface.session_id !== sessionId) return;
+      void store.openSurface(surface);
+      onSurfaceAdded?.(surface.id);
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not add surface to session.";
     } finally {
       busyEntryId = null;
     }
+  }
+
+  function startEditing(entry: LibraryEntrySummary): void {
+    // Compare the form to what was shown when it opened. A live refresh
+    // while typing must not turn an untouched field into an overwrite.
+    editing = { ...entry, tags: [...entry.tags] };
+    editName = entry.name;
+    editDescription = entry.description;
+    editTags = entry.tags.join(", ");
+    pendingRemove = null;
+    error = null;
+  }
+
+  // Save the edit as a change to the entry itself. Only what the person
+  // altered is sent, so a field somebody else changed meanwhile is kept.
+  async function saveEdit(): Promise<void> {
+    const entry = editing;
+    if (!entry) return;
+    const name = editName.trim();
+    const description = editDescription.trim();
+    if (!name || !description) return;
+    const tags = editTags.split(",").map((tag) => tag.trim()).filter(Boolean);
+    busyEntryId = entry.id;
+    error = null;
+    try {
+      await updateLibraryEntry(entry.id, {
+        name: name === entry.name ? undefined : name,
+        description: description === entry.description ? undefined : description,
+        tags: editTags === entry.tags.join(", ") ? undefined : tags,
+      });
+      if (editing === entry) editing = null;
+    } catch (err) {
+      error = err instanceof Error ? err.message : "Could not save change.";
+      return;
+    } finally {
+      busyEntryId = null;
+    }
+    // The change is saved, whatever comes of reading the catalogue again:
+    // the store reads it again itself, and on the signal the change sends.
+    await store.refreshLibrary();
   }
 
   async function remove(entryId: string): Promise<void> {
@@ -117,14 +174,23 @@
     <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
-  {#if store.library.length === 0}
+  {#if store.libraryRead === "failed"}
+    <p class="notice error" role="alert">
+      <span>{store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library."}</span>
+      <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
+    </p>
+  {/if}
+
+  {#if store.libraryRead === "pending"}
+    <p class="empty" role="status">Loading library…</p>
+  {:else if store.libraryRead === "read" && store.library.length === 0}
     <div class="empty">
       <p class="empty-title">No saved surfaces yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
     </div>
-  {:else if entries.length === 0}
+  {:else if store.libraryRead === "read" && entries.length === 0}
     <p class="empty">Nothing in the library matches “{filter.trim()}”.</p>
-  {:else}
+  {:else if entries.length > 0}
     <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
         <li class="entry">
@@ -155,9 +221,29 @@
                   <Icon name="plus" /><span>Add to session</span>
                 </button>
               {/if}
+              <button type="button" class="text-btn" aria-expanded={editing?.id === entry.id} onclick={() => (editing?.id === entry.id ? (editing = null) : startEditing(entry))}>Edit</button>
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
+          {#if editing?.id === entry.id}
+            <form
+              class="entry-edit"
+              aria-label={`Edit ${entry.name}`}
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveEdit();
+              }}
+            >
+              <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={editName} /></label>
+              <label><span>Description</span><textarea class="input" aria-label="Entry description" rows="3" bind:value={editDescription}></textarea></label>
+              <label><span>Tags, separated by commas</span><input class="input" aria-label="Entry tags" bind:value={editTags} /></label>
+              <p class="note">Surfaces already started from this entry are not changed.</p>
+              <div class="edit-actions">
+                <button type="submit" class="btn small primary" disabled={busyEntryId === entry.id || !editName.trim() || !editDescription.trim()}>Save</button>
+                <button type="button" class="btn small quiet" onclick={() => (editing = null)}>Cancel</button>
+              </div>
+            </form>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -198,9 +284,29 @@
 
   .entry {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: var(--space-4);
     padding: var(--space-4) 0;
+  }
+
+  .entry-edit {
+    flex-basis: 100%;
+    display: grid;
+    gap: var(--space-3);
+    max-width: var(--measure);
+  }
+
+  .entry-edit label {
+    display: grid;
+    gap: var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .edit-actions {
+    display: flex;
+    gap: var(--space-2);
   }
 
   .entry-text {

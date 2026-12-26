@@ -28,7 +28,7 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { componentStyles, renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
-import { parseRoute } from "../router";
+import { conversationThreadPath, parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
 import {
   createStreamingStore,
@@ -371,6 +371,48 @@ describe("provider failure notice", () => {
     });
     flushSync();
     expect(document.querySelector(".turn-error p")?.textContent).toBe(reason);
+  });
+
+  it("counts a wait from when what it names began", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-26T12:02:05Z") });
+    try {
+      let preparingTools: { index: number; tool: string; arguments: string; startedAt: string }[] = [];
+      let since: { turnStartedAt: string | null; compactingSince: string | null } =
+        { turnStartedAt: "2026-12-26T12:00:00Z", compactingSince: null };
+      const label = () => {
+        if (component) unmount(component);
+        const streaming = Object.create(makeStreamingStore([], true), {
+          turnStartedAt: { value: since.turnStartedAt },
+          compactingSince: { value: since.compactingSince },
+          preparingTools: { value: preparingTools },
+        }) as StreamingStore;
+        Object.defineProperty(streaming, "streamFor", { value: () => streaming });
+        component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-12-26T12:00:00Z" }]), streamingStore: streaming } });
+        flushSync();
+        return document.querySelector(".preparation")?.textContent?.trim();
+      };
+      expect(label()).toBe("Preparing reply… 2:05");
+      vi.advanceTimersByTime(1_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply… 2:06");
+
+      since = { ...since, compactingSince: "2026-12-26T12:02:00Z" };
+      expect(label()).toBe("Summarising conversation history… 0:06");
+      preparingTools = [
+        { index: 1, tool: "file_read", arguments: "", startedAt: "2026-12-26T12:01:58Z" },
+        { index: 0, tool: "file_list", arguments: "", startedAt: "2026-12-26T12:01:56Z" },
+      ];
+      expect(label()).toBe("Preparing file_read, file_list… 0:10");
+
+      preparingTools = [];
+      since = { turnStartedAt: null, compactingSince: null };
+      expect(label(), "a wait whose start is not known gives no figure").toBe("Preparing reply…");
+      vi.advanceTimersByTime(3_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply…");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("links a provider failure to that provider's settings", () => {
@@ -2179,6 +2221,19 @@ describe("message link navigation", () => {
       .toEqual([surface + expected, surface + expected]);
   });
 
+  it("gives a surface link the address the router gives that surface and thread", () => {
+    // An id the router escapes, so an address written here by hand would differ.
+    const store = makeConversationStore([makeAssistantMessage("[Chart](/conversations/conv-1/surfaces/chart+1?tab=plot#legend)")]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(document.querySelector(".markdown-body a")?.getAttribute("href")).toBe(
+      conversationThreadPath("conv-1", "alternative", "chart+1", { query: "?tab=plot", fragment: "#legend" }),
+    );
+  });
+
   it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
     const addresses = [
       surface + "?branch=elsewhere", "/conversations/conv-2/surfaces/chart",
@@ -2334,5 +2389,119 @@ describe("message link navigation", () => {
     link.dispatchEvent(click);
     expect(onNavigate).not.toHaveBeenCalled();
     expect(intercepted).toBe(false);
+  });
+});
+
+describe("restarts and interruptions", () => {
+  it("does not show Provider settings on an interrupted turn or duplicate a live shutdown box", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const interrupted: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Restart please",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "interrupted",
+      failure_message: "The gateway shut down while the turn was running.",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([interrupted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const boxes = document.querySelectorAll(".turn-error");
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].textContent).toContain("The gateway shut down while the turn was running.");
+    expect(boxes[0].textContent).not.toContain("the gateway is restarting");
+    expect(boxes[0].querySelector("a")).toBeNull();
+  });
+
+  it("shows a completed agent-requested restart line without fault or Provider settings", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const request: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Please restart Swage.",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const restarted: MessageView = {
+      id: "msg-2",
+      role: "assistant",
+      origin: "platform",
+      content: "Swage restarted and is running.",
+      timestamp: "2026-12-26T00:00:02Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([request, restarted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect(document.body.textContent).not.toContain("Interrupted before a reply");
+    expect(document.body.textContent).not.toContain("Provider settings");
+    expect(document.body.textContent).toContain("Swage restarted and is running.");
+  });
+
+  it("preserves retry_of when clicking Send again on an unconfirmed retry", () => {
+    const clearUnconfirmedSend = vi.fn(() => true);
+    const startTurn = vi.fn();
+    const streaming = {
+      ...makeStreamingStore(),
+      startTurn,
+      clearUnconfirmedSend,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [{
+          client_id: "unconfirmed-retry",
+          content: "Retry my request",
+          retry_of: "failed-turn-42",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          unconfirmed: "This message did not arrive: Swage has no record of it.",
+        }],
+        refusedSends: [],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const sendAgain = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((b) => b.textContent?.trim() === "Send again");
+    expect(sendAgain).toBeDefined();
+    flushSync(() => sendAgain!.click());
+    expect(startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Retry my request", retry_of: "failed-turn-42" });
   });
 });

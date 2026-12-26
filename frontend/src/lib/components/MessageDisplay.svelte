@@ -8,7 +8,9 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { addressedThread, conversationPath, messageAnchor, parseRoute, type Route } from "../router";
+  import {
+    addressedThread, conversationPath, conversationThreadPath, messageAnchor, parseRoute, type Route,
+  } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -169,15 +171,16 @@
   // ordinary click.
   function replyHref(href: string, parsed?: URL): string {
     if (!conversationInView || !href || href.startsWith("#")) return href;
-    const thread = addressedThread(route, conversationInView, store?.activeThreadId ?? null);
-    if (thread === null) return href;
+    const branchId = store?.activeThreadId ?? null;
+    if (addressedThread(route, conversationInView, branchId) === null) return href;
     try {
       const url = parsed ?? new URL(href, window.location.href);
       if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
       const link = parseRoute(url.pathname + url.search);
       if (!link.surfaceId || link.conversationId !== conversationInView || link.namesThread) return href;
-      url.searchParams.set("branch", thread);
-      return url.pathname + url.search + url.hash;
+      return conversationThreadPath(
+        conversationInView, branchId, link.surfaceId, { query: url.search, fragment: url.hash },
+      );
     } catch {
       // Leave malformed addresses to the normal URI checks.
       return href;
@@ -379,6 +382,8 @@
   );
   const recordedFailure = $derived(
     messages.at(-1)?.failure_message === turnError?.message ||
+    (turnError?.code === "gateway_shutdown" &&
+      (messages.at(-1)?.turn_state === "interrupted" || messages.at(-1)?.turn_state === "completed")) ||
     (turnError?.code === "provider_refused" &&
       messages.at(-1)?.origin === "platform" && messages.at(-1)?.turn_state === "refused"),
   );
@@ -455,15 +460,22 @@
   });
   const preparing = $derived(isGenerating && (preparingTool || !hasReplyOutput(liveParts)) && !providerRetry);
   const preparation = $derived(preparingTool ? `Preparing ${preparingTool}`
-    : stream?.compacting ? "Summarising conversation history" : "Preparing reply");
-  let waitingSeconds = $state(0);
+    : stream?.compactingSince ? "Summarising conversation history" : "Preparing reply");
+  // The figure beside a wait counts from when what the words name began, as
+  // the gateway tells it, so every window gives the same one. Until that is
+  // known the words stand alone.
+  const preparingSince = $derived(preparingTools.length
+    ? preparingTools.reduce((first, tool) => tool.startedAt < first ? tool.startedAt : first, preparingTools[0].startedAt)
+    : stream?.compactingSince ?? stream?.turnStartedAt ?? null);
+  let now = $state(Date.now());
+  const waitingSeconds = $derived(preparingSince === null
+    ? 0 : Math.max(0, Math.floor((now - Date.parse(preparingSince)) / 1000)));
   const preparationLabel = $derived(preparation + "…" + (waitingSeconds > 0
     ? ` ${Math.floor(waitingSeconds / 60)}:${String(waitingSeconds % 60).padStart(2, "0")}` : ""));
   $effect(() => {
     if (!preparing) return;
-    const started = Date.now();
-    waitingSeconds = 0;
-    const timer = setInterval(() => { waitingSeconds = Math.floor((Date.now() - started) / 1000); }, 1000);
+    now = Date.now();
+    const timer = setInterval(() => { now = Date.now(); }, 1000);
     return () => clearInterval(timer);
   });
 
@@ -1047,7 +1059,9 @@
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
+                    retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
+                  }
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"
@@ -1107,7 +1121,9 @@
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+        {#if !interrupted}
+          <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+        {/if}
       </div>
       <details><summary>Full error</summary><pre>{detail}</pre></details>
     </div>

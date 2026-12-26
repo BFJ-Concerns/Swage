@@ -16,10 +16,13 @@ import { componentStyles, renderedStyles } from "./rendered-styles";
 import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
+import * as surfacesApi from "../api/surfaces";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { SurfacesStore } from "../stores/surfaces";
+import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
+import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -59,6 +62,10 @@ function fakeStore(initial: SurfaceResponse) {
   const activeState = fromStore(activeStore);
   const store = {
     surfaces: [{ id: initial.id, title: initial.title, updated_at: initial.updated_at }],
+    listRead: "read" as ReadState,
+    selectedSurfaceId: initial.id,
+    activeRead: "read" as ReadState,
+    libraryRead: "read" as ReadState,
     get activeSurface() {
       return activeState.current;
     },
@@ -178,6 +185,7 @@ describe("SurfacesPane module controls", () => {
     await settled();
 
     expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Boreal plan", undefined);
+    expect(store.openSurface).toHaveBeenCalledExactlyOnceWith(created);
     expect(onOpenSurface).toHaveBeenCalledExactlyOnceWith(created.id);
     expect(newSurface.getAttribute("aria-expanded")).toBe("false");
     expect(form()).toBeNull();
@@ -500,6 +508,105 @@ describe("SurfacesPane module controls", () => {
 });
 
 
+describe("what the surfaces pane says of a list or a library it could not read", () => {
+  let component: MountedComponent | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  // A session none of whose surfaces are on show, with the list's read as given.
+  function show(listRead: ReadState, overrides: Record<string, unknown> = {}) {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { surfaces: [], listRead, ...overrides });
+    store.setActive(null);
+    const onOpenSurface = vi.fn();
+    component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID, onOpenSurface } });
+    flushSync();
+    return { store, onOpenSurface };
+  }
+  const form = () => document.querySelector<HTMLFormElement>('form[aria-label="New surface"]');
+
+  it("says the surfaces could not be loaded and offers to load them again, in place of saying there are none", () => {
+    const { store } = show("failed");
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load this session's surfaces.");
+    // Nothing offers to make a first surface the session may already have.
+    expect(form()).toBeNull();
+    expect(store.loadSurfaces).toHaveBeenCalledTimes(1);
+    button("Try again").click();
+    expect(store.loadSurfaces).toHaveBeenCalledTimes(2);
+    expect(store.loadSurfaces).toHaveBeenLastCalledWith(SESSION_ID);
+    // A surface can still be asked for.
+    button("New").click();
+    flushSync();
+    expect(form()).not.toBeNull();
+    expect(form()!.textContent).not.toContain("This session has no surfaces yet");
+    expect(() => button("Cancel", form()!)).not.toThrow();
+  });
+
+  it("says the surfaces could not be loaded beside a surface made since, which is not the whole list", () => {
+    show("failed", {
+      surfaces: [{ id: SURFACE_ID, title: "Made since", updated_at: "2026-10-04T10:00:00Z" }],
+    });
+    expect(() => button("Made since")).not.toThrow();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load this session's surfaces.");
+    expect(() => button("Try again")).not.toThrow();
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
+  });
+
+  it("says the surfaces are loading until the list has been read", () => {
+    show("pending");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading surfaces…");
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
+    expect(form()).toBeNull();
+  });
+
+  it("offers to make the first surface where the list was read and is empty", () => {
+    show("read");
+    expect(form()!.textContent).toContain("This session has no surfaces yet");
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("says the library could not be loaded where a new surface would be started from it", () => {
+    const { store } = show("read", { libraryRead: "failed" });
+    expect(form()!.querySelector("select")).toBeNull();
+    expect(form()!.textContent).toContain("Could not load the library, so this surface will start blank.");
+    button("Try again", form()!).click();
+    expect(store.refreshLibrary).toHaveBeenCalledOnce();
+  });
+
+  it("warns beside the last library choices when a refresh fails", () => {
+    show("read", { libraryRead: "failed", library: [{ id: "entry", name: "Standup" }] });
+    expect(form()!.querySelector("select")?.textContent).toContain("Standup");
+    expect(form()!.textContent).toContain("Could not refresh the library.");
+    expect(form()!.textContent).not.toContain("will start blank");
+  });
+
+  it("says nothing of the library where it was read and holds nothing", () => {
+    show("read");
+    expect(form()!.textContent).not.toContain("Could not load the library");
+  });
+
+  it("opens nothing when a creation finishes after the person has left the pane", async () => {
+    const { store, onOpenSurface } = show("read");
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    const title = form()!.querySelector<HTMLInputElement>("label input")!;
+    title.value = "Boreal plan";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("Create", form()!).click();
+    flushSync();
+    expect(store.createSurface).toHaveBeenCalledOnce();
+
+    // The person goes to the library or to Settings: the pane is gone.
+    unmount(component!);
+    component = undefined;
+    pending.resolve({ ...surface([]), id: "new-surface", title: "Boreal plan" });
+    await settled();
+    expect(store.openSurface).not.toHaveBeenCalled();
+    expect(onOpenSurface).not.toHaveBeenCalled();
+  });
+});
+
 describe("surface workspace corrections", () => {
   let component: MountedComponent | undefined;
   afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
@@ -507,6 +614,20 @@ describe("surface workspace corrections", () => {
     component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
     flushSync();
   }
+  it.each([true, false])("offers to retry the selected surface (previous version available: %s)", (hasVersion) => {
+    const store = fakeStore(surface([]));
+    store.activeRead = "failed";
+    if (!hasVersion) store.setActive(null);
+    show(store);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      hasVersion ? "Showing the last version." : "Could not load this surface.",
+    );
+    expect(document.body.textContent).not.toContain("Choose a surface above");
+    expect(document.querySelector(".surface-head h3")?.textContent).toBe(hasVersion ? "Planning" : undefined);
+    button("Try again").click();
+    expect(store.openSurface).toHaveBeenCalledExactlyOnceWith(SURFACE_ID);
+  });
+
   it("keeps visible save labels and reviewable values with a preservation statement", async () => {
     show(fakeStore(surface([])));
     button("Save to library").click(); await settled();
@@ -720,6 +841,152 @@ describe("surface workspace corrections", () => {
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m", source.replace("1. [ ] Ordered", "1. [x] Ordered"), 0);
   });
 
+});
+
+describe("what the library page says of a catalogue it could not read", () => {
+  let component: ReturnType<typeof mount> | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  it("says the library could not be loaded and offers to load it again, in place of saying nothing is saved", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "failed" });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load the library.");
+    expect(document.querySelector(".empty-title")).toBeNull();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(1);
+    button("Try again").click();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps earlier entries visible with a retry and makes no claim about a filtered list", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "failed", library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector(".entry-name")?.textContent).toBe("Plan");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not refresh");
+    const filter = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    filter.value = "New plan";
+    filter.dispatchEvent(new Event("input"));
+    flushSync();
+    expect(document.querySelector(".entry-name")).toBeNull();
+    expect(document.body.textContent).not.toContain("Nothing in the library matches");
+    button("Try again").click();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("says the library is loading until it has been read, then that nothing is saved", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "pending" });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading library…");
+    expect(document.querySelector(".empty-title")).toBeNull();
+    unmount(component);
+    component = mount(SurfaceLibrary, { target: document.body, props: { store: fakeStore(surface([])), sessionId: null } });
+    flushSync();
+    expect(document.querySelector(".empty-title")).not.toBeNull();
+  });
+
+  it("opens nothing when an entry finishes being added after the person has left the library", async () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    const onSurfaceAdded = vi.fn();
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: SESSION_ID, onSurfaceAdded } });
+    flushSync();
+    button("Add to session").click();
+    flushSync();
+    unmount(component);
+    component = undefined;
+    pending.resolve({ ...surface([]), id: "new-surface" });
+    await settled();
+    expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Plan", "saved");
+    expect(store.openSurface).not.toHaveBeenCalled();
+    expect(onSurfaceAdded).not.toHaveBeenCalled();
+  });
+});
+
+describe("changing a library entry from the library page", () => {
+  let component: ReturnType<typeof mount> | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  function showEntry() {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: ["ops"], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    button("Edit").click();
+    flushSync();
+    const form = document.querySelector<HTMLFormElement>('form[aria-label="Edit Plan"]')!;
+    const field = (label: string) => form.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
+    const type = (label: string, value: string) => {
+      field(label).value = value;
+      field(label).dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    return { store, form, field, type };
+  }
+
+  it("changes an entry's tags on the entry itself, sending only what the person altered", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { store, form, field, type } = showEntry();
+    expect(field("Entry name").value).toBe("Plan");
+    expect(field("Entry description").value).toBe("A plan");
+    expect(field("Entry tags").value).toBe("ops");
+
+    // A live rename while editing must survive the change to tags.
+    Object.assign(store.library[0]!, { name: "Updated elsewhere" });
+    type("Entry tags", "ops, planning");
+    button("Save", form).click();
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["ops", "planning"] });
+    // The catalogue is read again, after its read as the page opened.
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+    expect(store.saveToLibrary).not.toHaveBeenCalled();
+    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
+  });
+
+  it("renames and redescribes an entry, and will not save one without a name or a description", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry();
+    type("Entry name", "  ");
+    expect(button("Save", form).disabled).toBe(true);
+    type("Entry name", "Morning plan");
+    type("Entry description", "");
+    expect(button("Save", form).disabled).toBe(true);
+    type("Entry description", "For the morning call");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: "For the morning call", tags: undefined });
+  });
+
+  it("keeps the edit open and says why when the change is refused", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("no library entry with id saved"));
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Entry tags", "planning");
+    button("Save", form).click();
+    await settled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
+    expect(form.isConnected).toBe(true);
+    expect(field("Entry tags").value).toBe("planning");
+  });
+
+  it("closes the edit without saving on Cancel", () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry");
+    onTestFinished(() => update.mockRestore());
+    const { form } = showEntry();
+    button("Cancel", form).click();
+    flushSync();
+    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+  });
 });
 
 it("distinguishes identical library cards by their recorded save times", () => {

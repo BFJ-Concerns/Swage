@@ -209,8 +209,8 @@ describe("ActivityPage", () => {
     const overview = makeOverview();
     overview.sessions[0] = { ...overview.sessions[0], id: "child-1", agent_id: "researcher", parent_session_id: "parent-1" };
     overview.workflow_runs = [
-      { id: "run-1", name: "Research sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing" },
-      { id: "run-2", name: "Second sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing" },
+      { id: "run-1", name: "Research sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:00Z" },
+      { id: "run-2", name: "Second sweep", state: "running", agent_id: "researcher", parent_session_id: "parent-1", activity: "Executing", started_at: "2026-04-07T12:00:01Z" },
     ];
     return overview;
   }
@@ -248,7 +248,7 @@ describe("ActivityPage", () => {
       expect(run.textContent).toContain("Research sweep");
       expect(run.textContent).toContain("Workflow run");
       expect(run.textContent).toContain("researcher");
-      expect(run.querySelector("a:not(.row-title)")?.textContent).toBe("Parent session");
+      expect(run.querySelector("a:not(.row-title)")?.textContent).toMatch(/^From\s+Session parent-1$/);
       expect(run.querySelector("a:not(.row-title)")?.getAttribute("href")).toBe("/conversations/parent-1");
       expect(badgeLabels(run)).toEqual(["Running"]);
       const child = rowLinkingTo("/conversations/child-1");
@@ -294,11 +294,134 @@ describe("ActivityPage", () => {
     }
   });
 
+  it("lists two runs of one workflow by when each started, what it is about and whose each worker is", async () => {
+    const overview = makeOverview();
+    const [session] = overview.sessions;
+    const worker = (id: string, run: number, label: string, given: string) => ({
+      ...session, id, message_preview: "Synthesise the findings.", parent_session_id: "conv-1",
+      workflow_worker: { run_id: `run-${run}`, run_name: "research-sweep", run_given: given, label },
+    });
+    overview.sessions = [
+      worker("worker-2", 2, "synthesise", "Tunnels"),
+      session,
+      worker("worker-1", 1, "synthesise", "Bridges"),
+      // A worker's own delegate works for it, and through it for its run.
+      { ...session, id: "child-1", message_preview: "Check the dates.", parent_session_id: "worker-1" },
+    ];
+    const run = { name: "research-sweep", state: "running", agent_id: "gateway", parent_session_id: "conv-1", activity: "Executing" };
+    const today = (time: string) => new Date(`${new Date().toDateString()} ${time}`).toISOString();
+    overview.workflow_runs = [
+      { ...run, id: "run-2", given: "Tunnels", started_at: today("09:00:07") },
+      { ...run, id: "run-1", given: "Bridges", started_at: today("09:00:05") },
+      { ...run, id: "run-3", name: "fact-check", given: null, parent_run_id: "run-2", started_at: today("09:00:09") },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    try {
+      component = mount(ActivityPage, { target: document.body });
+      await settleUi();
+      const list = sectionHeaded("Running").querySelector("ul")!;
+      const outermost = [...list.children].map((row) => row.querySelector("a.row-title")!.getAttribute("href"));
+      expect(outermost).toEqual(["/workflow-runs/run-1", "/workflow-runs/run-2", "/conversations/conv-1"]);
+
+      const [first, second] = ["run-1", "run-2"].map((id) => rowLinkingTo(`/workflow-runs/${id}`));
+      expect(first.querySelector(".row-given")?.textContent).toBe("Bridges");
+      expect(second.querySelector(".row-given")?.textContent).toBe("Tunnels");
+      const started = (row: HTMLElement) => row.querySelector(".row-meta time")!;
+      expect(started(first).getAttribute("datetime")).toBe(today("09:00:05"));
+      expect(started(first).textContent).toMatch(/9:00:05/);
+      expect(started(second).textContent).toMatch(/9:00:07/);
+
+      expect(first.contains(rowLinkingTo("/conversations/worker-1"))).toBe(true);
+      expect(second.contains(rowLinkingTo("/conversations/worker-2"))).toBe(true);
+      expect(second.contains(rowLinkingTo("/workflow-runs/run-3"))).toBe(true);
+      expect(rowLinkingTo("/conversations/worker-1").contains(rowLinkingTo("/conversations/child-1"))).toBe(true);
+      expect(rowLinkingTo("/conversations/worker-1").querySelector(".row-title")?.textContent).toBe("synthesise");
+
+      // Only the run's own row cancels it, so nothing cancels it unseen.
+      expect([...first.querySelectorAll("button")].map((button) => button.textContent?.trim()))
+        .toEqual(["Cancel run", "Stop"]);
+      const cancel = buttonNamed("Cancel run", second)!;
+      const about = document.getElementById(cancel.getAttribute("aria-describedby")!);
+      expect(about?.textContent).toContain("Tunnels");
+      flushSync(() => cancel.click());
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-2/cancel", expect.anything()));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps every session within reach of its Stop when their parents lead back to them", async () => {
+    const overview = makeOverview();
+    const [session] = overview.sessions;
+    const running = (id: string, parent_session_id: string) => ({ ...session, id, message_preview: id, parent_session_id });
+    overview.sessions = [
+      // One that asked to be woken later is its own parent.
+      running("self-woken", "self-woken"),
+      running("delegate", "self-woken"),
+      running("first", "second"),
+      running("second", "first"),
+      running("helper", "second"),
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const section = sectionHeaded("Running");
+    const list = section.querySelector("ul")!;
+    expect([...list.children].map((row) => row.querySelector("a.row-title")!.textContent))
+      .toEqual(["self-woken", "first", "second"]);
+    const row = (id: string) => rowLinkingTo(`/conversations/${id}`);
+    for (const { id } of overview.sessions) {
+      expect(section.contains(row(id))).toBe(true);
+      expect(buttonNamed("Stop", row(id))).toBeDefined();
+    }
+    expect(row("self-woken").contains(row("delegate"))).toBe(true);
+    expect(row("second").contains(row("helper"))).toBe(true);
+    // Its own title is the only link to itself.
+    expect(row("self-woken").querySelectorAll('a[href="/conversations/self-woken"]')).toHaveLength(1);
+  });
+
+  it("lists waiting runs by when each started, each with a way to the run that started it", async () => {
+    const overview = makeOverview();
+    const run = { name: "research-sweep", state: "parked", activity: "Waiting", parent_run_id: "run-1" };
+    overview.workflow_runs = [
+      { ...run, id: "run-3", started_at: "2026-04-07T12:00:09Z" },
+      { ...run, id: "run-2", started_at: "2026-04-07T12:00:05Z" },
+      { ...run, id: "run-1", state: "running", parent_run_id: null, started_at: "2026-04-07T12:00:00Z" },
+    ];
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const rows = [...sectionHeaded("Waiting workflows").querySelectorAll("li")];
+    expect(rows.map((row) => row.querySelector("a.row-title")!.getAttribute("href")))
+      .toEqual(["/workflow-runs/run-2", "/workflow-runs/run-3"]);
+    for (const row of rows) {
+      expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("Parent run");
+    }
+  });
+
+  it("names the run of a worker that has finished", async () => {
+    const overview = makeOverview();
+    overview.sessions[0] = {
+      ...overview.sessions[0], has_running_turn: false,
+      workflow_worker: { run_id: "run-1", run_name: "research-sweep", run_given: "Bridges" },
+    };
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+    const row = rowLinkingTo("/conversations/conv-1");
+    expect(sectionHeaded("Last active").contains(row)).toBe(true);
+    expect(row.querySelector(".row-title")?.textContent).toBe("Busy session");
+    expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent?.trim()).toBe("Part of research-sweep: Bridges");
+  });
+
   it("cancels the run a session belongs to rather than stopping the session alone", async () => {
     const overview = makeOverview();
-    overview.sessions[0] = { ...overview.sessions[0], workflow_run_id: "run-9" };
+    overview.sessions[0] = { ...overview.sessions[0], workflow_worker: { run_id: "run-9", run_name: "Research sweep", run_given: "Bridges", label: "search:1" } };
     overview.workflow_runs = [
-      { id: "run-10", name: "Parked sweep", state: "parked", parent_run_id: "run-9", activity: "Waiting" },
+      { id: "run-10", name: "Parked sweep", state: "parked", parent_run_id: "run-9", activity: "Waiting", started_at: "2026-04-07T12:00:00Z" },
     ];
     vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
     const fetch = vi.fn(async () => new Response(null, { status: 204 }));
@@ -311,7 +434,9 @@ describe("ActivityPage", () => {
       expect(parked.querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("Parent run");
 
       const session = rowLinkingTo("/conversations/conv-1");
-      expect(session.textContent).toContain("Started by a workflow run");
+      expect(session.querySelector(".row-title")?.textContent).toBe("search:1");
+      expect(session.querySelector('a[href="/workflow-runs/run-9"]')?.textContent?.trim())
+        .toBe("Part of Research sweep: Bridges");
       expect(buttonNamed("Stop", session)).toBeUndefined();
       flushSync(() => buttonNamed("Cancel run", session)!.click());
       await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-9/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));

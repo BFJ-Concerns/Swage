@@ -2646,7 +2646,10 @@ describe("App", () => {
     read.resolve(reconnectDetail());
     await settleUi();
 
-    expect.soft(requestText("Sent after reconnect")).toBeDefined();
+    // Because a queued message was held on the thread when this message was
+    // sent, it waits behind the queue rather than jumping ahead of it.
+    const waiting = document.querySelector('[aria-label="Waiting message"]');
+    expect.soft(waiting?.textContent).toContain("Sent after reconnect");
     const queue = document.querySelector('[aria-label="Queued message"]');
     expect(queue?.textContent).toContain("Newly held");
   });

@@ -86,6 +86,7 @@ describe("MessageInput", () => {
       unavailableModel?: string | null;
       selectedModelId?: string | null;
       sessionId?: string | null;
+      threadId?: string | null;
       modelCatalogueReady?: boolean;
       canSelectAgent?: boolean;
       onNavigate?: (path: string) => void;
@@ -1306,6 +1307,149 @@ describe("MessageInput", () => {
     expect(textarea().value).toBe("");
     expect(button("Queue")).toBeUndefined();
     expect(button("Stop")).toBeDefined();
+  });
+
+  it("does not say a turn is running while the first message is still waiting for its connection", () => {
+    const base = makeStreamingStore(true);
+    const store = {
+      ...base,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: true,
+        stopRequested: false,
+        activeTurnGeneration: 1,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [],
+        awaitingConnection: new Set(["first-msg"]),
+        unansweredRequest: "first-msg",
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+    expect(textarea().placeholder).not.toContain("when this turn ends");
+    expect(textarea().placeholder).toContain("connection returns");
+  });
+
+  it("preserves retry_of when a refused retry is restored into the draft and sent again", () => {
+    const base = makeStreamingStore(false);
+    const takeRefusedSend = vi.fn();
+    const store = {
+      ...base,
+      takeRefusedSend,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [{
+          client_id: "retry-send-1",
+          content: "Try that again",
+          retry_of: "failed-turn-9",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          reason: "The gateway was restarting.",
+        }],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+
+    expect(textarea().value).toBe("Try that again");
+    expect(takeRefusedSend).toHaveBeenCalledWith("conv-1", "retry-send-1");
+
+    flushSync(() => button("Send")!.click());
+    expect(base.startTurn).toHaveBeenCalledWith(
+      { content: "Try that again", retry_of: "failed-turn-9" },
+      null,
+      null,
+      null,
+    );
+  });
+
+  it("keeps retry_of across remounts and leaving the conversation, and only applies it on its own thread", () => {
+    const base = makeStreamingStore(false);
+    const takeRefusedSend = vi.fn();
+    let refused: import("../stores/streaming").RefusedSend[] = [{
+      client_id: "retry-send-2",
+      content: "Retry after leaving",
+      retry_of: "failed-turn-12",
+      thread_id: "branch-1",
+      timestamp: "2026-12-26T00:00:00Z",
+      reason: "The gateway was restarting.",
+    }];
+    const store = {
+      ...base,
+      takeRefusedSend: (conversationId: string, clientId: string) => {
+        takeRefusedSend(conversationId, clientId);
+        refused = refused.filter((item) => item.client_id !== clientId);
+      },
+      streamFor: () => ({
+        threadId: "branch-1",
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: refused,
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1", threadId: "branch-1" });
+    flushSync();
+    expect(textarea().value).toBe("Retry after leaving");
+
+    // Simulate leaving the conversation / reloading the component, then
+    // visiting another conversation, then returning to another branch, then
+    // returning to branch-1 before pressing Send.
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-2", threadId: null });
+    flushSync();
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-1", threadId: null });
+    flushSync();
+    // On a different branch, sending would omit retry_of; returning to branch-1 keeps it.
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-1", threadId: "branch-1" });
+    flushSync();
+
+    expect(textarea().value).toBe("Retry after leaving");
+    flushSync(() => button("Send")!.click());
+    expect(base.startTurn).toHaveBeenCalledWith(
+      { content: "Retry after leaving", retry_of: "failed-turn-12" },
+      null,
+      null,
+      null,
+    );
   });
 
   it("says why a refused Stop did not reach the turn and keeps Stop offered", async () => {

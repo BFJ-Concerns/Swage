@@ -496,7 +496,10 @@ export function createConversationStore(
       const drained = drainedQueueIds.get(id);
       const held = (record.queued ?? []).filter((input) => !drained?.has(input.id));
       const ids = new Set(held.map((input) => input.id));
-      queued = [...held, ...(queued ?? []).filter((input) => !heldBefore.has(input.id) && !ids.has(input.id))];
+      queued = sortQueued([
+        ...held,
+        ...(queued ?? []).filter((input) => !heldBefore.has(input.id) && !ids.has(input.id)),
+      ]);
       installedQueueReads.set(id, read);
     }
     const confirmedClients = new Set((queued ?? []).flatMap((input) => input.client_id ? [input.client_id] : []));
@@ -511,6 +514,13 @@ export function createConversationStore(
         : current.messages,
     });
     return record;
+  }
+
+  function sortQueued(items: WireQueuedMessageView[]): WireQueuedMessageView[] {
+    return [...items].sort((a, b) => {
+      const diff = Date.parse(a.queued_at) - Date.parse(b.queued_at);
+      return Number.isNaN(diff) ? 0 : diff;
+    });
   }
 
   function rememberDrained(conversationId: string, ids: string[]): void {
@@ -962,7 +972,7 @@ export function createConversationStore(
       activeConversationStore.set({
         ...activeConversation,
         messages: activeConversation.messages.filter((_, index) => index !== optimisticIndex),
-        queued: [...held, queued],
+        queued: sortQueued([...held, queued]),
       });
     },
 
@@ -974,7 +984,10 @@ export function createConversationStore(
       if (activeConversation?.id !== conversationId) return;
       activeConversationStore.set({
         ...activeConversation,
-        queued: [...inputs, ...(activeConversation.queued ?? []).filter((input) => !restored.has(input.id))],
+        queued: sortQueued([
+          ...inputs,
+          ...(activeConversation.queued ?? []).filter((input) => !restored.has(input.id)),
+        ]),
       });
     },
 

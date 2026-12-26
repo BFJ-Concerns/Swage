@@ -14,6 +14,7 @@ use axum::{
 use swage_protocol::client::host::WorkflowCapabilitiesResponse;
 
 use crate::{
+    config_change::RouteCaller,
     error::{ApiError, Json},
     state::AppState,
 };
@@ -42,8 +43,11 @@ pub async fn restart_status(
 
 pub async fn restart_gateway(
     State(state): State<AppState>,
+    caller: RouteCaller,
 ) -> Result<Json<crate::settings::RestartStatusResponse>, ApiError> {
-    Ok(Json(crate::settings::restart_gateway(&state).await?))
+    Ok(Json(
+        crate::settings::restart_gateway(&state, caller.agent()).await?,
+    ))
 }
 
 /// `POST /api/shutdown` — initiate a graceful server shutdown.
