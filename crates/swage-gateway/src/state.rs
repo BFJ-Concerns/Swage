@@ -1657,6 +1657,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {
