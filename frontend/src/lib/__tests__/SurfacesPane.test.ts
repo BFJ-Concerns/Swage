@@ -1442,6 +1442,29 @@ describe("changing a library entry from the library page", () => {
     expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
   });
 
+  it("keeps a name put back as it was while its save was out, and saves it the next time", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Entry name", "Morning plan");
+    button("Save", form).click();
+    flushSync();
+    // Second thoughts, before the save has answered.
+    type("Entry name", "Plan");
+    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops"] } as LibraryEntryResponse);
+    await settled();
+
+    expect(form.isConnected).toBe(true);
+    expect(field("Entry name").value).toBe("Plan");
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: "Plan", description: undefined, tags: undefined });
+  });
+
   it("closes the edit without saving on Cancel", () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry");
     onTestFinished(() => update.mockRestore());

@@ -161,16 +161,19 @@
       } else {
         // Something was typed since. It stays, measured from here on
         // against the entry as just saved, so the next save sends it alone.
-        // A field the person has left as the form opened on it takes what
-        // the entry now holds with the measure: somebody else may have
-        // changed it meanwhile, and the next save would otherwise send the
-        // older text back over theirs.
+        // A field that is still as it was sent takes what the entry now
+        // holds with the measure. Where the person had changed it, that is
+        // what they typed, as the gateway keeps it. Where they had not,
+        // somebody else may have changed it meanwhile, and the next save
+        // would otherwise send the older text back over theirs. A field
+        // typed in since the save went out is theirs, even where they have
+        // put it back as it was before.
         const from = { name: saved.name, description: saved.description, tags: [...saved.tags] };
         changeEdit(entryId, {
           saving: false,
           from,
-          ...(held.name.trim() === sent.from.name ? { name: from.name } : {}),
-          ...(held.description.trim() === sent.from.description ? { description: from.description } : {}),
+          ...(held.name === sent.name ? { name: from.name } : {}),
+          ...(held.description === sent.description ? { description: from.description } : {}),
           ...(tagsAsSent ? { tags: from.tags, newTags: "" } : {}),
         });
       }
