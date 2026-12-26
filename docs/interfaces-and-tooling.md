@@ -2082,7 +2082,7 @@ anything to do.
 
 **Run now** starts a run straight away. The page answers as soon as the run has
 begun, and the run goes on if you close the page. A run asked for while the one
-before is still going is recorded as skipped. **Show its runs** gives each run's
+before is still going is recorded as skipped. **Show runs** gives each run's
 outcome, with a link to its session.
 
 A schedule needs the agent it runs as. If that agent is deleted, its runs do not
@@ -2097,12 +2097,14 @@ Every run's output is kept with the run, on the **Schedules** page. To have it
 sent to you as well, choose a destination under **Where its output goes** when
 you make or change the schedule: any Telegram chat [linked to Swage](#telegram),
 a web address, or both. An agent that makes a schedule for you can see which
-chats are linked. The card names the destinations, and **Show its runs** says of
+chats are linked. The card names the destinations, and **Show runs** says of
 each run where it was sent and whether it arrived.
 
 When something could not be sent, the card, the run and the **Activity** page say
-so, and the first two say why. **Send again** sends what was kept to each
-destination it did not reach. The agent and the script do not run again.
+so, and the first two say why. Removing a destination clears its warning on
+the card and in **Activity**. The run still shows where it tried to send the
+output. **Send again** retries all the failed destinations of that run, even
+ones you have since removed. The agent and the script do not run again.
 
 ### Scripts in schedules
 
@@ -2145,7 +2147,7 @@ the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
 **Stop the script** ends a script that is running. It stands beside the
-script on the schedule's card, beside the run in **Show its runs** and on the
+script on the schedule's card, beside the run in **Show runs** and on the
 **Activity** page, which lists a running script. The run
 is recorded as stopped, no agent is woken, nothing is sent, and the schedule
 keeps its timing. A script that was running when Swage stopped or lost power is

@@ -1049,6 +1049,21 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
         .await
         .expect_err("nothing answers there yet");
 
+    // Changing tomorrow's destinations clears the warning on the card,
+    // without rewriting where this run went or redirecting its retry.
+    let changed = crate::schedule::update_schedule(
+        &fixture.state,
+        schedule,
+        wire::UpdateScheduleRequest {
+            routing: Some(crate::channel_gateway::DeliveryRoutingRequest::local_only()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.undelivered, None);
+    assert_eq!(listed().await.undelivered, None);
+
     let (taken, mut takes) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind(address).await.unwrap();
     let app = axum::Router::new().route(

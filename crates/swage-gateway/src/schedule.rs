@@ -3262,7 +3262,7 @@ async fn map_schedule(
         && missing_agent(state, &schedule.session_policy)
             .await?
             .is_some();
-    let undelivered = undelivered_run(state, schedule.id).await?;
+    let undelivered = undelivered_run(state, &schedule).await?;
     let session = project_session_policy(state, schedule.session_policy).await?;
     let last_script_run = match &schedule.script {
         Some(current) => state
@@ -3305,20 +3305,24 @@ async fn map_schedule(
 }
 
 /// The latest run of a schedule to have sent anything, where some of it has
-/// not arrived.
+/// not arrived at a destination still on the schedule. The run itself
+/// keeps the original destinations, including for a requested resend.
 async fn undelivered_run(
     state: &AppState,
-    schedule_id: Uuid,
+    schedule: &Schedule,
 ) -> Result<Option<wire::UndeliveredRun>, GatewayError> {
     let records = state
         .storage
-        .list_latest_schedule_deliveries(schedule_id)
+        .list_latest_schedule_deliveries(schedule.id)
         .await?;
     let Some(run_id) = records.first().and_then(|record| record.run_id) else {
         return Ok(None);
     };
     let mut deliveries = run_deliveries(records);
-    deliveries.retain(|delivery| delivery.status == wire::RunDeliveryStatus::Failed);
+    let current = schedule_targets(schedule)?;
+    deliveries.retain(|delivery| {
+        delivery.status == wire::RunDeliveryStatus::Failed && current.contains(&delivery.target)
+    });
     Ok((!deliveries.is_empty()).then_some(wire::UndeliveredRun { run_id, deliveries }))
 }
 
