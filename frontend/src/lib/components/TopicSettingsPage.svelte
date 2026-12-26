@@ -231,28 +231,21 @@
       // A change made while the first read was on its way may not be in it.
       await firstSurfaceLoad;
       if (!showing) return;
-      // A first read that failed is tried again; its notice says so if it fails.
-      if (!surfacesLoaded) return loadSurfaceSettings();
-      const read = ++surfaceReads;
-      try {
-        const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
-        if (!showing || read !== surfaceReads) return;
-        library = catalogue.entries;
-        defaultSurfaces = defaults.entries;
-      } catch {
-        // A failed read leaves the surfaces as they were shown.
-      }
+      await readSurfaceSettings();
     };
     untrack(() => {
       if (!tagsFilled) {
         tagsDraft = (topic?.tags ?? []).join(", ");
         tagsFilled = true;
       }
-      void (surfacesLoaded ? readAgain() : loadSurfaceSettings());
+      void loadSurfaceSettings();
     });
     const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
     return () => {
       showing = false;
+      surfaceReads++;
+      isLoadingSurfaces = false;
+      surfaceError = null;
       stop();
     };
   });
@@ -660,7 +653,9 @@
               </div>
             </li>
           {:else}
-            <li class="settings-empty">{surfacesLoaded ? "New sessions in this topic start with no surfaces." : "Reading the library…"}</li>
+            {#if !surfaceError}
+              <li class="settings-empty">{surfacesLoaded && !isLoadingSurfaces ? "New sessions in this topic start with no surfaces." : "Reading the library…"}</li>
+            {/if}
           {/each}
         </ul>
       </section>
@@ -692,15 +687,17 @@
               </div>
             </li>
           {:else}
-            <li class="settings-empty">
-              {#if !surfacesLoaded}
-                Reading the library…
-              {:else if library.length === 0}
-                The library is empty. Save a surface from a session and it appears here.
-              {:else}
-                Every surface in the library already opens in this topic’s new sessions.
-              {/if}
-            </li>
+            {#if !surfaceError}
+              <li class="settings-empty">
+                {#if !surfacesLoaded || isLoadingSurfaces}
+                  Reading the library…
+                {:else if library.length === 0}
+                  The library is empty. Save a surface from a session and it appears here.
+                {:else}
+                  Every surface in the library already opens in this topic’s new sessions.
+                {/if}
+              </li>
+            {/if}
           {/each}
         </ul>
       </section>
