@@ -336,13 +336,18 @@ impl Tool for WorkflowRunStatusTool {
          Large holds show only `id` and `details_omitted: true`. Use `workflow_hold` with \
          `action: \"list\"` for full details of all open holds in this topic or `action: \"answer\"` \
          to answer as yourself.\n\n\
-         With `run_id`, give at most one of `event_seq`, `before_event_seq` or `worker_id`. \
-         With or without `run_id`, `runs[].workers` shows activity only (`id`, `seq`, \
-         `label`, `status`, `agent_definition_id` and `liveness`), without instructions or \
-         output. Give both `run_id` and `worker_id` to inspect one worker. Every response \
-         includes `ended_runs`, up to 100 endings this session has yet to acknowledge. \
-         Reading leaves them there. `more_ended_runs` says whether more remain beyond \
-         this batch.\n\n\
+         `event_seq`, `before_event_seq`, `worker_id` and `before_worker_seq` each require \
+         `run_id`. Give at most one per call.\n\n\
+         By default, `runs[].workers` shows up to five recent workers in ascending journal \
+         sequence order. Each summary gives `id`, `seq`, `label`, `status`, `agent_definition_id` \
+         and `liveness`, without instructions or output. `worker_count` and `active_worker_count` \
+         cover the whole run. For older summaries, pass `next_before_worker_seq` as \
+         `before_worker_seq`. For one worker's full journal entry, pass its `id` as \
+         `worker_id`. `oldest_active_worker_id` identifies the earliest outstanding worker \
+         even outside this page.\n\n\
+         Every response includes `ended_runs`, up to 100 endings this session has yet to \
+         acknowledge. Reading leaves them there. `more_ended_runs` says whether more \
+         remain beyond this batch.\n\n\
          To wait when starting a run, use `workflow_run` with `wait: true`. It returns \
          when the run first leaves `running` or after ten minutes, whichever comes first. \
          Stopping the reply leaves the run going. Its later ending reaches the starting \
@@ -361,8 +366,11 @@ impl Tool for WorkflowRunStatusTool {
         schema["properties"]["before_event_seq"]["description"] = json!(
             "Optional integer. Requires run_id. Pass the run's next_before_event_seq unchanged to read older summaries in pending_events. A null next_before_event_seq on a summary page means there are no older summaries."
         );
+        schema["properties"]["before_worker_seq"]["description"] = json!(
+            "Optional integer. Requires run_id. Pass the run's next_before_worker_seq unchanged to read older summaries in workers. A null next_before_worker_seq on a summary page means there are no older workers."
+        );
         schema["properties"]["worker_id"]["description"] = json!(
-            "Requires run_id. Give the UUID from that run's workers[].id to return only this worker's full journal entry in its workers array, including the request and any result."
+            "Requires run_id. Give a UUID from that run's workers[].id or oldest_active_worker_id to return only that worker's full journal entry in workers, including the request and any result. A missing worker returns an error."
         );
         schema["properties"]["acknowledge_run_ids"]["description"] = json!(
             "Up to 100 run_id values from ended_runs that you have dealt with. Removes those notices from this session's list, including in this response. The runs remain readable by run_id."
