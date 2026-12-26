@@ -322,6 +322,77 @@ async fn a_diagnosis_recorded_without_its_notes_is_written_afresh() {
     assert!(records[0]["diagnosis"]["reused_from_turn"].is_null());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_on_both_diagnosis_models_belong_to_the_turns_session() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+    let _home = crate::test_support::SwageHomeGuard::new();
+    let endpoint = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+        Json(json!({"id":"diagnosis", "model":request["model"],
+            "choices":[{"index":0,"message":{"role":"assistant","content":"Notes"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+    }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, endpoint).await.unwrap() });
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_provider_and_root(
+        Arc::new(SummarisingCapturingProvider::default()),
+        storage.clone(),
+        None,
+    )
+    .await;
+    let mut config = state.active_config();
+    config.providers.entries.insert(
+        "diagnosis".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            base_url: Some(url),
+            ..Default::default()
+        },
+    );
+    for key in ["reader", "synthesis"] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "diagnosis".into(),
+                model_id: key.into(),
+                ..Default::default()
+            },
+        );
+    }
+    config.runtime.context.diagnosis_reader_model = Some("reader".into());
+    config.runtime.context.diagnosis_synthesis_model = Some("synthesis".into());
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    let thread = seed_history(&storage, session_id, 8).await;
+    seed_three_failed_reads(&storage, thread).await;
+    state.model_checks.start();
+    run_continue_turn(&state, session_id).await;
+    state.model_checks.drained().await;
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
+    server.abort();
+    let db = storage.db.lock().await;
+    for model in ["reader", "synthesis"] {
+        let checks = db
+            .model_calls
+            .iter()
+            .filter(|record| {
+                record.call.model == model && record.call.purpose.as_deref() == Some("model_check")
+            })
+            .collect::<Vec<_>>();
+        assert!(!checks.is_empty(), "no checks on {model}");
+        assert!(
+            checks
+                .iter()
+                .all(|record| record.session_id == Some(session_id))
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_turn_whose_walls_changed_is_diagnosed_afresh_on_the_configured_models() {
     let storage = Arc::new(MockStorage::new());

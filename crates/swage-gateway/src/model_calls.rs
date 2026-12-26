@@ -81,6 +81,19 @@ pub(crate) async fn outside_a_session_for_any(
     MadeFor::outside_a_session(purpose, stored)
 }
 
+/// Resolving a provider may ask a model about its capabilities before
+/// the turn or child that needs it exists. Give those checks the same
+/// causes as the work the caller is preparing.
+pub(crate) fn checking_for<F: std::future::Future>(
+    sessions: impl IntoIterator<Item = Uuid>,
+    resolve: F,
+) -> impl std::future::Future<Output = F::Output> {
+    swage_provider::attribution::made_for(
+        MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions),
+        resolve,
+    )
+}
+
 /// Record that a turn is about to run in `program`, an installed program
 /// configured as the provider `provider_id`, whose model calls the gateway
 /// will not see. The record is reconstructive: a failed write is logged and

@@ -28,6 +28,8 @@ tokio::task_local! {
 /// when it has one. The provider and audit record use the same turn.
 #[derive(Clone)]
 pub(super) struct CompletionCaller {
+    /// Work behind an invocation outside a turn, such as a reply control.
+    pub causes: Vec<Uuid>,
     pub kind: &'static str,
     pub name: String,
     pub turn_id: Option<Uuid>,
@@ -91,32 +93,55 @@ impl InvocationEffect for ModelCompletion {
             None => resolve_provider_route(&self.config.models, &self.config.providers, None),
         };
         self.route = route.map(|route| (route.model_key.to_owned(), route.provider_id.to_owned()));
-        let (provider, model) = if let Some(route) = route.filter(|_| explicit) {
-            let provider =
-                crate::startup::pinned_completion_provider(&self.state, &self.config, route)
-                    .await
-                    .map_err(provider_error)?;
-            (provider, Some(route.model.model_id.clone()))
-        } else {
-            let provider = match &self.conversation_provider {
-                Some(provider) => Arc::clone(provider),
-                None => {
-                    crate::startup::conversation_completion_provider(&self.state, &self.config)
+        // Provider resolution can itself make calls. Establish the same
+        // attribution for those checks as for the completion they serve.
+        let purpose = swage_provider::attribution::MadeFor::outside_a_session(
+            swage_provider::attribution::ModelCallPurpose::Plugin,
+            call.session_id
+                .into_iter()
+                .chain(self.caller.causes.iter().copied()),
+        );
+        let future = swage_provider::attribution::made_for(purpose, async {
+            let (provider, model) = if let Some(route) = route.filter(|_| explicit) {
+                let provider =
+                    crate::startup::pinned_completion_provider(&self.state, &self.config, route)
                         .await
-                }
+                        .map_err(provider_error)?;
+                (provider, Some(route.model.model_id.clone()))
+            } else {
+                let provider = match &self.conversation_provider {
+                    Some(provider) => Arc::clone(provider),
+                    None => {
+                        crate::startup::conversation_completion_provider(&self.state, &self.config)
+                            .await
+                    }
+                };
+                let model = self.config.default_model_id();
+                (provider, (!model.is_empty()).then(|| model.to_owned()))
             };
-            let model = self.config.default_model_id();
-            (provider, (!model.is_empty()).then(|| model.to_owned()))
-        };
-        request_completion(
-            call,
-            &self.caller,
-            provider.as_ref(),
-            input,
-            model,
-            self.summary_capture.as_deref(),
-        )
-        .await
+            request_completion(
+                call,
+                provider.as_ref(),
+                input,
+                model,
+                self.summary_capture.as_deref(),
+            )
+            .await
+        });
+        match call.session_id {
+            Some(session_id) => {
+                COMPLETION_ATTRIBUTION
+                    .scope(
+                        CompletionAttribution {
+                            session_id,
+                            turn_id: self.caller.turn_id,
+                        },
+                        future,
+                    )
+                    .await
+            }
+            None => future.await,
+        }
     }
 
     async fn settle(
@@ -242,7 +267,6 @@ fn provider_error(error: swage_core::ProviderError) -> HostCallFailure {
 
 async fn request_completion(
     call: &InvocationCall,
-    caller: &CompletionCaller,
     provider: &dyn LlmProvider,
     input: PluginCompletionRequest,
     model: Option<String>,
@@ -262,35 +286,16 @@ async fn request_completion(
         metadata: None,
         tool_definitions: Vec::new(),
     };
-    // The plugin's own call, whatever the turn it is made in is doing.
-    let future = swage_provider::attribution::made_for(
-        swage_provider::attribution::MadeFor::purpose(
-            swage_provider::attribution::ModelCallPurpose::Plugin,
-        ),
-        super::provider::completion_for_plugin(&call.plugin, async {
-            if let Some(capture) = summary_capture {
-                provider
-                    .complete_reporting(completion, &|observation| capture.observe(observation))
-                    .await
-            } else {
-                provider.complete(completion).await
-            }
-        }),
-    );
-    let response = match call.session_id {
-        Some(session_id) => {
-            COMPLETION_ATTRIBUTION
-                .scope(
-                    CompletionAttribution {
-                        session_id,
-                        turn_id: caller.turn_id,
-                    },
-                    future,
-                )
+    let response = super::provider::completion_for_plugin(&call.plugin, async {
+        if let Some(capture) = summary_capture {
+            provider
+                .complete_reporting(completion, &|observation| capture.observe(observation))
                 .await
+        } else {
+            provider.complete(completion).await
         }
-        None => future.await,
-    }
+    })
+    .await
     .map_err(provider_error)?;
     Ok(PluginCompletionReply {
         content: response.content,

@@ -354,7 +354,11 @@ async fn execute_external_delegate_message(
     // Served by the provider the target agent's catalogue entry names, as a
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
-    let provider = crate::startup::conversation_completion_provider(&state, &target_resolved).await;
+    let provider = crate::model_calls::checking_for(
+        work.sessions.iter().copied(),
+        crate::startup::conversation_completion_provider(&state, &target_resolved),
+    )
+    .await;
     let effort = match settled.effort {
         Some(requested) => Some(crate::turn::resolve_turn_effort(
             &target_resolved,

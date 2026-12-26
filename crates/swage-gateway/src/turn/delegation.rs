@@ -416,8 +416,11 @@ impl GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
-        let provider =
-            crate::startup::conversation_completion_provider(&self.state, &self.config).await;
+        let provider = crate::model_calls::checking_for(
+            std::iter::once(session.id).chain(self.work.sessions.iter().copied()),
+            crate::startup::conversation_completion_provider(&self.state, &self.config),
+        )
+        .await;
         let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
@@ -1878,8 +1881,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         {
             target_resolved = found;
         }
-        let child_provider =
-            crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
+        let child_provider = crate::model_calls::checking_for(
+            work.sessions.iter().copied(),
+            crate::startup::conversation_completion_provider(&self.state, &target_resolved),
+        )
+        .await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.

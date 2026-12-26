@@ -283,15 +283,33 @@ pub(crate) async fn before_use(
         return None;
     }
     let target = Target::of(config, key)?;
-    let sessions = sessions.unwrap_or_else(|| {
-        if let Some(attribution) = swage_provider::attribution::current_attribution() {
-            vec![attribution.session_id]
-        } else {
-            swage_provider::attribution::current_purpose()
+    let sessions = match sessions {
+        Some(sessions) => sessions,
+        None => {
+            let mut causes = swage_provider::attribution::current_purpose()
                 .map(|purpose| purpose.causing_sessions().to_vec())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if let Some(attribution) = swage_provider::attribution::current_attribution()
+                && (causes.is_empty() || causes.first() == Some(&attribution.session_id))
+            {
+                if causes.is_empty() {
+                    causes.push(attribution.session_id);
+                }
+                // A check has no turn of its own, so a continuation's
+                // initiating sessions must travel with it explicitly.
+                if let Some(turn) = attribution.turn_id {
+                    match crate::work_behind::kept(state, crate::work_behind::TURN, turn).await {
+                        Ok(Some(work)) => causes.extend(work.sessions),
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%turn, %error, "could not read what started a model check")
+                        }
+                    }
+                }
+            }
+            causes
         }
-    });
+    };
     let served = if target.endpoint.asks_which_api() && target.known_api().is_none() {
         // A task of its own, so that a turn stopped meanwhile leaves the
         // answer to the next.

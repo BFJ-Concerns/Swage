@@ -564,7 +564,7 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = offered_completion_provider(state, &mut config, &session).await;
+    let provider = offered_completion_provider(state, &mut config, &session, turn_id).await;
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -590,6 +590,7 @@ pub(crate) async fn offered_completion_provider(
     state: &AppState,
     config: &mut swage_config::ResolvedConfig,
     session: &swage_storage::Session,
+    turn_id: Uuid,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     if let Err(error) = ensure_any_model_offered(
         &config.models,
@@ -615,7 +616,7 @@ pub(crate) async fn offered_completion_provider(
             &config.models.default,
         ))
     } else {
-        crate::startup::conversation_completion_provider(state, config).await
+        crate::startup::turn_provider(state, config, session.id, turn_id).await
     }
 }
 
@@ -1279,9 +1280,13 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider =
-        heap_future::build(|| crate::startup::conversation_completion_provider(state, &config))
-            .await;
+    let hook_provider = heap_future::build(|| {
+        crate::model_calls::checking_for(
+            std::iter::once(session_id).chain(behind.sessions.iter().copied()),
+            crate::startup::conversation_completion_provider(state, &config),
+        )
+    })
+    .await;
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),

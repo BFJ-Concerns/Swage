@@ -113,32 +113,37 @@ pub(crate) async fn run_unattended_command(
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
-    let build = build_gateway_dispatcher_for_unattended_execution(
-        state,
-        GatewayDispatcherRequest {
-            admission: admission.clone(),
-            tool_surface: None,
-            browser: None,
-            config: &config,
-            agent_config: &agent_config,
-            session_metadata: session
-                .as_ref()
-                .and_then(|session| session.metadata.as_ref()),
-            topic_id: Some(topic.id),
-            active_workspace_attachment_id: session
-                .as_ref()
-                .and_then(|session| session.active_workspace_attachment_id),
-            ws_tx: ws_tx.clone(),
-            session_id,
-            turn_id: None,
-            call_hook: None,
-            conversation_position: None,
-        },
-        command.called,
-        BuildAuditOwner {
-            session_id,
-            subject: command.asked_for_by,
-        },
+    let build = crate::model_calls::checking_for(
+        session_id
+            .into_iter()
+            .chain(command.behind.sessions.iter().copied()),
+        build_gateway_dispatcher_for_unattended_execution(
+            state,
+            GatewayDispatcherRequest {
+                admission: admission.clone(),
+                tool_surface: None,
+                browser: None,
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: session
+                    .as_ref()
+                    .and_then(|session| session.metadata.as_ref()),
+                topic_id: Some(topic.id),
+                active_workspace_attachment_id: session
+                    .as_ref()
+                    .and_then(|session| session.active_workspace_attachment_id),
+                ws_tx: ws_tx.clone(),
+                session_id,
+                turn_id: None,
+                call_hook: None,
+                conversation_position: None,
+            },
+            command.called,
+            BuildAuditOwner {
+                session_id,
+                subject: command.asked_for_by,
+            },
+        ),
     )
     .await?;
 

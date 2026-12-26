@@ -293,6 +293,14 @@ impl CompletionAccount {
     /// cause owns the record and any others point to that same completion.
     fn sessions(&self) -> &[Uuid] {
         if let Some(attribution) = &self.attribution {
+            // A control retains the host as its cache and audit owner,
+            // while the invoking sessions share just this completion.
+            if attribution.turn_id.is_none()
+                && let Some(purpose) = &self.made_for
+                && purpose.causing_sessions().first() == Some(&attribution.session_id)
+            {
+                return purpose.causing_sessions();
+            }
             return std::slice::from_ref(&attribution.session_id);
         }
         self.made_for
