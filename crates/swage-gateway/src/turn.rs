@@ -2545,7 +2545,7 @@ pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 /// decided and keeps the reason. A question the write misses is
 /// settled by the turn's cancellation as stopped before it was answered;
 /// the Stop goes ahead either way.
-async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
+pub(crate) async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
     if let Err(error) = state
         .storage
         .record_turn_questions_stopped(turn_id, reason)

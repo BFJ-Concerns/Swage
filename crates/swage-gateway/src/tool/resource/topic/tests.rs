@@ -163,15 +163,38 @@ async fn an_agent_creates_renames_gives_a_folder_to_and_deletes_a_topic() {
         .find(|topic| topic["id"] == topic_id.as_str())
         .expect("the new topic is listed");
     assert_eq!(entry["name"], "Allotment");
+    let detail = call(json!({"operation": "get_topic", "path": {"id": topic_id}}))
+        .await
+        .expect("the topic is readable");
+    let slug = created["slug"].as_str().unwrap();
+    assert_eq!(entry["slug"], slug);
+    assert_eq!(detail["slug"], slug);
     assert!(entry.get("security").is_none_or(Value::is_null), "{entry}");
     assert!(
         entry.get("security_error").is_none_or(Value::is_null),
         "{entry}"
     );
 
-    call(json!({"operation": "delete_topic", "path": {"id": topic_id}}))
+    let scope = swage_core::ScopeLocation::topic(slug);
+    let data = scope.data_dir(&state.config_root);
+    let work = scope
+        .scratch_dir(&state.config_root)
+        .join(crate::turn::SESSION_FOLDERS_DIR)
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&work).unwrap();
+    let deleted = call(json!({"operation": "delete_topic", "path": {"id": topic_id}}))
         .await
         .expect("the topic is deleted");
+    let kept = deleted["folders_kept"].as_array().unwrap();
+    for path in [data, work] {
+        assert!(
+            kept.iter().any(|folder| folder["path"] == json!(path)
+                && folder["because"]
+                    .as_str()
+                    .is_some_and(|why| !why.is_empty())),
+            "{deleted}"
+        );
+    }
     assert!(
         state
             .topic_store

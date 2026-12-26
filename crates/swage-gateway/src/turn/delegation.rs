@@ -1893,13 +1893,20 @@ impl DelegationHandler for GatewayDelegationHandler {
         let output_owner = existing_named_child
             .as_ref()
             .map_or_else(Uuid::new_v4, |child| child.session.id);
+        // The helper has no session ID on its first call. Use its recorded
+        // output folder for work too, so later calls and deletion find it.
+        if existing_named_child.is_none() {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
+            );
+        }
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
             &target_resolved,
-            None,
+            Some(&session_metadata),
             &topic,
-            sender_turn_id,
+            output_owner,
             active_workspace_attachment_id,
         )
         .await;
@@ -1909,18 +1916,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        if existing_named_child.is_none() {
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
-                super::configuration::delegated_tool_output_name(output_owner),
-            );
-        }
-        target_agent_config.tool_output_directory =
-            Some(super::configuration::session_tool_output_directory(
-                &self.state.config_root,
-                &topic.location(),
-                output_owner,
-                Some(&session_metadata),
-            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(

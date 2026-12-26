@@ -18,10 +18,8 @@
 //!
 //! A folder any of these holds is left where it is, and the deletion says
 //! so with the reason ([`KeptFolder`]). Links inside a folder that is
-//! removed are removed as links: nothing is followed out of it. What a
-//! conversation's helpers wrote is in folders of their own turns, and each
-//! helper is a conversation that outlives the one that started it, so those
-//! folders stay.
+//! removed are removed as links: nothing is followed out of it. Each helper's
+//! folder belongs to its own conversation, which outlives its parent.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -41,26 +39,29 @@ pub(super) struct Outcome {
     pub(super) kept: Vec<KeptFolder>,
 }
 
-/// The folders Swage made for `session` alone that are on the disk, read
-/// while its topic can still say where they are.
-pub(super) async fn of_session(state: &AppState, session: &Session) -> Vec<PathBuf> {
-    let topic = match state.topic_store.get(session.topic_id).await {
-        Ok(Some(topic)) => topic,
-        Ok(None) => return Vec::new(),
-        Err(error) => {
-            tracing::warn!(session_id = %session.id, %error, "cannot place a deleted conversation's folder; it is left");
-            return Vec::new();
+impl Outcome {
+    /// Only a missing path can be omitted. Leave an uninspectable path
+    /// alone and tell the person why its contents may still be there.
+    fn inspect(&mut self, path: &Path) -> Option<std::fs::Metadata> {
+        match path.symlink_metadata() {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                self.kept
+                    .push(kept(path, format!("Swage could not check it ({error})")));
+                None
+            }
         }
-    };
-    crate::turn::session_own_folders(
-        &state.config_root,
-        &topic.location(),
-        session.id,
-        session.metadata.as_ref(),
-    )
-    .into_iter()
-    .filter(|folder| folder.symlink_metadata().is_ok())
-    .collect()
+    }
+}
+
+/// Locate every candidate while the session still has its metadata.
+pub(super) fn of_session(
+    root: &Path,
+    scope: &swage_core::ScopeLocation,
+    session: &Session,
+) -> Vec<PathBuf> {
+    crate::turn::session_own_folders(root, scope, session.id, session.metadata.as_ref())
 }
 
 /// A folder a person attached to a topic.
@@ -99,11 +100,12 @@ pub(super) async fn attached_folders(state: &AppState) -> Result<Vec<Attached>, 
 /// gone, so what the conversations that remain use is read as it now is.
 pub(super) async fn remove(
     state: &AppState,
-    folders: Vec<PathBuf>,
+    mut folders: Vec<PathBuf>,
     deleted: &HashSet<Uuid>,
     attached: &[Attached],
 ) -> Outcome {
     let mut outcome = Outcome::default();
+    folders.retain(|folder| outcome.inspect(folder).is_some());
     if folders.is_empty() {
         return outcome;
     }
@@ -114,10 +116,11 @@ pub(super) async fn remove(
             tracing::warn!(%error, "cannot read what else uses a deleted conversation's folder; it is left");
             let because =
                 "Swage could not check whether anything else uses it, so left it".to_owned();
-            outcome.kept = folders
-                .into_iter()
-                .map(|folder| kept(&folder, because.clone()))
-                .collect();
+            outcome.kept.extend(
+                folders
+                    .into_iter()
+                    .map(|folder| kept(&folder, because.clone())),
+            );
             return outcome;
         }
     };
@@ -134,6 +137,65 @@ pub(super) async fn remove(
         }
     }
     outcome
+}
+
+/// The topic directory may contain files the person wrote. So can
+/// scratch folders with no surviving owner, including scripts' work and
+/// helpers from older releases. Name them without deleting by guesswork.
+pub(super) fn report_topic(root: &Path, scope: &swage_core::ScopeLocation, outcome: &mut Outcome) {
+    let data = scope.data_dir(root);
+    if outcome.inspect(&data).is_some() {
+        outcome.kept.push(kept(
+            &data,
+            "it holds the topic’s settings, agents and memory".into(),
+        ));
+    }
+    let scratch = scope.scratch_dir(root);
+    let sessions = scratch.join(crate::turn::SESSION_FOLDERS_DIR);
+    for path in [&scratch, &sessions] {
+        let Some(metadata) = outcome.inspect(path) else {
+            return;
+        };
+        if metadata.is_symlink() {
+            outcome
+                .kept
+                .push(kept(path, "a link leads elsewhere".into()));
+            return;
+        }
+    }
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            outcome
+                .kept
+                .push(kept(&sessions, format!("it could not be read ({error})")));
+            return;
+        }
+    };
+    let reported: HashSet<_> = outcome
+        .kept
+        .iter()
+        .map(|folder| folder.path.clone())
+        .collect();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                outcome.kept.push(kept(
+                    &sessions,
+                    format!("its contents could not all be read ({error})"),
+                ));
+                break;
+            }
+        };
+        if !reported.contains(path.to_string_lossy().as_ref()) {
+            outcome.kept.push(kept(
+                &path,
+                "it may contain files from a schedule or earlier work".into(),
+            ));
+        }
+    }
 }
 
 fn kept(folder: &Path, because: String) -> KeptFolder {

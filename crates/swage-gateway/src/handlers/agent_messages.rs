@@ -286,16 +286,6 @@ async fn execute_external_delegate_message(
     let active_workspace_attachment_id = sender_session
         .as_ref()
         .and_then(|session| session.active_workspace_attachment_id);
-    let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
-        &state,
-        delegate_msg.recipient_agent_id.clone(),
-        &target_resolved,
-        None,
-        &topic,
-        sender_turn_id.unwrap_or_else(Uuid::new_v4),
-        active_workspace_attachment_id,
-    )
-    .await;
     let mut session_metadata = serde_json::json!({});
     if let Some(sender) = &sender_session {
         crate::session_lineage::keep_what_opens(&state, sender.id, &work, &mut session_metadata)
@@ -303,12 +293,16 @@ async fn execute_external_delegate_message(
     }
     session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
         serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
-    target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
-        &state.config_root,
-        &topic.location(),
-        delegate_msg.id,
+    let (mut target_agent_config, tool_root) = crate::turn::build_agent_config_for_topic_workspace(
+        &state,
+        delegate_msg.recipient_agent_id.clone(),
+        &target_resolved,
         Some(&session_metadata),
-    ));
+        &topic,
+        delegate_msg.id,
+        active_workspace_attachment_id,
+    )
+    .await;
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime

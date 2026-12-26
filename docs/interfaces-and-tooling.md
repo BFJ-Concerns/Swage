@@ -563,7 +563,16 @@ was given a place in it to work, you allowed other sessions to use a place in
 it, a link has been put in its place, or something is mounted inside it. The page then says that it was kept, where it is and why, and so does the
 answer an agent gets. A link inside a directory that is removed is removed as
 a link, and what it leads to stays. The folders a session's helpers worked in
-are those helpers' own, and stay with them.
+are those helpers' own, and stay with them. A helper with no attached
+folder or assigned working directory uses its own `delegation-<id>` folder
+across calls. Deleting the helper's session removes it on the same terms.
+
+Deleting a topic keeps `topics/<slug>` with its settings, agents and memory.
+Swage lists it and any remaining work folders under
+`scratch/topics/<slug>/sessions`, including those of schedule scripts,
+in `folders_kept`. Creating a topic skips names already in use on disk.
+A program polling a turn stopped by either deletion receives `cancelled`
+and the reason in `failure_message`, even after the conversation is gone.
 
 The answer to `DELETE /api/conversations/{id}` says whether work was stopped
 (`stopped_work`), which scratch directories were removed and kept
