@@ -818,6 +818,7 @@ impl NestedToolRuntime {
                             })
                             .await
                             .map_err(swage_core::ToolError::before_execution)?;
+                        admission.allow();
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;

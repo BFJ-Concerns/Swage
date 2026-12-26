@@ -28,7 +28,7 @@ mod server;
 pub use program::{is_invocation, run_program};
 pub(crate) use server::LoginServer;
 
-use swage_protocol::client::resource::{Resource, ResourceItem};
+use swage_protocol::client::resource::{RefusedBecause, Resource, ResourceItem};
 use swage_storage::SecretRecord;
 use swage_tool::run_access::RunAccess;
 use tokio::task::JoinHandle;
@@ -73,6 +73,7 @@ pub(crate) fn spawn_removal_loop_until_cancelled(
 pub(crate) fn resource(record: &SecretRecord) -> Resource {
     Resource::here(ResourceItem::Login {
         name: record.name.clone(),
+        id: Some(record.id),
     })
 }
 
@@ -112,6 +113,13 @@ pub(crate) enum NoLogin {
 }
 
 impl NoLogin {
+    pub(crate) fn because(&self) -> RefusedBecause {
+        match self {
+            Self::Unknown => RefusedBecause::NotFound,
+            Self::Several | Self::KeptFor(_) => RefusedBecause::NotOffered,
+        }
+    }
+
     /// What a program's person or agent reads.
     pub(crate) fn says(&self, name: &str) -> String {
         match self {
@@ -189,6 +197,8 @@ mod tests {
             updated_at: chrono::Utc::now(),
             revoked_at: None,
             details,
+            times_marked: 0,
+            ended_at: None,
             last_used_at: None,
         }
     }
@@ -249,6 +259,7 @@ mod tests {
                 workspaces: Vec::new(),
                 held: Vec::new(),
                 own: Vec::new(),
+                logins_unread: false,
                 handed_on: None,
             };
             add_to(&mut access, &logins, "post");

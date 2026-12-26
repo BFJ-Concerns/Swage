@@ -18,6 +18,8 @@ use crate::turn::TurnAccess;
 /// person's own can wait for them to unlock it.
 pub(super) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
 
+const RUN_ENDED: &str = "the run this program belongs to has ended";
+
 /// The longest line either side reads: a key file is the longest login.
 pub(super) const LONGEST_LINE: u64 = 1024 * 1024;
 
@@ -135,9 +137,23 @@ async fn answer(stream: UnixStream, run: Weak<TurnAccess>) -> std::io::Result<()
         .read_line(&mut line)
         .await?;
     let request: LoginFetchRequest = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-    let response = match run.upgrade() {
-        Some(run) => run.fetch_login(&request).await,
-        None => LoginFetchResponse::Refused("the run this program belongs to has ended".into()),
+    // The run is held only to settle the fetch and never while its value is
+    // read: it ends, and closes this with it, though a password store is still
+    // waiting to be unlocked.
+    let admitted = match run.upgrade() {
+        Some(run) => run.admit_fetch(&request).await,
+        None => Err(RUN_ENDED.into()),
+    };
+    let response = match admitted {
+        Err(why) => LoginFetchResponse::Refused(why),
+        Ok(fetch) => match (fetch.read().await, run.upgrade()) {
+            (Err(why), _) => LoginFetchResponse::Refused(why),
+            (Ok(_), None) => LoginFetchResponse::Refused(RUN_ENDED.into()),
+            (Ok(value), Some(run)) => {
+                run.keep_masked(fetch.login(), &value);
+                LoginFetchResponse::Given(value)
+            }
+        },
     };
     let mut body = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
     body.push(b'\n');

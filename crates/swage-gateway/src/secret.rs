@@ -46,8 +46,6 @@ use swage_storage::{
     store::Storage,
 };
 
-use swage_protocol::client::question::QuestionSubject;
-use swage_protocol::client::resource::{Resource, ResourceItem};
 use swage_protocol::client::runtime_settings::LoginsConfig;
 use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
 
@@ -529,7 +527,12 @@ impl SecretManager {
         }
         let changed = self
             .storage
-            .set_secret_details(id, name, details)
+            .set_secret_details(
+                id,
+                name,
+                details,
+                self.caller.caller().secret_change_maker(),
+            )
             .await
             .map_err(GatewayError::Storage)?;
         let mut event = self.management_event(
@@ -543,10 +546,7 @@ impl SecretManager {
             .create_audit_event(event)
             .await
             .map_err(GatewayError::Storage)?;
-        if changed.name != existing.name {
-            self.forget_answers_about(&existing).await?;
-        }
-        Ok(secret_response(changed, None))
+        Ok(self.shown(changed))
     }
 
     /// Remove a secret and its value for good. An agent removes only what an
@@ -637,30 +637,6 @@ impl SecretManager {
             .create_audit_event(event)
             .await
             .map_err(GatewayError::Storage)?;
-        self.forget_answers_about(record).await
-    }
-
-    /// Forget each remembered yes to `record`, so that it does not pass to
-    /// another login that is later given the same name.
-    async fn forget_answers_about(&self, record: &SecretRecord) -> Result<(), GatewayError> {
-        let by_name = QuestionSubject::for_resource(&Resource::here(ResourceItem::Login {
-            name: record.name.clone(),
-        }));
-        let caller = self.caller.caller();
-        let (source, _) = caller.audit_fields();
-        for remembered in self
-            .storage
-            .every_remembered_answer()
-            .await
-            .map_err(GatewayError::Storage)?
-        {
-            if remembered.answer.subject == by_name {
-                self.storage
-                    .forget_answer(remembered.id, source, None)
-                    .await
-                    .map_err(GatewayError::Storage)?;
-            }
-        }
         Ok(())
     }
 
@@ -2672,6 +2648,7 @@ pub(crate) mod tests {
                     kept_until: until(-1),
                     ..LoginDetails::default()
                 },
+                ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
             )
             .await
             .unwrap();
@@ -2843,6 +2820,7 @@ pub(crate) mod tests {
                     }),
                     ..LoginDetails::default()
                 },
+                ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
             )
             .await
             .unwrap();

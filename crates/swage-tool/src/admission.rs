@@ -89,6 +89,8 @@ struct RecordedCall {
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
     review: Arc<Mutex<Option<QuestionSubject>>>,
+    /// Whether the person was asked about `review` for this call and said yes.
+    allowed: Arc<AtomicBool>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -102,6 +104,7 @@ impl std::fmt::Debug for Admission {
             .debug_struct("Admission")
             .field("admitted", &self.admitted())
             .field("review", &self.review())
+            .field("allowed", &self.allowed.load(Ordering::SeqCst))
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()
@@ -114,7 +117,25 @@ impl Admission {
     /// tool's own requirement, is bound to the latest: each review reads the
     /// resource again.
     pub(crate) fn bind_review(&self, subject: QuestionSubject) {
-        *self.review.lock().unwrap_or_else(PoisonError::into_inner) = Some(subject);
+        let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        if review.as_ref() != Some(&subject) {
+            self.allowed.store(false, Ordering::SeqCst);
+        }
+        *review = Some(subject);
+    }
+
+    /// Take note that the person was asked about this call and said yes. A
+    /// call can pass its review with nobody asked, by an answer remembered
+    /// earlier or in a turn nobody attends, which is not the same.
+    pub fn allow(&self) {
+        self.allowed.store(true, Ordering::SeqCst);
+    }
+
+    /// The subject the person said yes to for this very call, where they were
+    /// asked about one.
+    pub fn allowed(&self) -> Option<QuestionSubject> {
+        self.review()
+            .filter(|_| self.allowed.load(Ordering::SeqCst))
     }
 
     /// The execution strategy must check the resource still matches at use.
@@ -135,6 +156,7 @@ impl Admission {
         Self {
             admitted: Arc::default(),
             review: Arc::default(),
+            allowed: Arc::default(),
             withdrawn: Arc::default(),
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {

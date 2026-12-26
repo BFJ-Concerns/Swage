@@ -4590,6 +4590,7 @@ impl Agent {
                 {
                     ApprovalGateOutcome::Approved { scope } => {
                         // Re-dispatch skipping the permission check.
+                        admission.allow();
                         let result = match self
                             .race_tool_dispatch(
                                 dispatcher,

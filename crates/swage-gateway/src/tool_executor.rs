@@ -853,7 +853,7 @@ impl GatewayExecutionStrategy {
                     here: self.remote_device().is_none(),
                 };
                 access
-                    .sign_in_with(&secret.record, review.is_some(), call)
+                    .sign_in_with(&secret.record, &secret.subject(), call)
                     .await?;
             }
             let value = self
@@ -866,6 +866,9 @@ impl GatewayExecutionStrategy {
                 .await
                 .map_err(secret_refusal)?
                 .value;
+            if let Some(access) = &self.access {
+                access.keep_masked(&secret.record, &value);
+            }
             resolved_params[secret.key.as_str()] = Value::String(value.clone());
             gateway_ctx.resolved_secret = Some(SecretForSite {
                 value,

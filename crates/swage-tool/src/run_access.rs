@@ -68,6 +68,10 @@ pub struct RunAccess {
     /// run is newer than they are.
     #[serde(default)]
     pub own: Vec<Resource>,
+    /// Whether the person's list of logins could not be read. What they
+    /// decided about each is then unknown, so the run has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logins_unread: bool,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -169,6 +173,8 @@ impl RunAccess {
                     && matches!(&refused.item, ResourceItem::Tool { name: pattern }
                         if crate::permission::denies_name(std::slice::from_ref(pattern), name))
             }),
+            // A name that has not been looked up is no login.
+            ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
             _ => self.refused.iter().any(|refused| refused.covers(asked)),
         }
     }
@@ -257,6 +263,7 @@ impl RunAccess {
             workspaces,
             held,
             own: Vec::new(),
+            logins_unread: self.logins_unread || other.logins_unread,
             handed_on: None,
         }
     }
@@ -351,8 +358,14 @@ mod tests {
     use super::*;
     use Standing::{CanTake, CannotHave, Has, MustAsk};
 
+    /// The thing `name` names. A login stands for the stored one of its name.
     fn named(name: &str) -> Resource {
-        name.parse().unwrap()
+        let mut resource: Resource = name.parse().unwrap();
+        if let ResourceItem::Login { name, id } = &mut resource.item {
+            let letters = name.bytes().fold(0, |sum, byte| sum + u128::from(byte));
+            *id = Some(uuid::Uuid::from_u128(letters));
+        }
+        resource
     }
 
     fn all(names: &[&str]) -> Vec<Resource> {
@@ -403,6 +416,7 @@ mod tests {
             held: all(&["folder.read:/srv/data"]),
             own: all(&["folder:/scratch"]),
             handed_on: None,
+            logins_unread: false,
         }
     }
 
@@ -446,6 +460,29 @@ mod tests {
             }
             assert_eq!(run.standing(&named("folder.read:/work/reference/a")), Has);
         }
+    }
+
+    #[test]
+    fn no_login_is_given_while_they_cannot_be_read_and_none_goes_by_its_name_alone() {
+        let mut free = run(PermissionPreset::Unrestricted);
+        let nameless = Resource::here(ResourceItem::Login {
+            name: "Mail".into(),
+            id: None,
+        });
+        free.own.push(nameless.clone());
+        assert_eq!(free.standing(&nameless), CannotHave);
+        assert_eq!(free.standing(&named("login:Mail")), Has);
+        free.logins_unread = true;
+        assert_eq!(free.standing(&named("login:Mail")), CannotHave);
+        assert_eq!(free.standing(&named("folder:/srv/notes")), Has);
+
+        // Nor to work handed on by a run they could not be read for.
+        let child = RunAccess {
+            preset: PermissionPreset::Unrestricted,
+            handed_on: Some(Box::new(free.hand_on())),
+            ..RunAccess::default()
+        };
+        assert_eq!(child.standing(&named("login:Mail")), CannotHave);
     }
 
     #[test]

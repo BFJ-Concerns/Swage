@@ -1147,3 +1147,177 @@ async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
     let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
     assert_eq!(statuses, [Some("error"), Some("success")], "{calls:?}");
 }
+
+/// Marks the login it was made for, as the person would in Settings while the
+/// turn goes on.
+struct MarkLogin(AppState, Uuid);
+
+#[async_trait::async_trait]
+impl crate::tool::Tool for MarkLogin {
+    fn name(&self) -> &str {
+        "mark_login"
+    }
+
+    fn description(&self) -> &str {
+        "marks a login"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        _: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, swage_core::ToolError> {
+        self.0
+            .secret_manager
+            .change_secret(
+                self.1,
+                crate::secret::ChangeSecretRequest {
+                    name: "Library card".into(),
+                    details: swage_protocol::hosting::LoginDetails {
+                        waits_for_yes: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// A turn begins with the answers kept by then. One forgotten since, as a mark
+/// on the login has it, no longer lets the login into the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_marked_during_a_turn_is_entered_only_on_a_yes_given_since() {
+    let _key = crate::secret::tests::with_secret_env().await;
+    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    state
+        .storage
+        .create(swage_storage::model::NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+    let card = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "Library card".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some("the-library-password".into()),
+            external_reference: None,
+            details: Default::default(),
+        })
+        .await
+        .unwrap();
+    state
+        .storage
+        .remember_answer(
+            RememberedAnswer {
+                subject: QuestionSubject::Secret {
+                    secret_id: card.id,
+                    name: "Library card".into(),
+                    site: "https://example.org".into(),
+                },
+                remembered_for: RememberedFor::Everywhere,
+                leaves_out: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let call = |call_id: &str, name: &str, arguments| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ]
+    };
+    let enter = serde_json::json!({ "secret": card.reference });
+    let rounds = vec![
+        call("before", "secret_echo", enter.clone()),
+        call("mark", "mark_login", serde_json::json!({})),
+        call("after", "secret_echo", enter),
+        vec![
+            StreamChunk::Delta {
+                content: "done".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ],
+    ];
+    let mut config = state.active_config();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "secret_echo".into(),
+        )];
+    state.replace_runtime(
+        config,
+        Arc::new(crate::test_support::MultiRoundMockProvider::new(rounds)),
+        crate::tool::ToolDispatcher::allow_all([
+            Arc::new(crate::turn::test_support::SecretEchoTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(MarkLogin(state.clone(), card.id)),
+        ]),
+    );
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task_state = state.clone();
+    let task = tokio::spawn(async move {
+        process_turn(
+            &task_state,
+            session_id,
+            None,
+            TurnInput::from("Sign in"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    let mut asked = 0;
+    while let Some(event) = rx.recv().await {
+        let ServerEvent::ApprovalRequired { approval_id, .. } = event else {
+            continue;
+        };
+        asked += 1;
+        state
+            .approval_channels
+            .lock()
+            .unwrap()
+            .remove(&approval_id)
+            .expect("the question waits for an answer")
+            .send(swage_agent::ApprovalDecision {
+                decision: swage_agent::approval::ApprovalDecisionValue::Rejected,
+                scope: AnswerScope::Once,
+                reason: None,
+            })
+            .expect("the answer is delivered");
+    }
+    task.await.expect("turn task").expect("the turn ends");
+    let thread = state.storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    let calls = state
+        .storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap();
+    let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
+    assert_eq!(asked, 1, "{calls:?}");
+    assert_eq!(statuses[..2], [Some("success"); 2], "{calls:?}");
+    assert_ne!(statuses[2], Some("success"), "{calls:?}");
+}

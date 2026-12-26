@@ -769,7 +769,12 @@ impl ReplyAction {
             match answer {
                 ActionAnswer::Allowed(_) => match location {
                     Some(path) => context = context.with_allowed_path(path),
-                    None => tool_allowed = true,
+                    None => {
+                        tool_allowed = true;
+                        if let Some(admission) = context.call_admission() {
+                            admission.allow();
+                        }
+                    }
                 },
                 ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
                     return Err(

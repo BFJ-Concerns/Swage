@@ -43,7 +43,7 @@ use swage_tool::question::{QuestionError, ToolQuestion};
 use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
 
-use logins::{LoginsOfOneCall, TurnLogins};
+use logins::{LoginsOfOneCall, StoredLogins, TurnLogins};
 
 use super::dispatcher::{
     PolicyRoots, apply_worker_placement_permission, grant_remembered_locations, masked_paths,
@@ -67,9 +67,18 @@ pub(crate) struct TurnAccess {
     /// with the work (`RunAccess::hand_on`).
     pub(super) handed_on: Option<RunAccess>,
     /// What the turn took or was allowed since it began.
-    pub(super) taken: Mutex<Vec<Resource>>,
+    pub(super) taken: Mutex<Vec<Taken>>,
     /// How the turn's programs fetch logins.
     pub(super) logins: TurnLogins,
+}
+
+/// Something a turn took or was allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Taken {
+    resource: Resource,
+    /// For a login, how often it had been marked to wait for a yes by then. A
+    /// mark made since ends the turn's hold on it.
+    times_marked: Option<u32>,
 }
 
 /// The call that named something, for the question and the record.
@@ -104,10 +113,18 @@ enum Decision {
 impl TurnAccess {
     /// What the turn may use as the record stands now.
     pub(crate) async fn now(&self) -> RunAccess {
+        self.now_with_logins().await.0
+    }
+
+    /// [`Self::now`], with the logins it was made from. The logins are read
+    /// first: a mark forgets each yes given before it as it is made, so one
+    /// made between the two readings leaves no yes that it ended.
+    async fn now_with_logins(&self) -> (RunAccess, StoredLogins) {
+        let logins = self.stored_logins().await;
         let (policy, answers) = self.given().await;
         let mut access = self.account(&policy, &answers);
-        self.add_logins(&mut access).await;
-        access
+        self.add_logins(&mut access, &logins);
+        (access, logins)
     }
 
     /// The folders open to the turn as the record stands now, for the
@@ -143,7 +160,7 @@ impl TurnAccess {
     pub(crate) fn taken_folders(&self) -> Vec<(PathBuf, LocationAccess)> {
         self.taken()
             .iter()
-            .filter_map(|resource| match &resource.item {
+            .filter_map(|taken| match &taken.resource.item {
                 ResourceItem::Folder { path, access } => Some((PathBuf::from(path), *access)),
                 _ => None,
             })
@@ -163,11 +180,11 @@ impl TurnAccess {
         if needs.is_empty() {
             return Ok(of_this_call);
         }
-        let access = self.now().await;
+        let (access, logins) = self.now_with_logins().await;
         let mut lacks = Vec::new();
         let mut wanted = Vec::new();
         for named in needs {
-            let (resource, because) = match self.settle(named, call).await {
+            let (resource, because) = match self.settle(named, call, &logins) {
                 Ok(resource) => (resource, None),
                 Err(because) => (named.clone(), Some(because)),
             };
@@ -200,21 +217,26 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(self.refused(call, lacks, &access).await);
             }
+            let times_marked = match &decision {
+                // A mark made while the question waited was there to be seen
+                // before the yes was given.
+                Decision::Allowed(_) => self.marked_now(&resource).await,
+                _ => logins.times_marked(&resource),
+            };
+            let had = Taken {
+                resource,
+                times_marked,
+            };
             // A login's use is one fetch, so it is asked about at each call. A
             // folder stays with the turn, whose sandbox and file tools have it
             // rather than one call.
             if matches!(decision, Decision::Allowed(AnswerScope::Once))
-                && matches!(resource.item, ResourceItem::Login { .. })
+                && matches!(had.resource.item, ResourceItem::Login { .. })
             {
-                of_this_call.add(resource);
+                of_this_call.add(had);
                 continue;
             }
-            // Two calls made at once may each have named it.
-            let mut taken = self.taken();
-            if !taken.contains(&resource) {
-                taken.push(resource);
-            }
-            drop(taken);
+            self.take(had);
             self.state.sandbox_grants.changed();
         }
         Ok(of_this_call)
@@ -250,10 +272,11 @@ impl TurnAccess {
 
     /// `named` as this machine has it: the one place that says which kinds of
     /// thing a call can name here, and what its name comes to.
-    async fn settle(
+    fn settle(
         &self,
         named: &Resource,
         call: NamingCall<'_>,
+        logins: &StoredLogins,
     ) -> Result<Resource, RefusedBecause> {
         if named.machine.is_some() || !call.here {
             return Err(RefusedBecause::NotOffered);
@@ -272,7 +295,7 @@ impl TurnAccess {
                 let path = path_text(&path).ok_or(RefusedBecause::NotOffered)?;
                 Ok(Resource::folder(path, *access))
             }
-            ResourceItem::Login { name } => self.settle_login(name).await,
+            ResourceItem::Login { name, .. } => logins.settle(name),
             ResourceItem::Tool { .. }
             | ResourceItem::Setting { .. }
             | ResourceItem::Site { .. }
@@ -397,14 +420,23 @@ impl TurnAccess {
         access: &RunAccess,
     ) -> ToolError {
         let mut refusal = refusal(call.tool, lacks, access);
-        self.name_open_logins(&mut refusal, access).await;
+        self.name_open_logins(&mut refusal).await;
         ToolError::ResourceRefused {
             name: call.tool.name().to_owned(),
             refusal: Box::new(refusal),
         }
     }
 
-    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<Resource>> {
+    /// Keep `had` with the turn. Two calls made at once may each have named
+    /// it.
+    fn take(&self, had: Taken) {
+        let mut taken = self.taken();
+        if !taken.contains(&had) {
+            taken.push(had);
+        }
+    }
+
+    fn taken(&self) -> std::sync::MutexGuard<'_, Vec<Taken>> {
         self.taken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -505,7 +537,15 @@ impl TurnAccess {
             .into_iter()
             .chain(&self.agent_config.tool_output_directory)
             .filter_map(|path| folder(path, LocationAccess::Write))
-            .chain(self.taken().iter().cloned())
+            .chain(
+                // The logins among them are had as far as the list of logins
+                // says (`add_logins`).
+                self.taken()
+                    .iter()
+                    .map(|taken| &taken.resource)
+                    .filter(|resource| !matches!(resource.item, ResourceItem::Login { .. }))
+                    .cloned(),
+            )
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;
         let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
@@ -520,6 +560,7 @@ impl TurnAccess {
             workspaces,
             held,
             own,
+            logins_unread: false,
             handed_on: self.handed_on.clone().map(Box::new),
         }
     }

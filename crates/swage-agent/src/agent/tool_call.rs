@@ -184,6 +184,7 @@ impl Agent {
                             {
                                 ApprovalGateOutcome::Approved { scope } => {
                                     // Approved — proceed with normal dispatch.
+                                    admission.allow();
                                     crate::approval::with_user_approval_note(
                                         self.dispatch_tool_call_in_turn(
                                             call,

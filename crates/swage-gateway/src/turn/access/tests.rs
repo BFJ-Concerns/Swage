@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::hosting::LoginDetails;
 use swage_storage::store::{SessionStore, TopicStore};
 use swage_tool::context::MockToolContext;
 use swage_tool::dispatch::ToolDispatcher;
@@ -102,7 +103,9 @@ async fn turn(
 
     let mut config = sandboxed_turn_config();
     config.permission_preset = preset;
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let storage = Arc::new(
+        swage_storage::SqliteStorage::open(&data_root.join(crate::startup::STORE_FILE)).unwrap(),
+    );
     let topic = storage.general_scope().await.unwrap();
     let session = storage
         .create_session(swage_storage::fixtures::new_session(topic.id))
@@ -208,7 +211,9 @@ impl Turn {
     }
 
     async fn end(self) {
-        self.guard.unwrap().shutdown().await.unwrap();
+        if let Some(guard) = self.guard {
+            guard.shutdown().await.unwrap();
+        }
     }
 }
 
@@ -708,4 +713,307 @@ async fn a_yes_given_to_one_command_is_no_other_programs() {
         json!([{ "name": "login:bank", "standing": "must_ask" }])
     );
     turn.end().await;
+}
+
+/// What the program at the other end of `ask` is refused, by name.
+fn lacks(result: &Value) -> Value {
+    result[REFUSED]["lacks"].clone()
+}
+
+impl Turn {
+    /// What the person keeps with the login `id` now, changed by `change`.
+    async fn person_changes(&self, id: Uuid, change: impl FnOnce(&mut LoginDetails)) {
+        let kept = self.state.storage.get_secret(id).await.unwrap().unwrap();
+        let mut details = kept.details;
+        change(&mut details);
+        self.state
+            .secret_manager
+            .change_secret(
+                id,
+                crate::secret::ChangeSecretRequest {
+                    name: kept.name,
+                    details,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Keep the person's yes to `subject` for every conversation.
+    async fn allowed_for_good(&self, subject: QuestionSubject) {
+        self.state
+            .storage
+            .remember_answer(
+                swage_protocol::client::question::RememberedAnswer {
+                    subject,
+                    remembered_for: swage_protocol::client::question::RememberedFor::Everywhere,
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn login(&self, id: Uuid) -> Resource {
+        crate::login::resource(&self.state.storage.get_secret(id).await.unwrap().unwrap())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_ends_each_yes_given_before_it_and_none_given_after() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let must_ask = json!([{ "name": "login:bank", "standing": "must_ask" }]);
+    let fetch = format!("{ASK_FOR_LOGIN} bank value > /dev/null");
+    let printed = format!("{ASK_FOR_LOGIN} bank value");
+    let bank = turn
+        .store_login("bank", "the-bank-password", None, false)
+        .await;
+
+    // Taken by the turn, with nobody asked, and allowed for good.
+    assert_eq!(turn.shell(&fetch, &[]).await.unwrap()["success"], true);
+    let allowed = QuestionSubject::for_resource(&turn.login(bank).await);
+    turn.allowed_for_good(allowed.clone()).await;
+    turn.allowed_for_good(QuestionSubject::Secret {
+        secret_id: bank,
+        name: "bank".into(),
+        site: "https://bank.example".into(),
+    })
+    .await;
+    turn.person_changes(bank, |details| details.waits_for_yes = true)
+        .await;
+    let refused = turn.shell(&printed, &[]).await.unwrap();
+    assert_eq!(lacks(&refused), must_ask, "{refused}");
+    let kept = turn.state.storage.every_remembered_answer().await.unwrap();
+    assert!(kept.is_empty(), "{kept:?}");
+
+    // A yes given since the mark counts as it was given, and a change to
+    // something else ends nothing.
+    turn.allowed_for_good(allowed).await;
+    turn.person_changes(bank, |details| details.purpose = Some("money".into()))
+        .await;
+    assert_eq!(turn.shell(&fetch, &[]).await.unwrap()["success"], true);
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_takes_nothing_over_from_another_of_its_name() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let bank = turn
+        .store_login("bank", "the-bank-password", None, false)
+        .await;
+    let fetch = format!("{ASK_FOR_LOGIN} bank value > /dev/null");
+    assert_eq!(turn.shell(&fetch, &[]).await.unwrap()["success"], true);
+    turn.state.secret_manager.remove_secret(bank).await.unwrap();
+
+    turn.store_login("bank", "another-password", None, true)
+        .await;
+    let refused = turn
+        .shell(&format!("{ASK_FOR_LOGIN} bank value"), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        lacks(&refused),
+        json!([{ "name": "login:bank", "standing": "must_ask" }]),
+        "{refused}"
+    );
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_logins_that_cannot_be_read_gives_none() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    for preset in [
+        PermissionPreset::Unrestricted,
+        PermissionPreset::UnrestrictedButAsks,
+        PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::Workspace,
+    ] {
+        let Some(turn) = turn(preset, None).await else {
+            return;
+        };
+        let bank = turn
+            .store_login("bank", "the-bank-password", Some(&["accounts"]), true)
+            .await;
+        let bank = turn.login(bank).await;
+        let access = TurnAccess {
+            state: turn.state.clone(),
+            config: {
+                let mut config = sandboxed_turn_config();
+                config.permission_preset = preset;
+                config
+            },
+            agent_config: AgentConfig::new("gateway"),
+            session_metadata: None,
+            topic_id: None,
+            active_workspace_attachment_id: None,
+            session_id: None,
+            handed_on: None,
+            taken: Default::default(),
+            logins: Default::default(),
+        };
+        let store = turn.state.config_root.join(crate::startup::STORE_FILE);
+        rusqlite::Connection::open(store)
+            .unwrap()
+            .execute("UPDATE secrets SET created_at = 'unreadable'", [])
+            .unwrap();
+        assert!(turn.state.secret_manager.usable_logins().await.is_err());
+        assert_eq!(
+            access.now().await.standing(&bank),
+            Standing::CannotHave,
+            "{preset:?}"
+        );
+        assert!(
+            access.offered_logins().await.is_err(),
+            "an agent that asks is not told that there are none"
+        );
+        turn.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_a_program_was_given_stays_blanked_while_the_program_can_print_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let own = turn.own.display();
+    for how in ["revoked", "removed", "replaced", "ended"] {
+        let value = format!("the-{how}-password");
+        let id = turn.store_login(how, &value, None, false).await;
+        let holds = format!(
+            "cd '{own}'; held=\"$({ASK_FOR_LOGIN} {how} value)\"; touch {how}-held\n\
+             until [ -e {how}-gone ]; do sleep 0.05; done; echo \"holds $held\""
+        );
+        let goes = async {
+            while !turn.own.join(format!("{how}-held")).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let secrets = &turn.state.secret_manager;
+            match how {
+                "revoked" => drop(secrets.revoke_secret(id).await.unwrap()),
+                "removed" => drop(secrets.remove_secret(id).await.unwrap()),
+                "replaced" => drop(
+                    secrets
+                        .rotate_secret(
+                            id,
+                            crate::secret::RotateSecretRequest {
+                                value: Some("a-newer-password".into()),
+                                external_reference: None,
+                                metadata: None,
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                ),
+                _ => {
+                    let store = turn.state.config_root.join(crate::startup::STORE_FILE);
+                    rusqlite::Connection::open(store)
+                        .unwrap()
+                        .execute(
+                            "UPDATE secrets SET kept_until_kind = 'date', kept_until = ?2
+                             WHERE id = ?1",
+                            [id.to_string(), "2026-01-01T00:00:00+00:00".into()],
+                        )
+                        .unwrap();
+                    secrets.remove_ended().await.unwrap();
+                }
+            }
+            std::fs::write(turn.own.join(format!("{how}-gone")), "").unwrap();
+        };
+        let (result, ()) = tokio::join!(turn.shell(&holds, &[]), goes);
+        let mut result = result.unwrap().to_string();
+        assert!(result.contains("holds"), "{result}");
+        let masked = turn.state.storage.registered_secret_values();
+        masked.mask(&mut result);
+        assert!(!result.contains(&value), "{how}: {result}");
+    }
+    turn.end().await;
+}
+
+/// An agent is shown a login as `login:` and its name, and a login can be
+/// called `login:` and another's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_is_fetched_under_the_name_an_agent_is_shown_for_it() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    turn.store_login("login:mail", "the-other-password", None, false)
+        .await;
+    turn.store_login("mail", "the-mail-password", None, false)
+        .await;
+    let result = turn
+        .shell(
+            &format!(
+                "[ \"$({ASK_FOR_LOGIN} login:mail value)\" = the-mail-password ] && echo mails\n\
+                 [ \"$({ASK_FOR_LOGIN} login:login:mail value)\" = the-other-password ] && echo others"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let output = result["output"].as_str().unwrap();
+    assert!(output.contains("mails"), "{result}");
+    assert!(output.contains("others"), "{result}");
+    turn.end().await;
+}
+
+/// The person's password store can take a minute to be unlocked. The turn is
+/// over when it is over, and nothing is given after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_that_still_waits_does_not_keep_the_turns_logins_open() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::Unrestricted, None).await else {
+        return;
+    };
+    let asked = turn.own.join("asked");
+    turn.state
+        .secret_manager
+        .store_secret(swage_storage::NewSecretRecord {
+            id: Uuid::new_v4(),
+            name: "mail".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::COMMAND_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            external_reference: Some(format!("touch '{}'; sleep 20", asked.display())),
+            metadata: json!({}),
+            value: None,
+            details: Default::default(),
+        })
+        .await
+        .unwrap();
+    let result = turn
+        .shell("echo \"at $SWAGE_LOGIN_SOCKET\"", &[])
+        .await
+        .unwrap();
+    let output = result["output"].as_str().unwrap();
+    let socket = PathBuf::from(output.trim().strip_prefix("at ").unwrap());
+    let mut program = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut program, b"{\"name\":\"mail\",\"part\":\"value\"}\n")
+        .await
+        .unwrap();
+    for _ in 0..250 {
+        if asked.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(asked.exists(), "the store is being asked");
+    let Turn {
+        dispatcher, guard, ..
+    } = turn;
+    if let Some(guard) = guard {
+        guard.shutdown().await.unwrap();
+    }
+    drop(dispatcher);
+    assert!(!socket.exists(), "nothing is given once the run has ended");
 }

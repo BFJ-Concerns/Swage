@@ -188,7 +188,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                     ResourceItem::Folder { path: text, .. }
                     | ResourceItem::LocalService { path: text }
                     | ResourceItem::Tool { name: text }
-                    | ResourceItem::Login { name: text }
+                    | ResourceItem::Login { name: text, .. }
                     | ResourceItem::Setting { name: text }
                     | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
                     ResourceItem::Administrator | ResourceItem::Unconfined => false,

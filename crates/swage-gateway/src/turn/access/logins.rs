@@ -5,21 +5,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use swage_core::secret_masking::HeldSecretValue;
 use swage_core::{GatewayError, SandboxError, ToolError};
+use swage_protocol::client::question::QuestionSubject;
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
 };
-use swage_protocol::hosting::{LoginFetchRequest, LoginFetchResponse, LoginPart};
+use swage_protocol::hosting::{LoginFetchRequest, LoginPart};
 use swage_storage::SecretRecord;
 use swage_tool::context::ToolContext;
 use swage_tool::run_access::{NEEDS, REFUSED, RunAccess, names_needs};
 use swage_tool::tool::Tool;
 
-use super::{Decision, NamedBy, NamingCall, TurnAccess, lacked};
-use crate::login::{
-    CALL_ENV, LoginServer, NoLogin, PROGRAM, add_to, name_asked_for, named, resource,
-};
-use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, is_login};
+use super::{Decision, NamedBy, NamingCall, Taken, TurnAccess, lacked};
+use crate::login::{CALL_ENV, LoginServer, PROGRAM, add_to, name_asked_for, named, resource};
+use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, SecretManager, is_login};
 use crate::turn::Uuid;
 
 /// What a turn keeps for its programs' logins until it ends.
@@ -34,7 +34,78 @@ pub(in crate::turn) struct TurnLogins {
     refused: Mutex<Vec<LackedResource>>,
     /// What the person allowed once to each call now running, by the id the
     /// call's programs ask with.
-    allowed_once: Mutex<HashMap<Uuid, Vec<Resource>>>,
+    allowed_once: Mutex<HashMap<Uuid, Vec<Taken>>>,
+    /// The one-time codes the turn was given, masked for as long as something
+    /// of it can print one.
+    codes: Mutex<Vec<HeldSecretValue>>,
+}
+
+/// One reading of the logins that can be used, or why they could not be read.
+pub(super) struct StoredLogins(Result<Vec<SecretRecord>, String>);
+
+impl StoredLogins {
+    fn list(&self) -> &[SecretRecord] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    /// The login `resource` names, by its id.
+    fn record(&self, resource: &Resource) -> Option<&SecretRecord> {
+        let ResourceItem::Login { id: Some(id), .. } = &resource.item else {
+            return None;
+        };
+        self.list().iter().find(|login| login.id == *id)
+    }
+
+    pub(super) fn times_marked(&self, resource: &Resource) -> Option<u32> {
+        self.record(resource).map(|login| login.times_marked)
+    }
+
+    /// The login a call names, as the one stored under that name.
+    pub(super) fn settle(&self, name: &str) -> Result<Resource, RefusedBecause> {
+        match named(self.list(), name) {
+            Ok(login) => Ok(resource(login)),
+            Err(none) => Err(none.because()),
+        }
+    }
+}
+
+/// A fetch the turn may have, to be read with no hold on the turn: reading a
+/// login from the person's password store can take a minute, and the turn's
+/// way to its logins closes as soon as the turn is over.
+pub(crate) struct AdmittedFetch {
+    login: SecretRecord,
+    part: LoginPart,
+    session_id: Option<Uuid>,
+    used: Value,
+    secrets: Arc<SecretManager>,
+}
+
+impl AdmittedFetch {
+    pub(crate) fn login(&self) -> &SecretRecord {
+        &self.login
+    }
+
+    pub(crate) async fn read(&self) -> Result<String, String> {
+        let (login, used) = (&self.login, self.used.clone());
+        match self.part {
+            LoginPart::Value => self
+                .secrets
+                .login_value(login.id, self.session_id, used)
+                .await
+                .map(|resolved| resolved.value)
+                .map_err(in_words),
+            LoginPart::Username => {
+                let username = login.details.username.clone().ok_or_else(|| {
+                    format!("no user name is kept with the login \"{}\"", login.name)
+                })?;
+                self.secrets
+                    .record_username_given(login, self.session_id, used)
+                    .await
+                    .map_err(in_words)?;
+                Ok(username)
+            }
+        }
+    }
 }
 
 /// The logins the person allowed once to one call. A program that has
@@ -51,7 +122,7 @@ impl<'a> LoginsOfOneCall<'a> {
         Self { access, call: None }
     }
 
-    pub(super) fn add(&mut self, login: Resource) {
+    pub(super) fn add(&mut self, login: Taken) {
         let call = *self.call.get_or_insert_with(Uuid::new_v4);
         lock(&self.access.logins.allowed_once)
             .entry(call)
@@ -84,6 +155,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The logins among `had` that no mark has ended the hold on since.
+fn still_had(had: &[Taken], logins: &StoredLogins) -> Vec<Resource> {
+    had.iter()
+        .filter(|had| {
+            had.times_marked.is_some() && had.times_marked == logins.times_marked(&had.resource)
+        })
+        .map(|had| had.resource.clone())
+        .collect()
 }
 
 /// An error's own words, without the kind the gateway files it under.
@@ -134,42 +215,36 @@ impl TurnAccess {
         }
     }
 
-    /// The logins that can be used now. A list that cannot be read opens
-    /// none: a login is then found by no name.
-    async fn stored_logins(&self) -> Vec<SecretRecord> {
-        match self.state.secret_manager.usable_logins().await {
-            Ok(logins) => logins,
-            Err(error) => {
-                tracing::warn!(%error, "the stored logins cannot be read, so this turn has none");
-                Vec::new()
-            }
+    /// The logins that can be used now.
+    pub(super) async fn stored_logins(&self) -> StoredLogins {
+        let logins = self.state.secret_manager.usable_logins().await;
+        if let Err(error) = &logins {
+            tracing::warn!(%error, "the stored logins cannot be read, so this turn has none");
         }
+        StoredLogins(logins.map_err(in_words))
     }
 
-    /// Add to `access` what the person decided about each login.
-    pub(super) async fn add_logins(&self, access: &mut RunAccess) {
-        add_to(
-            access,
-            &self.stored_logins().await,
-            &self.agent_config.agent_id,
-        );
+    /// How often the login `resource` names has been marked by now.
+    pub(super) async fn marked_now(&self, resource: &Resource) -> Option<u32> {
+        self.stored_logins().await.times_marked(resource)
     }
 
-    /// The login a call names, under the name it is stored by.
-    pub(super) async fn settle_login(&self, name: &str) -> Result<Resource, RefusedBecause> {
-        match named(&self.stored_logins().await, name) {
-            Ok(login) => Ok(resource(login)),
-            Err(NoLogin::Unknown) => Err(RefusedBecause::NotFound),
-            Err(NoLogin::Several | NoLogin::KeptFor(_)) => Err(RefusedBecause::NotOffered),
-        }
+    /// Add to `access` what the person decided about each of `logins`, and
+    /// those the turn has that no mark has ended its hold on. Where the list
+    /// could not be read nobody knows what they decided, so none is had.
+    pub(super) fn add_logins(&self, access: &mut RunAccess, logins: &StoredLogins) {
+        access.logins_unread = logins.0.is_err();
+        add_to(access, logins.list(), &self.agent_config.agent_id);
+        access.own.extend(still_had(&self.taken(), logins));
     }
 
-    /// The logins the turn may use or ask to, with how it stands with each. One
-    /// kept for a plugin or a provider is nothing an agent can use.
-    pub(crate) async fn offered_logins(&self) -> Vec<(SecretRecord, Standing)> {
-        let access = self.now().await;
-        self.stored_logins()
-            .await
+    /// The logins the turn may use or ask to, with how it stands with each, or
+    /// why they could not be read. One kept for a plugin or a provider is
+    /// nothing an agent can use.
+    pub(crate) async fn offered_logins(&self) -> Result<Vec<(SecretRecord, Standing)>, String> {
+        let (access, logins) = self.now_with_logins().await;
+        Ok(logins
+            .0?
             .into_iter()
             .filter(|login| [GLOBAL_SCOPE, SITE_SCOPE].contains(&login.scope_kind.as_str()))
             .map(|login| {
@@ -177,63 +252,54 @@ impl TurnAccess {
                 (login, standing)
             })
             .filter(|(_, standing)| *standing != Standing::CannotHave)
-            .collect()
+            .collect())
     }
 
     /// The names of the logins a program of the turn can fetch now.
-    async fn open_logins(&self, access: &RunAccess) -> Vec<String> {
-        let logins = self.stored_logins().await;
+    async fn open_logins(&self) -> Vec<String> {
+        let (access, logins) = self.now_with_logins().await;
+        let logins = logins.list();
         logins
             .iter()
-            .filter(|login| named(&logins, &login.name).is_ok())
+            .filter(|login| named(logins, &login.name).is_ok())
             .map(resource)
             .filter(|login| matches!(access.standing(login), Standing::Has | Standing::CanTake))
             .map(|login| login.to_string())
             .collect()
     }
 
-    /// Answer a program of the turn that asks for a login. The one rule says
-    /// whether the turn may use it. Nobody is asked here, since a program
-    /// cannot wait on a person as a call can: a login that waits for a yes is
-    /// had by naming it with the call that runs the program.
-    pub(crate) async fn fetch_login(&self, asked: &LoginFetchRequest) -> LoginFetchResponse {
+    /// Settle whether a program of the turn is given the login it asks for. The
+    /// one rule says whether the turn may use it. Nobody is asked here, since a
+    /// program cannot wait on a person as a call can: a login that waits for a
+    /// yes is had by naming it with the call that runs the program.
+    pub(crate) async fn admit_fetch(
+        &self,
+        asked: &LoginFetchRequest,
+    ) -> Result<AdmittedFetch, String> {
         let run = lock(&self.logins.run).unwrap_or(RunningIn {
             session_id: self.session_id,
             turn_id: None,
         });
-        match self.fetched(asked, run).await {
-            Ok(value) => LoginFetchResponse::Given(value),
-            Err(why) => LoginFetchResponse::Refused(why),
-        }
-    }
-
-    async fn fetched(&self, asked: &LoginFetchRequest, run: RunningIn) -> Result<String, String> {
-        let logins = self
-            .state
-            .secret_manager
-            .usable_logins()
-            .await
-            .map_err(in_words)?;
-        let name = name_asked_for(&logins, &asked.name);
-        let login = match named(&logins, name) {
+        let (mut access, stored) = self.now_with_logins().await;
+        let logins = stored.0.as_deref().map_err(Clone::clone)?;
+        let name = name_asked_for(logins, &asked.name);
+        let login = match named(logins, name) {
             Ok(login) => login,
             Err(none) => {
-                let because = match none {
-                    NoLogin::Unknown => RefusedBecause::NotFound,
-                    NoLogin::Several | NoLogin::KeptFor(_) => RefusedBecause::NotOffered,
-                };
-                let named = Resource::here(ResourceItem::Login { name: name.into() });
-                self.refuse_a_fetch(&named, Standing::CannotHave, Some(because), run)
+                let named = Resource::here(ResourceItem::Login {
+                    name: name.into(),
+                    id: None,
+                });
+                self.refuse_a_fetch(&named, Standing::CannotHave, Some(none.because()), run)
                     .await?;
                 return Err(format!("{}: {named}", none.says(name)));
             }
         };
         let wanted = resource(login);
-        let mut access = self.now().await;
         if let Some(call) = asked.call
             && let Some(allowed) = lock(&self.logins.allowed_once).get(&call)
         {
-            access.own.extend(allowed.iter().cloned());
+            access.own.extend(still_had(allowed, &stored));
         }
         let standing = access.standing(&wanted);
         match standing {
@@ -241,10 +307,10 @@ impl TurnAccess {
             Standing::CanTake => {
                 self.record_named(&wanted, standing, &Decision::Taken, run.asking())
                     .await?;
-                let mut taken = self.taken();
-                if !taken.contains(&wanted) {
-                    taken.push(wanted.clone());
-                }
+                self.take(Taken {
+                    resource: wanted,
+                    times_marked: Some(login.times_marked),
+                });
             }
             Standing::MustAsk | Standing::CannotHave => {
                 self.refuse_a_fetch(&wanted, standing, None, run).await?;
@@ -262,23 +328,21 @@ impl TurnAccess {
             "agent_id": self.agent_config.agent_id,
             "turn_id": run.turn_id,
         });
-        let manager = &self.state.secret_manager;
-        match asked.part {
-            LoginPart::Value => manager
-                .login_value(login.id, run.session_id, used)
-                .await
-                .map(|resolved| resolved.value)
-                .map_err(in_words),
-            LoginPart::Username => {
-                let username = login.details.username.clone().ok_or_else(|| {
-                    format!("no user name is kept with the login \"{}\"", login.name)
-                })?;
-                manager
-                    .record_username_given(login, run.session_id, used)
-                    .await
-                    .map_err(in_words)?;
-                Ok(username)
-            }
+        Ok(AdmittedFetch {
+            login: login.clone(),
+            part: asked.part,
+            session_id: run.session_id,
+            used,
+            secrets: Arc::clone(&self.state.secret_manager),
+        })
+    }
+
+    /// Keep a value the turn is about to be given masked while the turn goes
+    /// on, where it is a one-time code. Any other stays masked in any case.
+    pub(crate) fn keep_masked(&self, login: &SecretRecord, value: &str) {
+        if crate::secret::gives_one_time_codes(login) {
+            let masked = self.state.storage.registered_secret_values();
+            lock(&self.logins.codes).push(masked.hold(value));
         }
     }
 
@@ -289,10 +353,13 @@ impl TurnAccess {
         login: &SecretRecord,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
-        let access = self.now().await;
+        if !is_login(login) {
+            return Ok(());
+        }
+        let (access, _) = self.now_with_logins().await;
         let wanted = resource(login);
         let standing = access.standing(&wanted);
-        if !is_login(login) || standing != Standing::CannotHave {
+        if standing != Standing::CannotHave {
             return Ok(());
         }
         self.record(&wanted, standing, &Decision::Refused(None), call)
@@ -301,26 +368,33 @@ impl TurnAccess {
         Err(self.refused(call, lacks, &access).await)
     }
 
-    /// Settle that `call` may enter `login` in a page. Which sites it may go
-    /// to is settled before this, and `asked` says that the person was asked
-    /// about this very use. One this turn has no word on is entered as the
-    /// browser's own questions leave it. A yes is for this entry alone, unless
-    /// the person had it remembered.
+    /// Settle that `call` may enter `login` in a page, which is the `entry`
+    /// the browser's own questions ask about. Which sites it may go to is
+    /// settled before this. One this turn has no word on is entered as those
+    /// questions leave it. One the person marked waits for their yes to this
+    /// very entry, given for this call or remembered: a call can pass its
+    /// review in a turn that nobody attends, or by an answer that was
+    /// forgotten since the turn began.
     pub(crate) async fn sign_in_with(
         &self,
         login: &SecretRecord,
-        asked: bool,
+        entry: &QuestionSubject,
         call: NamingCall<'_>,
     ) -> Result<(), ToolError> {
         if !is_login(login) {
             return Ok(());
         }
-        let access = self.now().await;
+        let (access, logins) = self.now_with_logins().await;
         let wanted = resource(login);
+        // What the call was settled by may have changed since it was read.
+        let marked = match logins.record(&wanted) {
+            Some(login) => login.details.waits_for_yes,
+            None => login.details.waits_for_yes || access.logins_unread,
+        };
         let standing = access.standing(&wanted);
         let decision = match standing {
             Standing::CannotHave => Decision::Refused(None),
-            Standing::MustAsk if login.details.waits_for_yes && !asked => {
+            Standing::MustAsk if marked && !self.allowed_entry(entry, call).await => {
                 self.ask(&wanted, call).await
             }
             _ => return Ok(()),
@@ -331,6 +405,23 @@ impl TurnAccess {
             return Err(self.refused(call, lacks, &access).await);
         }
         Ok(())
+    }
+
+    /// Whether the person said yes to `entry`, for `call` or for longer.
+    async fn allowed_entry(&self, entry: &QuestionSubject, call: NamingCall<'_>) -> bool {
+        let for_this_call = call
+            .ctx
+            .call_admission()
+            .and_then(|admission| admission.allowed());
+        if for_this_call.is_some_and(|allowed| allowed.covers(entry)) {
+            return true;
+        }
+        let session_id = call.ctx.session_id().parse().ok().or(self.session_id);
+        crate::question::SessionAnswers::load(&self.state, session_id, self.topic_id)
+            .await
+            .subjects()
+            .iter()
+            .any(|allowed| allowed.covers(entry))
     }
 
     /// Record a refused fetch and keep it for the result of the command whose
@@ -367,11 +458,10 @@ impl TurnAccess {
         if lacks.is_empty() {
             return;
         }
-        let access = self.now().await;
         let mut refusal: ResourceRefusal =
             serde_json::from_value(result[REFUSED].clone()).unwrap_or_default();
         refusal.lacks.extend(lacks);
-        self.name_open_logins(&mut refusal, &access).await;
+        self.name_open_logins(&mut refusal).await;
         refusal.name_in = names_needs(tool).then(|| NEEDS.to_owned());
         if let (Some(result), Ok(refusal)) = (result.as_object_mut(), serde_json::to_value(refusal))
         {
@@ -381,7 +471,7 @@ impl TurnAccess {
 
     /// Say in `refusal` which logins are open instead, where it is a login
     /// the call lacked: what is open is named by the kinds that were lacked.
-    pub(super) async fn name_open_logins(&self, refusal: &mut ResourceRefusal, access: &RunAccess) {
+    pub(super) async fn name_open_logins(&self, refusal: &mut ResourceRefusal) {
         let is_login = |lacked: &LackedResource| lacked.name.starts_with("login:");
         if !refusal.lacks.iter().any(is_login) {
             return;
@@ -389,7 +479,7 @@ impl TurnAccess {
         if refusal.lacks.iter().all(is_login) {
             refusal.open.clear();
         }
-        refusal.open.extend(self.open_logins(access).await);
+        refusal.open.extend(self.open_logins().await);
     }
 }
 

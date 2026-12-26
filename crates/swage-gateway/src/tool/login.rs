@@ -135,6 +135,10 @@ async fn list(gateway: &GatewayToolContext, outside: &str) -> Result<Value, Tool
     let logins = access
         .offered_logins()
         .await
+        .map_err(|why| ToolError::ExecutionFailed {
+            name: TOOL.into(),
+            message: format!("the stored logins cannot be read: {why}"),
+        })?
         .into_iter()
         .map(|(login, standing)| {
             let mut entry = json!({
