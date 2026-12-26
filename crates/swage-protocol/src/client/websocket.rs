@@ -496,9 +496,11 @@ pub enum ServerEvent {
         queued_id: Uuid,
         message: super::conversation::MessageView,
     },
-    /// The saved request and its turn state. The view adopts it when the
-    /// turn ends or when inbound hooks rewrite a queued request. Match by
-    /// the originating client ID if present, or by the saved message ID.
+    /// The saved request and its turn state, sent as soon as the gateway
+    /// holds the message and its attachments, again when its turn ends,
+    /// and when inbound hooks rewrite a queued request.
+    /// Match by the originating client ID if present, or by the saved
+    /// message ID.
     RequestRecorded {
         session_id: Uuid,
         message: super::conversation::MessageView,

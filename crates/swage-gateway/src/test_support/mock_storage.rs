@@ -3915,15 +3915,11 @@ impl MessageStore for MockStorage {
                     }
                 }
             }
-            swage_storage::QueuedInputAdmission::Refused => {
-                for message in db.messages.iter_mut().filter(|message| awaiting(message)) {
-                    message.attachments.clear();
-                }
-            }
             swage_storage::QueuedInputAdmission::Discarded => {
                 db.messages.retain(|message| !awaiting(message));
             }
-            swage_storage::QueuedInputAdmission::Unreached => {}
+            swage_storage::QueuedInputAdmission::Refused
+            | swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -4030,7 +4026,6 @@ impl MessageStore for MockStorage {
                 swage_storage::QueuedMessageRefusal::Kept => {
                     if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
                         row.turn_id = Some(refused.id);
-                        row.attachments.clear();
                     }
                 }
                 swage_storage::QueuedMessageRefusal::Discarded => {

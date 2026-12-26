@@ -240,6 +240,18 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
+            if state
+                .turn_shutdown_started
+                .load(std::sync::atomic::Ordering::Acquire)
+                || state.shutdown_signal.is_cancelled()
+            {
+                let _ = tx.send(ServerEvent::MessageRefused {
+                    client_id,
+                    code: error_codes::REQUEST_FAILED.to_string(),
+                    message: "Your message was not sent, because the gateway is shutting down. Send it again once it is back.".to_string(),
+                });
+                return;
+            }
             let model_choice = normalise_selected_model_id(selected_model_id);
 
             // The send fails and nothing else does: a turn already

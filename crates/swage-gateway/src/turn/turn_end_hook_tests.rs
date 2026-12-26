@@ -563,9 +563,9 @@ async fn a_settled_child_dropped_before_its_telling_is_told_to_the_end_hook() {
         .expect("the child's thread takes its next turn");
 }
 
-/// A configuration whose catalogue serves `first`, its default, and
-/// `second`.
-fn two_model_config() -> swage_config::ResolvedConfig {
+/// A configuration whose catalogue serves `first`, its default, `second`
+/// and `third`.
+fn three_model_config() -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
     config.sandbox.enabled = false;
     config
@@ -573,7 +573,7 @@ fn two_model_config() -> swage_config::ResolvedConfig {
         .entries
         .insert("local".into(), Default::default());
     config.models.default = "first".into();
-    for key in ["first", "second"] {
+    for key in ["first", "second", "third"] {
         config.models.entries.insert(
             key.into(),
             swage_config::ModelEndpointConfig {
@@ -594,7 +594,7 @@ async fn end_hooks_resolved_after_a_turn_ended_read_its_conversations_model() {
     let (state, session_id) = gateway_with_end_hook_under(
         root.path(),
         Arc::new(crate::test_support::MockProvider::new(Vec::new())),
-        two_model_config(),
+        three_model_config(),
     )
     .await;
     state
@@ -635,7 +635,7 @@ async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
         Arc::new(crate::test_support::MockProvider::new(
             crate::test_support::provider_witness_chunks(),
         )),
-        two_model_config(),
+        three_model_config(),
     )
     .await;
     let session = state
@@ -670,7 +670,8 @@ async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
         .unwrap();
 
     let graph = state.turn_graph.served(Some(session.topic_id)).await;
-    held.tell(&state, session_id, turn_id, graph).await;
+    held.tell(&state, session_id, turn_id, graph, ModelFrom::Session)
+        .await;
 
     let told = told_end(&state).await;
     assert_eq!(told.len(), 1, "{told:?}");
@@ -681,15 +682,15 @@ async fn a_held_turn_end_tells_the_hooks_the_turn_resolved() {
 }
 
 /// A pass whose turn ended before it resolved its end hooks has them told on
-/// the configured model, as its turn would have run, whatever model its
-/// session holds.
+/// the model its turn would have run on, whatever model its session holds:
+/// the configured one, or that of the conversation the pass follows.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_held_turn_end_nothing_was_kept_in_is_told_on_the_configured_model() {
+async fn a_held_turn_end_nothing_was_kept_in_is_told_on_the_passs_model() {
     let root = tempfile::tempdir().unwrap();
     let (state, session_id) = gateway_with_end_hook_under(
         root.path(),
         Arc::new(crate::test_support::MockProvider::new(Vec::new())),
-        two_model_config(),
+        three_model_config(),
     )
     .await;
     let session = state
@@ -711,17 +712,33 @@ async fn a_held_turn_end_nothing_was_kept_in_is_told_on_the_configured_model() {
         .await
         .unwrap();
 
-    let graph = state.turn_graph.served(Some(session.topic_id)).await;
-    HeldTurnEnd::default()
-        .tell(&state, session_id, turn_id, graph)
-        .await;
+    let followed = state
+        .storage
+        .create_session(new_session(session.topic_id))
+        .await
+        .unwrap();
+    state
+        .storage
+        .set_session_selected_model(followed.id, Some("third".into()))
+        .await
+        .unwrap();
+
+    for model_from in [
+        ModelFrom::AgentConfiguration,
+        ModelFrom::Conversation(followed.id),
+    ] {
+        let graph = state.turn_graph.served(Some(session.topic_id)).await;
+        HeldTurnEnd::default()
+            .tell(&state, session_id, turn_id, graph, model_from)
+            .await;
+    }
 
     let told = told_end(&state).await;
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(
-        told[0].contains(&format!("ended {turn_id} failed on first")),
-        "{told:?}"
-    );
+    assert_eq!(told.len(), 2, "{told:?}");
+    for model in ["first", "third"] {
+        let expected = format!("ended {turn_id} failed on {model}\"");
+        assert!(told.iter().any(|said| said.contains(&expected)), "{told:?}");
+    }
 }
 
 /// Hold the first completion before it leaves. The end hook's request

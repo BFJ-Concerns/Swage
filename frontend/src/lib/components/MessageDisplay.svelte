@@ -379,6 +379,8 @@
   );
   const recordedFailure = $derived(
     messages.at(-1)?.failure_message === turnError?.message ||
+    (turnError?.code === "gateway_shutdown" &&
+      (messages.at(-1)?.turn_state === "interrupted" || messages.at(-1)?.turn_state === "completed")) ||
     (turnError?.code === "provider_refused" &&
       messages.at(-1)?.origin === "platform" && messages.at(-1)?.turn_state === "refused"),
   );
@@ -1054,7 +1056,9 @@
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
+                    retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
+                  }
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"
@@ -1114,7 +1118,9 @@
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+        {#if !interrupted}
+          <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+        {/if}
       </div>
       <details><summary>Full error</summary><pre>{detail}</pre></details>
     </div>

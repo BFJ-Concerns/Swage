@@ -5,6 +5,7 @@ use swage_core::{
     ChatMessage, DispatchContextComposition, MessageStatus, Role, ScopeLocation, StreamChunk,
 };
 use swage_hook::{Hook, HookEvent, HookOutcome, HookRegistration, HookRegistry};
+use swage_protocol::client::turn::MessageAttachment;
 use swage_storage::model::NewAgentMessage;
 use swage_storage::store::{AgentMessageStore, ThreadStore, TurnStore};
 use swage_tool::session_policy::TurnAttendance;
@@ -986,7 +987,7 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
     .expect("the provider's failure ends the turn, not the request");
 
     let message = std::iter::from_fn(|| events.try_recv().ok())
-        .find_map(|event| match event {
+        .filter_map(|event| match event {
             ServerEvent::RequestRecorded { message, .. }
                 if message.client_id == Some(client_id) =>
             {
@@ -994,6 +995,7 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
             }
             _ => None,
         })
+        .last()
         .expect("the client learns what its request became");
     assert_eq!(message.content, "Hello");
     assert!(message.turn_id.is_some());
@@ -1009,7 +1011,8 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
 
 /// A person's message refused at admission — here by an agent configuration
 /// file that cannot be read — reads after a reload as it did live: the
-/// message stays in the conversation, and its turn carries the cause.
+/// message stays in the conversation with its picture, and its turn carries
+/// the cause.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     let root = tempfile::tempdir().unwrap();
@@ -1024,9 +1027,31 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
 
-    let error = process_person_turn(&state, session_id, None, TurnInput::text("Hello"))
-        .await
-        .expect_err("an unreadable agent configuration refuses the turn");
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let picture = MessageAttachment::ImageUrl {
+        url: "data:image/png;base64,aGVsbG8=".into(),
+    };
+    let client_id = Uuid::new_v4();
+    let error = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::with_attachments("Hello", vec![picture.clone()]).with_client_id(Some(client_id)),
+    )
+    .await
+    .expect_err("an unreadable agent configuration refuses the turn");
+    let announced = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::RequestRecorded { message, .. }
+                if message.client_id == Some(client_id) =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("the view hears that its message is kept");
+    assert_eq!(announced.attachments, vec![picture.clone()]);
 
     let thread = crate::thread_selection::resolve_thread_for_session(
         state.storage.as_ref(),
@@ -1046,6 +1071,7 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
         .unwrap();
     assert_eq!(view.role, "user");
     assert_eq!(view.content, "Hello");
+    assert_eq!(view.attachments, vec![picture]);
     assert_eq!(
         view.turn_state,
         Some(swage_protocol::client::conversation::TurnState::Failed)
@@ -1082,6 +1108,13 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
         .collect();
     assert!(sent.iter().any(|text| text.contains("Again")), "{sent:?}");
     assert!(!sent.iter().any(|text| text.contains("Hello")), "{sent:?}");
+    assert!(
+        !requests[0]
+            .messages
+            .iter()
+            .any(|message| message.carries_images()),
+        "the refused picture is no part of the next request"
+    );
 }
 
 /// A tool that runs and fails every time, as a test command does while the
