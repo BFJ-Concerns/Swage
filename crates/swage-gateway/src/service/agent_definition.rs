@@ -278,12 +278,14 @@ pub(crate) fn stored_definition(
 /// Create or replace a durable agent definition, recorded.
 pub async fn upsert_agent_definition(
     state: &AppState,
-    definition: NewAgentDefinition,
+    mut definition: NewAgentDefinition,
     source: &str,
     session_id: Option<Uuid>,
 ) -> Result<AgentDefinitionChange, GatewayError> {
     validate_definition(&definition)?;
-    require_configured_model(state, definition.model_id.as_deref())?;
+    if let Some(model_id) = &mut definition.model_id {
+        *model_id = configured_model_key(state, model_id)?;
+    }
 
     let prior = snapshot_definition(state, &definition.id, definition.topic_id).await?;
     let action_word = if prior.is_some() {
@@ -453,26 +455,16 @@ pub fn validate_definition(definition: &NewAgentDefinition) -> Result<(), Gatewa
     Ok(())
 }
 
-/// A model preference names an entry of the live catalogue. A definition
-/// preferring a model nobody configured would be applied as the default
-/// with only a log line to say so, which is how an agent asked for on one
-/// model quietly runs on another; refusing here, with the ids that would
-/// be accepted, keeps the preference honest at every authoring surface.
-fn require_configured_model(state: &AppState, model_id: Option<&str>) -> Result<(), GatewayError> {
-    let Some(model_id) = model_id else {
-        return Ok(());
-    };
+/// Accept the name at authoring time but store the catalogue key that
+/// turns use, so renaming a model cannot redirect a saved agent.
+fn configured_model_key(state: &AppState, model_id: &str) -> Result<String, GatewayError> {
     let catalogue = state.active_config().models;
-    if catalogue
-        .lookup(model_id)
-        .map_err(|_| {
-            GatewayError::ValidationError(format!(
-                "Several models are named '{model_id}'. Use the model key instead."
-            ))
-        })?
-        .is_some()
-    {
-        return Ok(());
+    if let Some((key, _)) = catalogue.lookup(model_id).map_err(|_| {
+        GatewayError::ValidationError(format!(
+            "Several models are named '{model_id}'. Use the model key instead."
+        ))
+    })? {
+        return Ok(key.to_owned());
     }
     let mut configured: Vec<&str> = catalogue.entries.keys().map(String::as_str).collect();
     configured.sort_unstable();
@@ -546,7 +538,7 @@ mod validation_tests {
             swage_config::model::ModelEndpointConfig {
                 provider_id: "local".into(),
                 model_id: "small".into(),
-                aliases: vec!["Quick".into()],
+                aliases: vec![],
                 context_window: None,
                 generation_preset: None,
                 default_effort: None,
@@ -580,16 +572,66 @@ mod validation_tests {
             "refused definition was persisted"
         );
 
-        let mut named = definition("named");
-        named.model_id = Some("Quick".into());
-        upsert_agent_definition(&state, named, "test", None)
-            .await
-            .expect("a unique alias is accepted");
         let mut configured = definition("roamer");
         configured.model_id = Some("local-small".into());
         upsert_agent_definition(&state, configured, "test", None)
             .await
             .expect("a configured model is accepted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_saved_by_model_name_selects_the_same_key_after_a_rename() {
+        let storage = std::sync::Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = crate::test_support::state(storage.clone());
+        let mut config = state.active_config();
+        config.models.entries.insert(
+            "local-small".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "local".into(),
+                model_id: "small".into(),
+                aliases: vec!["Quick".into()],
+                ..Default::default()
+            },
+        );
+        *state.runtime_config.write().unwrap() = config.clone();
+        let mut named = definition("named");
+        named.model_id = Some("Quick".into());
+        upsert_agent_definition(&state, named, "test", None)
+            .await
+            .expect("a unique alias is accepted");
+        let saved = stored_definition(
+            storage
+                .list_agent_definitions(None)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap(),
+        )
+        .definition;
+        assert_eq!(saved.model_id.as_deref(), Some("local-small"));
+        config
+            .models
+            .entries
+            .get_mut("local-small")
+            .unwrap()
+            .aliases
+            .clear();
+        let applied = crate::turn::apply_agent_definition(
+            config.clone(),
+            &saved,
+            &config,
+            &state.tool_names(),
+        );
+        let mut session = swage_storage::fixtures::session(Uuid::new_v4());
+        session.agent_id = saved.id;
+        let selected = crate::turn::conversation_model_config(
+            applied,
+            &session,
+            crate::turn::ModelUse::Message,
+        )
+        .unwrap();
+        assert_eq!(selected.models.default, "local-small");
+        assert_eq!(selected.models.default_model().unwrap().model_id, "small");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
