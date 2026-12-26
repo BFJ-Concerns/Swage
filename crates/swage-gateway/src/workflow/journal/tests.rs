@@ -985,6 +985,7 @@ async fn review_fix_3_overview_omits_worker_bodies() {
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: None,
                 thread_id: None,

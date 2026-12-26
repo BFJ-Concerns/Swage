@@ -1069,6 +1069,17 @@ async fn run_ephemeral_agent_call_with_admission(
         .and_then(|snapshot| snapshot.pointer("/provider_visible/effective_model/catalogue_entry"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // The family is read from the model id the same snapshot records, so it
+    // names the model this turn ran on even where the catalogue key has since
+    // been given to another model.
+    let served_family = effective_model
+        .as_ref()
+        .and_then(|snapshot| snapshot.pointer("/provider_visible/effective_model/model_id"))
+        .and_then(Value::as_str)
+        .and_then(|model_id| {
+            swage_context::working_norms::ModelFamily::from_model_id(model_id).name()
+        })
+        .map(str::to_owned);
     let provider_route = effective_model
         .as_ref()
         .and_then(|snapshot| snapshot.pointer("/provider_visible/effective_model/provider_id"))
@@ -1103,6 +1114,7 @@ async fn run_ephemeral_agent_call_with_admission(
         usage,
         working_directory: resolved_working_directory.map(|placement| placement.path),
         served_model,
+        served_family,
         provider_route,
         session_id: Some(session_id),
         thread_id: Some(thread_id),

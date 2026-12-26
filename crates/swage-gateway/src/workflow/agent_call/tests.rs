@@ -2459,6 +2459,91 @@ async fn successful_agent_calls_journal_the_effective_catalogue_model() {
     }
 }
 
+/// A settled call keeps the family of the model that answered it, read from
+/// that turn's own record, and its run's detail shows it. A model whose name
+/// says no family records none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_call_records_the_family_of_the_model_that_answered() {
+    let (state, storage, _provider, topic_id) = fallback_test_state(vec![
+        scripted_text_output("first answer"),
+        scripted_text_output("second answer"),
+        scripted_text_output("third answer"),
+    ])
+    .await;
+    let mut config = fallback_test_config();
+    for (key, model_id) in [("opus", "claude-test"), ("sol", "gpt-test")] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "scripted".into(),
+                model_id: model_id.into(),
+                ..Default::default()
+            },
+        );
+    }
+    state.replace_runtime(
+        crate::test_support::with_mock_provider_entries(config),
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                await agent("first", { agent: "gateway", model: "opus" });
+                await agent("second", { agent: "gateway", model: "sol" });
+                await agent("third", { agent: "gateway", model: "pinned" });
+                return null;
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let served = storage
+        .list_workflow_journal(started.id)
+        .await
+        .expect("journal")
+        .into_iter()
+        .filter(|entry| entry.kind == "agent_call")
+        .map(|entry| {
+            let result = entry.result.expect("a settled call has a result");
+            (
+                result["served_model"].as_str().map(str::to_owned),
+                result["served_family"].as_str().map(str::to_owned),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        served,
+        vec![
+            (Some("opus".to_owned()), Some("claude".to_owned())),
+            (Some("sol".to_owned()), Some("gpt".to_owned())),
+            (Some("pinned".to_owned()), None),
+        ],
+        "each call must record the family of the model that answered it"
+    );
+    let Json(detail) = get_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("workflow detail");
+    assert_eq!(
+        detail
+            .journal
+            .iter()
+            .filter_map(|entry| entry.agent_call.as_ref())
+            .map(|call| call.served_family.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("claude"), Some("gpt"), None],
+        "the run's detail must show the family that answered each call"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn declared_fallback_model_retries_only_before_output_and_records_the_served_model() {
     let (state, storage, provider, topic_id) =

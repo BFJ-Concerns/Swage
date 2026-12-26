@@ -14,7 +14,12 @@ export type WorkflowJournalResult = { "kind": "agent_call", output: unknown,
 /**
  * What the call spent, or why that is not known.
  */
-usage: WorkflowCallUsage, working_directory?: string | null, served_model?: string | null, provider_route?: string | null, session_id?: string | null, thread_id?: string | null, turn_id?: string | null,
+usage: WorkflowCallUsage, working_directory?: string | null, served_model?: string | null,
+/**
+ * The vendor family of the model that answered, where its name says
+ * one.
+ */
+served_family?: string | null, provider_route?: string | null, session_id?: string | null, thread_id?: string | null, turn_id?: string | null,
 /**
  * The resolved state of the isolated worktree after the worker settled.
  */

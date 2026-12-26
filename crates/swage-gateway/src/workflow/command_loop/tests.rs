@@ -85,6 +85,7 @@ async fn resumed_pre_change_agent_call_replays_before_schema_validation() {
                 thread_id: None,
                 turn_id: None,
                 served_model: None,
+                served_family: None,
                 worktree: None,
                 provider_route: None,
             })
