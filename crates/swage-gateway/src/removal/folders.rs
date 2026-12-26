@@ -18,10 +18,8 @@
 //!
 //! A folder any of these holds is left where it is, and the deletion says
 //! so with the reason ([`KeptFolder`]). Links inside a folder that is
-//! removed are removed as links: nothing is followed out of it. What a
-//! conversation's helpers wrote is in folders of their own turns, and each
-//! helper is a conversation that outlives the one that started it, so those
-//! folders stay.
+//! removed are removed as links: nothing is followed out of it. Each helper's
+//! folder belongs to its own conversation, which outlives its parent.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -134,6 +132,67 @@ pub(super) async fn remove(
         }
     }
     outcome
+}
+
+/// The topic directory may contain files the person wrote. So can
+/// scratch folders with no surviving owner, including scripts' work and
+/// helpers from older releases. Name them without deleting by guesswork.
+pub(super) fn report_topic(root: &Path, scope: &swage_core::ScopeLocation, outcome: &mut Outcome) {
+    let data = scope.data_dir(root);
+    if !matches!(data.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        outcome.kept.push(kept(
+            &data,
+            "it holds the topic’s settings, agents and memory".into(),
+        ));
+    }
+    let sessions = scope
+        .scratch_dir(root)
+        .join(crate::turn::SESSION_FOLDERS_DIR);
+    if sessions.symlink_metadata().is_ok_and(|m| m.is_symlink())
+        || scope
+            .scratch_dir(root)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_symlink())
+    {
+        outcome
+            .kept
+            .push(kept(&sessions, "a link leads elsewhere".into()));
+        return;
+    }
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            outcome
+                .kept
+                .push(kept(&sessions, format!("it could not be read ({error})")));
+            return;
+        }
+    };
+    let reported: HashSet<_> = outcome
+        .kept
+        .iter()
+        .map(|folder| folder.path.clone())
+        .collect();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                outcome.kept.push(kept(
+                    &sessions,
+                    format!("its contents could not all be read ({error})"),
+                ));
+                break;
+            }
+        };
+        if !reported.contains(path.to_string_lossy().as_ref()) {
+            outcome.kept.push(kept(
+                &path,
+                "it may contain files from a schedule or earlier work".into(),
+            ));
+        }
+    }
 }
 
 fn kept(folder: &Path, because: String) -> KeptFolder {

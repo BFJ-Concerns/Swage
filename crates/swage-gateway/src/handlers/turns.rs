@@ -503,6 +503,11 @@ pub(crate) async fn poll_submission(
         Some(turn) => {
             let settled = turn.state.is_terminal();
             let mut response = turn_poll_response(turn);
+            if response.state == TurnStateView::Cancelled
+                && let Some(reason) = crate::removal::stop_reason(state, turn_id).await?
+            {
+                response.failure_message = Some(reason);
+            }
             if settled {
                 response.serving_models = read_serving_models(state, turn_id).await;
             }
@@ -520,7 +525,16 @@ pub(crate) async fn poll_submission(
                 failure_message: Some(reason),
                 ..Default::default()
             },
-            None => return Err(ApiError::not_found("turn", turn_id)),
+            None => TurnPollResponse {
+                turn_id,
+                state: TurnStateView::Cancelled,
+                failure_message: Some(
+                    crate::removal::stop_reason(state, turn_id)
+                        .await?
+                        .ok_or_else(|| ApiError::not_found("turn", turn_id))?,
+                ),
+                ..Default::default()
+            },
         },
     };
 

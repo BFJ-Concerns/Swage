@@ -463,7 +463,9 @@
 </script>
 
 <div class="settings-pane topic-settings-pane" aria-label="Topic settings">
-  {#if !topic}
+  {#if !topic && pendingDelete && isMutating}
+    <p role="status">Deleting the topic…</p>
+  {:else if !topic}
     <header class="settings-head">
       <h1>No such topic</h1>
       <p class="summary">This address names a topic that does not exist. It may have been renamed or deleted; the topics are listed on the left.</p>
@@ -541,9 +543,10 @@
           <h2>Delete this topic</h2>
           <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces, and stops any work running in them. The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it. Schedules that run in this topic are deleted. Folders you attached stay as they are, and surfaces saved from the topic to the library are kept.</p>
           {#if pendingDelete}
+            <p>The topic’s settings, agents and memory stay in <code>topics/{topic.slug}</code> under the Swage data folder. Files from schedules and earlier work can stay in <code>scratch/topics/{topic.slug}/sessions</code>. Swage will list the folders it keeps. A new topic with this name starts fresh.</p>
             <div class="row-actions">
               <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
-              <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
+              <button type="button" class="btn quiet" disabled={isMutating} onclick={() => (pendingDelete = false)}>Keep</button>
             </div>
           {:else}
             <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>

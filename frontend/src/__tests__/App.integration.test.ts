@@ -3687,14 +3687,14 @@ describe("App", () => {
     });
   });
 
-  it("says nothing more of a deletion that kept no folder and deleted no schedule", async () => {
+  it("confirms a deletion even when it kept no folder and deleted no schedule", async () => {
     await openForReconnect();
     vi.mocked(conversationsApi.deleteConversation).mockResolvedValue({ ...nothingBesides, stopped_work: true, folders_removed: ["/data/workspaces/report"] });
     await deleteOpenSession();
 
     await vi.waitFor(() => expect(window.location.pathname).toBe("/"));
     await settleUi();
-    expect(deletionNotices()).toEqual([]);
+    expect(deletionNotices().map((notice) => notice.querySelector("p")?.textContent)).toEqual(["The session was deleted."]);
     expect(document.querySelector('.toasts [role="alert"]')).toBeNull();
   });
 
@@ -3722,12 +3722,15 @@ describe("App", () => {
       const answer = Promise.withResolvers<Awaited<ReturnType<typeof topicsApi.deleteTopic>>>();
       vi.mocked(topicsApi.deleteTopic).mockReturnValue(answer.promise);
       flushSync(() => button("Delete topic…").click());
+      expect(document.body.textContent).toContain("settings, agents and memory stay in topics/default");
       flushSync(() => button("Delete default").click());
       // The topic's sessions go first, and the gateway says so as they do.
       deleteAtGateway();
       vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
       signal({ type: "session_updated", session_id: reconnectId });
+      signal({ type: "settings_changed" });
       await settleUi();
+      expect(document.body.textContent).not.toContain("No such topic");
       answer.resolve({
         conversations_deleted: 1,
         conversations_stopped: [reconnectId],

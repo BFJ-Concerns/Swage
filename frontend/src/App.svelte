@@ -500,7 +500,7 @@
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
-    if (lines.length > 0) deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
+    deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
   }
 
   // Nothing runs, waits for an answer or is followed here in a session that
