@@ -141,7 +141,7 @@ describe("AgentDefinitionsPanel", () => {
     expect(configurationFacts(detail)).toEqual([
       ["Instructions", "None"],
       ["Model", "Default model (or the parent session's model when delegated)"],
-      ["Tool permissions", "Installation default"],
+      ["Tool permissions", "None set by this agent"],
       ["Skills", "None"],
       ["Output schema", "None"],
       ["Output retries", "Default"],
