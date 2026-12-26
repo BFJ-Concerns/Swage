@@ -34,7 +34,9 @@ fn every_run() -> Value {
 }
 
 /// The models a run's roles were bound to at its start, as its script reads
-/// them.
+/// them. They say what the run set out with. Which model answered a call is
+/// known only once the call settles, and a script reads that from
+/// `roleWork(role)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoleModels {
     /// Each applicable role's catalogue key, or `None` for a role that names
@@ -43,4 +45,8 @@ pub struct RoleModels {
     /// The vendor family of the model each role runs on, where it is known:
     /// what `workerFamily(role)` returns.
     pub families: BTreeMap<String, String>,
+    /// Every name the host gives a vendor family: what `isModelFamily(word)`
+    /// answers from, so a script handed a family as a word can tell one the
+    /// host would give from any other word.
+    pub family_names: Vec<String>,
 }

@@ -2544,6 +2544,104 @@ async fn a_settled_call_records_the_family_of_the_model_that_answered() {
     );
 }
 
+/// A script learns who answered the calls it named as a role's work from the
+/// turns that ran. Two roles answered by models of two families are found to
+/// differ, and a role that names no model is reported with the model that
+/// answered it, whose family here is not known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_reads_who_answered_its_roles_from_the_turns_that_ran() {
+    let (state, storage, _provider, topic_id) = fallback_test_state(vec![
+        scripted_text_output("first answer"),
+        scripted_text_output("second answer"),
+        scripted_text_output("third answer"),
+    ])
+    .await;
+    let mut config = fallback_test_config();
+    for (key, model_id) in [("opus", "claude-test"), ("sol", "gpt-test")] {
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "scripted".into(),
+                model_id: model_id.into(),
+                ..Default::default()
+            },
+        );
+    }
+    state.replace_runtime(
+        crate::test_support::with_mock_provider_entries(config),
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                export const meta = {
+                    modelRoles: {
+                        "first": {"defaultModel": "opus"},
+                        "second": {"defaultModel": "sol"},
+                        "own": {}
+                    }
+                };
+                const envelope = await agent("first", {
+                    agent: "gateway", role: "first", identity: true, label: "first",
+                });
+                await agent("second", { agent: "gateway", role: "second" });
+                await agent("third", { agent: "gateway", role: "own" });
+                return {
+                    started_with: workerModel("own"),
+                    answered: envelope.answeredBy,
+                    first: roleWork("first"),
+                    second: roleWork("second"),
+                    own: roleWork("own"),
+                    differ: familiesDiffer("first", "second"),
+                    own_differs: familiesDiffer("first", "own"),
+                };
+            "#
+            .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(
+        run.state, "completed",
+        "run error: {:?}",
+        run.error_message
+    );
+    assert_eq!(
+        run.final_output,
+        Some(serde_json::json!({
+            "started_with": null,
+            "answered": {"model": "opus", "family": "claude"},
+            "first": {
+                "calls": 1, "answered": 1, "models": ["opus"], "families": ["claude"],
+                "model": "opus", "family": "claude",
+            },
+            "second": {
+                "calls": 1, "answered": 1, "models": ["sol"], "families": ["gpt"],
+                "model": "sol", "family": "gpt",
+            },
+            "own": {
+                "calls": 1, "answered": 1, "models": ["pinned"], "families": [],
+                "model": "pinned", "family": null,
+            },
+            "differ": true,
+            "own_differs": false,
+        }))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn declared_fallback_model_retries_only_before_output_and_records_the_served_model() {
     let (state, storage, provider, topic_id) =
