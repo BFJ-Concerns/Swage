@@ -66,10 +66,11 @@ use super::{
     recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
-        ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
-        SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
+        CheckModelRequest, ModelCheckResponse, ModelDiscoveryQuery, ModelDiscoveryResponse,
+        ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, RestartStatusResponse,
+        SaveProviderSettings, SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
+    settings_choices::SettingsChoicesResponse,
     skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
@@ -2176,6 +2177,20 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_settings_choices",
+            method: Method::Get,
+            path: "/api/settings/choices",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SettingsChoicesResponse>(),
+            },
+        },
+        Route {
             operation_id: "access_status",
             method: Method::Get,
             path: "/api/access",
@@ -2566,6 +2581,25 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "check_provider_model",
+            method: Method::Post,
+            path: "/api/settings/providers/{id}/models/check",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Ask a configured provider's model what it does, with a few small requests, \
+                      and keep what is found.",
+            request_optional: false,
+
+            request: schema::<CheckModelRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ModelCheckResponse>(),
             },
         },
         Route {

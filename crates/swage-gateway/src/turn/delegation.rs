@@ -1805,6 +1805,16 @@ impl DelegationHandler for GatewayDelegationHandler {
                 }
             }
         }
+        if let Some(found) = crate::settings::model_check::before_use(
+            &self.state,
+            &target_resolved,
+            &selection.model_key,
+            None,
+        )
+        .await
+        {
+            target_resolved = found;
+        }
         let child_provider =
             crate::startup::conversation_completion_provider(&self.state, &target_resolved).await;
         if !retain_effort {

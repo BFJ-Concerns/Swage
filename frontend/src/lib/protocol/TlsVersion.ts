@@ -3,4 +3,4 @@
 /**
  * A TLS protocol version.
  */
-export type TlsVersion = "1.2" | "1.3";
+export type TlsVersion = "1.0" | "1.1" | "1.2" | "1.3";

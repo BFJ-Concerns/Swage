@@ -60,6 +60,7 @@ impl swage_provider::LlmProvider for RecordingGateProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 

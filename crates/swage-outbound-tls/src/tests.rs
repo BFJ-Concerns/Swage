@@ -8,6 +8,8 @@ use crate::test_peer::{
 };
 use crate::{http_client_builder, install, provider};
 
+mod old_servers;
+
 fn group_names(provider: &CryptoProvider) -> Vec<NamedGroup> {
     provider
         .kx_groups

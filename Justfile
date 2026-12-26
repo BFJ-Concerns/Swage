@@ -131,6 +131,11 @@ data-root-algorithms root:
 secured-connection-peers swage="":
     scripts/secured-connection-peers.sh {{ if swage == "" { "" } else { quote(swage) } }}
 
+# Make vendor/reqwest afresh from the release of reqwest named, with
+# vendor/reqwest-secure-connect.patch applied. Then `cargo update reqwest`.
+vendor-reqwest version:
+    scripts/vendor-reqwest.sh {{ quote(version) }}
+
 release: fetch-v8
     cargo run -p xtask -- release
 
