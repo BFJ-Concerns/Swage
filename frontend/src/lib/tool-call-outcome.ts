@@ -8,6 +8,11 @@ export interface ToolCallOutcome {
   didNotRun: boolean;
   /** What went wrong, or null where nothing did. */
   problem: string | null;
+  /**
+   * How far the call had got when its turn was stopped, or null where no
+   * stop ended it. A stop is somebody's choice, so it is never a problem.
+   */
+  stopped: string | null;
   /** The call was cancelled or interrupted, so its result is the account of how it ended. */
   cutShort: boolean;
 }
@@ -23,18 +28,33 @@ export function toolCallOutcome(call: ToolCallView): ToolCallOutcome {
     ? execution.completion === "not_run"
     : ["blocked", "expired", "refused", "rejected"].includes(call.status ?? "");
   const cutShort = call.status === "cancelled" || call.status === "interrupted" || execution?.outcome === "cancelled";
-  return { didNotRun, cutShort, problem: problemOf(call, didNotRun) };
+  return { didNotRun, cutShort, problem: problemOf(call, didNotRun), stopped: stopOf(call, didNotRun) };
+}
+
+/**
+ * Whether the call ended because its turn was stopped. A turn that was cut
+ * off with nobody choosing to stop it leaves its call interrupted, and a
+ * question nobody answered says so itself.
+ */
+function stoppedWithItsTurn(call: ToolCallView): boolean {
+  if (call.status === "interrupted" || call.status === "expired" || call.status === "rejected") return false;
+  return call.status === "cancelled" || call.execution?.outcome === "cancelled";
+}
+
+function stopOf(call: ToolCallView, didNotRun: boolean): string | null {
+  // A stopped agent is said in its own words beside the call.
+  if (childWasStopped(call) || !stoppedWithItsTurn(call)) return null;
+  return didNotRun ? "Stopped before it ran." : "Stopped part-way. It may not have finished.";
 }
 
 function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
   const execution = call.execution;
   // A Stop is somebody's choice, and is said beside the call instead.
-  if (childWasStopped(call)) return null;
+  if (childWasStopped(call) || stoppedWithItsTurn(call)) return null;
   if (call.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
   if (call.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
   if (didNotRun) {
     if (call.status === "interrupted") return "Interrupted before the call ran.";
-    if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";
     if (execution?.outcome === "refused" || call.status === "blocked" || call.status === "refused") {
       return "Call refused. It did not run.";
     }
@@ -44,9 +64,6 @@ function problemOf(call: ToolCallView, didNotRun: boolean): string | null {
     return "The call ran and its result was rejected.";
   }
   if (call.status === "interrupted") return "Call interrupted. Completion unconfirmed.";
-  if (call.status === "cancelled" || execution?.outcome === "cancelled") {
-    return "Call cancelled. Completion unconfirmed.";
-  }
   if (execution?.completion === "unknown") return "Call completion unconfirmed.";
   return call.status === "error" ? "Call failed." : null;
 }

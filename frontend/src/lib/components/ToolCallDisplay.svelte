@@ -2,7 +2,8 @@
   One tool call: a line naming the tool, what it was called with and how long
   it took, which opens to the call's result and arguments. A call that went
   wrong says so on its line and starts open, so the reason is never a click
-  away from someone who opened the run to find it.
+  away from someone who opened the run to find it. A call its turn's stop
+  ended says that it was stopped, and is not drawn as one that went wrong.
 -->
 <script module lang="ts">
   export interface ToolCallOpenState {
@@ -85,6 +86,7 @@
   const didNotRun = $derived(outcome.didNotRun);
   const outcomeText = $derived(outcome.problem);
   const isFailed = $derived(outcomeText !== null);
+  const stopText = $derived(outcome.stopped);
   // A call cut short has no result of its own to hand later turns: its
   // result is the account of how it ended.
   const isCutShort = $derived(outcome.cutShort);
@@ -257,6 +259,7 @@
   class:in-progress={isInProgress}
   class:completed={isSuccessful}
   class:error={isFailed || childIncomplete}
+  class:stopped={stopText !== null}
   class:open={detailOpen}
 >
   <!-- ---- The call's line: tool, what it was called with, how long ---- -->
@@ -273,6 +276,7 @@
     <span class="mark" aria-hidden="true">
       {#if isInProgress}<span class="pulse"></span>
       {:else if isFailed || childIncomplete}<span class="status-icon error-icon">✗</span>
+      {:else if stopText}<span class="status-icon stop-icon">■</span>
       {:else if isSuccessful}<span class="status-icon success">✓</span>{/if}
     </span>
     <span class="tool-name">{displayedTool}</span>
@@ -295,6 +299,8 @@
     <p class="outcome" role="status">{outcomeText}</p>
   {:else if childWasStopped(toolCall)}
     <p class="outcome stopped" role="status">The agent was stopped.</p>
+  {:else if stopText}
+    <p class="outcome stopped" role="status">{stopText}</p>
   {/if}
 
   {#if detailOpen}
@@ -417,7 +423,7 @@
     cursor: default;
   }
 
-  /* The call's mark: a tick, a cross or a pulse. Shape says it as well as colour. */
+  /* The call's mark: a tick, a cross, a square for a stop, or a pulse. Shape says it as well as colour. */
   .mark {
     flex: none;
     width: 0.9rem;
@@ -430,6 +436,11 @@
 
   .status-icon.error-icon {
     color: var(--error);
+  }
+
+  .status-icon.stop-icon {
+    color: var(--ink-mute);
+    font-size: 0.7em;
   }
 
   .pulse {

@@ -140,7 +140,7 @@ describe("ToolCallGroup", () => {
       makeCall({ tool: "search", status: "error" }),
     ] })]);
     expect(header).toHaveTextContent("1 did not run: write");
-    expect(header).toHaveTextContent("went wrong: search");
+    expect(header).toHaveTextContent("failed: search");
     expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 went wrong: search/);
   });
 
@@ -151,7 +151,7 @@ describe("ToolCallGroup", () => {
     ]);
 
     expect(header).toHaveAttribute("aria-expanded", "false");
-    expect(header).toHaveTextContent("1 went wrong: write_file");
+    expect(header).toHaveTextContent("1 failed: write_file");
     expect(header).toHaveAccessibleName(/1 went wrong: write_file/);
     expect(header).not.toHaveTextContent(/running/i);
     expect(document.body).not.toHaveTextContent("Permission denied");
@@ -186,5 +186,61 @@ describe("ToolCallGroup", () => {
     const foldedHeader = renderGroup(recordedCalls, { context });
     expect(foldedHeader).toHaveAttribute("aria-expanded", "false");
     expect(controlledPanel(foldedHeader)).toBeNull();
+  });
+});
+
+describe("what the folded line says of a fault", () => {
+  it("says the run's only call failed when the fault is that call's own", () => {
+    const header = renderGroup([makeCall({ status: "error", result: "Permission denied" })]);
+
+    expect(header.querySelector(".problems")).toHaveTextContent(/^Failed: read_file$/);
+    expect(header.closest(".tool-run")).toHaveAttribute("data-state", "failed");
+  });
+
+  it("lays a fault inside a call that succeeded on the call that failed", () => {
+    const header = renderGroup([makeCall({ tool: "delegate", sub_calls: [
+      makeCall({ call_id: "search-1", tool: "search", status: "error" }),
+    ] })]);
+
+    // "Failed: search" beside "Ran delegate" would read as the outer call's failure.
+    expect(header.querySelector(".problems")).toHaveTextContent(/^1 failed: search$/);
+    expect(header).toHaveTextContent(/Ran delegate/);
+  });
+});
+
+describe("a run whose turn was stopped", () => {
+  const stopped = makeCall({
+    call_id: "py-1",
+    tool: "python_execute",
+    status: "cancelled",
+    result: "tool call was cancelled when its turn was stopped",
+    duration_ms: 14_400,
+    execution: { outcome: "cancelled", stage: "started", completion: "unknown" },
+  });
+
+  it("says the call was stopped, and draws nothing of it as a fault", () => {
+    const header = renderGroup([stopped]);
+
+    expect(header).toHaveTextContent(/Stopped\s+python_execute.*14\.4s/);
+    expect(header).not.toHaveTextContent(/failed|went wrong|did not run/i);
+    expect(header.querySelector(".problems")).toBeNull();
+    expect(header.closest(".tool-run")).toHaveAttribute("data-state", "done");
+    expect(header).toHaveAccessibleName(/Tool calls\. Stopped python_execute\./);
+  });
+
+  it("names the calls that finished before the stop as run", () => {
+    const header = renderGroup([makeCall(), stopped]);
+
+    expect(header).toHaveTextContent(/Ran\s+read_file.*Stopped\s+python_execute/);
+    expect(header).toHaveAccessibleName(/Ran read_file once; Stopped python_execute/);
+  });
+
+  it("shows the stopped call, when opened, as stopped and not as failed", () => {
+    const header = renderGroup([stopped]);
+    flushSync(() => header.click());
+
+    const call = controlledPanel(header)!.querySelector(".tool-call")!;
+    expect(call).toHaveTextContent("Stopped part-way. It may not have finished.");
+    expect(call).not.toHaveClass("error");
   });
 });

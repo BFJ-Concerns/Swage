@@ -1,7 +1,8 @@
 // One line for a run of tool calls: what was run and how often, what is
-// running now, and what went wrong. The line stands in for the calls while
-// they are folded away, so it names a failure itself and never leaves it to
-// be found by opening the run.
+// running now, what was stopped and what went wrong. The line stands in for
+// the calls while they are folded away, so it names a failure itself and
+// never leaves it to be found by opening the run. A call its turn's stop
+// ended is said as stopped: somebody chose that, and nothing went wrong.
 //
 // Tools are named as they are registered. Nothing here knows one tool from
 // another: a tool that is new tomorrow is counted and named like any other.
@@ -16,10 +17,14 @@ export interface ToolRunSummary {
   settled: number;
   /** The call running now, where one is. */
   running: ToolCallView | null;
-  /** The tools of the calls that went wrong, one entry a call. */
+  /** The tools of the calls that went wrong, one entry a fault. */
   problems: string[];
+  /** The run is one call, and the one fault is that call's own. */
+  soleCallFailed: boolean;
   /** How many delegated agents somebody stopped. */
   stopped: number;
+  /** The tools of the calls their turn's stop ended, one entry a stop. */
+  stoppedCalls: string[];
   /** Calls stopped before execution, including nested calls. */
   didNotRun: string[];
   /** The settled calls' time added up, or null where none reported any. */
@@ -36,36 +41,56 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
   const ran = new Map<string, number>();
   const problems: string[] = [];
   const didNotRun: string[] = [];
+  const stoppedCalls: string[] = [];
   const running = live ? runningTool(calls) : null;
   let settled = 0;
   let stopped = 0;
+  let faultsAtTop = 0;
   let durationMs: number | null = null;
   // Only top-level calls contribute to totals. Nested failures still
-  // matter even when the enclosing tool returned successfully.
-  function account(call: ToolCallView, topLevel: boolean): void {
+  // matter even when the enclosing tool returned successfully. `within`
+  // says what has already been counted for a call around this one: a stop
+  // ends a call and every call it had made, and a call that failed or never
+  // settled leaves the calls it had made unsettled, so each is said once.
+  function account(call: ToolCallView, topLevel: boolean, within: "stop" | "fault" | null): void {
     const tool = displayedTool(call);
+    let inside = within;
     if (call.status == null) {
-      if (!live) problems.push(tool);
+      if (!live) {
+        if (within === null) {
+          problems.push(tool);
+          if (topLevel) faultsAtTop += 1;
+        }
+        inside = within ?? "fault";
+      }
     } else {
       const outcome = toolCallOutcome(call);
-      if (outcome.didNotRun) didNotRun.push(tool);
-      else if (outcome.problem !== null || childLeftIncomplete(call)) problems.push(tool);
-      else if (childWasStopped(call)) stopped += 1;
+      if (outcome.stopped !== null) {
+        if (within !== "stop") stoppedCalls.push(tool);
+        inside = "stop";
+      } else if (outcome.didNotRun) didNotRun.push(tool);
+      else if (outcome.problem !== null || childLeftIncomplete(call)) {
+        problems.push(tool);
+        if (topLevel) faultsAtTop += 1;
+        inside = "fault";
+      } else if (childWasStopped(call)) stopped += 1;
       if (topLevel) {
         settled += 1;
-        if (!outcome.didNotRun) ran.set(tool, (ran.get(tool) ?? 0) + 1);
+        if (!outcome.didNotRun && outcome.stopped === null) ran.set(tool, (ran.get(tool) ?? 0) + 1);
         if (call.duration_ms != null) durationMs = (durationMs ?? 0) + call.duration_ms;
       }
     }
-    for (const child of call.sub_calls ?? []) account(child, false);
+    for (const child of call.sub_calls ?? []) account(child, false, inside);
   }
-  for (const call of calls) account(call, true);
+  for (const call of calls) account(call, true, null);
   return {
     ran: [...ran.entries()].map(([tool, count]) => ({ tool, count })),
     settled,
     running,
     problems,
+    soleCallFailed: calls.length === 1 && problems.length === 1 && faultsAtTop === 1,
     stopped,
+    stoppedCalls,
     didNotRun,
     durationMs,
   };
@@ -84,6 +109,11 @@ export function stoppedWords(summary: ToolRunSummary): string {
   return summary.stopped === 1 ? "The agent was stopped" : `${summary.stopped} agents were stopped`;
 }
 
+/** The tools of the calls a stop ended, each named once. */
+export function stoppedTools(summary: ToolRunSummary): string[] {
+  return [...new Set(summary.stoppedCalls)];
+}
+
 /** The summary as one sentence, for a label a screen reader speaks. */
 export function toolRunWords(summary: ToolRunSummary): string {
   const parts: string[] = [];
@@ -91,6 +121,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
     parts.push(`Ran ${summary.ran.map(({ tool, count }) => `${tool} ${timesWords(count)}`).join(", ")}`);
   }
   if (summary.running) parts.unshift(`Running ${displayedTool(summary.running)}`);
+  if (summary.stoppedCalls.length > 0) parts.push(`Stopped ${stoppedTools(summary).join(", ")}`);
   if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
   if (summary.stopped > 0) parts.push(stoppedWords(summary));
   if (summary.problems.length > 0) {

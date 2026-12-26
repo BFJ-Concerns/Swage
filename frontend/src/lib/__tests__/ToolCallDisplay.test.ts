@@ -771,26 +771,73 @@ describe("model replay evidence", () => {
     );
   });
 
-  it.each(["cancelled", "interrupted"])("does not offer a %s call's account as its full result", (status) => {
-    const account = "tool call was cancelled when its turn was stopped. What it had done by then: "
-      + "clicked link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom";
+  const account = "tool call was cancelled when its turn was stopped. What it had done by then: "
+    + "clicked link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom";
+  const cutShort = (status: string) => makeCompletedCall({
+    status,
+    result: account,
+    model_replay_truncated: false,
+    truncated: false,
+    execution: { outcome: "cancelled", stage: "unknown", completion: "unknown" },
+  });
+
+  it("does not offer an interrupted call's account as its full result", () => {
     component = mount(ToolCallDisplay, {
       target: document.body,
-      props: {
-        toolCall: makeCompletedCall({
-          status,
-          result: account,
-          model_replay_truncated: false,
-          truncated: false,
-          execution: { outcome: "cancelled", stage: "unknown", completion: "unknown" },
-        }),
-        isLive: false,
-      },
+      props: { toolCall: cutShort("interrupted"), isLive: false },
     });
     expect(callLine("read_file").getAttribute("aria-expanded")).toBe("true");
     expect(document.querySelector(".model-delivery")).toBeNull();
     expect(document.querySelector("[role=status]")?.textContent).toContain("Completion unconfirmed.");
     expect(document.body.textContent).toContain('clicked link "Scotland"');
+  });
+
+  it("does not offer a stopped call's account as its full result", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: { toolCall: cutShort("cancelled"), isLive: false },
+    });
+    openCall();
+    expect(document.querySelector(".model-delivery")).toBeNull();
+    expect(document.body.textContent).toContain('clicked link "Scotland"');
+  });
+});
+
+describe("a call its turn's stop ended", () => {
+  const stopped = (overrides: Partial<ToolCallView> = {}) => makeCompletedCall({
+    tool: "python_execute",
+    status: "cancelled",
+    result: "tool call was cancelled when its turn was stopped",
+    execution: { outcome: "cancelled", stage: "started", completion: "unknown" },
+    ...overrides,
+  });
+
+  it("is said to have been stopped, with a mark of its own, and is not drawn as a call that went wrong", () => {
+    component = mount(ToolCallDisplay, { target: document.body, props: { toolCall: stopped(), isLive: false } });
+
+    const call = document.querySelector(".tool-call")!;
+    expect(call.classList.contains("stopped")).toBe(true);
+    expect(call.classList.contains("error")).toBe(false);
+    expect(call.querySelector(".error-icon")).toBeNull();
+    expect(call.querySelector(".stop-icon")).not.toBeNull();
+    const said = call.querySelector("[role=status]")!;
+    expect(said.textContent).toBe("Stopped part-way. It may not have finished.");
+    expect(said.classList.contains("stopped")).toBe(true);
+    // Nothing went wrong, so the call does not open itself to show a reason.
+    expect(callLine("python_execute").getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("says a call the stop reached before it started did not run", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: stopped({ execution: { outcome: "cancelled", stage: "not_started", completion: "not_run" } }),
+        isLive: false,
+      },
+    });
+
+    expect(document.querySelector("[role=status]")?.textContent).toBe("Stopped before it ran.");
+    expect(document.querySelector(".tool-call")?.classList.contains("error")).toBe(false);
   });
 });
 

@@ -1046,10 +1046,14 @@ describe("turns that ended without a reply, as loaded", () => {
     flushSync();
 
     const request = document.body.querySelector('[aria-label="Your message"]')!;
+    // The person's own Stop is no fault: nothing of the call is drawn as one.
+    expect(request.querySelector(".tool-run")?.getAttribute("data-state")).toBe("done");
+    expect(request.querySelector(".tool-run .problems")).toBeNull();
+    expect(request.querySelector(".run-line")?.textContent).toMatch(/Stopped\s+shell/);
     openToolRuns(request);
-    expect(request.querySelector(".tool-call")?.textContent).toContain(
-      "Call cancelled.",
-    );
+    const call = request.querySelector(".tool-call")!;
+    expect(call.textContent).toContain("Stopped part-way. It may not have finished.");
+    expect(call.classList.contains("error")).toBe(false);
     expect(request.textContent).toContain("Stopped before a reply.");
   });
 

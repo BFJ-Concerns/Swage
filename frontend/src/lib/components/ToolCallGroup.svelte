@@ -1,7 +1,7 @@
 <!--
   Reasoning and tool calls, folded into one line that says what was run, what is
-  running, and what went wrong. Opening it shows each entry. The line is the
-  whole account while folded, so a failure is named on it.
+  running, what was stopped and what went wrong. Opening it shows each entry.
+  The line is the whole account while folded, so a failure is named on it.
 -->
 <script module lang="ts">
   /** Which runs the person has opened, by turn and position, so a run stays open when its record replaces the running reply. */
@@ -13,7 +13,9 @@
   import Icon from "./Icon.svelte";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
-  import { didNotRunWords, durationWords, summariseToolRun, stoppedWords, timesWords, toolRunWords } from "../tool-call-summary";
+  import {
+    didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
+  } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
 
@@ -54,6 +56,7 @@
   const named = $derived(summary.ran.slice(0, NAMED_TOOLS));
   const unnamed = $derived(summary.ran.length - named.length);
   const problemTools = $derived([...new Set(summary.problems)]);
+  const stopped = $derived(stoppedTools(summary));
   const panelId = $props.id();
   const label = $derived([skillLabel, calls.length === 0
     ? (hasReasoning ? reasoningLabel : "")
@@ -101,6 +104,14 @@
           {#if summary.settled === 1 && !summary.running && calls[0].summary && !calls[0].admitted_as}<span class="headline">{calls[0].summary}</span>{/if}
         </span>
       {/if}
+      {#if stopped.length > 0}
+        <span class="ran">
+          Stopped
+          {#each stopped as tool, index (tool)}
+            <span class="tool">{tool}</span>{index < stopped.length - 1 ? ", " : ""}
+          {/each}
+        </span>
+      {/if}
       {#if summary.stopped > 0}<span class="ran">{stoppedWords(summary)}</span>{/if}
       {#if summary.didNotRun.length}
         <span class="problems">
@@ -111,7 +122,7 @@
       {#if problemTools.length > 0}
         <span class="problems">
           <Icon name="alert" size={0.8} />
-          {summary.problems.length === 1 && summary.settled === 1 ? "It went wrong" : `${summary.problems.length} went wrong`}: {problemTools.join(", ")}
+          {summary.soleCallFailed ? "Failed" : `${summary.problems.length} failed`}: {problemTools.join(", ")}
         </span>
       {/if}
     </span>
