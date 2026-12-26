@@ -485,6 +485,7 @@ pub struct SettingsEdit {
 pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     SaveSettingsRequest {
         model_baseline: None,
+        runtime_baseline: None,
         default_provider: settings.default_provider.clone(),
         providers: settings
             .providers
@@ -752,7 +753,11 @@ fn unserved_new_default_efforts(
 }
 
 /// Save the install's settings. A catalogue baseline lets a page apply its
-/// provider, model and default edits over the configuration under the write lock.
+/// provider, model and default edits over the configuration under the write
+/// lock, and a runtime baseline does the same for the settings of each
+/// runtime section it names ([`apply_runtime_edits`]): either way a setting
+/// the page did not change stays as the gateway holds it, whoever changed
+/// it since the page read it.
 pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
@@ -763,6 +768,13 @@ pub async fn save_settings(
         SettingsEntity::Document,
         |document| {
             let mut request = request;
+            if let Some(baseline) = request.runtime_baseline.take() {
+                request.runtime = apply_runtime_edits(
+                    &state.active_config().runtime,
+                    &baseline,
+                    &request.runtime,
+                )?;
+            }
             if let Some(baseline) = request.model_baseline.take() {
                 // The default is the page's to change only where the page
                 // changed it; the provider follows a default the owner
@@ -933,12 +945,13 @@ fn refuse_what_a_change_cannot_carry(
             )
         });
     }
-    if change.contains_key("model_baseline") {
-        return refuse(
-            "`model_baseline` belongs to a save of the whole document. A change names only what \
-             it changes."
-                .to_owned(),
-        );
+    for baseline in ["model_baseline", "runtime_baseline"] {
+        if change.contains_key(baseline) {
+            return refuse(format!(
+                "`{baseline}` belongs to a save of the whole document. A change names only what \
+                 it changes."
+            ));
+        }
     }
     for (section, value) in change {
         if value.is_null() && running.get(section).is_some() {
@@ -1269,6 +1282,100 @@ async fn refuse_private_endpoints_an_agent_names(
     Ok(())
 }
 
+/// The runtime sections `draft` names, each as a save is to take it: the
+/// section as it runs, with the settings `draft` holds otherwise than
+/// `baseline` laid over it. `baseline` is the section as the caller read it
+/// before editing, so a setting changed since by someone else, and not by
+/// the caller, stays as it runs. A section `baseline` does not hold is
+/// taken as `draft` gives it.
+///
+/// The caller's edits are laid over as a change naming them is
+/// ([`apply_settings_change`]): a table within a section is merged setting
+/// by setting, an entry `draft` no longer holds is removed, and a list is
+/// taken whole.
+fn apply_runtime_edits(
+    running: &swage_protocol::client::runtime_settings::RuntimeSettings,
+    baseline: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
+    draft: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
+) -> Result<swage_protocol::client::runtime_settings::RuntimeSettingsUpdate, ApiError> {
+    fn value(of: &impl Serialize) -> Result<Value, ApiError> {
+        serde_json::to_value(of).map_err(|error| ApiError::validation(error.to_string()))
+    }
+    let (running, baseline) = (value(running)?, value(baseline)?);
+    let Value::Object(draft) = value(draft)? else {
+        return Err(ApiError::validation(
+            "runtime settings must serialise as an object".to_owned(),
+        ));
+    };
+    let general = swage_protocol::client::runtime_settings::general_save_fields();
+    let mut document = serde_json::Map::new();
+    let mut edits = serde_json::Map::new();
+    for (section, edited) in draft {
+        if edited.is_null() {
+            continue;
+        }
+        let read = &baseline[section.as_str()];
+        if read.is_null() {
+            document.insert(section, edited);
+            continue;
+        }
+        // The section as a save takes it: the settings Security saves are
+        // no part of it.
+        let held: serde_json::Map<String, Value> = general
+            .get(&section)
+            .into_iter()
+            .flatten()
+            .filter_map(|field| {
+                running[section.as_str()]
+                    .get(field)
+                    .map(|value| (field.clone(), value.clone()))
+            })
+            .collect();
+        document.insert(section.clone(), Value::Object(held));
+        if let Some(edit) = edits_between(read, &edited) {
+            edits.insert(section, edit);
+        }
+    }
+    let mut document = Value::Object(document);
+    swage_protocol::client::settings_change::lay_over(&mut document, edits);
+    serde_json::from_value(document).map_err(|error| {
+        ApiError::validation(format!(
+            "The edited settings do not fit the Settings document: {error}."
+        ))
+    })
+}
+
+/// The merge patch that turns `read` into `edited`, or none where the two
+/// are alike: each field of an object that differs, a `null` for one
+/// `edited` no longer holds, and any other value whole.
+fn edits_between(read: &Value, edited: &Value) -> Option<Value> {
+    if read == edited {
+        return None;
+    }
+    let (Value::Object(read), Value::Object(edited)) = (read, edited) else {
+        return Some(edited.clone());
+    };
+    let mut patch = serde_json::Map::new();
+    for (key, value) in edited {
+        match read.get(key) {
+            Some(was) => {
+                if let Some(edit) = edits_between(was, value) {
+                    patch.insert(key.clone(), edit);
+                }
+            }
+            None => {
+                patch.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in read.keys() {
+        if !edited.contains_key(key) {
+            patch.insert(key.clone(), Value::Null);
+        }
+    }
+    Some(Value::Object(patch))
+}
+
 fn apply_catalogue_edits<Row: Clone + Serialize + DeserializeOwned>(
     entity: &str,
     baseline: HashMap<String, Row>,
@@ -1462,6 +1569,7 @@ pub(super) async fn change_catalogue_on_publish(
     }
     let SaveSettingsRequest {
         model_baseline: _,
+        runtime_baseline: _,
         default_provider,
         providers: requested_providers,
         default_model,
@@ -1577,7 +1685,7 @@ pub(super) async fn change_catalogue_on_publish(
     // alone, such as a listing read, leaves `config.toml` as it was. A
     // default Swage chose is not the owner's: it is kept with the listings.
     let mut next_runtime = previous_config.runtime.clone();
-    runtime.clone().apply(&mut next_runtime);
+    runtime.apply(&mut next_runtime);
     let named_by_document = [
         newly_named(
             owners_default.then_some(&default_model),
@@ -1678,7 +1786,12 @@ pub(super) async fn change_catalogue_on_publish(
             generation_presets: &generation_presets,
         },
     );
-    runtime.write_to(&mut partial.runtime);
+    // The file takes each runtime setting this save changes, and no other:
+    // what it says of the rest stays as it is, so a value written there by
+    // hand and not yet loaded waits for the restart that takes it up.
+    partial
+        .runtime
+        .write_changes(&previous_config.runtime, &next_runtime);
     let body = toml::to_string_pretty(&partial)
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))?;
     let mut validated = swage_config::validation::parse_and_validate(&body, &path)
@@ -5115,6 +5228,190 @@ mod tests {
         );
     }
 
+    /// A save writes to `config.toml` the settings it changes and no
+    /// others: a value written into the same table by hand, and not yet
+    /// loaded, is neither lost to the save nor put into force by it.
+    #[tokio::test]
+    async fn a_save_leaves_what_was_written_by_hand_beside_the_setting_it_changes() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .expect("the catalogue is saved");
+        let path = home.path().join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{original}\n[tools]\nmax_output_bytes = 5000\n\n[tools.browser]\npage_idle_secs = 20\n"
+            ),
+        )
+        .unwrap();
+
+        apply_settings_change(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            ChangeMadeBy::Person,
+            serde_json::json!({"tools": {"shell_timeout_secs": 45}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .expect("one tool setting is changed");
+
+        let running = state.active_config().runtime.tools.clone();
+        assert_eq!(running.shell_timeout_secs, 45);
+        assert_eq!(
+            running.max_output_bytes,
+            swage_config::ToolConfig::default().max_output_bytes,
+            "the value written by hand waits for a restart"
+        );
+        let written: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let tools = written["tools"].as_table().unwrap();
+        assert_eq!(tools["shell_timeout_secs"].as_integer(), Some(45));
+        assert_eq!(tools["max_output_bytes"].as_integer(), Some(5000));
+        assert_eq!(tools["browser"]["page_idle_secs"].as_integer(), Some(20));
+        assert_eq!(
+            tools
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["browser", "max_output_bytes", "shell_timeout_secs"]),
+            "no other tool setting is written: {tools:?}"
+        );
+        let restarted = swage_config::load_running_config_from(home.path())
+            .expect("the file loads")
+            .runtime
+            .tools;
+        assert_eq!(restarted.shell_timeout_secs, 45);
+        assert_eq!(restarted.max_output_bytes, 5000);
+        assert_eq!(restarted.browser.page_idle_secs, 20);
+    }
+
+    /// A page that read the settings before someone else changed them, and
+    /// then saves an edit of its own, changes the setting it edited and
+    /// leaves the other's change standing, in the same section and in a
+    /// table within it.
+    #[tokio::test]
+    async fn a_page_save_keeps_what_another_changed_since_the_page_read_it() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let read = save_settings(&state, succession_settings_request(None))
+            .await
+            .expect("the catalogue is saved");
+        let section = |settings: &SettingsResponse, name: &str| {
+            let mut value = serde_json::to_value(&settings.runtime).unwrap()[name].take();
+            if name == "tools" {
+                value.as_object_mut().unwrap().remove("require_approval");
+            }
+            value
+        };
+        let read_tools = section(&read, "tools");
+        let read_hitl = section(&read, "hitl");
+
+        // Someone else changes three settings after the page read them.
+        apply_settings_change(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            ChangeMadeBy::Person,
+            serde_json::json!({
+                "tools": {
+                    "shell_timeout_secs": 45,
+                    "deny": ["shell"],
+                    "search": {"provider_type": "searxng", "base_url": "https://search.example.org"},
+                },
+                "hitl": {"timeout": 600},
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .await
+        .expect("the other change is taken");
+
+        // The page edits what it read: one tool setting, and the policy
+        // beside the timer the other set.
+        let mut edited_tools = read_tools.clone();
+        edited_tools["max_identical_failures"] = serde_json::json!(5);
+        edited_tools["bundles"]["mine"] = serde_json::json!(["file_read"]);
+        let mut edited_hitl = read_hitl.clone();
+        edited_hitl["timeout_policy"] = serde_json::json!("interrupt");
+        let mut request = serde_json::to_value(saved_document(&read)).unwrap();
+        request["tools"] = edited_tools;
+        request["hitl"] = edited_hitl;
+        request["runtime_baseline"] =
+            serde_json::json!({"tools": read_tools.clone(), "hitl": read_hitl});
+        let saved = save_settings(&state, serde_json::from_value(request).unwrap())
+            .await
+            .expect("the page's edit is saved");
+
+        let tools = &saved.runtime.tools;
+        assert_eq!(tools.max_identical_failures, 5, "the page's own edit");
+        assert_eq!(tools.permissions.bundles["mine"], ["file_read"]);
+        assert!(
+            tools.permissions.bundles.contains_key("scheduling"),
+            "a bundle the page left alone stays"
+        );
+        assert_eq!(tools.shell_timeout_secs, 45, "the other's change stays");
+        assert_eq!(tools.permissions.deny, ["shell"]);
+        assert_eq!(
+            tools.search.as_ref().map(|search| search.base_url.as_str()),
+            Some("https://search.example.org")
+        );
+        assert_eq!(saved.runtime.hitl.timeout, Some(600));
+        assert_eq!(
+            saved.runtime.hitl.timeout_policy,
+            swage_core::ApprovalTimeoutPolicy::Interrupt
+        );
+
+        // Without the baseline the same request is a save of the whole
+        // section, as before.
+        let mut whole = serde_json::to_value(saved_document(&saved)).unwrap();
+        whole["tools"] = read_tools;
+        let replaced = save_settings(&state, serde_json::from_value(whole).unwrap())
+            .await
+            .expect("a section is taken whole");
+        assert_eq!(
+            replaced.runtime.tools.shell_timeout_secs,
+            swage_config::ToolConfig::default().shell_timeout_secs
+        );
+    }
+
+    #[test]
+    fn a_page_edit_is_the_difference_from_what_the_page_read() {
+        let read = json!({"a": 1, "table": {"kept": true, "gone": 2}, "list": [1, 2], "unset": null});
+        assert_eq!(edits_between(&read, &read), None);
+        let edited = json!({"a": 1, "table": {"kept": true, "new": 3}, "list": [2], "unset": 7});
+        assert_eq!(
+            edits_between(&read, &edited),
+            Some(json!({"table": {"gone": null, "new": 3}, "list": [2], "unset": 7}))
+        );
+        assert_eq!(
+            edits_between(&json!({"table": {"kept": true}}), &json!({"table": null})),
+            Some(json!({"table": null}))
+        );
+    }
+
     #[tokio::test]
     async fn a_save_cannot_switch_off_a_hand_written_diagnosis_model() {
         let home = SwageHomeGuard::new();
@@ -5633,6 +5930,7 @@ mod tests {
         let request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -5931,6 +6229,7 @@ mod tests {
         SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -6264,6 +6563,7 @@ mod tests {
         let request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: "unset".to_string(),
             providers,
             default_model: String::new(),
@@ -6342,6 +6642,7 @@ mod tests {
         let request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -6512,6 +6813,7 @@ mod tests {
         let request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: "local".to_string(),
             providers: [(
                 "local".to_string(),
@@ -6592,6 +6894,7 @@ mod tests {
         let mut request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: String::new(),
@@ -6713,6 +7016,7 @@ mod tests {
         let mut request = SaveSettingsRequest {
             light_model: None,
             model_baseline: None,
+            runtime_baseline: None,
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: "fast".to_string(),
@@ -6766,7 +7070,10 @@ mod tests {
             }))
             .unwrap();
         runtime.tools = Some(tools_save(tools));
-        runtime.write_to(&mut partial.runtime);
+        let before = swage_config::ResolvedConfig::default().runtime;
+        let mut after = before.clone();
+        runtime.apply(&mut after);
+        partial.runtime.write_changes(&before, &after);
 
         let body = toml::to_string(&partial).expect("partial config should serialise");
         assert!(

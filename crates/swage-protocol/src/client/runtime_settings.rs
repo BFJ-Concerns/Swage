@@ -88,6 +88,19 @@ macro_rules! runtime_settings {
             pub fn resolve(self) -> RuntimeSettings {
                 RuntimeSettings { $($table: self.$table.unwrap_or_default().resolve(),)+ }
             }
+
+            /// Write into this file's tables the change of the running
+            /// settings from `before` to `after`: each setting the two hold
+            /// differently, and no other. What the file says of any other
+            /// setting stays as it is, a value written there by hand and
+            /// not yet loaded included.
+            pub fn write_changes(&mut self, before: &RuntimeSettings, after: &RuntimeSettings) {
+                $(if before.$table != after.$table {
+                    self.$table
+                        .get_or_insert_with(Default::default)
+                        .write_changes(&before.$table, &after.$table);
+                })+
+            }
         }
 
         impl RuntimeSettings {
@@ -147,13 +160,6 @@ macro_rules! runtime_settings {
                         format!("{}.{}: {}", stringify!($table), problem.field, problem.message)));
                 })*
                 problems
-            }
-
-            pub fn write_to(&self, file: &mut PartialRuntimeSettings) {
-                $(if let Some(value) = &self.$table {
-                    let layer = file.$table.get_or_insert_with(Default::default);
-                    GeneralSettingsSave::<$section>::write_to(value.clone(), layer);
-                })*
             }
 
             pub fn apply(self, running: &mut RuntimeSettings) {
@@ -1081,15 +1087,104 @@ mod tests {
 
         let mut file: PartialRuntimeSettings =
             serde_json::from_value(json!({"tools": {"require_approval": ["file_write"]}})).unwrap();
-        request.runtime.write_to(&mut file);
-        let mut running = RuntimeSettings::default();
-        running.tools.permissions.require_approval.clear();
+        let before = RuntimeSettings::default();
+        let mut running = before.clone();
         request.runtime.apply(&mut running);
+        file.write_changes(&before, &running);
         let written = serde_json::to_value(&file).unwrap();
         assert_eq!(written["tools"]["require_approval"], json!(["file_write"]));
         assert_eq!(written["tools"]["deny"], json!(["shell"]));
         assert!(running.tools.permissions.require_approval.is_empty());
         assert_eq!(running.tools.permissions.deny, ["shell"]);
         assert_eq!(running.tools.permissions.bundles["mine"], ["file_read"]);
+    }
+
+    /// The file takes the settings a save changed and no other: a value
+    /// written there by hand and not yet loaded stays, in the changed
+    /// section and in a table within it.
+    #[test]
+    fn a_save_writes_the_settings_it_changed_and_leaves_the_file_its_others() {
+        use super::{PartialRuntimeSettings, RuntimeSettings};
+
+        let before = RuntimeSettings::default();
+        let mut after = before.clone();
+        after.tools.shell_timeout_secs = 45;
+        after.tools.browser.page_idle_secs = 30;
+        after.hitl.timeout = Some(600);
+        let mut file: PartialRuntimeSettings = serde_json::from_value(json!({
+            "tools": {
+                "max_output_bytes": 5000,
+                "browser": {"process_idle_secs": 20},
+                "deny": ["shell"],
+            },
+            "memory": {"curator": false},
+        }))
+        .unwrap();
+        file.write_changes(&before, &after);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            written["tools"],
+            json!({
+                "shell_timeout_secs": 45,
+                "max_output_bytes": 5000,
+                "browser": {"page_idle_secs": 30, "process_idle_secs": 20},
+                "deny": ["shell"],
+            })
+        );
+        assert_eq!(written["memory"], json!({"curator": false}));
+        assert_eq!(written["hitl"], json!({"timeout": 600}));
+        assert_eq!(
+            written["sessions"],
+            json!(null),
+            "an unchanged section is not written"
+        );
+
+        // A setting cleared is cleared in the file, and one put back as it
+        // ran before is written as that.
+        let cleared = before.clone();
+        file.write_changes(&after, &cleared);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(written["hitl"], json!({"timeout": null}));
+        assert_eq!(written["tools"]["shell_timeout_secs"], json!(300));
+        assert_eq!(written["tools"]["max_output_bytes"], json!(5000));
+        assert_eq!(file.resolve().hitl.timeout, None);
+    }
+
+    /// Named entries: a file that names its own keeps each the save left
+    /// alone, and a file that names none takes the whole, since one entry
+    /// written there would stand in place of every default.
+    #[test]
+    fn a_changed_entry_is_written_beside_the_entries_the_file_names() {
+        use super::{PartialRuntimeSettings, RuntimeSettings};
+
+        let before = RuntimeSettings::default();
+        let mut after = before.clone();
+        after
+            .tools
+            .permissions
+            .bundles
+            .insert("mine".into(), vec!["file_read".into()]);
+        after.tools.permissions.bundles.remove("scheduling");
+
+        let mut silent = PartialRuntimeSettings::default();
+        silent.write_changes(&before, &after);
+        assert_eq!(
+            silent.resolve().tools.permissions.bundles,
+            after.tools.permissions.bundles
+        );
+
+        let mut naming: PartialRuntimeSettings = serde_json::from_value(json!({
+            "tools": {"bundles": {
+                "scheduling": ["schedule"], "by_hand": ["shell"], "browsing": ["browser_navigate"],
+            }},
+        }))
+        .unwrap();
+        naming.write_changes(&before, &after);
+        assert_eq!(
+            serde_json::to_value(&naming).unwrap()["tools"]["bundles"],
+            json!({
+                "by_hand": ["shell"], "browsing": ["browser_navigate"], "mine": ["file_read"],
+            })
+        );
     }
 }

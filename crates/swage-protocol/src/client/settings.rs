@@ -1378,6 +1378,14 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
+    /// The runtime sections as the caller read them before editing. With a
+    /// section here, the same section of the save changes only the settings
+    /// it holds otherwise than this, and every other setting of the section
+    /// stays as the gateway holds it. A section the save names and this
+    /// does not is taken whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub runtime_baseline: Option<RuntimeSettingsUpdate>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }

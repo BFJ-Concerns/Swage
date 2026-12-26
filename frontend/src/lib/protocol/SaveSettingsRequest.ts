@@ -12,6 +12,7 @@ import type { ModelCatalogueBaseline } from "./ModelCatalogueBaseline";
 import type { ModelSettings } from "./ModelSettings";
 import type { ObservabilityConfig } from "./ObservabilityConfig";
 import type { PricingConfig } from "./PricingConfig";
+import type { RuntimeSettingsUpdate } from "./RuntimeSettingsUpdate";
 import type { SaveProviderSettings } from "./SaveProviderSettings";
 import type { SessionsConfig } from "./SessionsConfig";
 import type { ToolConfigUpdate } from "./ToolConfigUpdate";
@@ -41,4 +42,12 @@ light_model?: string | null, models: { [key in string]: ModelSettings },
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.
  */
-model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };
+model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, 
+/**
+ * The runtime sections as the caller read them before editing. With a
+ * section here, the same section of the save changes only the settings
+ * it holds otherwise than this, and every other setting of the section
+ * stays as the gateway holds it. A section the save names and this
+ * does not is taken whole.
+ */
+runtime_baseline?: RuntimeSettingsUpdate | null, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };

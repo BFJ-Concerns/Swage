@@ -1,10 +1,11 @@
-//! General saves replace only the fields owned by that route. The file may
-//! omit an inherited scoped value even when the running section contains it.
+//! General saves replace only the fields owned by that route: a field the
+//! Security settings save stays in the running section as it was. What a
+//! save changed is then written to the file from the running settings
+//! before and after it (`PartialRuntimeSettings::write_changes`).
 
 use super::SettingsSection;
 
 pub(super) trait GeneralSettingsSave<S: SettingsSection> {
-    fn write_to(self, file: &mut S::Partial);
     fn apply(self, running: &mut S);
 }
 
@@ -21,7 +22,6 @@ macro_rules! declare_section {
     (@save $section:ident / $partial:ident scoped_security) => {};
     (@save $section:ident / $partial:ident) => {
         impl $crate::client::runtime_settings::save::GeneralSettingsSave<$section> for $section {
-            fn write_to(self, file: &mut $partial) { *file = self.into(); }
             fn apply(self, running: &mut $section) { *running = self; }
         }
     };
@@ -52,11 +52,6 @@ macro_rules! declare_section {
         }
 
         impl $crate::client::runtime_settings::save::GeneralSettingsSave<$section> for $update {
-            fn write_to(self, file: &mut $partial) {
-                $(file.$field = Some(<$ty as $crate::client::settings_section::SettingsField>::into_layer(self.$field));)+
-                $($crate::client::runtime_settings::save::GeneralSettingsSave::<$group_ty>::write_to(
-                    self.$group, &mut file.$group);)*
-            }
             fn apply(self, running: &mut $section) {
                 $(running.$field = self.$field;)+
                 $($crate::client::runtime_settings::save::GeneralSettingsSave::<$group_ty>::apply(
