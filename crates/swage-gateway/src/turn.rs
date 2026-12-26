@@ -324,10 +324,16 @@ type TurnEndHooks = Vec<(
 /// one caller tells: the memory curator's pass, which holds the turn's end
 /// until it has recorded the pass.
 #[derive(Clone, Default)]
-pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<TurnEndHooks>>>);
+pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<PendingHooks>>>);
+
+struct PendingHooks {
+    slots: TurnEndHooks,
+    // The pass can hold these hooks beyond the coordinator's lifetime.
+    _costs: crate::completion_record::turn_cost::TurnCosts,
+}
 
 impl HeldTurnEnd {
-    fn keep(&self, hooks: TurnEndHooks) {
+    fn keep(&self, hooks: PendingHooks) {
         *self
             .0
             .lock()
@@ -355,7 +361,7 @@ impl HeldTurnEnd {
         match kept {
             Some(hooks) => {
                 if let Some(final_state) = recorded_ending(state, turn_id).await {
-                    observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+                    observe_turn_end(state, &hooks.slots, session_id, turn_id, final_state).await;
                 }
             }
             None => {
@@ -393,7 +399,7 @@ enum TurnEnd {
     /// The turn has not resolved its hooks.
     Unresolved,
     /// Resolved, and waiting to be told of the turn's end.
-    Pending(TurnEndHooks),
+    Pending(PendingHooks),
     /// Told of the turn's end.
     Told,
 }
@@ -414,7 +420,8 @@ impl EarlyTurnEnd {
                     None => recorded_ending(state, self.turn_id).await,
                 };
                 if let Some(final_state) = final_state {
-                    observe_turn_end(&hooks, session_id, self.turn_id, final_state).await;
+                    observe_turn_end(state, &hooks.slots, session_id, self.turn_id, final_state)
+                        .await;
                 }
             }
             TurnEnd::Unresolved => {
@@ -492,7 +499,7 @@ async fn resolve_and_tell_turn_end(
     .await
     {
         Ok(Some((hooks, final_state))) => {
-            observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+            observe_turn_end(state, &hooks, session_id, turn_id, final_state).await;
         }
         Ok(None) => {}
         Err(error) => {
@@ -622,6 +629,7 @@ pub(crate) async fn offered_completion_provider(
 
 /// Tell the hooks at `turn_end` that `turn_id` ended in `final_state`.
 async fn observe_turn_end(
+    state: &AppState,
     hooks: &TurnEndHooks,
     session_id: Uuid,
     turn_id: Uuid,
@@ -637,6 +645,7 @@ async fn observe_turn_end(
         }),
     ))
     .await;
+    crate::completion_record::turn_cost::hooks_finished(state, turn_id).await;
 }
 
 /// The graph a turn in `topic_id` serves under: the active revision with
@@ -1051,7 +1060,7 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
-    let _costs = crate::completion_record::turn_cost::TurnCosts::watch(prepared_turn_id);
+    let costs = crate::completion_record::turn_cost::TurnCosts::watch(prepared_turn_id);
     // A Stop withdraws the turn's provider calls before it cancels the turn.
     let provider_withdrawal = held.as_ref().map_or_else(
         || cancel_token.clone(),
@@ -1326,6 +1335,13 @@ async fn coordinate_turn(
     // ends: an inbound veto included. A turn whose pass holds its end
     // leaves them to the pass.
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    if !turn_end_hooks.is_empty() {
+        crate::completion_record::turn_cost::wait_for_hooks(prepared_turn_id);
+    }
+    let turn_end_hooks = PendingHooks {
+        slots: turn_end_hooks,
+        _costs: costs,
+    };
     match &held_turn_end {
         Some(held) => held.keep(turn_end_hooks),
         None => *pending_turn_end = TurnEnd::Pending(turn_end_hooks),
@@ -2600,7 +2616,7 @@ async fn finish_ended_turn(
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     if let TurnEnd::Pending(hooks) = std::mem::replace(turn_end_hooks, TurnEnd::Told) {
-        observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+        observe_turn_end(state, &hooks.slots, session_id, turn_id, final_state).await;
     }
 }
 

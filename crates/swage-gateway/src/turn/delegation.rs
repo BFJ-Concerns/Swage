@@ -458,6 +458,10 @@ impl GatewayDelegatedContextAssembler {
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
+        if !end_hooks.is_empty() {
+            crate::completion_record::turn_cost::wait_for_hooks(turn_id);
+        }
+        let gateway = self.state.clone();
         let ends = Arc::clone(&self.state.child_turn_ends);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
@@ -465,11 +469,7 @@ impl GatewayDelegatedContextAssembler {
                     return;
                 }
                 let telling = tokio::spawn(async move {
-                    crate::plugin::slot::observe(
-                        &end_hooks,
-                        "turn_end",
-                        serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                    ).await;
+                    super::observe_turn_end(&gateway, &end_hooks, session_id, turn_id, state).await;
                 });
                 if let Err(error) = telling.await {
                     tracing::warn!(%turn_id, %error, "child end-hook task failed");

@@ -545,13 +545,15 @@ pub(super) async fn project_agent_events<T>(
                 let output_unavailable_reason = output_tokens
                     .is_none()
                     .then_some("provider reported no output count");
-                let cost_unavailable_reason = cost_microcents.is_none().then_some(
-                    if input_tokens.is_none() || output_tokens.is_none() {
+                let cost_unavailable_reason = cost_microcents.is_none().then(|| {
+                    if crate::completion_record::turn_cost::awaiting_hook_costs(turn_id) {
+                        "turn end hooks are still pending"
+                    } else if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {
                         "a call lacks usage or pricing needed to establish the turn cost"
-                    },
-                );
+                    }
+                });
 
                 tracing::info!(
                     input_tokens,
