@@ -122,9 +122,15 @@ impl std::error::Error for ApiError {
 
 impl From<GatewayError> for ApiError {
     fn from(error: GatewayError) -> Self {
+        let message = match &error {
+            GatewayError::TopicConflict(message) | GatewayError::ValidationError(message) => {
+                message.clone()
+            }
+            _ => error.to_string(),
+        };
         Self {
             code: error_code(&error),
-            message: error.to_string(),
+            message,
             cause: Some(error),
         }
     }
@@ -357,7 +363,7 @@ mod tests {
     async fn a_domain_error_keeps_its_cause_and_message() {
         let error = ApiError::from(GatewayError::ValidationError("name is empty".into()));
         assert_eq!(error.code(), ErrorCode::ValidationError);
-        assert_eq!(error.message(), "validation error: name is empty");
+        assert_eq!(error.message(), "name is empty");
         assert!(matches!(
             error.cause(),
             Some(GatewayError::ValidationError(message)) if message == "name is empty"

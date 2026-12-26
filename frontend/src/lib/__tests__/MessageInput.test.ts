@@ -152,7 +152,7 @@ describe("MessageInput", () => {
   });
 
   it("holds what is written and sends nothing where the composer is closed", () => {
-    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is abandoned and takes no more messages." });
+    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is closed to new messages." });
     setTextareaValue("written before the branch was set aside");
 
     flushSync(() => {
@@ -465,9 +465,9 @@ describe("MessageInput", () => {
       onNavigate,
     });
 
-    const settingsLink = button("Check the model catalogue in Settings")!;
+    const settingsLink = button("Configure a provider in Settings")!;
     expect(settingsLink.closest("p")?.textContent?.trim()).toBe(
-      "No chat models are available. Check the model catalogue in Settings.",
+      "No models are enabled. Configure a provider in Settings.",
     );
 
     flushSync(() => settingsLink.click());
@@ -625,7 +625,7 @@ describe("MessageInput", () => {
     expect(effort.closest("label")?.querySelector("span")?.textContent).toBe("Effort");
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
     expect(model.closest("label")?.querySelector("span")?.textContent).toBe("Model");
-    expect(effort.options[0].textContent).toBe("Model's default (not known)");
+    expect(effort.options[0].textContent).toBe("Model default (unknown)");
   });
 
   it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
@@ -756,7 +756,7 @@ describe("MessageInput", () => {
 
     it("offers only the levels the chosen model takes", () => {
       mountEffort(undefined, { modelOptions: ["levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
-      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
     });
 
     // A session nobody chose an effort for shows "Model's default", which
@@ -767,16 +767,16 @@ describe("MessageInput", () => {
       { served_default: "off" as const, levels: ["off", "low", "high"] as Effort[], words: "Reasoning off" },
       { served_default: "low" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "On" },
       { served_default: "off" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "Reasoning off" },
-      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "not known" },
-      { levels: ["low", "high"] as Effort[], words: "not known" },
+      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "unknown" },
+      { levels: ["low", "high"] as Effort[], words: "unknown" },
     ])("names what the model's default comes to: $words", ({ words, ...described }) => {
       mountEffort(undefined, {
         modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: null, effortChoices: { described },
       });
-      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model's default (${words})`);
-      const says = effortMenu()!.title.includes("Nothing says what this model's default is");
-      expect(says).toBe(words === "not known");
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model default (${words})`);
+      const says = effortMenu()!.title.includes("This model's default is unknown");
+      expect(says).toBe(words === "unknown");
     });
 
     it("says that no effort is sent only while the menu stands on a default nothing names", () => {
@@ -798,9 +798,9 @@ describe("MessageInput", () => {
           next: { levels: ["low", "high"], served_default: "high" },
         },
       });
-      expect(offered()[0]).toEqual(["", "Model's default (Low)"]);
+      expect(offered()[0]).toEqual(["", "Model default (Low)"]);
       choose(document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!, "next");
-      expect(offered()[0]).toEqual(["", "Model's default (High)"]);
+      expect(offered()[0]).toEqual(["", "Model default (High)"]);
     });
 
     it("says a model that takes no effort setting has none, beside an effort the session still keeps", () => {
@@ -808,7 +808,7 @@ describe("MessageInput", () => {
         modelOptions: ["none"], selectedModelId: "none", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (no effort setting)"]]);
+      expect(offered()).toEqual([["", "Model default (no effort setting)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (not offered by this model)");
     });
 
@@ -817,7 +817,7 @@ describe("MessageInput", () => {
         modelOptions: ["switch"], selectedModelId: "switch", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["medium", "On"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"], ["off", "Reasoning off"], ["medium", "On"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("On");
     });
 
@@ -886,7 +886,7 @@ describe("MessageInput", () => {
         sessionId: "session", sessionEffort: "low", effortChoices: choices,
       });
       choose(effortMenu()!, "high");
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       expect(effortMenu()!.value).toBe("low");
     });
 
@@ -938,7 +938,7 @@ describe("MessageInput", () => {
         modelOptions: ["unlisted"], selectedModelId: "unlisted", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (not known)"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (this model's levels are unknown)");
       choose(effortMenu()!, "");
       expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
@@ -1025,7 +1025,7 @@ describe("MessageInput", () => {
           await vi.waitFor(() => expect(effortMenu()!.value).toBe("high"));
         } else {
           held[0].refuse(new Error("the gateway is away"));
-          await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+          await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
           expect(effortMenu()!.value).toBe("low");
         }
         unmount(component!);
@@ -1043,11 +1043,11 @@ describe("MessageInput", () => {
       choose(effortMenu()!, "high");
       choose(effortMenu()!, "off");
       held[0].refuse(new Error("the gateway is away"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       await vi.waitFor(() => expect(held).toHaveLength(2));
       held[1].land("off");
       await vi.waitFor(() => expect(effortMenu()!.value).toBe("off"));
-      expect(document.body.textContent).not.toContain("The effort was not changed");
+      expect(document.body.textContent).not.toContain("Could not change effort");
     });
 
     it("asks before a change made while another model is chosen, where the session's own model loses its cache", async () => {
@@ -1091,7 +1091,7 @@ describe("MessageInput", () => {
       choose(effortMenu()!, "high");
       setTextareaValue("Go");
       expect(button("Send")!.disabled).toBe(true);
-      expect(document.body.textContent).toContain("Changing the effort…");
+      expect(document.body.textContent).toContain("Updating effort…");
       flushSync(() => button("Send")!.click());
       expect(store.startTurn).not.toHaveBeenCalled();
 
@@ -1110,7 +1110,7 @@ describe("MessageInput", () => {
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
       held[0].refuse(new Error("the gateway is away"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       expect(store.startTurn).not.toHaveBeenCalled();
       expect(textarea().value).toBe("Go");
       expect(effortMenu()!.value).toBe("low");
@@ -1150,10 +1150,10 @@ describe("MessageInput", () => {
       const composer = component as unknown as { prepareSendRequest(): (text: string) => unknown };
       const prepared = composer.prepareSendRequest();
       choose(effortMenu()!, "high");
-      expect(() => prepared("Asked again")).toThrow("The effort is still changing");
+      expect(() => prepared("Asked again")).toThrow("Still updating reasoning effort");
       expect(store.startTurn).not.toHaveBeenCalled();
       held[0].land("high");
-      await vi.waitFor(() => expect(document.body.textContent).not.toContain("Changing the effort…"));
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain("Updating effort…"));
       prepared("Asked again");
       expect(store.startTurn).toHaveBeenCalledTimes(1);
     });
@@ -1171,7 +1171,7 @@ describe("MessageInput", () => {
       held[1].land("off");
       await vi.waitFor(() => expect(button("Send")).toBeDefined());
       await vi.waitFor(() => expect(effortMenu()!.value).toBe("off"));
-      expect(document.body.textContent).not.toContain("Changing the effort…");
+      expect(document.body.textContent).not.toContain("Updating effort…");
     });
   });
 
@@ -1294,7 +1294,7 @@ describe("MessageInput", () => {
   it("offers Queue alongside Stop when a running turn has a text draft", () => {
     const store = mountComponent(makeStreamingStore(true));
     flushSync();
-    expect(textarea().placeholder).toBe("Write the next message. It is sent when this turn ends.");
+    expect(textarea().placeholder).toBe("Write the next message (sends when this turn ends).");
     expect(button("Stop")).toBeDefined();
     expect(button("Send")).toBeUndefined();
     expect(button("Queue")).toBeUndefined();

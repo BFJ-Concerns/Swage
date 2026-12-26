@@ -83,7 +83,7 @@
       loadError = null;
     } catch (error) {
       if (generation === loadGeneration) {
-        loadError = error instanceof Error ? error.message : "The activity could not be read.";
+        loadError = error instanceof Error ? error.message : "Could not load activity.";
       }
     } finally {
       if (generation === loadGeneration) isLoading = false;
@@ -113,7 +113,7 @@
       await task();
       await loadOverview();
     } catch (error) {
-      actionError = error instanceof Error ? error.message : "That did not go through.";
+      actionError = error instanceof Error ? error.message : "Action failed.";
     } finally {
       activeActionKey = null;
     }
@@ -168,7 +168,7 @@
   const HEALTH: Record<string, { register: Register; words: string }> = {
     healthy: { register: "calm", words: "Running normally" },
     busy: { register: "in-motion", words: "Working" },
-    degraded: { register: "wants-a-human", words: "Needs a look" },
+    degraded: { register: "wants-a-human", words: "Needs attention" },
   };
 
   const ENDINGS: Record<NonNullable<OperatorSessionSummary["ending"]>, { register: Register; words: string }> = {
@@ -261,7 +261,7 @@
 
   const deviceLine = $derived.by(() => {
     const devices = overview?.devices ?? [];
-    if (devices.length === 0) return "No other device is attached.";
+    if (devices.length === 0) return "No devices connected.";
     const connected = devices.filter((device) => device.state === "connected").length;
     return [`${connected} connected`, devices.length > connected ? `${devices.length - connected} away` : null]
       .filter(Boolean)
@@ -315,7 +315,7 @@
     disabled={actionBusy(`cancel-${runId}`)}
     onclick={() => runAction(`cancel-${runId}`, () => cancelRun(runId))}
   >
-    <Icon name="stop" /><span>Cancel the run</span>
+    <Icon name="stop" /><span>Cancel run</span>
   </button>
 {/snippet}
 
@@ -331,7 +331,7 @@
           {#if run.agent_id}<span>{run.agent_id}</span>{/if}
           {#if run.parent_session_id}{@render parentSession(run.parent_session_id, "From")}{/if}
           {#if run.parent_run_id && !held}
-            <a href={runPath(run.parent_run_id)} onclick={follow}>The run that started it</a>
+            <a href={runPath(run.parent_run_id)} onclick={follow}>Parent run</a>
           {/if}
         </p>
       </div>
@@ -421,12 +421,12 @@
     {#if loadError}
       <p class="notice error" role="alert">
         <span>{loadError}</span>
-        <button type="button" class="text-btn" onclick={loadOverview} disabled={isLoading}>Read it again</button>
+        <button type="button" class="text-btn" onclick={loadOverview} disabled={isLoading}>Reload</button>
       </p>
     {/if}
 
     {#if !overview}
-      {#if isLoading}<p class="quiet" aria-live="polite">Reading what is happening…</p>{/if}
+      {#if isLoading}<p class="quiet" aria-live="polite">Loading activity…</p>{/if}
     {:else}
       {@const health = HEALTH[overview.gateway.health] ?? { register: "not-yet" as Register, words: overview.gateway.health }}
       <p class="gateway">
@@ -458,7 +458,7 @@
                 <p class="question-head">
                   <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
                   <span class="by">asked by {approval.agent_id}</span>
-                  {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open the session</a>{/if}
+                  {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open session</a>{/if}
                 </p>
                 <p class="question-prompt">{approval.prompt}</p>
                 <QuestionArguments args={approval.tool_arguments} />
@@ -492,7 +492,7 @@
       <section class="group" aria-labelledby="activity-running">
         <h2 id="activity-running">Running{#if runningCount > 0}<span class="tag">{runningCount}</span>{/if}</h2>
         {#each cancelledRunIds as runId (runId)}
-          <p class="quiet">A run was cancelled. <a href={runPath(runId)} onclick={follow}>Read what it did</a></p>
+          <p class="quiet">Cancellation requested. <a href={runPath(runId)} onclick={follow}>View run</a></p>
         {/each}
         {#if runningCount === 0}
           <p class="quiet">Nothing is running.</p>

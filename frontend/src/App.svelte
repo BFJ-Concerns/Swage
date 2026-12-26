@@ -487,7 +487,7 @@
     // The address named a branch this conversation does not have: its main
     // thread is shown, and the person is told why.
     if (sourceThread && conversationStore.branchIdFor(id, sourceThread) !== (conversationStore.activeThreadId ?? null)) {
-      actionError = "Could not open conversation branch";
+      actionError = "Could not open branch";
     }
     if (currentRoute.surfaceId) surfacesOpen = true;
     pendingStart = null;
@@ -584,7 +584,7 @@
       return { status: "created", id };
     } catch (err) {
       if (generation !== scopeGeneration) return { status: "superseded" };
-      actionError = describeActionError("Could not create conversation", err);
+      actionError = describeActionError("Could not create session", err);
       return { status: "failed" };
     }
   }
@@ -754,7 +754,7 @@
           void leaveDeletedScope(true);
         }
       } else {
-        actionError = describeActionError("Could not delete conversation", error);
+        actionError = describeActionError("Could not delete session", error);
       }
       return;
     }
@@ -888,7 +888,7 @@
     },
     onRouteChange: handleRouteChange,
     onNavigationError: (error) => {
-      actionError = describeActionError("Could not open conversation", error);
+      actionError = describeActionError("Could not open session", error);
     },
   });
 
@@ -901,9 +901,7 @@
   let actionError = $state<string | null>(null);
 
   function describeActionError(action: string, error: unknown): string {
-    const detail = error instanceof ApiError && error.code
-      ? `${error.code}: ${error.message}`
-      : error instanceof Error ? error.message : String(error);
+    const detail = error instanceof Error ? error.message : String(error);
     return `${action}: ${detail}`;
   }
   // Set to true when the router detects that the URL contained a stale ID,
@@ -1160,7 +1158,7 @@
         console.warn("Could not bring back what was written before:", error);
       }
 
-      // 4. Open the session and its scope when the URL names one.
+      // 4. Open session and its scope when the URL names one.
       await router.init();
       listenForDraftRoute = true;
       ensureDraft();
@@ -1243,11 +1241,11 @@
         !currentRoute.library && currentRoute.place === null}
       <div class="toast float" role="alert">
         <span>{sameConversation
-          ? "A message you sent on another branch did not go. It is kept there for you to send again."
-          : "A message you sent in another session did not go. It is kept there for you to send again."}</span>
+          ? "A message you sent on another branch was not sent. It is saved there so you can send it again."
+          : "A message you sent in another session was not sent. It is saved there so you can send it again."}</span>
         <button class="text-btn" onclick={() => navigate(
           conversationThreadPath(place.conversationId, place.threadId),
-        )}>{sameConversation ? "Open the branch" : "Open the session"}</button>
+        )}>{sameConversation ? "Open branch" : "Open session"}</button>
         <button class="icon-btn" aria-label="Dismiss notice"
           onclick={() => (dismissedUnsent = [...dismissedUnsent, place.clientId])}><Icon name="close" /></button>
       </div>
@@ -1278,7 +1276,7 @@
         why, and says what became of it where the page knows.
       -->
       <div class="toast float" role="alert">
-        <span>{deletedElsewhere ? "The session you had open was deleted." : "That conversation no longer exists. It may have been deleted."}</span>
+        <span>{deletedElsewhere ? "The session you had open was deleted." : "That session no longer exists. It may have been deleted."}</span>
         <button class="icon-btn" aria-label="Dismiss notice" onclick={() => (notFound = false)}><Icon name="close" /></button>
       </div>
     {/if}

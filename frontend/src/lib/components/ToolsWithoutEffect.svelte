@@ -14,10 +14,10 @@
   let { tools }: Props = $props();
 
   const reasons: Record<ToolWithoutEffectReason, string> = {
-    not_allowed: `not allowed on this installation. To allow it, name it in ${settingsLabels["tools.allow"]} under Settings → Tools.`,
-    denied: `withheld by ${settingsLabels["tools.deny"]} under Settings → Tools.`,
-    withheld_by_file: "withheld by the tool rules in the configuration file of this topic or agent.",
-    installation_bundle: `one of the ${settingsLabels["tools.bundles"]} under Settings → Tools, which an agent's own list cannot use. The agent needs the tools named one by one.`,
+    not_allowed: `not allowed on this installation. Add it to ${settingsLabels["tools.allow"]} under Settings → Tools.`,
+    denied: `denied by ${settingsLabels["tools.deny"]} under Settings → Tools.`,
+    withheld_by_file: "blocked by the tool rules in this topic or agent's configuration file.",
+    installation_bundle: `one of the ${settingsLabels["tools.bundles"]} under Settings → Tools, which an agent cannot reference by bundle name — list its tools individually.`,
   };
 
   // A name is listed once for each rule that has to change.

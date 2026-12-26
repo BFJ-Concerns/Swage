@@ -127,7 +127,7 @@ describe("ToolCallGroup", () => {
 
     expect(header).toHaveTextContent(/Running search.*Ran read_file.*0s/);
     expect(header).toHaveAccessibleName(/Running search/);
-    expect(header).not.toHaveTextContent(/went wrong/);
+    expect(header).not.toHaveTextContent(/problem/);
 
     flushSync(() => vi.advanceTimersByTime(2_000));
 
@@ -140,8 +140,8 @@ describe("ToolCallGroup", () => {
       makeCall({ tool: "search", status: "error" }),
     ] })]);
     expect(header).toHaveTextContent("1 did not run: write");
-    expect(header).toHaveTextContent("went wrong: search");
-    expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 went wrong: search/);
+    expect(header).toHaveTextContent("Problem: search");
+    expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 problem: search/);
   });
 
   it("names the failed tool while folded even though another call succeeded", () => {
@@ -151,8 +151,8 @@ describe("ToolCallGroup", () => {
     ]);
 
     expect(header).toHaveAttribute("aria-expanded", "false");
-    expect(header).toHaveTextContent("1 went wrong: write_file");
-    expect(header).toHaveAccessibleName(/1 went wrong: write_file/);
+    expect(header).toHaveTextContent("1 problem: write_file");
+    expect(header).toHaveAccessibleName(/1 problem: write_file/);
     expect(header).not.toHaveTextContent(/running/i);
     expect(document.body).not.toHaveTextContent("Permission denied");
 

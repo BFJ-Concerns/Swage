@@ -226,7 +226,7 @@ describe("ActivityPage", () => {
     expect(sectionHeaded("Running").textContent).toContain("Nothing is running.");
     const waiting = sectionHeaded("Waiting workflows");
     expect(waiting.contains(rowLinkingTo("/workflow-runs/run-1"))).toBe(true);
-    expect(buttonNamed("Cancel the run", waiting)).toBeDefined();
+    expect(buttonNamed("Cancel run", waiting)).toBeDefined();
     const link = rowLinkingTo("/conversations/child-1").querySelector('a[href="/conversations/parent-1"]');
     expect(link?.textContent).toContain("Plan the release");
   });
@@ -269,7 +269,7 @@ describe("ActivityPage", () => {
       // Each cancelled run keeps its own account link once it leaves the
       // running work.
       for (const id of ["run-1", "run-2"]) {
-        const cancel = buttonNamed("Cancel the run", rowLinkingTo(`/workflow-runs/${id}`));
+        const cancel = buttonNamed("Cancel run", rowLinkingTo(`/workflow-runs/${id}`));
         expect(cancel).toBeDefined();
         flushSync(() => cancel!.click());
         await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(`/api/workflow-runs/${id}/cancel`, { method: "POST", headers: { "x-swage-page-request": "1" } }));
@@ -281,8 +281,10 @@ describe("ActivityPage", () => {
       expect(document.querySelector('a.row-title[href="/workflow-runs/run-1"]')).toBeNull();
       expect(sectionHeaded("Running").textContent).toContain("Nothing is running.");
       const accountLinks = Array.from(document.querySelectorAll("a"))
-        .filter((link) => link.textContent === "Read what it did");
+        .filter((link) => link.textContent === "View run");
       expect(accountLinks.map((link) => link.getAttribute("href"))).toEqual(["/workflow-runs/run-2", "/workflow-runs/run-1"]);
+      expect(sectionHeaded("Running").textContent).toContain("Cancellation requested.");
+      expect(sectionHeaded("Running").textContent).not.toContain("Run cancelled.");
       flushSync(() => accountLinks[1].click());
       expect(onNavigate).toHaveBeenCalledWith("/workflow-runs/run-1");
       expect(document.querySelector('a[href="/conversations/child-1"]')).toBeNull();
@@ -339,8 +341,8 @@ describe("ActivityPage", () => {
 
       // Only the run's own row cancels it, so nothing cancels it unseen.
       expect([...first.querySelectorAll("button")].map((button) => button.textContent?.trim()))
-        .toEqual(["Cancel the run", "Stop"]);
-      const cancel = buttonNamed("Cancel the run", second)!;
+        .toEqual(["Cancel run", "Stop"]);
+      const cancel = buttonNamed("Cancel run", second)!;
       const about = document.getElementById(cancel.getAttribute("aria-describedby")!);
       expect(about?.textContent).toContain("Tunnels");
       flushSync(() => cancel.click());
@@ -396,7 +398,7 @@ describe("ActivityPage", () => {
     expect(rows.map((row) => row.querySelector("a.row-title")!.getAttribute("href")))
       .toEqual(["/workflow-runs/run-2", "/workflow-runs/run-3"]);
     for (const row of rows) {
-      expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("The run that started it");
+      expect(row.querySelector('a[href="/workflow-runs/run-1"]')?.textContent).toBe("Parent run");
     }
   });
 
@@ -429,15 +431,18 @@ describe("ActivityPage", () => {
       await settleUi();
       const parked = rowLinkingTo("/workflow-runs/run-10");
       expect(badgeLabels(parked)).toEqual(["Waiting"]);
-      expect(parked.querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("The run that started it");
+      expect(parked.querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("Parent run");
 
       const session = rowLinkingTo("/conversations/conv-1");
       expect(session.querySelector(".row-title")?.textContent).toBe("search:1");
       expect(session.querySelector('a[href="/workflow-runs/run-9"]')?.textContent?.trim())
         .toBe("Part of Research sweep: Bridges");
       expect(buttonNamed("Stop", session)).toBeUndefined();
-      flushSync(() => buttonNamed("Cancel the run", session)!.click());
+      flushSync(() => buttonNamed("Cancel run", session)!.click());
       await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-9/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
+      await vi.waitFor(() => expect(sectionHeaded("Running").textContent).toContain("Cancellation requested."));
+      expect(sectionHeaded("Running").textContent).not.toContain("Run cancelled.");
+      expect(sectionHeaded("Running").querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("View run");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -536,7 +541,7 @@ describe("ActivityPage", () => {
     try {
       component = mount(ActivityPage, { target: document.body, props: { channelFactory: () => channel } });
       await vi.advanceTimersByTimeAsync(0);
-      flushSync(() => buttonNamed("Cancel the run", rowLinkingTo("/workflow-runs/run-1"))!.click());
+      flushSync(() => buttonNamed("Cancel run", rowLinkingTo("/workflow-runs/run-1"))!.click());
       await vi.advanceTimersByTimeAsync(0);
       const alert = () => document.querySelector('[role="alert"]')?.textContent ?? "";
       expect(alert()).toContain("HTTP 409");
@@ -646,7 +651,7 @@ describe("ActivityPage", () => {
     const elsewhere = sectionHeaded("Set up elsewhere").textContent;
     expect(elsewhere).toContain("Nothing is scheduled.");
     expect(elsewhere).toContain("No channel is set up.");
-    expect(elsewhere).toContain("No other device is attached.");
+    expect(elsewhere).toContain("No devices connected.");
   });
 
   it("states the gateway's health and names what counts against it, with where to mend it", async () => {
@@ -662,7 +667,7 @@ describe("ActivityPage", () => {
     await settleUi();
 
     const gateway = document.querySelector(".gateway")!;
-    expect(badgeLabels(gateway)).toEqual(["Needs a look"]);
+    expect(badgeLabels(gateway)).toEqual(["Needs attention"]);
     expect(gateway.textContent?.replace(/\s+/g, " ")).toContain("2 turns running · 1 window open");
     expect(document.querySelector('[role="status"]')?.textContent).toContain("The gateway is shutting down.");
 
@@ -704,7 +709,7 @@ describe("ActivityPage", () => {
     await settleUi();
 
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unreachable");
-    const again = buttonNamed("Read it again");
+    const again = buttonNamed("Reload");
     expect(again).toBeDefined();
     flushSync(() => again!.click());
     await settleUi();

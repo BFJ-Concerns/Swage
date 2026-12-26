@@ -376,7 +376,7 @@ describe("SessionIndex", () => {
       expect(topicFilter().selectedOptions[0]?.text).toBe("All topics");
       expect(sessionButton("General conversation")).toBeDefined();
       expect(document.querySelector('[role="status"]')?.textContent)
-        .toBe("The topic this list was showing has been deleted. Sessions from every topic are shown.");
+        .toBe("That topic was deleted. Showing sessions from all topics.");
 
       // The notice is about that change, and goes with the next choice.
       filterByTopic("");
@@ -677,7 +677,7 @@ describe("SessionIndex outcome history and empty schedules", () => {
     }]);
     component = mount(SessionIndex, { target: document.body });
     await flushRender();
-    expect(summaryText()).toBe("1 run · Completed · an earlier one was interrupted");
+    expect(summaryText()).toBe("1 run · Completed · earlier run interrupted");
   });
 
   it("keeps an empty schedule disabled and collapsed even with a saved expansion", async () => {

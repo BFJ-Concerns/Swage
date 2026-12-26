@@ -141,7 +141,7 @@ test("two runs of one workflow and their workers are told apart, and the one mea
   await page.goto("/activity");
   const run = (question: string) => page.getByRole("listitem")
     .filter({ hasText: question })
-    .filter({ has: page.getByRole("button", { name: "Cancel the run" }) });
+    .filter({ has: page.getByRole("button", { name: "Cancel run" }) });
   for (const [question, id] of [["Which birds sing at night?", birds], ["What moves the tides?", tides]]) {
     await expect(run(question)).toHaveCount(1);
     await expect(run(question).locator(`a[href="/workflow-runs/${id}"]`)).toBeVisible();
@@ -151,7 +151,7 @@ test("two runs of one workflow and their workers are told apart, and the one mea
   const text = await page.locator("main").innerText();
   expect(text.indexOf("Which birds")).toBeLessThan(text.indexOf("What moves"));
 
-  await run("Which birds sing at night?").getByRole("button", { name: "Cancel the run" }).click();
+  await run("Which birds sing at night?").getByRole("button", { name: "Cancel run" }).click();
   await expect(run("Which birds sing at night?")).toHaveCount(0);
   await expect(run("What moves the tides?")).toHaveCount(1);
   expect((await request.post(`/api/workflow-runs/${tides}/cancel`)).ok()).toBe(true);

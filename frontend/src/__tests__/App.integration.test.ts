@@ -1149,7 +1149,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
     await chooseDraftTopic("proj-default");
@@ -1240,7 +1240,7 @@ describe("App", () => {
     );
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(
       websocketHarness.clientFor(deletedConversation.id)?.connect,
@@ -1322,7 +1322,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
   });
@@ -1533,12 +1533,12 @@ describe("App", () => {
       await settleUi();
       if (outcome === "land") {
         expect(effort().value).toBe("high");
-        expect(document.body.textContent).not.toContain("The effort was not changed");
+        expect(document.body.textContent).not.toContain("Could not change effort");
       } else {
         expect(effort().value).toBe("low");
-        expect(document.body.textContent).toContain("The effort was not changed: gateway away");
+        expect(document.body.textContent).toContain("Could not change effort: gateway away");
       }
-      expect(document.body.textContent).not.toContain("Changing the effort…");
+      expect(document.body.textContent).not.toContain("Updating effort…");
       unmount(component);
       component = undefined;
       addEventListenerSpy.mockRestore();
@@ -1732,7 +1732,7 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
 
-  const NO_MODEL_GUIDANCE = "No chat models are available.";
+  const NO_MODEL_GUIDANCE = "No models are enabled.";
 
   /** Chooses the default model on the Providers settings page. */
   function chooseDefaultModel(modelId: string) {
@@ -2863,7 +2863,7 @@ describe("App", () => {
   });
 
   const INCOMPLETE_RECORD_NOTICE =
-    "Some of this session could not be read, so the messages and queued messages shown may be incomplete.";
+    "Some messages in this session could not be loaded, so the history or queue may be incomplete.";
   it("shows a usable partial reply when the reconnect record cannot be read", async () => {
     const listeners: Array<(event: ServerEvent) => void> = [];
     const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
