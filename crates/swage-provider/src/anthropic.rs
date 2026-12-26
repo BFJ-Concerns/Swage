@@ -476,9 +476,17 @@ impl ApiUsage {
     /// the last cache breakpoint, beside the prompt written to and read from
     /// the cache.
     fn read_tokens(&self) -> Option<u32> {
-        self.input_tokens?
-            .checked_add(self.cache_creation_input_tokens.unwrap_or(0))?
-            .checked_add(self.cache_read_input_tokens.unwrap_or(0))
+        match (
+            self.cache_creation_input_tokens,
+            self.cache_read_input_tokens,
+        ) {
+            // Servers without cache reporting give the whole input here.
+            (None, None) => self.input_tokens,
+            (Some(written), Some(read)) => {
+                self.input_tokens?.checked_add(written)?.checked_add(read)
+            }
+            _ => None,
+        }
     }
 
     fn token_usage(&self) -> TokenUsage {
@@ -4344,6 +4352,51 @@ mod tests {
         let blocks = messages[0].content.take_blocks();
         assert!(blocks[0].get("cache_control").is_some());
         assert!(blocks[1].get("cache_control").is_none());
+    }
+
+    #[tokio::test]
+    async fn input_requires_both_cache_counts_or_neither_on_whole_and_streamed_replies() {
+        for (read, written, expected) in [
+            (None, None, Some(10)),
+            (Some(100), None, None),
+            (None, Some(100), None),
+            (Some(0), None, None),
+            (None, Some(0), None),
+            (Some(0), Some(0), Some(10)),
+            (Some(100), Some(0), Some(110)),
+        ] {
+            let mut usage = serde_json::json!({"input_tokens":10,"output_tokens":5});
+            if let Some(n) = read {
+                usage["cache_read_input_tokens"] = n.into();
+            }
+            if let Some(n) = written {
+                usage["cache_creation_input_tokens"] = n.into();
+            }
+            let whole = serde_json::from_value::<ApiUsage>(usage.clone())
+                .unwrap()
+                .token_usage();
+            assert_eq!(whole.input_tokens, expected);
+            assert_eq!(whole.output_tokens, Some(5));
+            assert_eq!(whole.cache_read_input_tokens, read);
+            assert_eq!(whole.cache_write_input_tokens, written);
+            let start = serde_json::json!({"message":{"usage":usage}}).to_string();
+            let chunks = fixture_chunks(vec![
+                event("message_start", &start),
+                event("message_stop", "{}"),
+            ])
+            .await;
+            let mut call = crate::CallUsage::default();
+            for chunk in chunks {
+                match chunk {
+                    StreamChunk::Usage(delta) => call.add_increment(&delta),
+                    StreamChunk::ProviderResponseWitness(witness) => {
+                        call.report_totals(&witness.usage.unwrap())
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(call.totals(), Some(whole));
+        }
     }
 
     /// A stream's usage says how much of its prompt the cache served and
