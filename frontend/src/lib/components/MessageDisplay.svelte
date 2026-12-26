@@ -111,6 +111,7 @@
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
   import ReplyControls from "./ReplyControls.svelte";
+  import WorkflowRunStanding from "./WorkflowRunStanding.svelte";
 
   // What the person opened stays open when a reply's record replaces the
   // running reply and its calls are drawn again from the record.
@@ -1091,7 +1092,7 @@
       </span>
       <span class="plate-text">
         <span class="plate-title">{openableTitle(result)}</span>
-        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}</span>
+        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}{#if result.workflowRunId}<WorkflowRunStanding runId={result.workflowRunId} />{/if}</span>
       </span>
       <span class="plate-open" aria-hidden="true"><Icon name="external" size={0.85} /></span>
     </a>

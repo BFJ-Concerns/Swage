@@ -15,6 +15,8 @@ export interface OpenableResult {
   kind: OpenableKind;
   /** The surface the address names, where it names one. */
   surfaceId: string | null;
+  /** The workflow run the address names, where it names one. */
+  workflowRunId: string | null;
   /** The headline of the call that named the address, where it has one. */
   headline: string | null;
 }
@@ -43,15 +45,19 @@ function openable(call: ToolCallView): OpenableResult | null {
   if (href === null) return null;
   let kind: OpenableKind = "page";
   let surfaceId: string | null = null;
+  let workflowRunId: string | null = null;
   try {
     const route = parseRoute(href);
     surfaceId = route.surfaceId;
     if (surfaceId) kind = "surface";
-    else if (route.workflowRunId) kind = "workflow_run";
+    else if (route.workflowRunId) {
+      kind = "workflow_run";
+      workflowRunId = route.workflowRunId;
+    }
   } catch {
     // An address the router cannot read is still a page the gateway serves.
   }
-  return { href, kind, surfaceId, headline: call.summary ?? null };
+  return { href, kind, surfaceId, workflowRunId, headline: call.summary ?? null };
 }
 
 function collect(calls: ToolCallView[], into: Map<string, OpenableResult>): void {

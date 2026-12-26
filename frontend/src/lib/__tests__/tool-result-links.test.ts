@@ -63,10 +63,10 @@ describe("openableResults", () => {
     ];
 
     expect(openableResults(calls)).toEqual([
-      { href: surface, kind: "surface", surfaceId: "draft/notes", headline: "Drafted the notes" },
-      { href: "/workflow-runs/run-42", kind: "workflow_run", surfaceId: null, headline: null },
-      { href: "/activity", kind: "page", surfaceId: null, headline: null },
-      { href: "/exports/report.pdf", kind: "page", surfaceId: null, headline: null },
+      { href: surface, kind: "surface", surfaceId: "draft/notes", workflowRunId: null, headline: "Drafted the notes" },
+      { href: "/workflow-runs/run-42", kind: "workflow_run", surfaceId: null, workflowRunId: "run-42", headline: null },
+      { href: "/activity", kind: "page", surfaceId: null, workflowRunId: null, headline: null },
+      { href: "/exports/report.pdf", kind: "page", surfaceId: null, workflowRunId: null, headline: null },
     ]);
   });
 
@@ -76,7 +76,7 @@ describe("openableResults", () => {
     const parent = makeCall(null, { sub_calls: [child] });
 
     expect(openableResults([parent])).toEqual([
-      { href: "/activity", kind: "page", surfaceId: null, headline: null },
+      { href: "/activity", kind: "page", surfaceId: null, workflowRunId: null, headline: null },
     ]);
   });
 
@@ -97,8 +97,8 @@ describe("openableResults", () => {
     ];
 
     expect(openableResults(calls)).toEqual([
-      { href: "/library", kind: "page", surfaceId: null, headline: null },
-      { href: "/activity", kind: "page", surfaceId: null, headline: "Refreshed activity" },
+      { href: "/library", kind: "page", surfaceId: null, workflowRunId: null, headline: null },
+      { href: "/activity", kind: "page", surfaceId: null, workflowRunId: null, headline: "Refreshed activity" },
     ]);
   });
 });
@@ -126,8 +126,8 @@ describe("openableByRun", () => {
     ];
 
     expect([...openableByRun(drawn)]).toEqual([
-      [2, [{ href: "/activity", kind: "page", surfaceId: null, headline: null }]],
-      [4, [{ href: surface, kind: "surface", surfaceId: "notes", headline: "Finished the notes" }]],
+      [2, [{ href: "/activity", kind: "page", surfaceId: null, workflowRunId: null, headline: null }]],
+      [4, [{ href: surface, kind: "surface", surfaceId: "notes", workflowRunId: null, headline: "Finished the notes" }]],
     ]);
   });
 
@@ -140,7 +140,7 @@ describe("openableByRun", () => {
     ];
 
     expect([...openableByRun(drawn)]).toEqual([
-      [2, [{ href, kind: "workflow_run", surfaceId: null, headline: "Started the review" }]],
+      [2, [{ href, kind: "workflow_run", surfaceId: null, workflowRunId: "run-42", headline: "Started the review" }]],
     ]);
   });
 
