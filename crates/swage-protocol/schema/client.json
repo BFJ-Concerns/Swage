@@ -8222,9 +8222,10 @@
       "type": "object"
     },
     "ProviderAccountKind": {
-      "description": "What the account a provider's turns run on is billed as. `own_setup` is\nwhatever an installed program is set up with beside a plan, such as a\ngateway or a key.",
+      "description": "What the account a provider's turns run on is billed as. `account` is one\nthe person is signed in with where the program does not say whether it has\na plan or is billed by what it uses. `own_setup` is whatever an installed\nprogram is set up with beside a plan, such as a gateway or a key.",
       "enum": [
         "subscription",
+        "account",
         "api_key",
         "amazon_bedrock",
         "google_cloud",

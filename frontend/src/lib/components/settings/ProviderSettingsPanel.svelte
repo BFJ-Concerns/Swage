@@ -462,8 +462,10 @@
 
   async function beginSignIn(id: string, method: SignInMethod): Promise<void> {
     // The program drops the sign-in it was waiting on for a newer one.
-    for (const each of [id, ...sharingSignIn(id)]) endAttempt(each);
-    delete signInErrors[id];
+    for (const each of [id, ...sharingSignIn(id)]) {
+      endAttempt(each);
+      delete signInErrors[each];
+    }
     const start = Symbol(id);
     signInStarts.set(id, start);
     try {

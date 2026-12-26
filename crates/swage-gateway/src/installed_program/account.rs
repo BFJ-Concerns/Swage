@@ -80,7 +80,12 @@ async fn state_from(
         SignIn::OnPlan { email } => (
             ProviderSignInStatus::SignedIn,
             Some(ProviderAccount {
-                kind: ProviderAccountKind::Subscription,
+                kind: match program {
+                    // Google bills one by its plan or by use, and the program
+                    // does not say which.
+                    Program::Antigravity => ProviderAccountKind::Account,
+                    Program::ClaudeCode | Program::Codex => ProviderAccountKind::Subscription,
+                },
                 email,
                 plan: None,
                 named: None,
@@ -164,15 +169,15 @@ async fn sign_in(
         Program::ClaudeCode => claude::OwnSetup::if_allowed(launcher, on_own_setup).await?,
         Program::Antigravity | Program::Codex => None,
     };
+    let environment = match program {
+        Program::ClaudeCode => claude::folder_moved(launcher),
+        Program::Antigravity | Program::Codex => Vec::new(),
+    };
     let args: Vec<OsString> = match program {
         // Codex answers over the connection its turns run on.
         Program::Codex => return Err(unclear()),
         Program::Antigravity => ["login", "--status"].map(Into::into).into(),
         Program::ClaudeCode => {
-    let environment = match program {
-        Program::ClaudeCode => claude::folder_moved(launcher),
-        Program::Antigravity | Program::Codex => Vec::new(),
-    };
             let mut args = claude::settings_read(setup.as_ref());
             args.extend(["auth", "status"].map(Into::into));
             args
@@ -275,12 +280,12 @@ pub(crate) async fn models(
     provider: &ProviderEndpointConfig,
 ) -> Result<Vec<DiscoveredModel>, String> {
     let command = command(program, provider);
+    let launcher = state.installed_programs.as_ref();
     match program {
         Program::Antigravity => answered(program, antigravity::models(launcher, &command)).await,
         Program::ClaudeCode => {
             let on_own_setup = on_own_setup(program, provider);
             answered(program, claude::models(launcher, &command, on_own_setup)).await
-    let launcher = state.installed_programs.as_ref();
         }
         Program::Codex => codex::models(state).await,
     }
@@ -308,12 +313,12 @@ async fn answered<T>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::process::Installed;
     use super::*;
     use serde_json::json;
 
     fn on_plan(email: Option<&str>) -> SignIn {
         SignIn::OnPlan {
-    use super::super::process::Installed;
             email: email.map(str::to_owned),
         }
     }
@@ -484,11 +489,6 @@ echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty
         fn variable(&self, _: &str) -> Option<OsString> {
             None
         }
-    }
-
-    #[test]
-    fn the_command_to_sign_in_starts_the_program_the_provider_names() {
-        let named = |command: Option<&str>| ProviderEndpointConfig {
 
         fn folder(&self) -> std::io::Result<tempfile::TempDir> {
             self.0.folder()
@@ -497,6 +497,11 @@ echo "{\"loggedIn\":true,\"authMethod\":\"$source\",\"apiProvider\":\"firstParty
         fn conceal(&self, value: &str) {
             self.0.conceal(value);
         }
+    }
+
+    #[test]
+    fn the_command_to_sign_in_starts_the_program_the_provider_names() {
+        let named = |command: Option<&str>| ProviderEndpointConfig {
             command: command.map(str::to_owned),
             ..Default::default()
         };

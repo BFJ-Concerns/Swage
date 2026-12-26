@@ -40,6 +40,8 @@ export function turnsBilledTo(program: InstalledProgram, account: ProviderAccoun
       const tier = account.plan && account.plan !== "unknown" ? ` (${account.plan})` : "";
       return `Turns are billed to your ${program.plan} plan${tier}${account.named ? `, in the workspace ${account.named}` : ""}.`;
     }
+    case "account":
+      return `Turns are billed to the ${program.account} ${program.name} is signed in with: to its plan where it has one, and otherwise by what they use.`;
     case "api_key":
       return `Turns are billed to the API key ${program.name} is signed in with, by what they use, and not to a ${program.plan} plan.`;
     case "amazon_bedrock":

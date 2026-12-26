@@ -48,13 +48,15 @@ pub enum ProviderSignInStatus {
     Expired,
 }
 
-/// What the account a provider's turns run on is billed as. `own_setup` is
-/// whatever an installed program is set up with beside a plan, such as a
-/// gateway or a key.
+/// What the account a provider's turns run on is billed as. `account` is one
+/// the person is signed in with where the program does not say whether it has
+/// a plan or is billed by what it uses. `own_setup` is whatever an installed
+/// program is set up with beside a plan, such as a gateway or a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderAccountKind {
     Subscription,
+    Account,
     ApiKey,
     AmazonBedrock,
     GoogleCloud,

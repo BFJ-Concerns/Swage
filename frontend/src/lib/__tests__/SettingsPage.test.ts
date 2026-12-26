@@ -632,6 +632,22 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toContain("Codex did not answer");
   });
 
+  it("clears a failed check's error on both providers that share a sign-in once another is started", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
+    vi.mocked(settingsApi.fetchProviderSignIn).mockRejectedValue(new Error("Codex did not answer"));
+    vi.mocked(settingsApi.startProviderSignIn).mockResolvedValue(browserSignIn);
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("codex-work");
+    await openProvider("codex");
+    for (const id of ["codex", "codex-work"]) expect(providerSection(id).textContent).toContain("Codex did not answer");
+    pressIn("codex", "Sign in with browser");
+    await flushUi();
+    for (const id of ["codex", "codex-work"]) expect(providerSection(id).textContent).not.toContain("Codex did not answer");
+    open.mockRestore();
+  });
+
   it("lists the models of the provider whose sign-in is checked, whichever was opened last", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(codexProviders());
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_out", account: null });
@@ -706,6 +722,18 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider("codex");
     expect(providerSection("codex").textContent).toContain(says);
+  });
+
+  it("does not call Antigravity's Google sign-in a plan, which it may not have", async () => {
+    const settings = emptySettings();
+    settings.providers.antigravity = { protocol: "antigravity", display_name: "Antigravity", has_credential: false };
+    settings.default_provider = "antigravity";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account: { kind: "account", email: "person@example.com" } });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("antigravity");
+    expect(providerSection("antigravity").textContent).toContain("to its plan where it has one, and otherwise by what they use");
   });
 
   it("lets Claude Code work on what it is set up with once the person says so, and names it", async () => {
