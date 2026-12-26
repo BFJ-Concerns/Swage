@@ -28,7 +28,7 @@ import MessageDisplay from "../components/MessageDisplay.svelte";
 import { componentStyles, renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
 import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
-import { parseRoute } from "../router";
+import { conversationThreadPath, parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
 import {
   createStreamingStore,
@@ -2177,6 +2177,19 @@ describe("message link navigation", () => {
     flushSync();
     expect(Array.from(document.querySelectorAll(".markdown-body a, a.plate"), a => a.getAttribute("href")))
       .toEqual([surface + expected, surface + expected]);
+  });
+
+  it("gives a surface link the address the router gives that surface and thread", () => {
+    // An id the router escapes, so an address written here by hand would differ.
+    const store = makeConversationStore([makeAssistantMessage("[Chart](/conversations/conv-1/surfaces/chart+1?tab=plot#legend)")]);
+    const component = mount(MessageDisplay, {
+      target: document.body, props: { store: { ...store, activeThreadId: "alternative" } },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+    expect(document.querySelector(".markdown-body a")?.getAttribute("href")).toBe(
+      conversationThreadPath("conv-1", "alternative", "chart+1", { query: "?tab=plot", fragment: "#legend" }),
+    );
   });
 
   it("leaves explicit destinations, other sessions, external sites and malformed links alone", () => {
