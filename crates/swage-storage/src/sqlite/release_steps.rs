@@ -93,6 +93,7 @@ mod from_0_0_7;
 mod from_0_0_8;
 mod from_0_1_0;
 mod from_0_2_0;
+mod from_0_3_0;
 
 use rusqlite::Connection;
 use swage_config::ResolvedConfig;
@@ -301,6 +302,11 @@ pub(super) const CARRIED: &[Release] = &[
         definitions: include_str!("release_steps/0.2.0.sql"),
         step: &from_0_2_0::STEP,
     },
+    Release {
+        version: "0.3.0",
+        definitions: include_str!("release_steps/0.3.0.sql"),
+        step: &from_0_3_0::STEP,
+    },
 ];
 
 /// A release that shipped, unchanged, the schema of the release in
@@ -354,6 +360,10 @@ const SHIPPED_STEPS: &[(&str, &str)] = &[
     (
         "0.1.0",
         "1a78448ffb54ecafed163582ecd67dc98c3f6aeee05319411e4e71ee808064730a3222350bd3c58b7b3d1b1822cd2891",
+    ),
+    (
+        "0.2.0",
+        "2b3239034b00288e28a0f3d9e1ef7d1a3265020e2fe79c91b890cf5d6eece7727a11341ec877e35cfb02649c0ae2e810",
     ),
 ];
 

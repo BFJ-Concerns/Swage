@@ -150,7 +150,7 @@ pub struct ListingProgram {
 }
 
 impl PartialEq for ListingEndpoint {
-    /// Release 0.2.0 kept a program's listing without saying how the program
+    /// Release 0.3.0 kept a program's listing without saying how the program
     /// was started, and let none work on its own setup. Such a listing is
     /// the provider's until it is next read, unless the provider's program
     /// now works on that: a program is asked for its models only when a

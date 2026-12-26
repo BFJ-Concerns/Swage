@@ -24,29 +24,10 @@
 //! dispatched it. Each of those sessions' presets is kept in an event too.
 //! It names no session as the work's own, since the gateway goes on reading
 //! whose work it was from those older records while they are there.
-//!
-//! 0.2.0 kept which Codex thread a conversation was held in, and what the
-//! thread was started with, in columns of their own. The next form keeps it
-//! as it keeps every installed program's conversation. The ids are left, and
-//! with them goes nothing a person had: 0.2.0 went on with a thread only
-//! while the Codex process that started it ran, which no upgrade outlasts.
-//! The conversation's next turn on Codex starts a new thread, handed
-//! everything said, as one on 0.2.0 would have after a restart. The same
-//! holds for a thread carried from an earlier release.
 
-use super::{LeftBehind, Step};
+use super::Step;
 
 pub(super) const STEP: Step = Step {
-    left_behind: &[
-        LeftBehind {
-            what: "threads.codex_thread_id",
-            because: "no restarted gateway goes on with that thread: the next turn on Codex starts a new one, handed all the messages",
-        },
-        LeftBehind {
-            what: "threads.codex_thread_setup_json",
-            because: "it describes the thread `codex_thread_id` named",
-        },
-    ],
     afterwards: AFTERWARDS,
     ..Step::BY_NAME
 };
@@ -139,28 +120,6 @@ mod tests {
         carry::forward(&path, CARRIED, from, &NoDataRoot).unwrap();
         let store = Connection::open(path).unwrap();
         (directory, store)
-    }
-
-    #[test]
-    fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
-        let rows = r#"INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
-                      VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');
-                      INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
-                      VALUES ('session', 'topic', 'gateway', 'now', 'now');
-                      INSERT INTO threads (id, session_id, agent_id, codex_thread_id,
-                                           codex_thread_setup_json, created_at, updated_at)
-                      VALUES ('held', 'session', 'gateway', 'codex-thread', '{"tools":[]}', 'now', 'now');"#;
-        for version in ["0.1.0", "0.2.0"] {
-            let (_directory, store) = carried(version, rows);
-            let kept: Vec<(String, Option<String>)> = store
-                .prepare("SELECT id, program_conversation_json FROM threads")
-                .unwrap()
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            assert_eq!(kept, [("held".to_owned(), None)], "{version}");
-        }
     }
 
     /// Whether the carried store has a row for the skill, and what it says.

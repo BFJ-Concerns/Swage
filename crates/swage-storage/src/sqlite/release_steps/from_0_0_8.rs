@@ -66,7 +66,7 @@ mod tests {
     }
 
     /// The next form keeps which Codex thread that was, and the one after
-    /// 0.2.0's does not.
+    /// 0.3.0's does not.
     #[test]
     fn a_conversation_held_on_codex_is_carried_and_starts_a_new_codex_thread() {
         let (_directory, path) = made_by_release::store(
