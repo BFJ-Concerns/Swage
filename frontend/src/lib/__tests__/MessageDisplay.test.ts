@@ -2336,3 +2336,27 @@ describe("message link navigation", () => {
     expect(intercepted).toBe(false);
   });
 });
+
+it("copies each message as written, including a partial reply, without tool or reasoning text", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const store = makeConversationStore([
+    { role: "user", content: "My question\n", timestamp: "2026-03-20T09:00:00Z" },
+    makeAssistantMessage("**Answer**", [makeToolCall()]),
+  ]);
+  const streamingStore = makeStreamingStore([], true, null, "Part", [
+    { type: "reasoning", text: "Thinking" }, { type: "text", text: "Part" },
+  ]);
+  component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+  flushSync();
+  const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+  expect(buttons).toHaveLength(3);
+  for (const button of buttons) button.click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Copied"));
+  expect(writeText.mock.calls).toEqual([["My question\n"], ["**Answer**"], ["Part"]]);
+
+  writeText.mockRejectedValueOnce(new Error("Permission denied"));
+  buttons[0].click();
+  await vi.waitFor(() => expect(buttons[0].parentElement?.textContent).toContain("Could not copy"));
+});

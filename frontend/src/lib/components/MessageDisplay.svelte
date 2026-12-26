@@ -99,7 +99,7 @@
     type DisplayPreferences,
   } from "../display-preferences";
   import type { MessageView, TurnPrompt } from "../types";
-  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, type DrawnPart } from "../message-parts";
+  import { callsOf, drawingOf, endingOnPassage, hasReplyOutput, textOf, type DrawnPart } from "../message-parts";
   import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
   import { stirField } from "../motion/hatching-field";
   import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -110,6 +110,7 @@
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
+  import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
   // What the person opened stays open when a reply's record replaces the
@@ -892,8 +893,9 @@
           {@const request = askFrom ? turnRequest(message) : null}
           {@const showsModel = shouldShowModel(message.role) && !!message.model}
           {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
-          {#if showsModel || opensRecord || (store?.branchFrom && (id || request))}
+          {#if message.content || showsModel || opensRecord || (store?.branchFrom && (id || request))}
             <div class="colophon message-actions">
+              {#if message.content}<CopyMessage text={message.content} />{/if}
               {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
               {#if message.turn_id && opensRecord}
                 <!-- Everything the model was given for this turn is one click away. -->
@@ -944,6 +946,7 @@
          each run of calls where it happened, as its record will be drawn ---- -->
     {#if liveDrawing.length > 0}
       {@const opened = openableByRun(liveDrawing)}
+      {@const replyText = textOf(liveParts)}
       <article class="message assistant streaming" class:generating={isGenerating} aria-label="Assistant message">
         <header class="margin">
           <span class="role-label">Assistant</span>
@@ -969,6 +972,9 @@
             </div>
           {/if}
         {/each}
+        {#if replyText}
+          <div class="colophon message-actions"><CopyMessage text={replyText} /></div>
+        {/if}
         {#if preparing}
           <div class="preparation">
             {#if preparingTools.length}
