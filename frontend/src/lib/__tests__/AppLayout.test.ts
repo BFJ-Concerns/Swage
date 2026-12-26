@@ -677,8 +677,7 @@ describe("AppLayout shell navigation", () => {
     expect(fetchSpy).toHaveBeenCalledWith("/api/workflow-runs/run%201", { method: "GET" });
     const page = document.querySelector("main.workflow-run")!;
     await vi.waitFor(() => {
-      expect(page.textContent).toContain("There is no run at this address.");
-      expect(page.textContent).toContain("No run with that id was found.");
+      expect(page.textContent).toContain("Workflow run not found.");
     });
     expect(page.textContent).not.toContain("HTTP 404");
   });

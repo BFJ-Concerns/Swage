@@ -221,7 +221,7 @@ describe("SchedulesPage", () => {
     expect(statusOf(item)).toBe("Active");
     expect(fact(item, "When")).toBe("Every hour");
 
-    const showRuns = buttonIn(item, "Show its runs")!;
+    const showRuns = buttonIn(item, "Show runs")!;
     expect(showRuns.getAttribute("aria-expanded")).toBe("false");
     showRuns.click();
     await flushUi();
@@ -230,10 +230,10 @@ describe("SchedulesPage", () => {
     expect(showRuns.getAttribute("aria-expanded")).toBe("true");
     const runs = item.querySelector('ol[aria-label="Runs of “Review the queue.”, newest first"]');
     expect(runs?.textContent).toContain("did the thing");
-    expect(runs?.textContent).toContain("Started by hand");
+    expect(runs?.textContent).toContain("Manual run");
     expect(runs?.querySelector("a")?.getAttribute("href")).toBe("/conversations/session-1");
 
-    buttonIn(item, "Hide its runs")!.click();
+    buttonIn(item, "Hide runs")!.click();
     await flushUi();
     expect(item.querySelector("ol")).toBeNull();
   });
@@ -375,12 +375,12 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
     const runs = [...item.querySelectorAll("ol .run")];
     expect(runs).toHaveLength(2);
-    const gone = runs.filter((run) => run.textContent?.includes("Its session was deleted"));
+    const gone = runs.filter((run) => run.textContent?.includes("Session deleted"));
     expect(gone).toHaveLength(1);
     expect(gone[0].querySelector("a")).toBeNull();
     // A run whose session is still there keeps its link, and only that one.
@@ -394,7 +394,7 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
     const runs = item.querySelector("ol");
@@ -408,15 +408,15 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
-    expect(item.textContent).toContain("Reading runs");
+    expect(item.textContent).toContain("Loading runs");
     expect(item.textContent).not.toContain("It has not run yet");
     read.reject(new Error("History unavailable"));
     await flushUi();
     expect(item.textContent).toContain("History unavailable");
     expect(item.textContent).not.toContain("It has not run yet");
-    buttonIn(item, "Read runs again")!.click();
+    buttonIn(item, "Reload runs")!.click();
     await flushUi();
     expect(item.textContent).toContain("It has not run yet");
     expect(item.textContent).not.toContain("History unavailable");
@@ -435,7 +435,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
     await flushUi();
     expect(item.textContent).toContain("did the thing");
@@ -454,7 +454,7 @@ describe("SchedulesPage", () => {
       render();
       await vi.advanceTimersByTimeAsync(0);
       const item = scheduleItem(SCHEDULE.message);
-      buttonIn(item, "Show its runs")!.click();
+      buttonIn(item, "Show runs")!.click();
       await vi.advanceTimersByTimeAsync(0);
       expect(item.textContent).toContain("Running");
       await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
@@ -471,7 +471,7 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
     expect(item.querySelector("ol")?.textContent?.trim()).toBe("It has not run yet.");
@@ -505,7 +505,7 @@ describe("SchedulesPage", () => {
 
     expect(operatorApi.triggerSchedule).toHaveBeenCalledWith("schedule-1");
     expect(document.querySelector('[role="status"]')?.textContent).toContain("Run started.");
-    expect(buttonIn(item, "Hide its runs")).toBeDefined();
+    expect(buttonIn(item, "Hide runs")).toBeDefined();
   });
 
   it.each([
@@ -555,7 +555,7 @@ describe("SchedulesPage", () => {
     const confirm = item.querySelector('[role="group"][aria-label="Delete this schedule"]');
     expect(confirm?.textContent).toContain("Delete it and the record of its runs?");
 
-    buttonIn(confirm!, "Keep")!.click();
+    buttonIn(confirm!, "Cancel")!.click();
     await flushUi();
     expect(item.querySelector('[aria-label="Delete this schedule"]')).toBeNull();
     expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
@@ -593,7 +593,7 @@ describe("SchedulesPage", () => {
     expect(document.activeElement).toBe(fieldLabelled("Instruction"));
     expect(scrollIntoView).toHaveBeenCalled();
     setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenLastCalledWith(null);
@@ -603,7 +603,7 @@ describe("SchedulesPage", () => {
     expect(request?.session).toEqual({ policy: "fresh", agent_id: "gateway" });
     expect(request?.gate).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain(
-      `Schedule made. It first runs ${momentWords(SCHEDULE.next_run_at!)}.`,
+      `Schedule created. First run: ${momentWords(SCHEDULE.next_run_at!)}.`,
     );
     expect(document.querySelector("form")).toBeNull();
   });
@@ -622,7 +622,7 @@ describe("SchedulesPage", () => {
     buttonContaining("New schedule").click();
     await flushUi();
     setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenCalledWith("topic-1");
@@ -637,7 +637,7 @@ describe("SchedulesPage", () => {
 
     buttonContaining("New schedule").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
@@ -662,7 +662,7 @@ describe("SchedulesPage", () => {
     expect(gateToggle.getAttribute("aria-checked")).toBe("true");
     setFieldValue(fieldLabelled("Model"), "cheap");
     setFieldValue(fieldLabelled("Files it reads before deciding"), "inbox/todo.txt\n\n  notes.md  \n");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
@@ -716,7 +716,7 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Instruction"), "Do a thing.");
     switchNamed("Check first").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
@@ -737,14 +737,14 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Model"), "cheap");
     switchNamed("Run a script first").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(document.querySelector("form [role='alert']")?.textContent).toContain("Write the script, or switch it off.");
 
     setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
     setFieldValue(fieldLabelled("Time limit in seconds"), "30");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0]).toMatchObject({
       script: { command: "cd inbox\nls", then: "wake_agent", timeout_secs: 30 },
@@ -762,7 +762,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     // No agent is woken, so there is nothing to check first.
     expect(() => switchNamed("Check first")).toThrow();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[1]?.[0]).toMatchObject({
       script: { command: "df -h /", then: "deliver_output", timeout_secs: null },
@@ -781,7 +781,7 @@ describe("SchedulesPage", () => {
     switchNamed("Run a script first").click();
     await flushUi();
     setFieldValue(fieldLabelled("Script"), "login swordfish");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(document.querySelector("form [role='alert']")?.textContent).toBe("The script holds a stored secret.");
@@ -795,7 +795,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const change = async () => {
-      buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+      buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
       await flushUi();
     };
 
@@ -851,7 +851,7 @@ describe("SchedulesPage", () => {
     expect(read[0]?.querySelector("pre")?.textContent).toBe("./check.sh --all");
     expect(read[1]?.open).toBe(true);
     expect(read[1]?.querySelector("pre")?.textContent).toBe("looking\nno such queue");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
     expect(item.querySelector("ol pre")?.textContent).toBe("looking\nno such queue");
 
@@ -880,10 +880,10 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
-    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop the script");
+    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop script");
     expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
     vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
       list(stopped, { state: "failed", error_message: "You stopped the script before it finished." });
@@ -907,7 +907,7 @@ describe("SchedulesPage", () => {
     ] });
     render();
     await flushUi();
-    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
     await flushUi();
     expect(document.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toContain(":43");
     setFieldValue(fieldLabelled("Instruction"), "Check again.");
@@ -919,7 +919,7 @@ describe("SchedulesPage", () => {
   it("re-arms a changed interval without overwriting the instruction or gate", async () => {
     render();
     await flushUi();
-    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
     await flushUi();
     setFieldValue(fieldLabelled("Every"), "3");
     buttonContaining("Save changes").click();
@@ -952,10 +952,10 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
 
-    buttonIn(scheduleItem("Review the queue."), "Change")!.click();
+    buttonIn(scheduleItem("Review the queue."), "Edit")!.click();
     await flushUi();
 
-    expect(document.querySelector("form h2")?.textContent).toBe("Change this schedule");
+    expect(document.querySelector("form h2")?.textContent).toBe("Edit schedule");
     expect(fieldLabelled("Instruction").value).toBe("Review the queue.");
     expect(fieldLabelled("Every").value).toBe("1");
     const gateToggle = switchNamed("Check first");
@@ -978,7 +978,7 @@ describe("SchedulesPage", () => {
       message: "Review the whole queue.",
       gate: { action: "clear" },
     });
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule changed.");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule updated.");
     expect(document.querySelector("form")).toBeNull();
   });
 
@@ -1132,7 +1132,7 @@ describe("passed one-shot cards", () => {
     const card = await renderCard();
     const actions = [...card.querySelectorAll("button")]
       .map(button => button.textContent?.trim())
-      .filter(label => !["Change", "Show its runs", "Hide its runs", "Delete"].includes(label ?? ""));
+      .filter(label => !["Edit", "Show runs", "Hide runs", "Delete"].includes(label ?? ""));
     expect(actions).toEqual(["Run again"]);
   });
   it("re-reads a running card's history until the run settles", async () => {

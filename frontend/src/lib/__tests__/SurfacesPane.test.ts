@@ -351,7 +351,7 @@ describe("SurfacesPane module controls", () => {
     expect(orphan).not.toBeNull();
     expect((orphan!.querySelector("textarea") as HTMLTextAreaElement).value).toBe("# Mine, edited");
 
-    button("Add it as a new module").click();
+    button("Add as new module").click();
     await settled();
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, null, "# Mine, edited", null);
     expect(document.querySelector('[aria-label="Draft of a removed module"]')).toBeNull();
@@ -413,7 +413,7 @@ describe("SurfacesPane module controls", () => {
       ),
     ).toBe(false);
 
-    button("Replace it with my edit").click();
+    button("Replace with my edit").click();
     await settled();
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m-1", "# Mine, edited", 4);
     expect(document.querySelector("article textarea")).toBeNull();

@@ -64,7 +64,7 @@
       const surface = await store.createSurface(sessionId, name, entryId);
       if (surface) onSurfaceAdded?.(surface.id);
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be added to the session.";
+      error = err instanceof Error ? err.message : "Could not add surface to session.";
     } finally {
       busyEntryId = null;
     }
@@ -77,7 +77,7 @@
       await deleteLibraryEntry(entryId);
       await store.refreshLibrary();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be removed from the library.";
+      error = err instanceof Error ? err.message : "Could not remove surface from library.";
     } finally {
       busyEntryId = null;
       pendingRemove = null;
@@ -95,7 +95,7 @@
     </div>
     {#if onClose}
       <button type="button" class="btn quiet" onclick={onClose} aria-label="Close library">
-        <Icon name="back" /><span>Back to the session</span>
+        <Icon name="back" /><span>Back to session</span>
       </button>
     {/if}
   </header>
@@ -119,7 +119,7 @@
 
   {#if store.library.length === 0}
     <div class="empty">
-      <p class="empty-title">Nothing is saved yet</p>
+      <p class="empty-title">No saved surfaces yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
     </div>
   {:else if entries.length === 0}
@@ -143,7 +143,7 @@
             {#if pendingRemove === entry.id}
               <span class="confirm">Remove it from the library? Copies in sessions are kept.</span>
               <button type="button" class="btn small danger" disabled={busyEntryId === entry.id} onclick={() => void remove(entry.id)}>Remove</button>
-              <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Keep</button>
+              <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Cancel</button>
             {:else}
               {#if sessionId}
                 <button

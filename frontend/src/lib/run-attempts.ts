@@ -5,7 +5,7 @@ export function describeRedispatchCause(cause: WorkflowAttemptCause): string | n
     case "after_interruption":
       return "after a gateway interruption";
     case "after_provider_failure":
-      return `after a recorded provider failure (${cause.failure})`;
+      return `after a provider failure (${cause.failure})`;
     default:
       return null;
   }

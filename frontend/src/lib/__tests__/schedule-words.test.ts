@@ -114,8 +114,8 @@ const SCRIPT_RUN: ScriptRun = {
 describe("script words", () => {
   it.each([
     ["nothing_to_do", "found nothing to do"],
-    ["wake_agent", "handed on to the agent"],
-    ["done", "did its job"],
+    ["wake_agent", "woke agent"],
+    ["done", "completed"],
     ["failed", "failed"],
     ["stopped", "was stopped before it finished"],
     [null, "still running"],
@@ -164,8 +164,8 @@ describe("run words", () => {
   });
 
   it.each([
-    ["manual", "Started by hand"],
-    ["tick", "Started on time"],
+    ["manual", "Manual run"],
+    ["tick", "Scheduled run"],
   ] as const)("explains how a %s run started", (trigger, words) => {
     expect(runTriggerWords({ ...RUN, trigger })).toBe(words);
   });

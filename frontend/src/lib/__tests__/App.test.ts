@@ -1860,7 +1860,7 @@ describe("ambient channel control path", () => {
   });
 
   it.each([
-    ["launching conversation", "The session that started it", "parent-session"],
+    ["launching conversation", "Parent session", "parent-session"],
     ["terminal worker", "Recorded worker", "worker-session"],
     ["worker detail", "Worker session", "worker-session"],
     ["earlier attempt", "Attempt 1 session", "earlier-session"],
@@ -1902,7 +1902,7 @@ describe("ambient channel control path", () => {
       return new Response(JSON.stringify(returned), { status: 200 });
     });
     window.dispatchEvent(new PopStateEvent("popstate"));
-    const link = () => textControl<HTMLAnchorElement>("main a[href]", "The session that started it");
+    const link = () => textControl<HTMLAnchorElement>("main a[href]", "Parent session");
     await vi.waitFor(() => expect(link()?.getAttribute("href")).toBe("/conversations/conv-1"));
     link()!.click();
     await vi.waitFor(() => expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1"));

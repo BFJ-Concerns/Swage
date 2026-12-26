@@ -103,7 +103,7 @@
       const { runs } = await fetchScheduleRuns(id);
       if (runGenerations.get(id) === generation) runsById[id] = runs.toReversed();
     } catch (err) {
-      if (runGenerations.get(id) === generation) runErrors[id] = reasonFrom(err, "The runs could not be read.");
+      if (runGenerations.get(id) === generation) runErrors[id] = reasonFrom(err, "Could not load runs.");
     } finally {
       if (runGenerations.get(id) === generation) readingRuns[id] = false;
     }
@@ -124,7 +124,7 @@
         .map((schedule) => schedule.id);
       await Promise.all(shown.map(readRuns));
     } catch (err) {
-      if (generation === listGeneration) listError = reasonFrom(err, "The schedules could not be read.");
+      if (generation === listGeneration) listError = reasonFrom(err, "Could not load schedules.");
     } finally {
       if (generation === listGeneration) loaded = true;
     }
@@ -171,7 +171,7 @@
       notice = await task();
       await loadSchedules();
     } catch (err) {
-      error = reasonFrom(err, "That did not go through.");
+      error = reasonFrom(err, "Action failed.");
     } finally {
       busyId = null;
     }
@@ -188,7 +188,7 @@
   function stopScript(schedule: Schedule): Promise<void> {
     return act(schedule, async () => {
       await stopScheduleScript(schedule.id);
-      return "Script stopped. The schedule goes on as before.";
+      return "Script stopped. The schedule remains active.";
     });
   }
 
@@ -308,7 +308,7 @@
           if (!current) return;
           agentReads.delete(scope);
           delete agentsByScope[scope];
-          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "The agents could not be read.");
+          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "Could not load agents.");
         });
     }
     return () => { current = false; };
@@ -327,7 +327,7 @@
       if (!sessions.some(({ id }) => id === continuedSessionId)) continuedSessionId = "";
       sessionsError = null;
     } catch (err) {
-      if (generation === sessionGeneration) sessionsError = reasonFrom(err, "The sessions could not be read.");
+      if (generation === sessionGeneration) sessionsError = reasonFrom(err, "Could not load sessions.");
     }
   }
 
@@ -439,15 +439,15 @@
   function specFromForm(): ScheduleSpec {
     if (kind === "interval") {
       if (!Number.isInteger(everyCount) || everyCount < 1) {
-        throw new Error("Say how often as a whole number of one or more.");
+        throw new Error("Enter a whole number of 1 or more.");
       }
       return { kind: "interval", every: intervalText(everyCount, everyUnit) };
     }
     if (kind === "cron") {
-      if (!cron.trim()) throw new Error("Write the cron expression that says when.");
+      if (!cron.trim()) throw new Error("Enter a cron expression.");
       return { kind: "cron", cron: cron.trim() };
     }
-    if (!at) throw new Error("Choose the date and time to run at.");
+    if (!at) throw new Error("Choose a date and time.");
     return { kind: "one_shot", at: new Date(at).toISOString() };
   }
 
@@ -465,7 +465,7 @@
 
   function gateFromForm(): GateConfig | null {
     if (!gateEnabled || !wakesAgent) return null;
-    if (!gateModel.trim()) throw new Error("Name the model that makes the check, or switch the check off.");
+    if (!gateModel.trim()) throw new Error("Enter a model for the check, or turn the check off.");
     return {
       model: gateModel.trim(),
       criteria: gateCriteria.trim() || null,
@@ -479,10 +479,10 @@
 
   function scriptFromForm(): ScheduleScript | null {
     if (!scriptEnabled) return null;
-    if (!scriptCommand.trim()) throw new Error("Write the script, or switch it off.");
+    if (!scriptCommand.trim()) throw new Error("Enter a script, or turn it off.");
     const limit = scriptLimit ?? null;
     if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
-      throw new Error("Give the script's time limit as a whole number of seconds, or leave it empty.");
+      throw new Error("Enter a whole number of seconds, or leave it blank.");
     }
     return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
   }
@@ -493,7 +493,7 @@
     notice = null;
     const instruction = message.trim();
     if (!instruction) {
-      formError = wakesAgent ? "Write what the agent is asked to do." : "Write what the schedule is for.";
+      formError = wakesAgent ? "Enter instructions for the agent." : "Enter a description for the schedule.";
       return;
     }
 
@@ -517,20 +517,20 @@
           return;
         }
         await updateSchedule(editing.id, patch);
-        notice = "Schedule changed.";
+        notice = "Schedule updated.";
       } else {
         const created = await createSchedule({
           message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
           script: scriptFromForm(),
         });
         notice = created.next_run_at
-          ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
-          : "Schedule made.";
+          ? `Schedule created. First run: ${momentWords(created.next_run_at)}.`
+          : "Schedule created.";
       }
       closeForm();
       await loadSchedules();
     } catch (err) {
-      formError = reasonFrom(err, "The schedule could not be saved.");
+      formError = reasonFrom(err, "Could not save schedule.");
     } finally {
       saving = false;
     }
@@ -539,7 +539,7 @@
 
 {#snippet stopControl(schedule: Schedule)}
   <button type="button" class="btn small" onclick={() => stopScript(schedule)} disabled={busyId === schedule.id}>
-    <Icon name="stop" /><span>Stop the script</span>
+    <Icon name="stop" /><span>Stop script</span>
   </button>
 {/snippet}
 
@@ -566,7 +566,7 @@
   {#if formOpen}
     <form class="settings-group schedule-form" bind:this={formElement} onsubmit={save} aria-labelledby="schedule-form-title">
       <div class="settings-group-head">
-        <h2 id="schedule-form-title">{editing ? "Change this schedule" : "New schedule"}</h2>
+        <h2 id="schedule-form-title">{editing ? "Edit schedule" : "New schedule"}</h2>
       </div>
 
       <div class="setting">
@@ -749,7 +749,7 @@
       {/if}
       <div class="form-actions">
         <button type="submit" class="btn primary reactive" disabled={saving}>
-          {saving ? "Saving…" : editing ? "Save changes" : "Make the schedule"}
+          {saving ? "Saving…" : editing ? "Save changes" : "Create schedule"}
         </button>
         <button type="button" class="btn quiet" onclick={closeForm} disabled={saving}>Cancel</button>
       </div>
@@ -757,7 +757,7 @@
   {/if}
 
   {#if !loaded}
-    <p class="state" aria-live="polite">Reading the schedules…</p>
+    <p class="state" aria-live="polite">Loading schedules…</p>
   {:else if schedules.length === 0 && !error && !listError}
     <div class="state">
       <p class="state-title">Nothing is scheduled</p>
@@ -815,7 +815,7 @@
               <div><dt>Last run</dt><dd>{momentWords(schedule.last_run_at)}</dd></div>
             {/if}
             <div>
-              <dt>Made by</dt>
+              <dt>Created by</dt>
               <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
             </div>
           </dl>
@@ -826,12 +826,12 @@
           {#if schedule.script}
             <div class="script-reading">
               <details>
-                <summary>Read the script</summary>
+                <summary>View script</summary>
                 <pre>{schedule.script.command}</pre>
               </details>
               {#if lastScript && scriptWrote(lastScript)}
                 <details open={trouble !== null}>
-                  <summary>What it last wrote</summary>
+                  <summary>Last output</summary>
                   <pre>{scriptWrote(lastScript)}</pre>
                 </details>
               {/if}
@@ -858,17 +858,17 @@
               {/if}
             {/if}
             <button type="button" class="btn small" onclick={() => openForm(schedule)} disabled={busy}>
-              <Icon name="edit" /><span>Change</span>
+              <Icon name="edit" /><span>Edit</span>
             </button>
             <button type="button" class="text-btn" aria-expanded={openRunsId === schedule.id} onclick={() => toggleRuns(schedule)}>
-              {openRunsId === schedule.id ? "Hide its runs" : "Show its runs"}
+              {openRunsId === schedule.id ? "Hide runs" : "Show runs"}
             </button>
             <span class="push"></span>
             {#if confirmingDeleteId === schedule.id}
               <span class="confirm" role="group" aria-label="Delete this schedule">
-                <span>Delete it and the record of its runs?</span>
+                <span>Delete this schedule and its run history?</span>
                 <button type="button" class="btn small danger" onclick={() => remove(schedule)} disabled={busy}>Delete</button>
-                <button type="button" class="btn small quiet" onclick={() => (confirmingDeleteId = null)}>Keep</button>
+                <button type="button" class="btn small quiet" onclick={() => (confirmingDeleteId = null)}>Cancel</button>
               </span>
             {:else}
               <button type="button" class="text-btn" onclick={() => (confirmingDeleteId = schedule.id)} disabled={busy}>Delete</button>
@@ -878,7 +878,7 @@
           {#if runErrors[schedule.id]}
             <p class="notice error" role="alert">
               <span>{runErrors[schedule.id]}</span>
-              <button class="text-btn" type="button" onclick={() => readRuns(schedule.id)}>Read runs again</button>
+              <button class="text-btn" type="button" onclick={() => readRuns(schedule.id)}>Reload runs</button>
             </p>
           {/if}
           {#if openRunsId === schedule.id}
@@ -892,9 +892,9 @@
                     <span>{runTriggerWords(run)}</span>
                     {#if run.session_deleted}
                       <!-- A link would open nothing: the session is gone. -->
-                      <span>Its session was deleted</span>
+                      <span>Session deleted</span>
                     {:else if run.session_id}
-                      <a href={conversationPath(run.session_id)} onclick={follow}>Open its session</a>
+                      <a href={conversationPath(run.session_id)} onclick={follow}>Open session</a>
                     {/if}
                     {#if atItsScript(run)}
                       {@render stopControl(schedule)}
@@ -904,21 +904,21 @@
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
                   {#if run.script?.result === "wake_agent"}
-                    <p class="run-check">The script ran first and handed on to the agent.</p>
+                    <p class="run-check">Script ran first and woke the agent.</p>
                   {/if}
                   {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== outcome.trim()}
                     <details>
-                      <summary>What the script wrote</summary>
+                      <summary>Script output</summary>
                       <pre>{scriptWrote(run.script)}</pre>
                     </details>
                   {/if}
                   {#if run.gate && run.state !== "skipped"}
-                    <p class="run-check">The check let it run: {run.gate.reasoning}</p>
+                    <p class="run-check">Pre-check passed: {run.gate.reasoning}</p>
                   {/if}
                 </li>
               {:else}
                 {#if readingRuns[schedule.id]}
-                  <li class="run none">Reading runs…</li>
+                  <li class="run none">Loading runs…</li>
                 {:else if !runErrors[schedule.id]}
                   <li class="run none">It has not run yet.</li>
                 {/if}

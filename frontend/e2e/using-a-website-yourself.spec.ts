@@ -66,7 +66,7 @@ let site: SignInSite;
 test.beforeEach(async () => { site = await SignInSite.start(); });
 test.afterEach(() => site.stop());
 
-const listed = (page: Page) => page.getByRole("region", { name: "The page as a list" });
+const listed = (page: Page) => page.getByRole("region", { name: "Page controls" });
 
 test("signs in to a website from the keyboard alone, and finds it still signed in", async ({ page }) => {
   await page.goto("/settings/security");
@@ -111,13 +111,13 @@ test.describe("on a phone", () => {
 
     await picture.tap({ position: { x: 100, y: 100 } });
     await page.getByLabel("Type in “Password” on the page").fill(PASSWORD);
-    await page.getByRole("button", { name: "Type it" }).tap();
+    await page.getByRole("button", { name: "Send" }).tap();
     await picture.tap({ position: { x: 100, y: 160 } });
     await expect(listed(page).getByLabel("Code")).toBeVisible();
 
     await picture.tap({ position: { x: 100, y: 100 } });
     await page.getByLabel("Type in “Code” on the page").fill(CODE);
-    await page.getByRole("button", { name: "Type it" }).tap();
+    await page.getByRole("button", { name: "Send" }).tap();
     await page.getByRole("group", { name: "Keys to press on the page" }).getByRole("button", { name: "Enter" }).tap();
     await expect(listed(page).getByRole("heading", { name: "Signed in as Ada" })).toBeVisible();
     await page.getByRole("button", { name: "Done", exact: true }).tap();

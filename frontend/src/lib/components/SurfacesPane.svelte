@@ -80,7 +80,7 @@
   }
 
   async function reportAndRefreshFailure(error: unknown, surfaceId: string): Promise<void> {
-    moduleError = error instanceof Error ? error.message : "The change was not applied.";
+    moduleError = error instanceof Error ? error.message : "Could not save change.";
     try {
       await store.openSurface(surfaceId);
     } catch {
@@ -538,8 +538,8 @@
           <p class="notice warning">The module you were editing has been removed. Your draft is below.</p>
           <textarea class="input mono" bind:value={editingSource} rows="8"></textarea>
           <div class="module-actions shown">
-            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add it as a new module</button>
-            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard the draft</button>
+            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add as new module</button>
+            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard draft</button>
           </div>
         </article>
       {/if}
@@ -559,8 +559,8 @@
                 <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
                 <div class="module-content prose-tables">{@html renderDocument(staleModule.source)}</div>
                 <div class="module-actions shown">
-                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace it with my edit</button>
-                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep the current version</button>
+                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace with my edit</button>
+                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep current version</button>
                 </div>
               </div>
             {/if}

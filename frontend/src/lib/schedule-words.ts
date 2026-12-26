@@ -48,15 +48,15 @@ export function scheduleRegister(schedule: Schedule): Register {
 }
 
 export function scriptWords(script: ScheduleScript): string {
-  return script.then === "deliver_output" ? "Is the whole job; no agent is woken" : "Runs first, then wakes the agent unless there is nothing to do";
+  return script.then === "deliver_output" ? "Runs script only (does not wake agent)" : "Runs script first, then wakes agent if needed";
 }
 
 const SCRIPT_RESULT_WORDS: Record<ScriptResult, string> = {
   nothing_to_do: "found nothing to do",
-  wake_agent: "handed on to the agent",
-  done: "did its job",
+  wake_agent: "woke agent",
+  done: "completed",
   failed: "failed",
-  stopped: "was stopped before it finished",
+  stopped: "stopped before finishing",
 };
 
 /** When a script last ran and what came of it: "11 Dec 2026, 14:00, found nothing to do". */
@@ -77,7 +77,7 @@ export function scriptTrouble(schedule: Schedule): string | null {
     last.script.command === script.command &&
     last.script.then === script.then &&
     (last.script.timeout_secs ?? null) === (script.timeout_secs ?? null);
-  return unchanged ? (last.problem ?? "It recorded no reason.") : null;
+  return unchanged ? (last.problem ?? "No reason recorded.") : null;
 }
 
 /** Whether a run is at its script, which comes before anything else it does. */
@@ -122,17 +122,17 @@ export function runRegister(run: ScheduleRun): Register {
 
 /** What started a run. */
 export function runTriggerWords(run: ScheduleRun): string {
-  return run.trigger === "manual" ? "Started by hand" : "Started on time";
+  return run.trigger === "manual" ? "Manual run" : "Scheduled run";
 }
 
 /** What a run came to: what it said, why it failed, or why it was skipped. */
 export function runOutcomeWords(run: ScheduleRun): string {
-  if (run.state === "failed") return run.error_message ?? "The run failed and recorded no reason.";
+  if (run.state === "failed") return run.error_message ?? "The run failed with no reason recorded.";
   if (run.state === "skipped") {
     if (run.skip_reason === "script") return "The script found nothing to do.";
     return run.skip_reason === "gate"
       ? run.gate?.reasoning?.trim() || "The check found nothing to do."
-      : "The run before it was still going.";
+      : "Previous run was still running.";
   }
   if (run.state === "completed_empty" && run.script?.script.then === "deliver_output") {
     return "The script wrote nothing, so nothing was sent.";
