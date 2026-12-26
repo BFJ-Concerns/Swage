@@ -135,22 +135,38 @@ impl ResponsesRequest {
         else {
             return false;
         };
-        if self.reasoning.as_ref().is_none_or(|r| r.summary.is_none()) {
+        let Some(reasoning) = self.reasoning.as_ref().filter(|r| r.summary.is_some()) else {
             return false;
-        }
-        // A validation error can echo the entire input. Only the named
-        // parameter or the error message speaks for the server.
+        };
+        // Dropping the entire object is safe only if we added it solely
+        // for the summary. A caller's effort must survive the correction.
+        let summary_only = reasoning.effort.is_none();
         let parsed = serde_json::from_str::<Value>(body).ok();
         let error = parsed
             .as_ref()
             .map(|value| value.get("error").unwrap_or(value));
-        if let Some(param) = error.and_then(|e| e["param"].as_str()) {
-            return matches!(param, "reasoning.summary" | "summary");
+        let param = error.and_then(|e| e["param"].as_str()).unwrap_or_default();
+        match param {
+            "reasoning.summary" | "summary" => return true,
+            "reasoning" | "" => {}
+            _ => return false,
         }
+        // Structured validation errors often echo the input. Only a path
+        // in the request controls can identify the setting we can change.
         if let Some(errors) = error.and_then(|e| e["detail"].as_array()) {
             return errors.iter().any(|e| {
                 e["loc"].as_array().is_some_and(|path| {
-                    path.ends_with(&[Value::from("reasoning"), Value::from("summary")])
+                    let path = match path.as_slice() {
+                        [prefix, rest @ ..] if prefix == "body" => rest,
+                        _ => path.as_slice(),
+                    };
+                    match path {
+                        [parent, field] => parent == "reasoning" && field == "summary",
+                        [field] => {
+                            field == "reasoning.summary" || (summary_only && field == "reasoning")
+                        }
+                        _ => false,
+                    }
                 })
             });
         }
@@ -163,19 +179,45 @@ impl ResponsesRequest {
                     .unwrap_or_default()
             })
             .to_ascii_lowercase();
-        text.contains("reasoning.summary")
-            || text.contains("reasoning summar")
-            || text.contains("reasoning_summary")
-            || text.contains("summary of reasoning")
-            || (text.contains("summary")
-                && [
-                    "unsupported",
-                    "not supported",
-                    "unknown field",
-                    "unknown parameter",
-                ]
-                .iter()
-                .any(|s| text.contains(s)))
+        // Some proxies put a validator's diagnostic in the message,
+        // including the parent and child keys as separate quoted words.
+        let names = |key: &str| {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == key)
+        };
+        if text.contains("reasoning summaries")
+            || text.contains("summaries of reasoning")
+            || names("reasoning_summary")
+        {
+            return true;
+        }
+        let summary = names("summary");
+        let parent = summary_only
+            && (param == "reasoning" || names("reasoning"))
+            && !names("effort")
+            && !text.contains("reasoning.encrypted_content");
+        if summary
+            && (text.contains("reasoning.summary")
+                || text.contains("reasoning summary")
+                || text.contains("summary of reasoning"))
+        {
+            return true;
+        }
+        (summary || parent)
+            && [
+                "unsupported",
+                "not supported",
+                "unknown",
+                "unrecognized",
+                "unrecognised",
+                "unexpected",
+                "invalid",
+                "extra_forbidden",
+                "not permitted",
+                "not allowed",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase))
     }
 }
 
@@ -1830,6 +1872,21 @@ mod tests {
         );
     }
 
+    fn hello(body: &Value) -> (&'static str, &'static str, String) {
+        if body["stream"] == true {
+            return ("200 OK", "text/event-stream", concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                    ).into());
+        }
+        (
+            "200 OK",
+            "application/json",
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}"#
+                .into(),
+        )
+    }
+
     #[tokio::test]
     async fn a_refusal_drops_only_the_summary_on_streams_and_whole_replies() {
         for stream in [true, false] {
@@ -1840,21 +1897,11 @@ mod tests {
                     return (
                         "400 Bad Request",
                         "application/json",
-                        r#"{"error":{"param":"reasoning.summary","message":"Unsupported parameter"}}"#.into(),
+                        r#"{"error":{"param":"reasoning","message":"Unrecognized key(s) in object: 'summary'"}}"#.into(),
                     );
                 }
                 assert!(body["reasoning"].get("summary").is_none());
-                if body["stream"] == true {
-                    return ("200 OK", "text/event-stream", concat!(
-                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
-                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
-                    ).into());
-                }
-                (
-                    "200 OK",
-                    "application/json",
-                    r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}"#.into(),
-                )
+                hello(&body)
             });
             let provider =
                 ResponsesProvider::from_config(ProviderConfig::keyless("house", server.base_url()));
@@ -1881,6 +1928,122 @@ mod tests {
                 provider.provider_request_snapshot(&request, stream)["body"]["reasoning"],
                 serde_json::json!({"effort":"low"})
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_reasoning_object_is_removed_only_when_it_held_just_a_summary() {
+        for stream in [false, true] {
+            let server = crate::test_support::serve_requests(2, |body| {
+                if let Some(reasoning) = body.get("reasoning") {
+                    assert_eq!(*reasoning, serde_json::json!({"summary":"auto"}));
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"param":"reasoning","message":"Unsupported parameter: 'reasoning' is not supported with this model."}}"#.into(),
+                    );
+                }
+                hello(&body)
+            });
+            let provider =
+                ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+            if stream {
+                let retry = crate::retry::RetryProvider::with_defaults(provider.clone());
+                let chunks: Vec<_> = retry.stream(empty_completion_request()).collect().await;
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+                assert!(chunks.iter().any(
+                    |chunk| matches!(chunk,StreamChunk::Delta { content } if content=="Hello")
+                ));
+            } else {
+                assert_eq!(
+                    provider
+                        .complete(empty_completion_request())
+                        .await
+                        .unwrap()
+                        .content,
+                    "Hello"
+                );
+            }
+            assert!(
+                provider
+                    .build_request(&empty_completion_request(), stream)
+                    .reasoning
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_request_keeps_its_tools_when_the_summary_is_refused() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            assert_eq!(body["tools"][0]["name"], "search");
+            assert_eq!(body["tool_choice"], "auto");
+            if body.get("reasoning").is_some() {
+                return (
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    r#"{"detail":[{"loc":["body","reasoning","summary"],"type":"extra_forbidden"}]}"#.into(),
+                );
+            }
+            hello(&body)
+        });
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+        let reply = provider
+            .complete_with_tools(ToolCompletionRequest {
+                messages: vec![ChatMessage::new(Role::User, "Hello")],
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![serde_json::json!({"name":"search","description":"Search"})],
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Hello");
+    }
+
+    #[test]
+    fn validators_can_name_the_rejected_summary_in_the_message_or_path() {
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", "http://localhost"));
+        let mut body = provider.build_request(&empty_completion_request(), true);
+        let refused = |body: &ResponsesRequest, text: &str| {
+            body.summary_refused(&ProviderError::HttpError {
+                status: 400,
+                body: text.into(),
+            })
+        };
+        let parent = r#"{"error":{"message":"Unsupported parameter: 'reasoning' is not supported with this model.","param":"reasoning"}}"#;
+        assert!(refused(&body, parent));
+        assert!(refused(
+            &body,
+            r#"{"detail":[{"loc":["body","reasoning"],"type":"extra_forbidden"}]}"#
+        ));
+        assert!(!refused(
+            &body,
+            "Unsupported parameter reasoning.encrypted_content"
+        ));
+        body.reasoning.as_mut().unwrap().effort = Some("low".into());
+        assert!(!refused(&body, parent));
+        for message in [
+            r#"{"error":{"message":"[{'type': 'extra_forbidden', 'loc': ('body', 'reasoning', 'summary'), 'msg': 'Extra inputs are not permitted', 'input': 'auto'}]","param":null}}"#,
+            r#"{"error":{"message":"Unrecognized key(s) in object: 'summary'","param":"reasoning"}}"#,
+            r#"{"error":{"message":"Unrecognized key(s) in object: 'summary'","param":null}}"#,
+            r#"{"error":{"message":"Additional properties are not allowed ('summary' was unexpected)"}}"#,
+            r#"{"error":{"message":"Invalid value for summary: auto"}}"#,
+            r#"json: unknown field "summary""#,
+            r#"{"error":{"param":"reasoning.summary","message":"Unsupported parameter"}}"#,
+        ] {
+            assert!(refused(&body, message), "{message}");
+        }
+        for unrelated in [
+            r#"{"error":{"param":"input","message":"Invalid value for summary: auto"}}"#,
+            r#"{"error":{"message":"Unknown field summary_length"}}"#,
+            r#"{"detail":[{"loc":["body","input",0,"reasoning","summary"]}]}"#,
+        ] {
+            assert!(!refused(&body, unrelated), "{unrelated}");
         }
     }
 
