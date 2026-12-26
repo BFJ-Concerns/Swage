@@ -3733,7 +3733,7 @@ swage.provide.tool("echo", async (params, context) => {
 The top-level `variant_of` array lists the shared function locations this
 revision implements. Omit it for a package with no shared functions.
 The location names are `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
+`reply_controls.<name>`, `web_actions.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
 `provider_wrappers.<name>`. A session chooses independently at each location.
 
 ### Plugin process messages

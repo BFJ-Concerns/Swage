@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { webAction, type WebActions } from "../web-actions";
   import { onMount } from "svelte";
   import { getConversation, getThread } from "../api/conversations";
   import { transcript, transcriptText, type Transcript } from "../transcript";
 
-  let { sessionId, threadId, branch, onClose }: {
+  let { actions, sessionId, threadId, branch, onClose }: {
+    actions: WebActions;
     sessionId: string;
     threadId: string | null;
     branch: string;
@@ -35,6 +37,21 @@
     });
   }
 
+  // Only the selected passages reach the module. File naming and media
+  // type stay with the page, whichever implementation supplies the bytes.
+  function renderTranscript(contents: Transcript) {
+    const type = format === "pdf" ? "application/pdf"
+      : format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8";
+    const render = webAction<Transcript, Blob>({
+      name: "download_transcript",
+      input: value => JSON.stringify({ format, ...value }),
+      builtIn: value => format === "pdf" ? pdf(value)
+        : new Blob([transcriptText(value, format === "md")], { type }),
+      result: bytes => new Blob([bytes], { type }),
+    });
+    return render(actions, contents);
+  }
+
   async function download() {
     if (busy) return;
     busy = true;
@@ -47,10 +64,7 @@
         error = "Nothing saved in this thread matches your choices.";
         return;
       }
-      const blob = format === "pdf" ? await pdf(contents)
-        : new Blob([transcriptText(contents, format === "md")], {
-            type: format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8",
-          });
+      const blob = await renderTranscript(contents);
       if (cancelled) return;
       const link = document.createElement("a");
       const url = URL.createObjectURL(blob);

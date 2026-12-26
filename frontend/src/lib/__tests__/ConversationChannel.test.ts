@@ -16,6 +16,7 @@ import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { makeSchedule } from "./fixtures/schedules";
+import { selectWebActions } from "../protocol/client";
 import * as conversations from "../api/conversations";
 import { listSchedules } from "../api/operator";
 
@@ -27,6 +28,7 @@ type ChannelOptions = Partial<Omit<
 
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
+  selectWebActions: vi.fn(async () => ({ modules: {} })),
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
   openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
@@ -156,14 +158,7 @@ describe("ConversationChannel thread controls", () => {
     document.body.replaceChildren();
   });
 
-  it.each([null, "branch-1"])("downloads the whole saved thread from Session actions (%s)", async (thread) => {
-    const messages = Array.from({ length: 501 }, (_, i) => ({
-      role: "assistant" as const, content: "Reply " + i, timestamp: "2026-12-26T12:00:00Z",
-    }));
-    const main = vi.spyOn(conversations, "getConversation").mockResolvedValue(makeConversationDetail({ messages }));
-    const branch = vi.spyOn(conversations, "getThread").mockResolvedValue({
-      id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages,
-    });
+  function captureDownload() {
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     HTMLDialogElement.prototype.close = function () { this.open = false; };
     const save = vi.fn();
@@ -172,6 +167,18 @@ describe("ConversationChannel thread controls", () => {
     });
     const create = vi.fn((_blob: Blob) => "blob:test");
     vi.stubGlobal("URL", class extends URL { static createObjectURL = create; });
+    return { save, create };
+  }
+
+  it.each([null, "branch-1"])("downloads the whole saved thread from Session actions (%s)", async (thread) => {
+    const messages = Array.from({ length: 501 }, (_, i) => ({
+      role: "assistant" as const, content: "Reply " + i, timestamp: "2026-12-26T12:00:00Z",
+    }));
+    const main = vi.spyOn(conversations, "getConversation").mockResolvedValue(makeConversationDetail({ messages }));
+    const branch = vi.spyOn(conversations, "getThread").mockResolvedValue({
+      id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages,
+    });
+    const { save, create } = captureDownload();
     component = mountChannel(makeConversationStore([makeBranch()], thread));
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
     flushSync(() => buttonWithText("Download transcript…")!.click());
@@ -185,6 +192,60 @@ describe("ConversationChannel thread controls", () => {
     expect(text).toContain(thread ? "Branch 1" : "Main thread");
     expect(text).toContain("Reply 0\n");
     expect(text).toContain("Reply 500\n");
+  });
+
+  it.each(["copy_message", "download_transcript"])("replaces %s alone with just the selected content", async name => {
+    vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: "selected" } });
+    const store = makeConversationStore([], null);
+    const saved = store.activeConversation!;
+    saved.messages = [{
+      id: "q", role: "user", content: "My question", submitted_content: "Original submission", timestamp: saved.created_at,
+    }, {
+      id: "a", role: "assistant", content: "My answer", timestamp: saved.last_activity,
+      parts: [{ type: "reasoning", text: "Excluded" }, { type: "text", text: "My answer" }],
+    }];
+    vi.spyOn(conversations, "getConversation").mockResolvedValue(saved);
+    const { create } = captureDownload();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const calls: string[][] = [];
+    vi.stubGlobal("Worker", class {
+      onmessage!: (event: { data: ArrayBuffer }) => void;
+      postMessage(input: string[]) {
+        calls.push(input);
+        this.onmessage({ data: new Uint8Array(new TextEncoder().encode("Custom output")).buffer });
+      }
+      terminate() {}
+    });
+
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync();
+    const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+    for (const button of buttons) button.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Download transcript…")!.click());
+    buttonWithText("Download")!.click();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const file = await create.mock.calls[0][0].text();
+    if (name === "copy_message") {
+      expect(calls).toEqual([["selected", "My question"], ["selected", "My answer"]]);
+      expect(writeText.mock.calls).toEqual([["Custom output"], ["Custom output"]]);
+      expect(file).toContain("## Assistant\n\nMy answer");
+    } else {
+      expect(writeText.mock.calls).toEqual([["My question"], ["My answer"]]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toBe("selected");
+      expect(JSON.parse(calls[0][1])).toEqual({
+        format: "md", title: "Session transcript · Main thread",
+        entries: [
+          { author: "You", passages: [{ text: "My question" }] },
+          { author: "Assistant", passages: [{ text: "My answer" }] },
+        ],
+      });
+      expect(file).toBe("Custom output");
+    }
   });
 
   it("shows no thread switcher while the conversation has no branch", () => {
@@ -309,8 +370,12 @@ describe("ConversationChannel thread controls", () => {
     const row = document.querySelector('[aria-label="Waiting message"]');
     const actions = Array.from(row?.querySelectorAll("button") ?? []);
     expect(row?.textContent).toContain("left waiting on the branch");
-    expect(actions.map((action) => action.textContent)).toEqual(["Clear"]);
-    flushSync(() => actions[0].click());
+    expect(actions.map((action) => action.textContent)).toEqual(["Copy message", "Clear"]);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    actions[0].click();
+    expect(writeText).toHaveBeenCalledWith("left waiting on the branch");
+    flushSync(() => actions[1].click());
     expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
     expect(sendMessage).toHaveBeenCalledTimes(2);
   });

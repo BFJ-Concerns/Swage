@@ -110,6 +110,7 @@
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
+  import type { WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
@@ -134,6 +135,7 @@
   interface Props {
     /** Injected by App.svelte once all stores are wired. */
     store?: ConversationStore;
+    actions?: WebActions;
     /** Injected by App.svelte — provides streaming state. */
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
@@ -150,7 +152,7 @@
   }
 
   let {
-    store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
+    actions = null, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],
@@ -895,7 +897,7 @@
           {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
           {#if message.content || showsModel || opensRecord || (store?.branchFrom && (id || request))}
             <div class="colophon message-actions">
-              {#if message.content}<CopyMessage text={message.content} />{/if}
+              {#if message.content}<CopyMessage {actions} text={message.content} />{/if}
               {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
               {#if message.turn_id && opensRecord}
                 <!-- Everything the model was given for this turn is one click away. -->
@@ -973,7 +975,7 @@
           {/if}
         {/each}
         {#if replyText}
-          <div class="colophon message-actions"><CopyMessage text={replyText} /></div>
+          <div class="colophon message-actions"><CopyMessage {actions} text={replyText} /></div>
         {/if}
         {#if preparing}
           <div class="preparation">
@@ -1070,7 +1072,7 @@
 {#snippet pendingMessage(content: string, attachments: MessageAttachment[] | null | undefined)}
   <div class="message-content user-content slip queued-content">{content}{@render attachedImages(attachments)}</div>
   {#if content}
-    <div class="colophon message-actions"><CopyMessage text={content} /></div>
+    <div class="colophon message-actions"><CopyMessage {actions} text={content} /></div>
   {/if}
 {/snippet}
 

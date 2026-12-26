@@ -12,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
+  import { webActionsFor } from "../web-actions/scope.svelte";
   import TranscriptDownload from "./TranscriptDownload.svelte";
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
@@ -104,6 +105,8 @@
 
   const scope = $derived(currentTopic ?? general);
   const activeConversation = $derived(conversationStore.activeConversation);
+  const selectedActions = webActionsFor(() => activeConversation);
+  const actions = $derived(selectedActions());
   const sessionAgentLabel = $derived(activeConversation?.agent_display_name);
   const activeStream = $derived(
     streamingStore.streamFor?.(activeConversation?.id ?? null),
@@ -438,6 +441,7 @@
 
   {#if downloading && activeConversation}
     <TranscriptDownload
+      {actions}
       sessionId={activeConversation.id}
       threadId={activeThreadId}
       branch={activeBranch ? "Branch " + (activeBranchIndex + 1) : "Main thread"}
@@ -498,6 +502,7 @@
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
   <div class="transcript" style:--question-height={waitingQuestion ? `${questionHeight}px` : undefined}>
   <MessageDisplay
+    {actions}
     store={conversationStore}
     {streamingStore}
     {displayPreferences}

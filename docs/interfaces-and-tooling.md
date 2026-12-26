@@ -3320,10 +3320,10 @@ under its `run_turn` grant and answers the pass that turn recorded.
 
 A package lists its shared functions in the top-level `variant_of` array.
 A location is `slot.<slot>`, `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `hooks.<point>.<function>` or, for a provider
+`reply_controls.<name>`, `web_actions.<name>`, `hooks.<point>.<function>` or, for a provider
 call wrapper, `provider_wrappers.<name>`. Where several
 installed packages declare the same location, a session sees one tool,
-provider adapter, reply control or hook there, from the package it has
+provider adapter, reply control, web action or hook there, from the package it has
 chosen. This manifest fragment makes the package a candidate for both slots. A
 session can select it for either slot independently.
 
@@ -3846,6 +3846,51 @@ connection to take it ended before it was dispatched, and says so. A call's even
 caller or a shutdown does not cut them short. A registered secret is
 masked from recorded headers and bytes as they decode, in base64 or cut
 across two parts of a reply.
+
+#### Replacing Copy message or Download transcript
+
+A script plugin can supply either action or both. Each runs in a fresh
+browser worker. The page alone writes the clipboard or starts the download.
+Even text waiting for a connection stays in the browser when copied.
+
+List each action in `variant_of` and give its WebAssembly module as standard
+base64 in `[provides.web_actions]`. A plugin providing only these actions
+can have an empty `plugin.js`. For example, this manifest fragment offers a
+different way to copy a message. Replace the placeholder with the single
+line from `base64 -w0 copy.wasm`.
+
+```toml
+variant_of = ["web_actions.copy_message"]
+
+[provides.web_actions]
+copy_message = "<base64>"
+```
+
+Install and enable the plugin. For a plugin named `quote-text`, pin it in
+`config.toml` before opening a new session:
+
+```toml
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "quote-text"
+```
+
+The same settings apply independently to `web_actions.download_transcript`.
+An action without a configured location keeps its built-in behaviour.
+With a location but no pin, the session can draw the built-in or an enabled
+candidate. Reopen the conversation to load its choices again.
+
+The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
+and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
+the address returned by `alloc`. The high 32 bits of the result of `run`
+give the output address and the low 32 bits give its length in bytes.
+
+- `copy_message` receives only the source text of the message or partial
+  reply and returns UTF-8 clipboard text.
+- `download_transcript` receives JSON with `format` (`md`, `txt` or `pdf`),
+  `title` and `entries`, and returns the file bytes in that format. Each entry
+  has an `author` and an ordered list of `passages`. Each passage has `text`,
+  optionally a `label` and `json: true` for a call. Only what the person
+  selected is included. The page supplies the filename and media type.
 
 #### Reply controls and settings sections
 
