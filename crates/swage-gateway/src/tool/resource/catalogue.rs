@@ -56,6 +56,20 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
          would check nothing.",
     ),
     (
+        "store_requested_login",
+        "The person enters the login in a box of Swage's own so that no model has it. \
+         An agent with the value in hand stores it with `create_secret`.",
+    ),
+    (
+        "allow_stored_login",
+        "Which agents may use a login is the person's to say, and this opens one to an agent \
+         that asked for it.",
+    ),
+    (
+        "decline_login_request",
+        "It is the person's answer to an agent that asked them for a login.",
+    ),
+    (
         "open_browser_page",
         "The person takes the browser to do what is theirs alone, such as signing in. \
          An agent has its own browser tools.",

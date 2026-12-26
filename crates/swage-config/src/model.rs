@@ -3381,6 +3381,10 @@ timeout_policy = "reject"
                 .expect("browser action bundle"),
             &vec!["browser_act".to_string()]
         );
+        assert_eq!(
+            cfg.bundles.get("logins").expect("logins bundle"),
+            &vec!["login".to_string()]
+        );
         // The schedule tools are grantable as one unit.
         assert_eq!(
             cfg.bundles.get("scheduling").expect("scheduling bundle"),

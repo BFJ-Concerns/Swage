@@ -224,10 +224,21 @@ async fn handle_inbound(
     // queued input, behind that input, as the store records no turn of the
     // message's own while messages wait.
     let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let reply_chat = routing.deliver_to_origin.then(|| PendingChannelOrigin {
+        integration: origin.integration.as_metadata_value().into(),
+        account: origin.account.clone(),
+        conversation: origin.conversation.clone(),
+    });
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        run_channel_turn(state, session_id, text.clone()).await
+        let mut input = crate::turn::TurnInput::text(&text);
+        if reply_chat.is_some() {
+            input
+                .delivery_targets
+                .push(serde_json::json!(origin.home_target()));
+        }
+        run_channel_turn(state, session_id, input).await
     };
     let answered = match result {
         Ok(answered) => answered,
@@ -238,7 +249,10 @@ async fn handle_inbound(
                 thread.id,
                 crate::turn::TurnInput::text(&text),
                 None,
-                None,
+                reply_chat.map(|chat| swage_storage::QueuedTurnOptions {
+                    reply_chats: vec![chat],
+                    ..Default::default()
+                }),
                 None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
@@ -625,6 +639,38 @@ async fn queue_channel_rows(
     Ok(())
 }
 
+/// The destinations inputs of a shared turn named for its reply, as they are
+/// stored.
+pub(crate) fn named_targets(
+    named: Vec<serde_json::Value>,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    named
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| GatewayError::ValidationError(error.to_string()))
+}
+
+/// The chats whose messages, among `messages`, the turn `turn_id` answers.
+pub(crate) async fn chats_answered(
+    state: &AppState,
+    turn_id: Uuid,
+    messages: &[Uuid],
+) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
+    let mut chats: Vec<PendingChannelOrigin> = Vec::new();
+    for row in state.storage.list_channel_messages_by_turn(turn_id).await? {
+        let chat = PendingChannelOrigin {
+            integration: row.integration,
+            account: row.account,
+            conversation: row.conversation,
+        };
+        if messages.contains(&row.id) && !chats.contains(&chat) {
+            chats.push(chat);
+        }
+    }
+    Ok(chats)
+}
+
 /// Resolve the shared turn's destinations for an originating chat.
 pub(crate) async fn queued_response_targets(
     state: &AppState,
@@ -650,14 +696,14 @@ struct ChannelTurnAnswer {
 async fn run_channel_turn(
     state: &AppState,
     session_id: Uuid,
-    text: String,
+    input: crate::turn::TurnInput,
 ) -> Result<ChannelTurnAnswer, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     Box::pin(crate::turn::process_turn_with_existing_turn(
         state,
         session_id,
         Some(thread.id),
-        text,
+        input,
         None,
         None,
         None,
@@ -888,14 +934,14 @@ async fn deliver_to_target(
         }
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::Telegram,
+            account,
             conversation,
-            ..
         } => {
             let telegram = state.telegram.as_ref().ok_or_else(|| {
                 GatewayError::ValidationError("telegram channel is not configured".into())
             })?;
             telegram
-                .send_message(conversation, content)
+                .send_message_for_bot(account, conversation, content)
                 .await
                 .map(|()| DeliveryOutcome::Sent)
         }

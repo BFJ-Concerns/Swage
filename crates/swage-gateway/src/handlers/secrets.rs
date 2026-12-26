@@ -1,5 +1,6 @@
 //! Governed secrets (`/api/secrets`): listing, creating, generating,
-//! rotating, revoking, restoring and validating them. Creating, generating
+//! changing, rotating, revoking, restoring, validating and removing them, and
+//! the logins agents ask the person to store (`/api/login-requests`). Creating, generating
 //! and rotating answer the person with the value just stored, and nothing
 //! else reveals one; no answer to an agent does. Each change is recorded as made by
 //! whoever the route serves, and an agent's is held to what an agent may
@@ -8,15 +9,24 @@
 //! by the time a rotation, revocation or restoration answers, and is
 //! followed there however the request ends.
 
-use axum::{extract::State, http::StatusCode};
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+};
 use uuid::Uuid;
+
+use swage_protocol::hosting::{
+    AllowStoredLoginRequest, LoginRequest, LoginRequestListResponse, LoginRequestQuery,
+    StoreRequestedLoginRequest,
+};
 
 use crate::{
     config_change::RouteCaller,
     error::{ApiError, Json, Path},
     secret::{
-        CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest, SecretListResponse,
-        SecretResponse, SecretValidationResponse,
+        ChangeSecretRequest, CreateSecretRequest, GenerateSecretRequest, RotateSecretRequest,
+        SecretListResponse, SecretManager, SecretRemovalResponse, SecretResponse,
+        SecretValidationResponse,
     },
     state::AppState,
 };
@@ -25,17 +35,35 @@ use crate::{
 pub async fn list_secrets(
     State(state): State<AppState>,
 ) -> Result<Json<SecretListResponse>, ApiError> {
-    Ok(Json(state.secret_manager.list_secrets().await?))
+    let logins = &state.active_config().runtime.logins;
+    let secrets = state.secret_manager.as_ref().clone().storing_in(logins);
+    Ok(Json(secrets.list_secrets().await?))
+}
+
+/// An agent may be waiting for the login `secret` now is, in a box that shows
+/// elsewhere.
+async fn settle_requests_met_by(state: &AppState, secret: &SecretResponse) -> Result<(), ApiError> {
+    if secret.presented_by_swage.is_none() {
+        crate::login::request::settle_met(state).await?;
+    }
+    Ok(())
 }
 
 /// `POST /api/secrets` — create a governed secret.
 pub async fn create_secret(
     State(state): State<AppState>,
     caller: RouteCaller,
+    headers: HeaderMap,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
-    let secrets = state.secret_manager.made_for(caller.config_change());
-    Ok((StatusCode::CREATED, Json(secrets.create_secret(req).await?)))
+    let secrets = SecretManager::for_changes(&state, caller.config_change());
+    if headers.contains_key("x-swage-separate-login") {
+        let created = secrets.add_separate_login(req).await?;
+        return Ok((StatusCode::CREATED, Json(created)));
+    }
+    let created = secrets.create_secret(req).await?;
+    settle_requests_met_by(&state, &created).await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 /// `POST /api/secrets/generate` — generate a managed secret material.
@@ -44,11 +72,10 @@ pub async fn generate_secret(
     caller: RouteCaller,
     Json(req): Json<GenerateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
-    let secrets = state.secret_manager.made_for(caller.config_change());
-    Ok((
-        StatusCode::CREATED,
-        Json(secrets.generate_secret(req).await?),
-    ))
+    let secrets = SecretManager::for_changes(&state, caller.config_change());
+    let generated = secrets.generate_secret(req).await?;
+    settle_requests_met_by(&state, &generated).await?;
+    Ok((StatusCode::CREATED, Json(generated)))
 }
 
 /// `GET /api/secrets/:id` — inspect one governed secret without revealing its value.
@@ -56,7 +83,55 @@ pub async fn get_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(state.secret_manager.get_secret(id).await?))
+    let logins = &state.active_config().runtime.logins;
+    let secrets = state.secret_manager.as_ref().clone().storing_in(logins);
+    Ok(Json(secrets.get_secret(id).await?))
+}
+
+/// `PUT /api/secrets/:id/details` — change what a secret is listed as and what
+/// is kept with it.
+pub async fn change_secret(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<ChangeSecretRequest>,
+) -> Result<Json<SecretResponse>, ApiError> {
+    let secrets = SecretManager::for_changes(&state, caller.config_change());
+    let version = headers
+        .get("x-swage-secret-version")
+        .map(|header| {
+            header
+                .to_str()
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or_else(|| {
+                    swage_core::GatewayError::ValidationError(
+                        "The login version is missing or invalid. Open the login again.".into(),
+                    )
+                })
+        })
+        .transpose()?;
+    let changed = secrets.change_if_current(id, req, version).await?;
+    settle_requests_met_by(&state, &changed).await?;
+    Ok(Json(changed))
+}
+
+/// `DELETE /api/secrets/:id` — remove a secret and its value for good.
+pub async fn remove_secret(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+) -> Result<Json<SecretRemovalResponse>, ApiError> {
+    Ok(Json(
+        crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
+            secrets
+                .made_for(caller.config_change())
+                .remove_secret(id)
+                .await
+        })
+        .await?,
+    ))
 }
 
 /// `POST /api/secrets/:id/rotate` — rotate a governed secret.
@@ -100,15 +175,16 @@ pub async fn restore_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    let restored =
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
                 .restore_secret(id)
                 .await
         })
-        .await?,
-    ))
+        .await?;
+    settle_requests_met_by(&state, &restored).await?;
+    Ok(Json(restored))
 }
 
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.
@@ -120,4 +196,49 @@ pub async fn validate_secret(
     Ok(Json(
         state.secret_manager.validate_secret(id, &caller).await?,
     ))
+}
+
+/// `GET /api/login-requests` — the logins agents are waiting for the person to
+/// store.
+pub async fn list_login_requests(
+    State(state): State<AppState>,
+    Query(query): Query<LoginRequestQuery>,
+) -> Result<Json<LoginRequestListResponse>, ApiError> {
+    let requests = crate::login::request::list_waiting(&state, query.session_id).await?;
+    Ok(Json(LoginRequestListResponse { requests }))
+}
+
+/// `POST /api/login-requests/:id/store` — store the login the person entered
+/// for an agent's request.
+pub async fn store_requested_login(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(req): Json<StoreRequestedLoginRequest>,
+) -> Result<Json<LoginRequest>, ApiError> {
+    Ok(Json(
+        crate::login::request::store(&state, caller.config_change(), id, req).await?,
+    ))
+}
+
+/// `POST /api/login-requests/:id/allow` — let the agent that asked use the
+/// login of that name the person already has.
+pub async fn allow_stored_login(
+    State(state): State<AppState>,
+    caller: RouteCaller,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AllowStoredLoginRequest>,
+) -> Result<Json<LoginRequest>, ApiError> {
+    Ok(Json(
+        crate::login::request::allow(&state, caller.config_change(), id, req.secret_id).await?,
+    ))
+}
+
+/// `POST /api/login-requests/:id/decline` — decline to give an agent the login it
+/// asked for.
+pub async fn decline_login_request(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<LoginRequest>, ApiError> {
+    Ok(Json(crate::login::request::decline(&state, id).await?))
 }

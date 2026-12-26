@@ -188,6 +188,7 @@ mod tests {
                 request_id: "req-42".into(),
                 tool_name: "bash".into(),
                 parameters: json!({"command": "ls"}),
+                environment: Default::default(),
             })
             .await
             .unwrap();

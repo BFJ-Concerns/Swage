@@ -268,7 +268,10 @@ impl PythonWorkerRuntime {
         if let Some(bridge) = &bridge {
             command.envs(bridge.endpoint.environment());
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = WorkerProcess {
             child: ChildProcessManager::spawn(command).map_err(|error| {
                 PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
@@ -297,7 +300,7 @@ impl PythonWorkerRuntime {
 
         let startup_result = async {
             // Each worker has its own listener. The bootstrap connects
-            // the control socket first and stdout second, before user code.
+            // the control socket first and the printout second, before user code.
             let accept = async || {
                 let limit = Duration::from_secs(self.config.startup_timeout_secs);
                 tokio::select! {
@@ -332,6 +335,7 @@ impl PythonWorkerRuntime {
                 stdout: Some(stdout),
                 transport,
                 uses_worker_directory: sandboxed && !scoped,
+                program_environment: Default::default(),
                 _egress_proxy: proxy,
                 _egress_bridge: bridge,
                 _worker_dir: worker_dir,
@@ -394,6 +398,7 @@ impl PythonWorkerRuntime {
         let payload = ExecutePayload::PythonExecute {
             code: code.to_string(),
             working_directory: execution_working_directory.display().to_string(),
+            environment: std::mem::take(&mut worker.program_environment),
         };
         self.run_payload_with_timeout(worker, payload, timeout, tool_host, stop, printout)
             .await
@@ -437,7 +442,7 @@ impl PythonWorkerRuntime {
             .take()
             .ok_or_else(|| PythonWorkerError::Protocol("worker output already consumed".into()))?;
         let stopped_by = std::sync::OnceLock::new();
-        // The status socket may never answer. Drain the unbuffered stdout
+        // The status socket may never answer. Drain the unbuffered printout
         // stream while waiting, including while a nested call is in progress.
         let run = async {
             tokio::pin!(stop);
@@ -590,12 +595,19 @@ pub struct ReadyWorker {
     child: WorkerProcess,
     transport: WorkerTransport,
     uses_worker_directory: bool,
+    program_environment: std::collections::BTreeMap<String, String>,
     _worker_dir: WorkerDirectory,
     _egress_proxy: Option<swage_sandbox::egress::EgressProxy>,
     _egress_bridge: Option<WorkerEgressBridge>,
 }
 
 impl ReadyWorker {
+    /// Give the program this worker runs `environment` beside the worker's
+    /// own, which was settled before any call took the worker.
+    pub fn set_program_environment(&mut self, environment: &[(String, String)]) {
+        self.program_environment = environment.iter().cloned().collect();
+    }
+
     fn execution_working_directory<'a>(&'a self, logical_working_directory: &'a Path) -> &'a Path {
         if self.uses_worker_directory {
             // Sandboxed workers are pooled before a turn supplies its logical
@@ -1380,6 +1392,29 @@ print("checked")
         if worker.child.is_running() {
             worker.force_kill().await;
         }
+    }
+
+    #[tokio::test]
+    async fn the_printout_includes_standard_error_from_python_and_its_children() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                r#"import subprocess, sys
+print("first")
+print("second", file=sys.stderr)
+subprocess.run(["sh", "-c", "echo third >&2"], check=True)
+print("fourth")
+"#,
+                directory.path(),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.result.traceback, None);
+        assert_eq!(execution.stdout, "first\nsecond\nthird\nfourth\n");
     }
 
     #[tokio::test]
@@ -2241,6 +2276,7 @@ print([name for name in dir(swage) if name.startswith("memory_")])
                 ExecutePayload::PythonExecute {
                     code: "print(42, end='')\nwhile True:\n    pass\n".to_string(),
                     working_directory: "/tmp".to_string(),
+                    environment: Default::default(),
                 },
                 Duration::from_secs(1),
                 &NoopToolHost,

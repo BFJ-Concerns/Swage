@@ -1,6 +1,7 @@
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::{
     question::QuestionSubject,
+    resource::ResourceItem,
     websocket::{SchemaValidationError, ServerEvent},
 };
 use swage_storage::store::SecretStore;
@@ -183,6 +184,15 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 QuestionSubject::Secret { name, site, .. } => {
                     mask_record_text(name, secrets) | mask_record_text(site, secrets)
                 }
+                QuestionSubject::Resource { resource } => match &mut resource.item {
+                    ResourceItem::Folder { path: text, .. }
+                    | ResourceItem::LocalService { path: text }
+                    | ResourceItem::Tool { name: text }
+                    | ResourceItem::Login { name: text, .. }
+                    | ResourceItem::Setting { name: text }
+                    | ResourceItem::Site { host: text } => mask_record_text(text, secrets),
+                    ResourceItem::Administrator | ResourceItem::Unconfined => false,
+                },
                 QuestionSubject::Unsandboxed | QuestionSubject::Unrestricted => false,
             };
             mask_optional_text(tool_name, secrets);

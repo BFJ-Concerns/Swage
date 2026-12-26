@@ -301,6 +301,31 @@ impl MessageStore for SqliteStorage {
             );
             match admission {
                 QueuedInputAdmission::Admitted(rows) => {
+                    // Do this under the same write transaction as admission.
+                    // A Stop can land while the gateway waits for the store.
+                    let options: Option<String> = tx
+                        .query_row(
+                            "SELECT json_extract(source, '$.queue.turn_options')
+                         FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'awaiting'
+                         AND json_array_length(source, '$.queue.turn_options.resume_turns') > 0",
+                            [&turn_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(options) = options {
+                        let options = serde_json::from_str(&options).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                        if super::turn_queue::resumption_stopped(&tx, &options)? {
+                            return Ok(Err(StorageError::ConstraintViolation(
+                                "The work that asked for this login was stopped or removed.".into(),
+                            )));
+                        }
+                    }
                     for (id, content) in rows {
                         let changed = tx.execute(
                             &format!(
@@ -350,9 +375,10 @@ impl MessageStore for SqliteStorage {
                     params![turn_id],
                 )?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(Ok(()))
         })
-        .await
+        .await?
     }
 
     async fn fail_inbound_veto(

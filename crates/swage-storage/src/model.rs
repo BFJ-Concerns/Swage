@@ -572,7 +572,7 @@ pub struct ChannelInboundMessage {
 }
 
 /// A pending channel origin that has messages ready to drain.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingChannelOrigin {
     pub integration: String,
     pub account: String,
@@ -661,6 +661,52 @@ pub struct SecretRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub details: LoginDetails,
+    /// How often it has been marked to wait for the person's yes. What a run
+    /// was given under an earlier count ended with the mark.
+    pub times_marked: u32,
+    /// When it was found to have reached its end, which it does once.
+    pub ended_at: Option<DateTime<Utc>>,
+    /// When the value was last read to be used.
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+pub use swage_protocol::hosting::{KeptUntil, LoginDetails, LoginRequest, LoginRequestState};
+
+/// Whether a creation is an answer, can meet a request by name, or must
+/// leave every waiting question alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginAnswer {
+    Requested(Uuid),
+    ByName,
+    Separate,
+}
+
+impl NewSecretRecord {
+    pub fn would_answer(&self, request: &LoginRequest) -> bool {
+        request.state == LoginRequestState::Waiting
+            && request.name.trim().to_lowercase() == self.name.trim().to_lowercase()
+            && self
+                .details
+                .agents
+                .as_ref()
+                .is_none_or(|agents| agents.contains(&request.agent_id))
+    }
+}
+
+/// Input for recording a login an agent asks the person to store.
+#[derive(Debug, Clone)]
+pub struct NewLoginRequest {
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    pub agent_id: String,
+    pub name: String,
+    pub purpose: String,
+    pub material_kind: String,
+    pub username: Option<String>,
+    pub site: Option<String>,
+    /// The schedules whose run is asking.
+    pub schedule_ids: Vec<Uuid>,
 }
 
 /// The owner of a secret whose value is an agent's: an agent gave it, or had
@@ -689,6 +735,9 @@ pub struct SecretChangeMaker<'a> {
 pub struct SecretRotation {
     /// The new value; the stored one is kept where there is none.
     pub value: Option<String>,
+    /// Whether the value was replaced in a store of the person's own, which
+    /// this store reads it from and holds none of.
+    pub value_replaced_elsewhere: bool,
     pub external_reference: Option<String>,
     pub metadata: serde_json::Value,
 }
@@ -706,6 +755,7 @@ pub struct NewSecretRecord {
     pub external_reference: Option<String>,
     pub metadata: serde_json::Value,
     pub value: Option<String>,
+    pub details: LoginDetails,
 }
 
 /// Attachment scope for user-supplied material.
@@ -1467,6 +1517,34 @@ pub struct NewAuditEvent {
     pub event_kind: String,
     pub summary: String,
     pub metadata: serde_json::Value,
+}
+
+impl NewAuditEvent {
+    /// The question or the answer, without the login's value.
+    pub fn login_request(request: &LoginRequest, stored_as: Option<&str>) -> Self {
+        let what = match request.state {
+            LoginRequestState::Waiting => "asked",
+            state => state.as_str(),
+        };
+        Self {
+            id: format!("login-request-{}", Uuid::new_v4()),
+            session_id: Some(request.session_id),
+            entity_kind: "login_request".into(),
+            entity_id: request.id.to_string(),
+            event_kind: format!("login_request_{what}"),
+            summary: format!("login request {what}"),
+            metadata: serde_json::json!({
+                "name": request.name,
+                "stored_as": stored_as,
+                "purpose": request.purpose,
+                "material_kind": request.material_kind,
+                "site": request.site,
+                "agent_id": request.agent_id,
+                "turn_id": request.turn_id,
+                "secret_id": request.secret_id,
+            }),
+        }
+    }
 }
 
 /// The agent that did something, as the audit record of it names it.
@@ -3062,14 +3140,26 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
-/// Request settings that belong to one turn and cannot be shared by a batch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Settings kept with an input through queueing, admission and recovery.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
     pub output_schema: Option<serde_json::Value>,
     pub compaction_focus: Option<String>,
+    /// The asking turn first, then the turns that handed it the work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_turns: Vec<Uuid>,
+    /// A Stop of any enclosing workflow also stops this continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_runs: Vec<Uuid>,
+    /// Schedules whose output this continues, even after history is cleared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_schedules: Vec<Uuid>,
+    /// Chats to check against their current links when work continues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_chats: Vec<PendingChannelOrigin>,
 }
 
 /// A message accepted while the session's turn was running, waiting in
@@ -3113,11 +3203,20 @@ impl QueuedTurnInput {
     }
 
     pub fn shares_turn_with(&self, other: &Self) -> bool {
+        let batchable = |input: &Self| {
+            !input.own_turn
+                && input.turn_options.as_ref().is_none_or(|options| {
+                    options.retry_of.is_none()
+                        && options.output_schema.is_none()
+                        && options.compaction_focus.is_none()
+                        && options.resume_turns.is_empty()
+                        && options.resume_runs.is_empty()
+                        && options.resume_schedules.is_empty()
+                })
+        };
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
-            && self.own_turn == other.own_turn
-            && (self.id == other.id
-                || (!self.own_turn && self.turn_options.is_none() && other.turn_options.is_none()))
+            && (self.id == other.id || (batchable(self) && batchable(other)))
     }
 }
 

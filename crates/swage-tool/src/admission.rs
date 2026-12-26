@@ -89,6 +89,8 @@ struct RecordedCall {
 pub struct Admission {
     admitted: Arc<Mutex<Option<ToolInvocation>>>,
     review: Arc<Mutex<Option<QuestionSubject>>>,
+    /// For a login review answered in person, its mark count at that yes.
+    login_marks: Arc<Mutex<Option<u32>>>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -102,6 +104,7 @@ impl std::fmt::Debug for Admission {
             .debug_struct("Admission")
             .field("admitted", &self.admitted())
             .field("review", &self.review())
+            .field("allowed_login", &self.allowed_login())
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()
@@ -114,7 +117,31 @@ impl Admission {
     /// tool's own requirement, is bound to the latest: each review reads the
     /// resource again.
     pub(crate) fn bind_review(&self, subject: QuestionSubject) {
-        *self.review.lock().unwrap_or_else(PoisonError::into_inner) = Some(subject);
+        let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
+        if review.as_ref() != Some(&subject) {
+            self.allow(None);
+        }
+        *review = Some(subject);
+    }
+
+    /// Take note that the person was asked about this call and said yes. A
+    /// call can pass its review with nobody asked, by an answer remembered
+    /// earlier or in a turn nobody attends, which is not the same.
+    pub fn allow(&self, login_marks: Option<u32>) {
+        *self
+            .login_marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = login_marks;
+    }
+
+    /// A login the person allowed this call to enter, and its count then.
+    pub fn allowed_login(&self) -> Option<(QuestionSubject, u32)> {
+        let subject = self.review()?;
+        let marks = *self
+            .login_marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some((subject, marks?))
     }
 
     /// The execution strategy must check the resource still matches at use.
@@ -135,6 +162,7 @@ impl Admission {
         Self {
             admitted: Arc::default(),
             review: Arc::default(),
+            login_marks: Arc::default(),
             withdrawn: Arc::default(),
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {

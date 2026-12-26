@@ -83,8 +83,7 @@ pub async fn queue_input(
     let requested_model = input.model_choice.clone();
     let options = input.retry_of.map(|id| swage_storage::QueuedTurnOptions {
         retry_of: Some(id),
-        output_schema: None,
-        compaction_focus: None,
+        ..Default::default()
     });
     queue_input_with_options(
         state,
@@ -192,6 +191,9 @@ pub(crate) async fn queue_arrival(
 ) -> Result<Vec<QueuedMessageView>, GatewayError> {
     let arrival = state.queue_arrivals.lock().await;
     let queued = persist.await?;
+    if queued.is_empty() {
+        return Ok(Vec::new());
+    }
     let views = publish_queued_inputs(state, session_id, &queued).await?;
     drop(arrival);
     if let Some(claim) = state
@@ -457,6 +459,9 @@ async fn drain_claimed(
     let request = drained.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
+    let resume_from = turn_options
+        .as_ref()
+        .and_then(|options| options.resume_turns.first().copied());
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -484,6 +489,9 @@ async fn drain_claimed(
             }
         }
         for input in &drained.inputs {
+            if let Some(options) = &input.turn_options {
+                crate::resumption::keep_limits(state, session_id, turn_id, options).await?;
+            }
             if input.origin != MessageOrigin::Delegation {
                 continue;
             }
@@ -519,6 +527,8 @@ async fn drain_claimed(
             retry_of,
             instructions: None,
             text: turn.user_input.clone().unwrap_or_default(),
+            resume_from,
+            delivery_targets: Vec::new(),
             attachments: Vec::new(),
             origin: drained
                 .messages
@@ -588,6 +598,7 @@ async fn drain_claimed(
     // schedule run ends on that turn, its inbox rows are attributed to it,
     // and only admitted inputs' destinations are sent the batch's reply.
     let mut answered_targets = Vec::new();
+    let mut resumed_chats = Vec::new();
     let mut answered_channel_messages = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
@@ -596,6 +607,11 @@ async fn drain_claimed(
         }
         let admitted = account.outcome == swage_storage::turn_input_account::InputOutcome::Admitted;
         if admitted {
+            if input.origin == MessageOrigin::Platform
+                && let Some(options) = input.queue.and_then(|queue| queue.turn_options)
+            {
+                resumed_chats.extend(options.reply_chats);
+            }
             answered_targets.extend(input.delivery_targets.iter().cloned());
             answered_channel_messages.extend(input.channel_message_ids.iter().copied());
         } else if account.turn_id != settled.id
@@ -637,30 +653,17 @@ async fn drain_claimed(
         }
     }
     if settled.state == TurnState::Completed {
-        let mut targets = answered_targets
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<crate::channel_gateway::DeliveryTarget>, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
-        let mut origins: Vec<swage_storage::PendingChannelOrigin> = Vec::new();
-        for row in state
-            .storage
-            .list_channel_messages_by_turn(settled.id)
-            .await?
-            .into_iter()
-            .filter(|row| answered_channel_messages.contains(&row.id))
-        {
-            let origin = swage_storage::PendingChannelOrigin {
-                integration: row.integration,
-                account: row.account,
-                conversation: row.conversation,
-            };
-            if !origins.contains(&origin) {
-                origins.push(origin);
+        let mut targets = crate::channel_gateway::named_targets(answered_targets)?;
+        for chat in resumed_chats {
+            if crate::resumption::still_linked(state, session_id, &chat).await? {
+                targets.extend(crate::channel_gateway::queued_response_targets(state, chat).await?);
             }
         }
-        for origin in origins {
-            targets.extend(crate::channel_gateway::queued_response_targets(state, origin).await?);
+        for chat in
+            crate::channel_gateway::chats_answered(state, settled.id, &answered_channel_messages)
+                .await?
+        {
+            targets.extend(crate::channel_gateway::queued_response_targets(state, chat).await?);
         }
         let mut unique = Vec::new();
         for target in targets {

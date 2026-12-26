@@ -389,6 +389,11 @@ kbd {
   box-shadow: var(--shadow-float);
 }
 
+/* A field has the card's own ground here, so its edge has to show where it is. */
+.float .input:not(:focus-visible) {
+  border-color: var(--rule-strong);
+}
+
 /* ---- Text sits on solid ground ---------------------------------------------- */
 /*
   A page's column of text lies on a band of solid ground, so nothing read has

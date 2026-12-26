@@ -28,7 +28,7 @@ use super::staged_pauses::{
 
 /// The cancellation recorded for run `run_id`, if a Stop that ends it as
 /// cancelled was accepted.
-pub(super) async fn recorded_cancellation(
+pub(crate) async fn recorded_cancellation(
     storage: &dyn Storage,
     run_id: Uuid,
 ) -> Result<
@@ -40,7 +40,7 @@ pub(super) async fn recorded_cancellation(
 
 /// The Stop recorded for run `run_id` while its work drained after its
 /// script returned, if one was accepted.
-pub(super) async fn recorded_drain_stop(
+pub(crate) async fn recorded_drain_stop(
     storage: &dyn Storage,
     run_id: Uuid,
 ) -> Result<

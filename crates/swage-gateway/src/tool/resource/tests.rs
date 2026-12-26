@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use swage_core::{PermissionDeniedReason, ToolError};
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
-use swage_storage::store::{SessionStore, Storage, TopicStore};
+use swage_storage::store::Storage;
 use swage_tool::{
     context::MockToolContext,
     permission::{PermissionCheckResult, PermissionConfig},
@@ -37,6 +37,8 @@ fn turn_graph_tool() -> Arc<dyn Tool> {
 /// The turn [`context`]'s calls are made in.
 pub(super) const CALLING_TURN: Uuid = Uuid::from_u128(1);
 
+pub(super) use crate::test_support::{sqlite_state_replying, sqlite_state_with_session};
+
 /// The context of a call an agent makes from `session_id`.
 pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext {
     let mut base = MockToolContext::new("gateway", session_id.to_string());
@@ -44,32 +46,6 @@ pub(super) fn context(state: &AppState, session_id: Uuid) -> GatewayToolContext 
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
     GatewayToolContext::new(&base, ws_tx, Arc::clone(&state.storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()))
-}
-
-/// A gateway on a SQLite store, for a resource whose routes reach what the
-/// mock store leaves to SQLite, with a session in the general scope.
-pub(super) async fn sqlite_state_with_session() -> (AppState, Uuid) {
-    sqlite_state_replying(vec![]).await
-}
-
-/// [`sqlite_state_with_session`], on a provider that streams `reply` to
-/// every turn.
-pub(super) async fn sqlite_state_replying(reply: Vec<swage_core::StreamChunk>) -> (AppState, Uuid) {
-    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
-    let topic = storage.general_scope().await.expect("the general scope");
-    let session = storage
-        .create_session(swage_storage::fixtures::new_session(topic.id))
-        .await
-        .expect("a session");
-    let state = AppState::for_test(
-        Arc::clone(&storage) as Arc<dyn Storage>,
-        storage as Arc<dyn TopicStore>,
-        Arc::new(crate::test_support::MockProvider::new(reply)),
-        swage_config::ResolvedConfig::default(),
-        crate::tool::ToolDispatcher::allow_all(vec![]),
-        None,
-    );
-    (state, session.id)
 }
 
 /// Whether the gateway has told its open views, since `events` was last
@@ -682,6 +658,7 @@ async fn a_key_an_agent_replaces_in_settings_is_recorded_as_its_own() {
             metadata: None,
             value: Some("the agent's first key".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use swage_core::secret_masking::is_long_enough_to_mask;
 use swage_plugin::{HostCallFailure, PluginHost};
 use swage_protocol::client::plugin::{PluginSummary, SetPluginSecretBinding};
 use swage_storage::{
@@ -33,7 +32,7 @@ impl PluginService {
     }
 
     /// Grant or revoke one declared secret, recorded as `caller`'s change.
-    /// An agent grants only a managed secret of an agent's
+    /// An agent grants only a secret an agent stored in either password store
     /// ([`AGENT_OWNER`]), which the store checks as it writes the grant: a
     /// plugin's code reads what it is granted, and an agent may install the
     /// plugin it grants to.
@@ -106,7 +105,7 @@ impl PluginService {
             PluginSecretGrantChange::NotAnAgentsSecret => {
                 Err(PluginServiceError::Refused(format!(
                     "`secret_id` names no stored secret, or one an agent may not grant. An \
-                     agent grants a plugin only a managed secret owned by \"{AGENT_OWNER}\", \
+                     agent grants a plugin only a secret owned by \"{AGENT_OWNER}\", \
                      which is one an agent stored, until the person gives it a value \
                      themselves: from then it is theirs. Any other secret is the person's to \
                      grant on the Plugins page."
@@ -192,8 +191,12 @@ impl InvocationEffect for SecretRead {
         // long enough to have any. The isolate
         // keeps this exact value covered at its boundary until the call ends,
         // even if the inventory is refreshed, rotated or revoked meanwhile.
-        let registered = manager.known_values().await.map_err(|_| failed())?;
-        if is_long_enough_to_mask(&resolved.value) && !registered.contains(&resolved.value) {
+        manager.known_values().await.map_err(|_| failed())?;
+        if !self
+            .storage
+            .registered_secret_values()
+            .covers(&resolved.value)
+        {
             return Err(failed());
         }
 

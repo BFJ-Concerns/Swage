@@ -252,6 +252,7 @@ mod tests {
                 metadata: None,
                 value: None,
                 external_reference: Some(key_file.to_string_lossy().into_owned()),
+                details: Default::default(),
             })
             .await
             .expect("register test key");

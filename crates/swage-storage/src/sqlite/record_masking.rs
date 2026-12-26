@@ -105,6 +105,7 @@ fn masking_function(table: &str, column: &str) -> Option<&'static str> {
         | ("turn_queue", "origin" | "created_at")
         | ("tool_calls", "execution" | "status" | "created_at")
         | ("thread_branches", "created_at")
+        | ("login_requests", "state" | "material_kind" | "created_at" | "settled_at")
         | ("audit_events", "entity_kind" | "event_kind" | "created_at")
         | ("model_calls", "ended_at" | "purpose" | "outcome" | "cache_verdict") => None,
         ("messages" | "turn_queue", "attachments") => Some("swage_mask_attachments"),

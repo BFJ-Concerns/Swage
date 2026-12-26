@@ -130,6 +130,14 @@ pub enum QuestionError {
 #[async_trait]
 pub trait AskQuestion: Send + Sync {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError>;
+
+    /// Include the mark count at the answer where the gate records login use.
+    async fn ask_with_marks(
+        &self,
+        question: ToolQuestion,
+    ) -> Result<(AnswerScope, Option<u32>), QuestionError> {
+        self.ask(question).await.map(|scope| (scope, None))
+    }
 }
 
 #[cfg(test)]

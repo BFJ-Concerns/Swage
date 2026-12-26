@@ -1,4 +1,7 @@
 import type { OperatorOverview } from "../types";
+import type { CreateSecretRequest } from "../protocol/CreateSecretRequest";
+import type { ChangeSecretRequest } from "../protocol/ChangeSecretRequest";
+import type { SecretResponse } from "../protocol/SecretResponse";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
@@ -21,8 +24,14 @@ async function request(
   path: string,
   method: string,
   body?: unknown,
+  headers?: Record<string, string>,
 ): Promise<Response> {
-  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
+  const init = gatewayRequestInit(method, body);
+  if (headers) {
+    init.headers = new Headers(init.headers);
+    for (const [name, value] of Object.entries(headers)) init.headers.set(name, value);
+  }
+  const response = await fetch(`${baseUrl}${path}`, init);
 
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);
@@ -111,6 +120,19 @@ export async function rejectPendingAction(
     decision: "rejected",
     reason,
   });
+}
+
+/** Add without answering a question, including one arriving during an unlock. */
+export async function createSeparateLogin(body: CreateSecretRequest): Promise<void> {
+  await request("/api/secrets", "POST", body, { "X-Swage-Separate-Login": "1" });
+}
+
+/** The generated changeSecret call cannot send the version the edit was based on. */
+export async function changeLogin(current: SecretResponse, body: ChangeSecretRequest): Promise<SecretResponse> {
+  const response = await request(`/api/secrets/${encodeURIComponent(current.id)}/details`, "PUT", body, {
+    "X-Swage-Secret-Version": current.updated_at,
+  });
+  return response.json() as Promise<SecretResponse>;
 }
 
 export async function listSchedules(): Promise<ScheduleListResponse> {

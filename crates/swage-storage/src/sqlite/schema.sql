@@ -967,7 +967,28 @@ CREATE TABLE secrets (
     status             TEXT NOT NULL,
     created_at         TEXT NOT NULL,
     updated_at         TEXT NOT NULL,
-    revoked_at         TEXT
+    revoked_at         TEXT,
+    purpose            TEXT,
+    username           TEXT,
+    -- The ids of the agents that may use a login, as a JSON list. NULL lets
+    -- any agent use it as far as its own permissions go.
+    agents_json        TEXT,
+    waits_for_yes      INTEGER NOT NULL DEFAULT 0 CHECK (waits_for_yes IN (0, 1)),
+    -- How often the login has been marked to wait for a yes. What a run was
+    -- given before a mark ends with it, and is known by an earlier count.
+    times_marked       INTEGER NOT NULL DEFAULT 0,
+    -- How long the secret is kept: until the date, or until the session or
+    -- schedule named here has ended. NULL keeps it until it is removed.
+    kept_until_kind    TEXT CHECK (kept_until_kind IN ('date', 'conversation', 'schedule')),
+    kept_until         TEXT,
+    -- When the secret was found to have reached its end. It stays ended though
+    -- what it was kept for goes on again, until it is given another end.
+    ended_at           TEXT,
+    -- When the value was last read to be used. Kept here as well as in the
+    -- audit trail because deleting a conversation deletes its records.
+    last_used_at       TEXT,
+    CHECK ((kept_until_kind IS NULL) = (kept_until IS NULL)),
+    CHECK (ended_at IS NULL OR kept_until IS NOT NULL)
 );
 
 CREATE INDEX idx_secrets_scope
@@ -979,6 +1000,16 @@ CREATE INDEX idx_secrets_material_kind
 CREATE INDEX idx_secrets_status
         ON secrets(status, created_at);
 
+-- The address of a possible value, recorded before the save command starts.
+-- A login points to the notice for its current entry in its metadata. The
+-- others survive cancellation, replacement and deletion until accounted for.
+CREATE TABLE password_store_notices (
+    id          TEXT NOT NULL PRIMARY KEY,
+    secret_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    detail      TEXT NOT NULL
+);
+
 CREATE TABLE managed_secret_values (
     secret_id       TEXT NOT NULL PRIMARY KEY REFERENCES secrets(id) ON DELETE CASCADE,
     algorithm       TEXT NOT NULL,
@@ -987,6 +1018,42 @@ CREATE TABLE managed_secret_values (
     ciphertext_b64  TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
+
+-- A login an agent asked the person to store: what the agent said of it and
+-- what became of the request. The login's value goes straight into `secrets`
+-- and is never held here.
+CREATE TABLE login_requests (
+    id            TEXT NOT NULL PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    -- A missing helper turn must remain distinguishable from a request
+    -- made outside a turn. The requesting conversation owns this row.
+    turn_id       TEXT,
+    -- The name at settlement, until the answer has reached the queue.
+    pending_name  TEXT,
+    agent_id      TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    purpose       TEXT NOT NULL,
+    material_kind TEXT NOT NULL,
+    username      TEXT,
+    site          TEXT,
+    -- The schedules whose run asked, as a JSON list of ids, so that the reply
+    -- still goes where theirs do once their history is cleared.
+    schedule_ids_json TEXT NOT NULL DEFAULT '[]',
+    state         TEXT NOT NULL CHECK (state IN ('waiting', 'stored', 'declined')),
+    secret_id     TEXT REFERENCES secrets(id) ON DELETE SET NULL,
+    created_at    TEXT NOT NULL,
+    settled_at    TEXT
+);
+
+CREATE INDEX idx_login_answers_pending
+        ON login_requests(settled_at) WHERE pending_name IS NOT NULL;
+
+CREATE INDEX idx_login_requests_session
+        ON login_requests(session_id, state, created_at);
+
+CREATE INDEX idx_login_requests_turn_id ON login_requests(turn_id);
+
+CREATE INDEX idx_login_requests_secret_id ON login_requests(secret_id);
 
 CREATE TABLE attachments (
     id                TEXT NOT NULL PRIMARY KEY,

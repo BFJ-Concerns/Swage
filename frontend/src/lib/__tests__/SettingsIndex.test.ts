@@ -11,7 +11,7 @@ import type { Topic } from "../types";
 
 const routerTabs = [
   "providers", "generation", "voice", "agents", "skills", "commands", "memory",
-  "plugins", "turn-graph", "tools", "security", "recovery", "channels", "devices",
+  "plugins", "turn-graph", "tools", "security", "logins", "recovery", "channels", "devices",
   "appearance", "accessibility",
 ] as const satisfies readonly SettingsTab[];
 

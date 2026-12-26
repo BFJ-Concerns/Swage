@@ -49,6 +49,12 @@ struct RegisteredSet {
     last_read: HashMap<Uuid, ReadValue>,
     /// Values announced by a change that no reading has yet caught up with.
     held: Vec<HeldValue>,
+    /// Values a program or a page has been given. What was given one can go
+    /// on printing it whatever has become of the secret since.
+    given: HashSet<String>,
+    /// The secrets whose value could not be read when it was last asked for
+    /// on its own.
+    unread: HashSet<Uuid>,
     /// Counts the readings begun and the changes settled, to order them.
     clock: u64,
     /// When the newest finished reading began.
@@ -120,9 +126,13 @@ impl SecretValuesRead {
                 .into_iter()
                 .filter_map(|(id, value)| {
                     let began = self.began;
-                    let last = value
-                        .map(|value| ReadValue { value, began })
-                        .or_else(|| earlier.remove(&id))?;
+                    // One read on its own since this reading began is newer.
+                    let last = match (value, earlier.remove(&id)) {
+                        (Some(value), last) if last.as_ref().is_none_or(|it| it.began < began) => {
+                            ReadValue { value, began }
+                        }
+                        (_, last) => last?,
+                    };
                     Some((id, last))
                 })
                 .collect();
@@ -131,6 +141,7 @@ impl SecretValuesRead {
                 .values()
                 .map(|last| &last.value)
                 .chain(set.held.iter().map(|held| &held.value))
+                .chain(&set.given)
                 .cloned()
                 .collect()
         };
@@ -174,8 +185,17 @@ impl Drop for HeldSecretValue {
 }
 
 /// `values` as the set holds them: those long enough to mask, longest first
-/// so that a value containing another is masked whole.
+/// so that a value containing another is masked whole. A key file ends in a
+/// line ending that is lost where the key is quoted, so the set holds each
+/// without it if that still masks the value. Otherwise only the complete
+/// spelling qualifies, just as the warning in the login list says.
 fn masked_values(mut values: Vec<String>) -> Vec<String> {
+    for value in &mut values {
+        let trimmed = value.trim_end_matches(['\r', '\n']);
+        if is_long_enough_to_mask(trimmed) {
+            value.truncate(trimmed.len());
+        }
+    }
     values.retain(|value| is_long_enough_to_mask(value));
     values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     values.dedup();
@@ -194,6 +214,8 @@ impl RegisteredSecretValues {
         let mut set = self.write();
         set.last_read.clear();
         set.held.clear();
+        set.given.clear();
+        set.unread.clear();
         set.current = Arc::new(masked_values(values));
     }
 
@@ -205,6 +227,59 @@ impl RegisteredSecretValues {
             values: self.clone(),
             began: set.clock,
         }
+    }
+
+    /// Mask `value`, which was just read for `secret` on its own, in place of
+    /// the value last read for it. It stays while readings of every value
+    /// name the secret and read nothing for it.
+    pub fn keep_read(&self, secret: Uuid, value: &str) {
+        let mut set = self.write();
+        set.clock += 1;
+        let read = ReadValue {
+            value: value.to_owned(),
+            began: set.clock,
+        };
+        set.last_read.insert(secret, read);
+        set.unread.remove(&secret);
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Mask `value` from now until this process ends: it is about to be given
+    /// to something that can print it later, when its secret may have been
+    /// revoked, removed or given another value.
+    pub fn keep_given(&self, value: &str) {
+        let mut set = self.write();
+        set.given.insert(value.to_owned());
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Take note that `secret` could not be read just now, until it is
+    /// ([`Self::keep_read`]). What was last read for it stays masked.
+    pub fn note_unread(&self, secret: Uuid) {
+        self.write().unread.insert(secret);
+    }
+
+    /// Whether the last reading of `secret` on its own failed.
+    pub fn is_unread(&self, secret: Uuid) -> bool {
+        self.set
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .unread
+            .contains(&secret)
+    }
+
+    /// The value last read for `secret`, where one has been.
+    pub fn last_read(&self, secret: Uuid) -> Option<String> {
+        self.set
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .last_read
+            .get(&secret)
+            .map(|last| last.value.clone())
     }
 
     /// Mask `value` from now, ahead of the change that stores it. What this
@@ -235,6 +310,14 @@ impl RegisteredSecretValues {
                 .unwrap_or_else(|poison| poison.into_inner())
                 .current,
         )
+    }
+
+    /// Whether the set masks `value`, or `value` is too short to be masked.
+    pub fn covers(&self, value: &str) -> bool {
+        let current = self.current();
+        masked_values(vec![value.to_owned()])
+            .iter()
+            .all(|value| current.contains(value))
     }
 
     /// Use the current set for a synchronous operation that must finish
@@ -1350,6 +1433,70 @@ mod tests {
         }
         let _ = set.begin_read().finish(vec![(never_read, None)]);
         assert!(set.current().is_empty(), "a revoked secret leaves the set");
+    }
+
+    #[test]
+    fn a_value_read_on_its_own_stays_masked_while_readings_leave_it_out() {
+        let values = RegisteredSecretValues::default();
+        let mail = Uuid::new_v4();
+        assert_eq!(values.last_read(mail), None);
+        let begun_before = values.begin_read();
+        values.keep_read(mail, "correct horse");
+        assert!(values.holds_any("a correct horse"));
+        assert_eq!(values.last_read(mail).as_deref(), Some("correct horse"));
+        // What such a reading knows of the secret is that it was not read.
+        drop(begun_before.finish(vec![(mail, None)]));
+        drop(values.begin_read().finish(vec![(mail, None)]));
+        assert!(values.holds_any("a correct horse"));
+        // Once the secret is gone, so is its value.
+        drop(values.begin_read().finish(Vec::new()));
+        assert!(!values.holds_any("a correct horse"));
+    }
+
+    #[test]
+    fn a_value_read_on_its_own_outlasts_a_reading_that_found_the_one_before_it() {
+        let values = RegisteredSecretValues::default();
+        let mail = Uuid::new_v4();
+        let begun_before = values.begin_read();
+        values.keep_read(mail, "battery staple");
+        drop(begun_before.finish(vec![(mail, Some("correct horse".into()))]));
+        assert!(values.holds_any("a battery staple"));
+        // A reading begun since has the newer value.
+        drop(
+            values
+                .begin_read()
+                .finish(vec![(mail, Some("a third value".into()))]),
+        );
+        assert!(values.holds_any("a third value"));
+        assert!(!values.holds_any("a battery staple"));
+    }
+
+    #[test]
+    fn a_fourth_character_that_ends_the_line_still_counts() {
+        let values = RegisteredSecretValues::default();
+        for secret in ["abc\n", "éü\r\n"] {
+            assert!(is_long_enough_to_mask(secret));
+            assert!(!values.covers(secret));
+            values.replace(vec![secret.into()]);
+            assert!(values.covers(secret));
+            let mut text = format!("abc éü {secret}end");
+            assert!(values.mask(&mut text));
+            assert_eq!(text, "abc éü [REDACTED_SECRET]end");
+        }
+    }
+
+    #[test]
+    fn a_key_file_is_masked_with_and_without_its_line_ending() {
+        let values = RegisteredSecretValues::default();
+        assert!(!values.covers("a key of some lines\n"));
+        values.replace(vec![
+            "-----BEGIN KEY-----\nabcd\n-----END KEY-----\n".into(),
+        ]);
+        for ending in ["", "\n", "\r\n"] {
+            let mut printed = format!("-----BEGIN KEY-----\nabcd\n-----END KEY-----{ending}");
+            assert!(values.mask(&mut printed), "{ending:?}");
+            assert!(!printed.contains("abcd"));
+        }
     }
 
     #[test]

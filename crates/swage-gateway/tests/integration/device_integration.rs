@@ -91,6 +91,7 @@ async fn create_secret_ref(state: &AppState, name: &str, value: &str) -> String 
             metadata: None,
             value: Some(value.to_string()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap()

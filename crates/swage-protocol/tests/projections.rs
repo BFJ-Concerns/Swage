@@ -77,6 +77,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::sandbox::SandboxPolicy::export_all(&cfg).expect("export sandbox policy");
     hosting::GitCredentialRequest::export_all(&cfg).expect("export git credential request");
     hosting::GitCredentialResponse::export_all(&cfg).expect("export git credential response");
+    hosting::LoginFetchRequest::export_all(&cfg).expect("export login fetch request");
+    hosting::LoginFetchResponse::export_all(&cfg).expect("export login fetch response");
     hosting::GitSignRequest::export_all(&cfg).expect("export git sign request");
     hosting::GitSignResponse::export_all(&cfg).expect("export git sign response");
     // Exporting the top-level types pulls in every dependency they
@@ -114,6 +116,7 @@ fn typescript_bindings_are_regenerated() {
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
+    client::resource::ResourceRefusal::export_all(&cfg).expect("export refusal");
     client::conversation::SetConversationEffortRequest::export_all(&cfg)
         .expect("export conversation effort request");
     client::conversation::ConversationEffortResponse::export_all(&cfg)
@@ -322,6 +325,12 @@ fn typescript_bindings_are_regenerated() {
     hosting::CreateSecretRequest::export_all(&cfg).expect("export secret creation request");
     hosting::RotateSecretRequest::export_all(&cfg).expect("export secret rotation request");
     hosting::GenerateSecretRequest::export_all(&cfg).expect("export secret generation request");
+    hosting::ChangeSecretRequest::export_all(&cfg).expect("export secret change request");
+    hosting::SecretRemovalResponse::export_all(&cfg).expect("export secret removal response");
+    hosting::LoginRequestQuery::export_all(&cfg).expect("export login request query");
+    hosting::LoginRequestListResponse::export_all(&cfg).expect("export login requests");
+    hosting::StoreRequestedLoginRequest::export_all(&cfg).expect("export requested login");
+    hosting::AllowStoredLoginRequest::export_all(&cfg).expect("export allowed login");
     hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");

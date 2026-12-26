@@ -27,8 +27,11 @@
   const LABELS: Record<PermissionPreset, string> = {
     workspace: "Workspace",
     read_only: "Read-only",
+    takes_what_it_needs: "Gets what it needs",
+    unrestricted_but_asks: "No limits, but the list asks",
     unrestricted: "Unrestricted",
   };
+  const OFFERED: PermissionPreset[] = ["workspace", "read_only", "unrestricted"];
 
   let preset = $state<PermissionPreset | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
@@ -133,8 +136,10 @@
       void request(next);
     }}
   >
-    {#each Object.entries(LABELS) as [value, label] (value)}
-      <option {value}>{label}</option>
+    {#each Object.keys(LABELS) as PermissionPreset[] as value (value)}
+      {#if OFFERED.includes(value) || value === preset}
+        <option {value}>{LABELS[value]}</option>
+      {/if}
     {/each}
   </select>
 </label>

@@ -264,7 +264,7 @@ pub(crate) async fn switch(
         withdraw(state, &question).await?;
     }
     if prior != next {
-        if next == PermissionPreset::ReadOnly || prior == PermissionPreset::Unrestricted {
+        if next.is_narrower_than(prior) {
             transition.stop_and_drain().await;
         }
         state

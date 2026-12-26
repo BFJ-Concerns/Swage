@@ -79,6 +79,7 @@ export function emptySettings(): SettingsResponse {
     attachments: { accepted_schemes: ["https", "data"] },
     connections: { old_servers: [] },
     judge: { model: "" },
+    logins: { save_command: "", read_command: "", remove_command: "" },
     voice: {},
     restart_required: false,
     can_restart: false,

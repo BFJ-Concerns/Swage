@@ -7,6 +7,7 @@ import type { DisplayConfig } from "./DisplayConfig";
 import type { GenerationPresetConfig } from "./GenerationPresetConfig";
 import type { HitlConfig } from "./HitlConfig";
 import type { JudgeConfig } from "./JudgeConfig";
+import type { LoginsConfig } from "./LoginsConfig";
 import type { MemoryConfig } from "./MemoryConfig";
 import type { ModelCatalogueBaseline } from "./ModelCatalogueBaseline";
 import type { ModelSettings } from "./ModelSettings";
@@ -41,4 +42,4 @@ light_model?: string | null, models: { [key in string]: ModelSettings },
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.
  */
-model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };
+model_baseline?: ModelCatalogueBaseline | null, generation_presets?: { [key in string]: GenerationPresetConfig }, judge?: JudgeConfig | null, memory?: MemoryConfig | null, attachments?: AttachmentsConfig | null, logins?: LoginsConfig | null, connections?: ConnectionsConfig | null, voice?: VoiceConfig | null, observability?: ObservabilityConfig | null, context?: ContextConfig | null, pricing?: PricingConfig | null, hitl?: HitlConfig | null, communication?: CommunicationConfig | null, tools?: ToolConfigUpdate | null, display?: DisplayConfig | null, sessions?: SessionsConfig | null, };

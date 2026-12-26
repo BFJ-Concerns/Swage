@@ -225,6 +225,72 @@ fn store_remembered_answer(
     )
 }
 
+pub(super) fn every_remembered_answer(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<StoredRememberedAnswer>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {REMEMBERED_ANSWER_COLUMNS}
+         FROM remembered_answers
+         ORDER BY created_at ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_remembered_answer)?;
+    rows.collect()
+}
+
+/// Write what the remembered answer `id` allows, which names the same thing
+/// as before under another name.
+pub(super) fn store_answers_subject(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    subject: &QuestionSubject,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE remembered_answers SET subject = ?2 WHERE id = ?1",
+        params![id.to_string(), to_json_text(subject)?],
+    )?;
+    Ok(())
+}
+
+/// Delete a remembered answer and record that it was forgotten, in the
+/// caller's transaction.
+pub(super) fn forget_remembered_answer(
+    conn: &rusqlite::Connection,
+    kept: &StoredRememberedAnswer,
+    source: &str,
+    forgotten_by: Option<ActingAgent>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM remembered_answers WHERE id = ?1",
+        params![kept.id.to_string()],
+    )?;
+    let mut metadata = serde_json::json!({
+        "kind": kept.answer.subject.kind(),
+        "subject": kept.answer.subject,
+        "remembered_for": kept.answer.remembered_for,
+        "leaves_out": kept.answer.leaves_out,
+        "source": source,
+    });
+    if let Some(agent) = forgotten_by {
+        agent.name_in(&mut metadata);
+    }
+    crate::sqlite::audit::insert_audit_event(
+        conn,
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: match kept.answer.remembered_for {
+                RememberedFor::Session { session_id } => Some(session_id),
+                RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
+            },
+            entity_kind: "remembered_answer".to_string(),
+            entity_id: kept.id.to_string(),
+            event_kind: "answer_forgotten".to_string(),
+            summary: "remembered answer forgotten".to_string(),
+            metadata,
+        },
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
     async fn create_approval_as(
@@ -513,13 +579,32 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn remember_answer(
+    async fn remember_answer_if_current(
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError> {
-        self.with_conn(move |conn| store_remembered_answer(conn, answer, approval_id))
-            .await
+        self.with_conn(move |conn| {
+            let Some((id, marks)) = login else {
+                return store_remembered_answer(conn, answer, approval_id).map(Some);
+            };
+            let transaction = conn.unchecked_transaction()?;
+            let kept = store_remembered_answer(&transaction, answer, approval_id)?;
+            let current: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND times_marked = ?2
+                 AND status = 'active' AND ended_at IS NULL)",
+                params![id.to_string(), marks],
+                |row| row.get(0),
+            )?;
+            if !current {
+                return Ok(None);
+            }
+            transaction.commit()?;
+            Ok(Some(kept))
+        })
+        .await?
+        .ok_or_else(|| StorageError::ConstraintViolation("The login changed.".into()))
     }
 
     async fn remembered_answers(
@@ -548,16 +633,7 @@ impl ApprovalStore for SqliteStorage {
     }
 
     async fn every_remembered_answer(&self) -> Result<Vec<StoredRememberedAnswer>, StorageError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {REMEMBERED_ANSWER_COLUMNS}
-                 FROM remembered_answers
-                 ORDER BY created_at ASC"
-            ))?;
-            let rows = stmt.query_map([], row_to_remembered_answer)?;
-            rows.collect()
-        })
-        .await
+        self.with_conn(every_remembered_answer).await
     }
 
     async fn forget_answer(
@@ -582,35 +658,7 @@ impl ApprovalStore for SqliteStorage {
             let Some(kept) = kept else {
                 return Ok(None);
             };
-            transaction.execute(
-                "DELETE FROM remembered_answers WHERE id = ?1",
-                params![id.to_string()],
-            )?;
-            let mut metadata = serde_json::json!({
-                "kind": kept.answer.subject.kind(),
-                "subject": kept.answer.subject,
-                "remembered_for": kept.answer.remembered_for,
-                "leaves_out": kept.answer.leaves_out,
-                "source": source,
-            });
-            if let Some(agent) = forgotten_by {
-                agent.name_in(&mut metadata);
-            }
-            crate::sqlite::audit::insert_audit_event(
-                &transaction,
-                NewAuditEvent {
-                    id: Uuid::new_v4().to_string(),
-                    session_id: match kept.answer.remembered_for {
-                        RememberedFor::Session { session_id } => Some(session_id),
-                        RememberedFor::Topic { .. } | RememberedFor::Everywhere => None,
-                    },
-                    entity_kind: "remembered_answer".to_string(),
-                    entity_id: id.to_string(),
-                    event_kind: "answer_forgotten".to_string(),
-                    summary: "remembered answer forgotten".to_string(),
-                    metadata,
-                },
-            )?;
+            forget_remembered_answer(&transaction, &kept, &source, forgotten_by)?;
             transaction.commit()?;
             Ok(Some(kept.answer))
         })

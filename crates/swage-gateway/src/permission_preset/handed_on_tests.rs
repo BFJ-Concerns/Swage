@@ -590,7 +590,7 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
 /// message there has the conversation's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_a_freer_conversation_brings_its_senders_preset() {
-    let on = Gateway::new(acting_turns(2)).await;
+    let on = Gateway::new(acting_turns(3)).await;
     let conversation = on.conversation(ReadOnly).await;
     let freer = on.conversation(Workspace).await;
     on.person_switches(freer, Unrestricted).await;
@@ -600,8 +600,32 @@ async fn a_message_to_a_freer_conversation_brings_its_senders_preset() {
     assert_eq!(on.acted_in(freer), 0);
     assert_eq!(on.stored(freer).await, Some(Unrestricted));
 
-    on.sends(RouteCaller::default(), freer).await;
+    // An answer to the work sent by the first conversation is still its work.
+    let request = crate::login::request::ask(
+        &on.state,
+        swage_storage::NewLoginRequest {
+            session_id: freer,
+            turn_id: Some(on.turns(freer).await[0].id),
+            agent_id: "gateway".into(),
+            name: "mail".into(),
+            purpose: "checking the inbox".into(),
+            material_kind: "password".into(),
+            username: None,
+            site: None,
+            schedule_ids: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    crate::login::request::decline(&on.state, request.id)
+        .await
+        .unwrap();
     on.finishes(freer, 2).await;
+    assert_eq!(on.acted_in(freer), 0);
+    assert_eq!(on.held_turns(freer).await.len(), 2);
+
+    on.sends(RouteCaller::default(), freer).await;
+    on.finishes(freer, 3).await;
     assert_eq!(on.acted_in(freer), 1);
 }
 

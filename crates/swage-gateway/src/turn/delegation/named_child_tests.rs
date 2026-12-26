@@ -1542,6 +1542,7 @@ async fn a_continued_child_is_not_sent_again_what_was_taken_away() {
             metadata: None,
             value: Some(TOKEN.into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap();

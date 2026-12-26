@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 use swage_protocol::client::{permission::PermissionPreset, question::LocationAccess};
 
 /// An attachment's declared access. Trust controls its grants. A read-only
 /// attachment also limits writes reached through another grant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspacePathAccess {
     pub path: PathBuf,
     pub is_trusted: bool,

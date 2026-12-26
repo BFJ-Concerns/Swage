@@ -326,6 +326,7 @@ pub(crate) async fn accept_submission(
                 retry_of: req.retry_of,
                 output_schema: req.output_schema,
                 compaction_focus: req.compaction_focus,
+                ..Default::default()
             });
             let queued = crate::turn_queue::queue_arrival(
                 &state,

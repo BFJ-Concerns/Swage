@@ -1077,7 +1077,7 @@ describe("AppLayout shell navigation", () => {
     },
   );
 
-  it.each(["providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph", "tools", "security", "recovery", "channels", "devices", "appearance", "accessibility"])(
+  it.each(["providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph", "tools", "security", "logins", "recovery", "channels", "devices", "appearance", "accessibility"])(
     "reaches the %s settings page from the settings index", (page) => {
       const onNavigate = vi.fn();
       component = mountLayout({ onNavigate, routePath: "/settings/providers" });

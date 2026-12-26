@@ -1030,6 +1030,13 @@ pub struct HostingSurface {
     create_secret_request: CreateSecretRequest,
     rotate_secret_request: RotateSecretRequest,
     generate_secret_request: GenerateSecretRequest,
+    change_secret_request: ChangeSecretRequest,
+    secret_removal: SecretRemovalResponse,
+    login_requests: LoginRequestListResponse,
+    store_requested_login: StoreRequestedLoginRequest,
+    allow_stored_login: AllowStoredLoginRequest,
+    pub login_fetch_request: LoginFetchRequest,
+    pub login_fetch_response: LoginFetchResponse,
     secret_validation: SecretValidationResponse,
     presence: PresenceSnapshotResponse,
     approvals: ApprovalListResponse,
@@ -1080,6 +1087,38 @@ pub struct GitCredentialResponse {
     pub password: Option<String>,
 }
 
+/// What a program asks of a stored login, by the name the login is listed as,
+/// on the private IPC socket of the run it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LoginFetchRequest {
+    pub name: String,
+    pub part: LoginPart,
+    /// The call the program belongs to, as that call's environment names it
+    /// where the person allowed the call a login once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub call: Option<Uuid>,
+}
+
+/// The part of a login a program asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginPart {
+    /// What signs in: the password, token or key, and for one-time codes the
+    /// code that holds now.
+    Value,
+    /// The user name or address kept with it.
+    Username,
+}
+
+/// The part asked for, or why the program is not given it.
+#[derive(Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginFetchResponse {
+    Given(String),
+    Refused(String),
+}
+
 /// One request to sign a git payload on the host, from the sandboxed git's
 /// signing program over the turn's private IPC socket, in the operator's
 /// signing format. The payload is base64-encoded.
@@ -1108,6 +1147,179 @@ pub struct GitSignResponse {
     pub refusal: Option<String>,
 }
 
+/// How long a login is kept. One with none of these is kept until somebody
+/// removes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeptUntil {
+    /// Until this moment.
+    Date { at: chrono::DateTime<Utc> },
+    /// Until this conversation is archived or deleted.
+    Conversation { session_id: Uuid },
+    /// Until this schedule has made its last run or is deleted.
+    Schedule { schedule_id: Uuid },
+}
+
+/// What is kept with a login beside its value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginDetails {
+    /// What the login is for, in the words of whoever stored it.
+    #[serde(default)]
+    pub purpose: Option<String>,
+    /// The user name or address it signs in with.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// The ids of the agents that may use it. Left out, any agent may, as far
+    /// as its own permissions let it; an empty list lets none.
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    /// Whether an agent waits for the person's yes before it uses the login.
+    /// The unrestricted preset asks nothing, so it does not wait.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub waits_for_yes: bool,
+    /// When the login is removed. Left out, it is kept until somebody removes
+    /// it.
+    #[serde(default)]
+    pub kept_until: Option<KeptUntil>,
+}
+
+/// Change what a secret is listed as and what is kept with it. Its value
+/// stays as it is.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ChangeSecretRequest {
+    /// What the secret is listed as from now on, which is also the name a
+    /// program asks for it by.
+    pub name: String,
+    /// All that is kept with it from now on: a detail left out is cleared.
+    pub details: LoginDetails,
+}
+
+/// The secret that was removed.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct SecretRemovalResponse {
+    pub id: Uuid,
+    pub name: String,
+    /// Where its value still is, in words for the person: the password store,
+    /// file or environment variable it was read from, which Swage did not
+    /// clear. Absent where the value was removed too.
+    pub value_left_in: Option<String>,
+}
+
+/// What became of an agent's request for a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginRequestState {
+    /// The person has not answered it.
+    Waiting,
+    /// The person stored the login.
+    Stored,
+    /// The person said no.
+    Declined,
+}
+
+impl LoginRequestState {
+    /// The stored and wire spelling: the serde name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Stored => "stored",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+impl std::str::FromStr for LoginRequestState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [Self::Waiting, Self::Stored, Self::Declined]
+            .into_iter()
+            .find(|state| state.as_str() == s)
+            .ok_or_else(|| format!("unknown login request state '{s}'"))
+    }
+}
+
+/// A login an agent asked the person to store. It holds what the agent said
+/// of the login and never the login's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginRequest {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    /// The agent that asked, which is among those that may use the login once
+    /// it is stored.
+    pub agent_id: String,
+    /// What the agent would have the login listed as.
+    pub name: String,
+    /// What the agent said it is for.
+    pub purpose: String,
+    /// The kind of login it asked for, as `material_kind` names one.
+    pub material_kind: String,
+    pub username: Option<String>,
+    /// The one website it is for, where the agent named one.
+    pub site: Option<String>,
+    pub state: LoginRequestState,
+    /// The stored login, while it is kept.
+    pub secret_id: Option<Uuid>,
+    pub created_at: chrono::DateTime<Utc>,
+    pub settled_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// Whose waiting requests a listing gives.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct LoginRequestQuery {
+    /// One conversation's; every conversation's where none is named.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+}
+
+/// The logins agents are waiting for the person to store, oldest first.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct LoginRequestListResponse {
+    pub requests: Vec<WaitingLoginRequest>,
+}
+
+/// A login an agent is waiting for, as the person is asked about it.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WaitingLoginRequest {
+    #[serde(flatten)]
+    pub request: LoginRequest,
+    /// The login of the same name the person already has, which the agent that
+    /// asked may not use. The agent is not told of it. `allow_stored_login`
+    /// lets the agent use it.
+    pub already_stored: Option<SecretResponse>,
+}
+
+/// Let the agent that asked for a login use one the person already has.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct AllowStoredLoginRequest {
+    /// The login the person was shown with the request, as `already_stored`.
+    pub secret_id: Uuid,
+}
+
+/// The login the person entered for an agent's request.
+#[derive(Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct StoreRequestedLoginRequest {
+    pub name: String,
+    pub value: String,
+    pub material_kind: String,
+    /// The one website the login may be entered on. Left out, it is kept for
+    /// any program or website an allowed agent signs in to.
+    #[serde(default)]
+    pub site: Option<String>,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateSecretRequest {
@@ -1122,9 +1334,10 @@ pub struct CreateSecretRequest {
     /// grant only such a secret to a plugin; `operator` is the person's own.
     pub owner_kind: String,
     /// Where the value lives: `managed`, kept by the gateway, which needs
-    /// `value`; or `env` or `file`, read from the gateway's environment or a
-    /// file on its host, which needs `external_reference`. An agent stores
-    /// only a `managed` secret.
+    /// `value`; or `env`, `file` or `command`, read from the gateway's
+    /// environment, from a file on its host or from what a command prints
+    /// there, which needs `external_reference`. An agent stores only a
+    /// `managed` secret.
     pub backend_kind: String,
     /// What the secret is for: `global` for anything in the installation,
     /// `plugin` for the one plugin `scope_id` names, `site` for the one
@@ -1142,9 +1355,13 @@ pub struct CreateSecretRequest {
     pub metadata: Option<Value>,
     /// The value to keep, for a `managed` secret.
     pub value: Option<String>,
-    /// The environment variable's name for `env`, or the file's path for
-    /// `file`.
+    /// The environment variable's name for `env`, the file's path for
+    /// `file`, or the command line for `command`.
     pub external_reference: Option<String>,
+    /// What is kept with a login beside its value.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1152,8 +1369,8 @@ pub struct CreateSecretRequest {
 pub struct RotateSecretRequest {
     /// The new value, for a `managed` secret.
     pub value: Option<String>,
-    /// Where an `env` or `file` secret is read from now on. An agent cannot
-    /// change it.
+    /// Where an `env`, `file` or `command` secret is read from now on. An
+    /// agent cannot change it.
     pub external_reference: Option<String>,
     /// Replaces the notes kept with the secret; left out, they stay.
     #[ts(optional, type = "unknown | null")]
@@ -1192,6 +1409,10 @@ pub struct GenerateSecretRequest {
     /// Notes kept with the secret and shown with it.
     #[ts(optional, type = "unknown | null")]
     pub metadata: Option<Value>,
+    /// What is kept with a login beside its value.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1212,16 +1433,29 @@ pub struct SecretResponse {
     pub scope_kind: String,
     pub scope_id: Option<String>,
     pub reference: String,
-    /// Where an `env` or `file` secret's value is read from: the
-    /// environment variable's name or the file's path on the gateway host.
-    /// Absent for a managed secret, whose value the gateway holds.
+    /// Where an `env`, `file` or `command` secret's value is read from: the
+    /// environment variable's name, the file's path on the gateway host or
+    /// the command line run there. Absent for a managed secret, whose value
+    /// the gateway holds.
     pub external_reference: Option<String>,
+    /// Whether its value is in the person's own password store, where the
+    /// commands they have set now replace and remove it.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub in_own_store: bool,
     #[ts(type = "unknown")]
     pub metadata: Value,
     pub status: String,
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
     pub revoked_at: Option<chrono::DateTime<Utc>>,
+    pub details: LoginDetails,
+    /// When its value was last read to be used, by whatever used it.
+    pub last_used_at: Option<chrono::DateTime<Utc>>,
+    /// The part of Swage that takes a secret of this kind and presents it
+    /// itself. Such a secret is given to no agent and no program one runs;
+    /// one without this is a login they may be allowed to use.
+    pub presented_by_swage: Option<String>,
     pub revealed_value: Option<String>,
 }
 
@@ -1251,6 +1485,10 @@ pub enum SecretProblemKind {
     Unreadable,
     /// Its value is so short that it is left as it is wherever it appears.
     TooShortToHide,
+    /// It was kept only until a time that has come, and nothing can use it,
+    /// but its value is still in the person's own password store: the
+    /// commands that work the store have changed since it was saved there.
+    LeftInOwnStore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

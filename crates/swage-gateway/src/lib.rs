@@ -80,6 +80,7 @@ pub mod memory_curation;
 pub mod model_calls;
 mod old_servers;
 pub mod onboarding;
+mod one_at_a_time;
 pub mod operator;
 pub mod page_token;
 mod permission_preset;
@@ -93,6 +94,7 @@ pub mod recent_sessions;
 pub mod record_durability;
 mod removal;
 pub mod request_judge;
+mod resumption;
 pub mod same_origin;
 pub mod schedule;
 mod scope_config;
@@ -549,3 +551,4 @@ pub(crate) mod test_support {
 
 pub mod git_credential;
 pub mod git_signer;
+pub mod login;

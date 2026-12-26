@@ -1628,7 +1628,7 @@ async fn curate_sessions(state: &AppState, due: Vec<Session>, mut sweep: Sweep) 
             tracing::info!(session = %session.id, %reason, "no memory curation pass");
             continue;
         }
-        match curate_attended_session(state, &session, &mut sweep).await {
+        match Box::pin(curate_attended_session(state, &session, &mut sweep)).await {
             Ok(done) => {
                 for pass in &done {
                     tracing::info!(

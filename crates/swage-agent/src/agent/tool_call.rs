@@ -182,8 +182,9 @@ impl Agent {
                                 )
                                 .await?
                             {
-                                ApprovalGateOutcome::Approved { scope } => {
+                                ApprovalGateOutcome::Approved { scope, login_marks } => {
                                     // Approved — proceed with normal dispatch.
+                                    admission.allow(login_marks);
                                     crate::approval::with_user_approval_note(
                                         self.dispatch_tool_call_in_turn(
                                             call,

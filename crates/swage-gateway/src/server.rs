@@ -576,7 +576,30 @@ fn api_routes() -> Router<AppState> {
             "/api/secrets/generate",
             post(handlers::secrets::generate_secret),
         )
-        .route("/api/secrets/{id}", get(handlers::secrets::get_secret))
+        .route(
+            "/api/secrets/{id}",
+            get(handlers::secrets::get_secret).delete(handlers::secrets::remove_secret),
+        )
+        .route(
+            "/api/secrets/{id}/details",
+            put(handlers::secrets::change_secret),
+        )
+        .route(
+            "/api/login-requests",
+            get(handlers::secrets::list_login_requests),
+        )
+        .route(
+            "/api/login-requests/{id}/store",
+            post(handlers::secrets::store_requested_login),
+        )
+        .route(
+            "/api/login-requests/{id}/allow",
+            post(handlers::secrets::allow_stored_login),
+        )
+        .route(
+            "/api/login-requests/{id}/decline",
+            post(handlers::secrets::decline_login_request),
+        )
         .route(
             "/api/secrets/{id}/rotate",
             post(handlers::secrets::rotate_secret),

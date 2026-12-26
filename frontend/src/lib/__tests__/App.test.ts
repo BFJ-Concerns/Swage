@@ -129,6 +129,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
   getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
   listReplyControls: vi.fn(async () => ({ controls: [] })),
+  listLoginRequests: vi.fn(async () => ({ requests: [] })),
 }));
 // Most journeys drive the page through the stand-in above. One about the
 // connection itself puts the real client here, over the mock socket.

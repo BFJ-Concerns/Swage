@@ -317,14 +317,18 @@ grant away is reviewed like any other action. See [Installing from a
 conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
-stores, rotates, revokes, restores and checks them. The secrets an agent
+stores, changes, rotates, revokes, restores, removes and checks them. It
+removes only a secret an agent stored. Once a login is stored, which agents may
+use it, whether it waits for your yes and how long it is kept are yours to
+change, under Settings → Logins. The secrets an agent
 stores are managed ones whose value it gives or has generated, owned by
 `agent`, an owner Swage gives to no secret anyone else stores. No answer
 gives the agent a value, one it had generated included, and no page shows you
 one, so a generated value is used only through the secret: by a plugin
-granted it, or by a tool given its `secret://` reference. Registering a
-secret read from the gateway's environment or a file on its host, or changing
-where one is read from, stays yours. It can rotate a managed secret you
+granted it, by a tool given its `secret://` reference, or by a program that
+[fetches it by name](interfaces-and-tooling.md#logins-in-programs).
+Registering a secret read from the gateway's environment, a file on its host
+or a command, or changing where one is read from, stays yours. It can rotate a managed secret you
 stored by giving its new value, so it can put a new key you give it in place.
 A secret an agent stored becomes yours once you give it a new value, and any
 plugin an agent had granted it to loses the grant. A wildcard grant excludes
@@ -1000,9 +1004,13 @@ Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
 private socket, and the gateway runs `git credential fill` on the host, so
 the operator's own helpers answer with their own stores. A secret
-registered with the gateway is never an answer: governed secrets do not
-reach the sandbox. Nothing prompts, and every lookup is in the audit
-trail.
+registered with the gateway is never an answer to git. Nothing prompts, and
+every lookup is in the audit trail.
+
+A sandboxed command can also ask the gateway for a stored login by name, over
+a private socket of its own, where the agent running it may use that login. No
+other secret is given to it. See [Logins in
+programs](interfaces-and-tooling.md#logins-in-programs).
 
 Commit signing runs on the host: when the operator signs commits with SSH
 (`gpg.format ssh` and a `user.signingkey`), the sandboxed git is configured
@@ -1306,6 +1314,7 @@ you also choose how far your answer reaches.
 | Running without the sandbox | The sandbox could not start (see above) |
 | A secret, on a website | The agent asks the browser to type a stored secret, and the browser's typing needs review |
 | A site, for the browser | The browser is driven to a site it has not been allowed, including one a page redirects or a form submits to |
+| A login | The agent wants to use a login you marked to be asked about first |
 | Using a page yourself | The agent asks you to do something on a website that only you can, such as signing in with a code (see [Using a website yourself](interfaces-and-tooling.md#using-a-website-yourself)). It is asked under every preset, since nobody else can do it |
 | Switching to unrestricted | You switch the conversation to the unrestricted preset from its session bar |
 

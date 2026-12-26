@@ -49,6 +49,7 @@ use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -81,6 +82,7 @@ pub(crate) use unattended_command::{
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;
 
+pub(crate) use access::{NamingCall, TurnAccess};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
@@ -710,6 +712,8 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
+        delivery_targets,
+        resume_from,
         client_id,
         retry_of,
         instructions,
@@ -1024,12 +1028,12 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
+                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
-                        ..Default::default()
                     },
                 )
                 .await
@@ -1549,6 +1553,14 @@ async fn coordinate_turn(
     }
 
     if !admitted.is_empty() {
+        // Inbound hooks may have waited while the person stopped a helper.
+        if let Some(asking) = resume_from
+            && Box::pin(crate::resumption::stopped(state, session_id, Some(asking))).await?
+        {
+            return Err(GatewayError::RuntimeError(
+                "The work that asked for this login was stopped or removed.".into(),
+            ));
+        }
         let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
         inbound_hooks::admission_write(
             &cancel_token,

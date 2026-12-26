@@ -478,6 +478,7 @@ impl ScheduleStore for SqliteStorage {
 
         let affected = self
             .with_conn(move |conn| {
+                super::secret::keep_ends_reached(conn, Utc::now())?;
                 conn.execute(
                     "UPDATE schedules
                  SET message = CASE WHEN ?1 THEN ?2 ELSE message END,
@@ -565,6 +566,7 @@ impl ScheduleStore for SqliteStorage {
             )
             .then(|| now.to_rfc3339());
 
+            super::secret::keep_ends_reached(conn, now)?;
             conn.execute(
                 "INSERT INTO schedule_runs
                  (id, schedule_id, trigger_kind, state, skip_reason, scheduled_for,
@@ -612,6 +614,18 @@ impl ScheduleStore for SqliteStorage {
                 row_to_schedule_run,
             )
             .optional()
+        })
+        .await
+    }
+
+    async fn schedule_runs_of_turn(&self, turn_id: Uuid) -> Result<Vec<ScheduleRun>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SCHEDULE_RUN_COLUMNS} FROM schedule_runs
+                 WHERE turn_id = ?1 ORDER BY created_at ASC"
+            ))?;
+            let rows = stmt.query_map(params![turn_id.to_string()], row_to_schedule_run)?;
+            rows.collect()
         })
         .await
     }

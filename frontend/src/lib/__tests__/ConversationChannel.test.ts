@@ -28,6 +28,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
+  listLoginRequests: async () => ({ requests: [] }),
   openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
 
@@ -479,6 +480,14 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Topic settings")!.click());
     expect(onOpenTopicSettings).toHaveBeenCalledTimes(2);
     expect(actions.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("opens the box a login is entered in from the session actions", () => {
+    component = mountChannel(makeConversationStore([], null));
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Add a login…")!.click());
+    expect(document.querySelector('[role="dialog"][aria-label="Add a login"]')).not.toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
   });
 
   it("leads to the session's browser page from its actions", async () => {

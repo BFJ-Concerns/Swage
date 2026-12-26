@@ -90,7 +90,7 @@ mod staged_pauses;
 mod test_support;
 
 pub use cancellation::cancel_run;
-pub(crate) use cancellation::cancel_workflow_run;
+pub(crate) use cancellation::{cancel_workflow_run, recorded_cancellation, recorded_drain_stop};
 pub use hold::answer_hold;
 pub use launcher::{GatewayWorkflowLauncher, WorkflowLauncher};
 pub use resumption::resume_run;

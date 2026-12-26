@@ -8,7 +8,7 @@
 //! for typing, `option` for a selection, `direction` for a scroll), so an
 //! action added here brings its own argument and never borrows one whose
 //! description would then have to say "or". `text` alone may hold a
-//! registered secret's reference, so nothing but text to enter goes in it.
+//! stored login's reference, so nothing but text to enter goes in it.
 //!
 //! [`parameters`] describes the canonical call: each `oneOf` branch names
 //! the arguments its action takes, and [`IGNORED`] names the rest for that
@@ -69,7 +69,7 @@ pub(super) fn parameters() -> Value {
             },
             "text": {
                 "type": "string",
-                "description": "For `type`, the text to enter. It may be a registered secret's reference in place of a value: the secret's value is then what is entered, and it is kept out of the conversation, the record and the snapshots that follow."
+                "description": "For `type`, the text to enter. It may be a stored login's reference (`secret://...`) in place of a value: the password, token or code it stands for is then what is entered, and it is kept out of the conversation, the record and the snapshots that follow."
             },
             "replace": {
                 "type": "boolean",

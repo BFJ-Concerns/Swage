@@ -118,6 +118,20 @@
       },
       "type": "object"
     },
+    "AllowStoredLoginRequest": {
+      "description": "Let the agent that asked for a login use one the person already has.",
+      "properties": {
+        "secret_id": {
+          "description": "The login the person was shown with the request, as `already_stored`.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret_id"
+      ],
+      "type": "object"
+    },
     "AnswerScope": {
       "description": "How far an allowing answer reaches, narrowest first.",
       "oneOf": [
@@ -474,6 +488,24 @@
       ],
       "type": "object"
     },
+    "ChangeSecretRequest": {
+      "description": "Change what a secret is listed as and what is kept with it. Its value\nstays as it is.",
+      "properties": {
+        "details": {
+          "$ref": "#/$defs/LoginDetails",
+          "description": "All that is kept with it from now on: a detail left out is cleared."
+        },
+        "name": {
+          "description": "What the secret is listed as from now on, which is also the name a\nprogram asks for it by.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "details"
+      ],
+      "type": "object"
+    },
     "ChannelStatusListResponse": {
       "properties": {
         "channels": {
@@ -715,11 +747,22 @@
     "CreateSecretRequest": {
       "properties": {
         "backend_kind": {
-          "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env` or `file`, read from the gateway's environment or a\nfile on its host, which needs `external_reference`. An agent stores\nonly a `managed` secret.",
+          "description": "Where the value lives: `managed`, kept by the gateway, which needs\n`value`; or `env`, `file` or `command`, read from the gateway's\nenvironment, from a file on its host or from what a command prints\nthere, which needs `external_reference`. An agent stores only a\n`managed` secret.",
           "type": "string"
         },
+        "details": {
+          "$ref": "#/$defs/LoginDetails",
+          "default": {
+            "agents": null,
+            "kept_until": null,
+            "purpose": null,
+            "username": null,
+            "waits_for_yes": false
+          },
+          "description": "What is kept with a login beside its value."
+        },
         "external_reference": {
-          "description": "The environment variable's name for `env`, or the file's path for\n`file`.",
+          "description": "The environment variable's name for `env`, the file's path for\n`file`, or the command line for `command`.",
           "type": [
             "string",
             "null"
@@ -1296,6 +1339,17 @@
     },
     "GenerateSecretRequest": {
       "properties": {
+        "details": {
+          "$ref": "#/$defs/LoginDetails",
+          "default": {
+            "agents": null,
+            "kept_until": null,
+            "purpose": null,
+            "username": null,
+            "waits_for_yes": false
+          },
+          "description": "What is kept with a login beside its value."
+        },
         "length": {
           "description": "Requested total length. Shorter values are raised to the minimum for\nthe material kind. The default is 32 characters.",
           "format": "uint",
@@ -1470,6 +1524,65 @@
       },
       "type": "object"
     },
+    "KeptUntil": {
+      "description": "How long a login is kept. One with none of these is kept until somebody\nremoves it.",
+      "oneOf": [
+        {
+          "description": "Until this moment.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "kind": {
+              "const": "date",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Until this conversation is archived or deleted.",
+          "properties": {
+            "kind": {
+              "const": "conversation",
+              "type": "string"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Until this schedule has made its last run or is deleted.",
+          "properties": {
+            "kind": {
+              "const": "schedule",
+              "type": "string"
+            },
+            "schedule_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "schedule_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "KnowledgeMirrorRegenerateResponse": {
       "description": "Result of regenerating a topic's knowledge-base browse mirror — a\ndisposable markdown projection of the database-authoritative store.",
       "properties": {
@@ -1496,6 +1609,159 @@
         "write"
       ],
       "type": "string"
+    },
+    "LoginDetails": {
+      "description": "What is kept with a login beside its value.",
+      "properties": {
+        "agents": {
+          "default": null,
+          "description": "The ids of the agents that may use it. Left out, any agent may, as far\nas its own permissions let it; an empty list lets none.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kept_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KeptUntil"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the login is removed. Left out, it is kept until somebody removes\nit."
+        },
+        "purpose": {
+          "default": null,
+          "description": "What the login is for, in the words of whoever stored it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "default": null,
+          "description": "The user name or address it signs in with.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waits_for_yes": {
+          "default": false,
+          "description": "Whether an agent waits for the person's yes before it uses the login.\nThe unrestricted preset asks nothing, so it does not wait.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "LoginFetchRequest": {
+      "description": "What a program asks of a stored login, by the name the login is listed as,\non the private IPC socket of the run it belongs to.",
+      "properties": {
+        "call": {
+          "description": "The call the program belongs to, as that call's environment names it\nwhere the person allowed the call a login once.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "part": {
+          "$ref": "#/$defs/LoginPart"
+        }
+      },
+      "required": [
+        "name",
+        "part"
+      ],
+      "type": "object"
+    },
+    "LoginFetchResponse": {
+      "description": "The part asked for, or why the program is not given it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "given": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "given"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "refused": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "refused"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LoginPart": {
+      "description": "The part of a login a program asks for.",
+      "oneOf": [
+        {
+          "const": "value",
+          "description": "What signs in: the password, token or key, and for one-time codes the\ncode that holds now.",
+          "type": "string"
+        },
+        {
+          "const": "username",
+          "description": "The user name or address kept with it.",
+          "type": "string"
+        }
+      ]
+    },
+    "LoginRequestListResponse": {
+      "description": "The logins agents are waiting for the person to store, oldest first.",
+      "properties": {
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/WaitingLoginRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "type": "object"
+    },
+    "LoginRequestState": {
+      "description": "What became of an agent's request for a login.",
+      "oneOf": [
+        {
+          "const": "waiting",
+          "description": "The person has not answered it.",
+          "type": "string"
+        },
+        {
+          "const": "stored",
+          "description": "The person stored the login.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "The person said no.",
+          "type": "string"
+        }
+      ]
     },
     "ManagedSecretEncryptionDiagnostics": {
       "properties": {
@@ -2812,6 +3078,23 @@
           "type": "object"
         },
         {
+          "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+          "properties": {
+            "kind": {
+              "const": "resource",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
           "properties": {
             "kind": {
@@ -2921,10 +3204,173 @@
       ],
       "type": "object"
     },
+    "Resource": {
+      "description": "One thing an agent could use, on the machine that has it.",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ResourceItem"
+        },
+        "machine": {
+          "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "ResourceItem": {
+      "description": "The kinds of thing an agent could use.",
+      "oneOf": [
+        {
+          "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "folder",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool, by the name it is registered under.",
+          "properties": {
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stored login. It is known by `id`, the id of its entry among the\nstored secrets, and shown by the name the person gave it, which another\nlogin may have later. Text that names one has no id until the name is\nlooked up, and a login with none is one nobody has.",
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "login",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something a person can change in Swage.",
+          "properties": {
+            "kind": {
+              "const": "setting",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A site the browser opens, by its host name in lower case.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+          "properties": {
+            "kind": {
+              "const": "local_service",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Administrator rights.",
+          "properties": {
+            "kind": {
+              "const": "administrator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running something where Swage's limits do not hold it.",
+          "properties": {
+            "kind": {
+              "const": "unconfined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RotateSecretRequest": {
       "properties": {
         "external_reference": {
-          "description": "Where an `env` or `file` secret is read from now on. An agent cannot\nchange it.",
+          "description": "Where an `env`, `file` or `command` secret is read from now on. An\nagent cannot change it.",
           "type": [
             "string",
             "null"
@@ -3872,8 +4318,37 @@
           "const": "too_short_to_hide",
           "description": "Its value is so short that it is left as it is wherever it appears.",
           "type": "string"
+        },
+        {
+          "const": "left_in_own_store",
+          "description": "It was kept only until a time that has come, and nothing can use it,\nbut its value is still in the person's own password store: the\ncommands that work the store have changed since it was saved there.",
+          "type": "string"
         }
       ]
+    },
+    "SecretRemovalResponse": {
+      "description": "The secret that was removed.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "value_left_in": {
+          "description": "Where its value still is, in words for the person: the password store,\nfile or environment variable it was read from, which Swage did not\nclear. Absent where the value was removed too.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
     },
     "SecretResponse": {
       "properties": {
@@ -3884,8 +4359,11 @@
           "format": "date-time",
           "type": "string"
         },
+        "details": {
+          "$ref": "#/$defs/LoginDetails"
+        },
         "external_reference": {
-          "description": "Where an `env` or `file` secret's value is read from: the\nenvironment variable's name or the file's path on the gateway host.\nAbsent for a managed secret, whose value the gateway holds.",
+          "description": "Where an `env`, `file` or `command` secret's value is read from: the\nenvironment variable's name, the file's path on the gateway host or\nthe command line run there. Absent for a managed secret, whose value\nthe gateway holds.",
           "type": [
             "string",
             "null"
@@ -3894,6 +4372,19 @@
         "id": {
           "format": "uuid",
           "type": "string"
+        },
+        "in_own_store": {
+          "default": false,
+          "description": "Whether its value is in the person's own password store, where the\ncommands they have set now replace and remove it.",
+          "type": "boolean"
+        },
+        "last_used_at": {
+          "description": "When its value was last read to be used, by whatever used it.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "material_kind": {
           "type": "string"
@@ -3904,6 +4395,13 @@
         },
         "owner_kind": {
           "type": "string"
+        },
+        "presented_by_swage": {
+          "description": "The part of Swage that takes a secret of this kind and presents it\nitself. Such a secret is given to no agent and no program one runs;\none without this is a login they may be allowed to use.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "reference": {
           "type": "string"
@@ -3949,7 +4447,8 @@
         "metadata",
         "status",
         "created_at",
-        "updated_at"
+        "updated_at",
+        "details"
       ],
       "type": "object"
     },
@@ -4154,6 +4653,44 @@
           "type": "string"
         }
       ]
+    },
+    "StoreRequestedLoginRequest": {
+      "description": "The login the person entered for an agent's request.",
+      "properties": {
+        "details": {
+          "$ref": "#/$defs/LoginDetails",
+          "default": {
+            "agents": null,
+            "kept_until": null,
+            "purpose": null,
+            "username": null,
+            "waits_for_yes": false
+          }
+        },
+        "material_kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "site": {
+          "default": null,
+          "description": "The one website the login may be entered on. Left out, it is kept for\nany program or website an allowed agent signs in to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value",
+        "material_kind"
+      ],
+      "type": "object"
     },
     "SubstitutedFile": {
       "description": "A file the sandbox shows at `path` with the content of `source`, a\nfile on the host.",
@@ -4517,6 +5054,99 @@
         "recorded_at"
       ],
       "type": "object"
+    },
+    "WaitingLoginRequest": {
+      "description": "A login an agent is waiting for, as the person is asked about it.",
+      "properties": {
+        "agent_id": {
+          "description": "The agent that asked, which is among those that may use the login once\nit is stored.",
+          "type": "string"
+        },
+        "already_stored": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The login of the same name the person already has, which the agent that\nasked may not use. The agent is not told of it. `allow_stored_login`\nlets the agent use it."
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "material_kind": {
+          "description": "The kind of login it asked for, as `material_kind` names one.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What the agent would have the login listed as.",
+          "type": "string"
+        },
+        "purpose": {
+          "description": "What the agent said it is for.",
+          "type": "string"
+        },
+        "secret_id": {
+          "description": "The stored login, while it is kept.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "settled_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The one website it is for, where the agent named one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/LoginRequestState"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "agent_id",
+        "name",
+        "purpose",
+        "material_kind",
+        "state",
+        "created_at"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4536,6 +5166,9 @@
     "agent_definition_update": {
       "$ref": "#/$defs/UpdateAgentDefinitionRequest"
     },
+    "allow_stored_login": {
+      "$ref": "#/$defs/AllowStoredLoginRequest"
+    },
     "approval_decision": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
     },
@@ -4547,6 +5180,9 @@
     },
     "audit_events": {
       "$ref": "#/$defs/AuditEventListResponse"
+    },
+    "change_secret_request": {
+      "$ref": "#/$defs/ChangeSecretRequest"
     },
     "create_secret_request": {
       "$ref": "#/$defs/CreateSecretRequest"
@@ -4574,6 +5210,15 @@
     },
     "knowledge_mirror": {
       "$ref": "#/$defs/KnowledgeMirrorRegenerateResponse"
+    },
+    "login_fetch_request": {
+      "$ref": "#/$defs/LoginFetchRequest"
+    },
+    "login_fetch_response": {
+      "$ref": "#/$defs/LoginFetchResponse"
+    },
+    "login_requests": {
+      "$ref": "#/$defs/LoginRequestListResponse"
     },
     "model_call_query": {
       "$ref": "#/$defs/ModelCallQuery"
@@ -4617,11 +5262,17 @@
     "sandbox": {
       "$ref": "#/$defs/SandboxPolicy"
     },
+    "secret_removal": {
+      "$ref": "#/$defs/SecretRemovalResponse"
+    },
     "secret_validation": {
       "$ref": "#/$defs/SecretValidationResponse"
     },
     "secrets": {
       "$ref": "#/$defs/SecretListResponse"
+    },
+    "store_requested_login": {
+      "$ref": "#/$defs/StoreRequestedLoginRequest"
     }
   },
   "required": [
@@ -4634,6 +5285,13 @@
     "create_secret_request",
     "rotate_secret_request",
     "generate_secret_request",
+    "change_secret_request",
+    "secret_removal",
+    "login_requests",
+    "store_requested_login",
+    "allow_stored_login",
+    "login_fetch_request",
+    "login_fetch_response",
     "secret_validation",
     "presence",
     "approvals",

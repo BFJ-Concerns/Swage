@@ -14,6 +14,7 @@
   import MessageDisplay from "./MessageDisplay.svelte";
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
+  import SessionLogins from "./SessionLogins.svelte";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { ConnectionStore } from "../stores/connection";
@@ -320,9 +321,22 @@
   const composerSwitchedOff = $derived(catalogue?.switched_off ?? switchedOffModels);
 
   let composer: MessageInput | undefined = $state();
-  // How tall the waiting question stands, so the conversation can be
-  // scrolled clear of it.
+  // The box a login is entered in, which stands where a question does. It
+  // steps aside for a question and keeps what was typed in it.
+  let logins: SessionLogins | undefined = $state();
+  let loginShowing = $state(false);
+  let loginDeferred = $state(false);
+  const overFoot = $derived(Boolean(waitingQuestion) || (loginShowing && Boolean(activeConversation)));
+  // How tall that stands, so the conversation can be scrolled clear of it.
   let questionHeight = $state(0);
+  let foot: HTMLElement | undefined = $state();
+  $effect(() => {
+    const node = foot;
+    if (!overFoot || !node) return;
+    const observer = new ResizeObserver(() => { questionHeight = node.clientHeight; });
+    observer.observe(node);
+    return () => observer.disconnect();
+  });
 
   function abandonBranch(): void {
     conversationStore.abandonActiveBranch?.().catch((error: unknown) => {
@@ -412,6 +426,10 @@
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
+                <button type="button" class="menu-item" onclick={() => { closeMenu(); logins?.open(); }}><Icon name="plus" /><span>Add a login…</span></button>
+                {#if loginDeferred}
+                  <button type="button" class="menu-item" onclick={() => { closeMenu(); logins?.reopenRequests(); }}><Icon name="plus" /><span>Answer a login request…</span></button>
+                {/if}
                 <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Open its browser</span></button>
                 {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
                 {#if onNavigate}
@@ -479,7 +497,7 @@
     </div>
   {/if}
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
-  <div class="transcript" style:--question-height={waitingQuestion ? `${questionHeight}px` : undefined}>
+  <div class="transcript" style:--question-height={overFoot ? `${questionHeight}px` : undefined}>
   <MessageDisplay
     store={conversationStore}
     {streamingStore}
@@ -501,13 +519,18 @@
     <!-- A waiting question is answerable on every branch, an abandoned one
          included: a reply control there can still ask one. Keyed, so the
          next question waiting starts with a fresh card. -->
-    {#if waitingQuestion}
-      <div class="question" bind:clientHeight={questionHeight}>
+    <div class="question" class:empty={!overFoot} bind:this={foot}>
+      {#if waitingQuestion}
         {#key waitingQuestion.approval_id}
           <ApprovalCard approval={waitingQuestion} {onNavigate} />
         {/key}
-      </div>
-    {/if}
+      {/if}
+      {#if activeConversation}
+        <div hidden={Boolean(waitingQuestion)}>
+          <SessionLogins bind:this={logins} bind:showing={loginShowing} bind:deferred={loginDeferred} sessionId={activeConversation.id} agentId={activeConversation.agent_id} agents={agentDefinitions} />
+        </div>
+      {/if}
+    </div>
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">
         {ABANDONED} Switch to the main thread or another branch to continue.
@@ -730,6 +753,10 @@
     max-height: 60vh;
     overflow-y: auto;
     padding: 0 var(--space-5) var(--space-3);
+  }
+
+  .question.empty {
+    display: none;
   }
 
   .thread-notice {
