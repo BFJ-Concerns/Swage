@@ -428,11 +428,6 @@ impl ModelCatalogConfig {
             .iter()
             .map(|(_, row)| (row.provider_id.clone(), row.model_id.clone()))
             .collect();
-        // A new listing key must not take over a name already used in an agent or workflow.
-        let aliases: HashSet<_> = rows
-            .iter()
-            .flat_map(|(_, row)| row.aliases.iter().cloned())
-            .collect();
         let mut entries = HashMap::new();
         let mut withheld = HashMap::new();
         for (key, mut row) in rows {
@@ -474,7 +469,6 @@ impl ModelCatalogConfig {
                     || named.contains(&(provider_id.clone(), model_id.clone()))
                     || entries.contains_key(&key)
                     || withheld.contains_key(&key)
-                    || (key != self.default && aliases.contains(&key))
                 {
                     continue;
                 }
@@ -990,15 +984,6 @@ mod tests {
         let mut models = catalogue(&[("dictation", row("asr"))], listings);
         models.serve(&providers("http://local"));
         assert!(models.entries.contains_key("dictation"));
-    }
-
-    #[test]
-    fn a_new_listing_key_cannot_take_over_an_alias() {
-        let mut mine = row("alpha");
-        mine.aliases.push("local/beta".into());
-        let mut models = catalogue(&[("mine", mine)], listed(&["alpha", "beta"]));
-        models.serve(&providers("http://a/v1"));
-        assert_eq!(models.lookup("local/beta").unwrap().unwrap().0, "mine");
     }
 
     #[test]

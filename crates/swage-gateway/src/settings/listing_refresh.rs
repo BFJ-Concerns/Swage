@@ -89,11 +89,27 @@ impl ListingReads {
     }
 }
 
-fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::ListedCapabilities)> {
-    listing
+/// Reserve names when a listing first introduces a key. A key already
+/// in a saved listing takes precedence over an alias, including when
+/// recovering a conversation's model from an earlier release.
+fn follow_entries<'a>(
+    listings: &mut swage_config::ModelListings,
+    provider_id: &str,
+    queried: &swage_config::ProviderEndpointConfig,
+    listing: &[DiscoveredModel],
+    aliases: impl Iterator<Item = &'a String>,
+) -> Vec<ListingChange> {
+    let names: std::collections::HashSet<_> = aliases.collect();
+    let previous = listings.for_provider(provider_id, queried);
+    let entries: Vec<_> = listing
         .iter()
+        .filter(|model| {
+            previous.is_some_and(|old| old.models.contains_key(&model.id))
+                || !names.contains(&swage_config::listing_key(provider_id, &model.id))
+        })
         .map(|model| (model.id.clone(), model.listed.clone()))
-        .collect()
+        .collect();
+    listings.follow(provider_id, queried, entries)
 }
 
 /// Take what `listing` offers as `provider_id`'s, recording the change in
@@ -149,10 +165,16 @@ pub(crate) async fn follow_listing_for(
         {
             return Ok(false);
         }
-        let mut unchanged = active.models.listings;
-        if unchanged
-            .follow(provider_id, queried, listing_entries(listing))
-            .is_empty()
+        let mut models = active.models;
+        let mut unchanged = std::mem::take(&mut models.listings);
+        if follow_entries(
+            &mut unchanged,
+            provider_id,
+            queried,
+            listing,
+            models.every_row().flat_map(|(_, row)| &row.aliases),
+        )
+        .is_empty()
         {
             state.listing_reads.follow(provider_id, read);
             return Ok(false);
@@ -187,20 +209,25 @@ pub(crate) async fn follow_listing_for(
                     "a later read of provider {provider_id}'s listing was followed first"
                 )));
             }
-            let changes: Vec<String> = listings
-                .follow(provider_id, queried, listing_entries(listing))
-                .into_iter()
-                .map(|change| match change {
-                    ListingChange::Added(model) => format!("lists model {model}"),
-                    ListingChange::Declared(model) => {
-                        format!("declares something new about model {model}")
-                    }
-                    ListingChange::Missing(model) => format!("no longer lists model {model}"),
-                    ListingChange::FirstRead => {
-                        "was read from its endpoint for the first time".to_owned()
-                    }
-                })
-                .collect();
+            let changes: Vec<String> = follow_entries(
+                listings,
+                provider_id,
+                queried,
+                listing,
+                document.models.values().flat_map(|row| &row.aliases),
+            )
+            .into_iter()
+            .map(|change| match change {
+                ListingChange::Added(model) => format!("lists model {model}"),
+                ListingChange::Declared(model) => {
+                    format!("declares something new about model {model}")
+                }
+                ListingChange::Missing(model) => format!("no longer lists model {model}"),
+                ListingChange::FirstRead => {
+                    "was read from its endpoint for the first time".to_owned()
+                }
+            })
+            .collect();
             changed = !changes.is_empty();
             // An install with no default model takes the first model the
             // listing offers as the save settles its default, which passes
@@ -388,6 +415,26 @@ mod tests {
             .await
             .unwrap();
         (state, home)
+    }
+
+    #[test]
+    fn a_new_listing_key_cannot_take_over_an_alias_but_saved_keys_keep_precedence() {
+        let mut listings = swage_config::ModelListings::default();
+        let provider = swage_config::ProviderEndpointConfig::default();
+        listings.follow("local", &provider, [("saved".into(), Default::default())]);
+        let rows = ["saved", "new"].map(|id| DiscoveredModel {
+            id: id.into(),
+            listed: Default::default(),
+        });
+        let names = ["local/saved".to_owned(), "local/new".to_owned()];
+        assert!(follow_entries(&mut listings, "local", &provider, &rows, names.iter()).is_empty());
+        let models = &listings.providers["local"].models;
+        assert!(!models["saved"].missing);
+        assert!(!models.contains_key("new"));
+        assert_eq!(
+            follow_entries(&mut listings, "local", &provider, &rows, std::iter::empty()).len(),
+            1
+        );
     }
 
     /// A plugin says what a listed model can do by standing a provider
