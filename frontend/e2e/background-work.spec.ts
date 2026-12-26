@@ -130,3 +130,29 @@ test("the wait for a reply is timed from when it began, in every window", async 
   for (const part of ["preparing", "thinking", "answer"]) await release(part, gate);
   await expect(page.getByLabel("Assistant message").locator(".assistant-content")).toHaveText("One result matches.");
 });
+
+test("two runs of one workflow and their workers are told apart, and the one meant is cancelled", async ({ page, request }) => {
+  const source = `return await agent("Keep this workflow worker pending: " + args.question, { label: "Synthesise findings" });`;
+  const birds = await startRun(request, source, { question: "Which birds sing at night?" });
+  const tides = await startRun(request, source, { question: "What moves the tides?" });
+  await expect.poll(async () => (await overview(request)).sessions.filter((session) => session.has_running_turn
+    && [birds, tides].includes(session.workflow_worker?.run_id ?? "")).length).toBe(2);
+
+  await page.goto("/activity");
+  const run = (question: string) => page.getByRole("listitem")
+    .filter({ hasText: question })
+    .filter({ has: page.getByRole("button", { name: "Cancel the run" }) });
+  for (const [question, id] of [["Which birds sing at night?", birds], ["What moves the tides?", tides]]) {
+    await expect(run(question)).toHaveCount(1);
+    await expect(run(question).locator(`a[href="/workflow-runs/${id}"]`)).toBeVisible();
+    await expect(run(question).locator("time").first()).toBeVisible();
+    await expect(run(question).getByRole("link", { name: "Synthesise findings" })).toHaveCount(1);
+  }
+  const text = await page.locator("main").innerText();
+  expect(text.indexOf("Which birds")).toBeLessThan(text.indexOf("What moves"));
+
+  await run("Which birds sing at night?").getByRole("button", { name: "Cancel the run" }).click();
+  await expect(run("Which birds sing at night?")).toHaveCount(0);
+  await expect(run("What moves the tides?")).toHaveCount(1);
+  expect((await request.post(`/api/workflow-runs/${tides}/cancel`)).ok()).toBe(true);
+});
