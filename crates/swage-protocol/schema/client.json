@@ -19083,6 +19083,14 @@
             "null"
           ]
         },
+        "before_worker_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "event_seq": {
           "format": "uint64",
           "minimum": 0,

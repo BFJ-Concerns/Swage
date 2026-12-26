@@ -65,6 +65,21 @@ fn excerpt(text: &str) -> String {
     format!("{}…", &text[..text.floor_char_boundary(256)])
 }
 
+/// Both lists arrive in ascending sequence order. Use the first sequence on
+/// the page as an exclusive cursor so new calls and gaps do not shift it.
+fn recent_page<T>(
+    entries: &[T],
+    before: Option<u64>,
+    seq: impl Fn(&T) -> u64,
+) -> (std::ops::Range<usize>, Option<u64>) {
+    let end = before.map_or(entries.len(), |limit| {
+        entries.partition_point(|entry| seq(entry) < limit)
+    });
+    let start = end.saturating_sub(PAGE_SIZE);
+    let next = (start > 0).then(|| seq(&entries[start]));
+    (start..end, next)
+}
+
 async fn run_value(
     state: &AppState,
     run: &WorkflowRunRecord,
@@ -90,18 +105,11 @@ async fn run_value(
             })?;
         (vec![event_value(event, true)], None)
     } else {
-        let mut page = pending.iter().rev().filter(|event| {
-            request
-                .before_event_seq
-                .is_none_or(|before| event.seq < before)
-        });
-        let events = page.by_ref().take(PAGE_SIZE).collect::<Vec<_>>();
-        let next = page
-            .next()
-            .and_then(|_| events.last().map(|event| event.seq));
+        let (page, next) = recent_page(&pending, request.before_event_seq, |event| event.seq);
         (
-            events
-                .into_iter()
+            pending[page]
+                .iter()
+                .rev()
                 .map(|event| event_value(event, false))
                 .collect(),
             next,
@@ -109,7 +117,7 @@ async fn run_value(
     };
     // A question must remain discoverable even after a burst of worker reports.
     let latest_decision = pending.iter().rev().find(|event| is_question(event));
-    let entries = state
+    let mut entries = state
         .storage
         .list_workflow_journal(run.id)
         .await
@@ -144,10 +152,32 @@ async fn run_value(
             }
         })
         .collect::<Vec<_>>();
-    let entries = entries
-        .into_iter()
-        .filter(|entry| entry.kind == "agent_call" && worker_id.is_none_or(|id| entry.id == id))
-        .collect();
+    // Count admitted workers across the run, but project only this page.
+    // An older, still active worker can outlive many newer, settled calls.
+    entries.retain(crate::workflow::has_workflow_worker);
+    let worker_count = entries.len();
+    let mut oldest_active_worker_id = None;
+    let mut active_worker_count = 0usize;
+    for entry in &entries {
+        if entry.status == "started" {
+            oldest_active_worker_id.get_or_insert(entry.id);
+            active_worker_count += 1;
+        }
+    }
+    let (entries, next_before_worker_seq) = if let Some(id) = worker_id {
+        entries.retain(|entry| entry.id == id);
+        (entries, None)
+    } else {
+        let (page, next) = recent_page(&entries, request.before_worker_seq, |entry| entry.seq);
+        (
+            entries
+                .into_iter()
+                .skip(page.start)
+                .take(page.len())
+                .collect(),
+            next,
+        )
+    };
     let workers =
         crate::workflow::journal_with_live_workers(state, run.id, entries, worker_id.is_some())
             .await?
@@ -183,6 +213,10 @@ async fn run_value(
     .map_err(|error| error.to_string())?;
     Ok(json!({
         "workers": workers,
+        "worker_count": worker_count,
+        "active_worker_count": active_worker_count,
+        "oldest_active_worker_id": oldest_active_worker_id,
+        "next_before_worker_seq": next_before_worker_seq,
         "holds": holds,
         "open_hold_count": open_hold_count,
         "awaited_event_kinds": waiting_for,
@@ -343,7 +377,12 @@ impl Tool for WorkflowRunStatusTool {
     fn validate_call(&self, params: &Value) -> Result<(), ToolError> {
         let run_id = parse_run_id(params.get("run_id"))?;
         let mut selected = false;
-        for key in ["worker_id", "event_seq", "before_event_seq"] {
+        for key in [
+            "worker_id",
+            "before_worker_seq",
+            "event_seq",
+            "before_event_seq",
+        ] {
             if params.get(key).is_none_or(Value::is_null) {
                 continue;
             }
@@ -351,7 +390,7 @@ impl Tool for WorkflowRunStatusTool {
                 return Err(ToolError::InvalidParameters {
                     name: WORKFLOW_RUN_STATUS_TOOL.into(),
                     message: if selected {
-                        "worker_id, event_seq and before_event_seq are mutually exclusive".into()
+                        "worker_id, before_worker_seq, event_seq and before_event_seq are mutually exclusive".into()
                     } else {
                         format!("{key} requires run_id")
                     },
@@ -691,9 +730,126 @@ mod tests {
         );
     }
 
-    #[test]
-    fn event_selectors_need_one_run_and_cannot_be_combined() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_run_reports_progress_without_repeating_its_worker_history() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let run = run_in(&storage, topic.id, "grounding").await;
+        let session = session_in(&storage, topic.id).await;
+        let context = context_for(
+            crate::test_support::state(storage.clone()),
+            storage.clone(),
+            session,
+        );
+        let intent = |seq, request: Value| swage_storage::NewWorkflowJournalIntent {
+            run_id: run,
+            seq,
+            kind: "agent_call".into(),
+            args_hash: swage_workflow::journal_args_hash(&request),
+            request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        };
+        // An old, outstanding call, a long stretch of completed work, a
+        // failed call, and a refusal that never dispatched a worker.
+        let oldest = storage
+            .create_workflow_journal_intent(intent(0, json!({"label":"first"})))
+            .await
+            .unwrap();
+        for index in 1..499 {
+            let entry = storage
+                .create_workflow_journal_intent(intent(
+                    index * 2,
+                    json!({"label": format!("candidate {index}")}),
+                ))
+                .await
+                .unwrap();
+            storage
+                .complete_workflow_journal_entry(
+                    entry.id,
+                    json!({
+                        "output": format!("private result {index}"),
+                        "usage":{"availability":"known","input_tokens":1,"output_tokens":1}
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        storage
+            .create_failed_workflow_journal_entry(intent(998, json!({})), "failed")
+            .await
+            .unwrap();
+        storage
+            .create_failed_workflow_journal_entry(
+                intent(999, json!({"admission_refused":true})),
+                "refused",
+            )
+            .await
+            .unwrap();
+        post(&storage, run, "worker.report", json!("done")).await;
         for args in [
+            json!({}),
+            json!({"run_id":run}),
+            json!({"run_id":run, "event_seq":1}),
+            json!({"run_id":run,"before_event_seq":2}),
+        ] {
+            let status = WorkflowRunStatusTool.execute(args, &context).await.unwrap();
+            let row = &status["runs"][0];
+            assert_eq!(row["worker_count"], 500);
+            assert_eq!(row["active_worker_count"], 1);
+            assert_eq!(row["oldest_active_worker_id"], json!(oldest.id));
+            assert_eq!(row["workers"].as_array().unwrap().len(), 5);
+            assert_eq!(row["workers"][4]["status"], "failed");
+            assert_eq!(row["next_before_worker_seq"], 990);
+            assert!(status.to_string().len() < 4096);
+            assert!(!status.to_string().contains("private result"));
+        }
+        // Inserting newer workers must not shift the next page.
+        for seq in 1000..1010 {
+            storage
+                .create_workflow_journal_intent(intent(seq, json!({})))
+                .await
+                .unwrap();
+        }
+        let next = WorkflowRunStatusTool
+            .execute(json!({"run_id":run,"before_worker_seq":990}), &context)
+            .await
+            .unwrap();
+        let row = &next["runs"][0];
+        assert_eq!(row["active_worker_count"], 11);
+        assert_eq!(row["next_before_worker_seq"], 980);
+        assert_eq!(row["workers"][4]["seq"], 988);
+
+        let last = WorkflowRunStatusTool
+            .execute(json!({"run_id":run,"before_worker_seq":10}), &context)
+            .await
+            .unwrap();
+        let row = &last["runs"][0];
+        assert!(row["next_before_worker_seq"].is_null());
+        assert_eq!(row["workers"][0]["id"], json!(oldest.id));
+        let selected = WorkflowRunStatusTool
+            .execute(
+                json!({"run_id":run,"worker_id":row["workers"][1]["id"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let row = &selected["runs"][0];
+        assert_eq!(row["worker_count"], 510);
+        assert!(row["next_before_worker_seq"].is_null());
+        assert_eq!(row["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(row["workers"][0]["result"]["output"], "private result 1");
+    }
+
+    #[test]
+    fn detail_and_page_selectors_need_one_run_and_cannot_be_combined() {
+        for args in [
+            json!({"before_worker_seq": 7}),
+            json!({"before_worker_seq": 7, "run_id":" "}),
+            json!({"before_worker_seq":7, "run_id":Uuid::new_v4(), "worker_id":Uuid::new_v4()}),
+            json!({"before_worker_seq":7, "run_id":Uuid::new_v4(), "event_seq":1}),
+            json!({"before_worker_seq":7, "run_id":Uuid::new_v4(), "before_event_seq":10}),
             json!({"event_seq": 1}),
             json!({"before_event_seq": 10, "run_id":" "}),
             json!({"event_seq":1, "run_id":Uuid::new_v4(), "worker_id":Uuid::new_v4()}),
@@ -730,6 +886,14 @@ mod tests {
             .await
             .expect("status");
         assert_eq!(listed["runs"].as_array().map(Vec::len), Some(0));
+        let error = WorkflowRunStatusTool
+            .execute(
+                json!({"run_id": foreign, "before_worker_seq": 10}),
+                &context,
+            )
+            .await
+            .expect_err("foreign worker page");
+        assert!(error.to_string().contains("was not found"), "{error}");
         let error = WorkflowRunStatusTool
             .execute(json!({"run_id": foreign, "event_seq": 1}), &context)
             .await

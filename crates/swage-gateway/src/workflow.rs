@@ -103,7 +103,9 @@ pub use swage_protocol::client::workflow::WorkflowRunListQuery;
 pub(crate) use agent_call::session_agent_display_name;
 pub(crate) use engine_supervision::ActiveWorkflowRun;
 pub(crate) use hold::{answer_run_hold, hold_projection};
-pub(crate) use journal::{journal_with_live_workers, resolve_agent_call_attempt};
+pub(crate) use journal::{
+    has_workflow_worker, journal_with_live_workers, resolve_agent_call_attempt,
+};
 pub(crate) use resumption::spawn_workflow_wake_loop;
 pub(crate) use run_event::{RunEventSource, post_external_run_event};
 pub(crate) use run_projection::{dispatching_session, ending_notice, originating_run};

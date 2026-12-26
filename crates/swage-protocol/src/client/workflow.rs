@@ -1203,6 +1203,9 @@ pub struct WorkflowRunStatusRequest {
     #[ts(optional, type = "number | null")]
     pub before_event_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub before_worker_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,

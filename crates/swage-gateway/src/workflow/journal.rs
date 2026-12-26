@@ -118,7 +118,7 @@ pub(super) fn is_agent_call_admission_refusal(entry: &WorkflowJournalRecord) -> 
 }
 
 /// A refusal to redispatch can be recorded on a call whose earlier attempt ran.
-pub(super) fn has_workflow_worker(entry: &WorkflowJournalRecord) -> bool {
+pub(crate) fn has_workflow_worker(entry: &WorkflowJournalRecord) -> bool {
     entry.kind == "agent_call"
         && (!is_agent_call_admission_refusal(entry) || entry.dispatch_attempts.is_some())
 }
