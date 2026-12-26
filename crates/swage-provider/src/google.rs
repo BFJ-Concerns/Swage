@@ -1097,23 +1097,21 @@ struct GeminiStream {
 }
 
 impl GeminiStream {
-    /// The usage an event after the finish reason reports, and nothing
-    /// else of it: the reply was settled at its finish. An event that is
-    /// not a reply's shape reports none.
+    /// After the finish only the accounting fields can still change.
     fn read_trailing_usage(&mut self, data: &str) {
-        /// The usage an event reports, read without the rest of it, so that
-        /// a part of the event this adapter does not take cannot lose it.
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct TrailingUsage {
-            #[serde(default)]
+            model_version: Option<String>,
             usage_metadata: Option<UsageMetadata>,
         }
-        if let Ok(TrailingUsage {
-            usage_metadata: Some(usage),
-        }) = serde_json::from_str(data)
-        {
-            self.usage = Some((&usage).into());
+        if let Ok(frame) = serde_json::from_str::<TrailingUsage>(data) {
+            if let Some(model) = frame.model_version.filter(|name| !name.trim().is_empty()) {
+                self.model_version = Some(model);
+            }
+            if let Some(usage) = frame.usage_metadata {
+                self.usage = Some((&usage).into());
+            }
         }
     }
 
@@ -1128,7 +1126,10 @@ impl GeminiStream {
             }
             self.stop_reason = Some(reason);
         }
-        if let Some(model) = response.model_version.filter(|model| !model.is_empty()) {
+        if let Some(model) = response
+            .model_version
+            .filter(|model| !model.trim().is_empty())
+        {
             self.model_version = Some(model);
         }
         if let Some(usage) = &response.usage_metadata {
@@ -1393,6 +1394,7 @@ impl LlmProvider for GoogleProvider {
             // of the reply has been given.
             let mut read_on = crate::http::ReadOn::default();
             let mut stopped = None;
+            let mut serving_model = None;
 
             loop {
                 let Some(event) = read_on.next(&mut events).await else {
@@ -1401,7 +1403,7 @@ impl LlmProvider for GoogleProvider {
                 if matches!(&event, Ok(event) if event.data == crate::http::END_OF_EVENTS) {
                     break;
                 }
-                if read_on.has_heard() {
+                let parsed = if read_on.has_heard() {
                     match event {
                         Ok(event) => stream.read_trailing_usage(&event.data),
                         Err(error @ ProviderError::CallStopped { .. }) => {
@@ -1410,14 +1412,30 @@ impl LlmProvider for GoogleProvider {
                         }
                         Err(_) => break,
                     }
-                    if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
-                        && tx.send(StreamChunk::Usage(growth)).is_err()
+                    Ok(Vec::new())
+                } else {
+                    event.and_then(|event| stream.parse_event(&event.data))
+                };
+                // Forward the model before a later stop or transport error can
+                // end the stream. A normal STOP often carries no explanation.
+                if let Some(model) = stream.model_version.take()
+                    && serving_model.as_ref() != Some(&model)
+                {
+                    serving_model =
+                        Some(GoogleProvider::redact_api_key(&model, api_key.as_deref()));
+                    let witness = ProviderResponseWitness {
+                        http_status,
+                        model: serving_model.clone(),
+                        ..Default::default()
+                    };
+                    if tx
+                        .send(StreamChunk::ProviderResponseWitness(witness))
+                        .is_err()
                     {
                         return;
                     }
-                    continue;
                 }
-                let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
+                let chunks = match parsed {
                     Ok(chunks) => chunks,
                     Err(error @ ProviderError::CallStopped { .. }) => {
                         let _ = tx.send(crate::http::failure_chunk(error));
@@ -1455,7 +1473,7 @@ impl LlmProvider for GoogleProvider {
                 }
                 // A finish reason is the provider's last word: the reply is
                 // settled on it, not on the body's end.
-                if stream.finish_reason.is_some() {
+                if stream.finish_reason.is_some() && !read_on.has_heard() {
                     read_on.heard();
                 }
             }
@@ -1466,7 +1484,7 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
-                        model: stream.model_version.clone(),
+                        model: serving_model,
                         usage: stream.usage.clone(),
                         ..ProviderResponseWitness::default()
                     },
@@ -1486,7 +1504,7 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
-                        model: stream.model_version.clone(),
+                        model: serving_model,
                         stop_reason: Some(GoogleProvider::redact_api_key(
                             &reason,
                             api_key.as_deref(),
@@ -2287,6 +2305,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn plain_stop_and_trailing_frames_both_report_the_serving_model() {
+        let chunks = stopped_at_the_end(&[
+            r#"{"modelVersion":"first"}"#,
+            r#"{"modelVersion":"first","candidates":[{"finishReason":"STOP"}]}"#,
+            r#"{"modelVersion":"served","usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
+        ]).await;
+        let models: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(w) => w.model.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["first", "served"]);
+    }
+
     /// Usage after the finish reason is kept though a part of its event
     /// that the adapter does not take cannot be read.
     #[tokio::test]
@@ -2628,7 +2663,7 @@ mod tests {
     /// ahead of which the stream keeps them.
     #[tokio::test]
     async fn a_streamed_reply_goes_back_as_its_signed_parts() {
-        let frame = r#"{"candidates":[{"content":{"role":"model","parts":[
+        let frame = r#"{"modelVersion":"served","candidates":[{"content":{"role":"model","parts":[
             {"text":"First part.","thoughtSignature":"sig-first"},
             {"text":"Last part.","thoughtSignature":"sig-last"}
         ]},"finishReason":"STOP"}]}"#
@@ -2656,6 +2691,8 @@ mod tests {
             .iter()
             .position(|chunk| matches!(chunk, StreamChunk::Done { .. }))
             .expect("the stream completes");
+        assert!(chunks[..done].iter().any(|chunk| matches!(chunk,
+            StreamChunk::ProviderResponseWitness(w) if w.model.as_deref() == Some("served"))));
         let mut text = String::new();
         let mut kept = Vec::new();
         for chunk in &chunks[..done] {
