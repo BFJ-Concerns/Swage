@@ -1976,6 +1976,13 @@ describe("branching from a message", () => {
     vi.advanceTimersByTime(1000);
     flushSync();
     expect(document.querySelector(".waiting-note")?.textContent?.trim()).toBe(words);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    for (const row of document.querySelectorAll('[aria-label="Queued message"]')) {
+      [...row.querySelectorAll("button")].find(button => button.textContent === "Copy message")!.click();
+    }
+    expect(writeText.mock.calls).toEqual(contents.map(text => [text]));
   });
 
   it("leaves the held messages without that note while a turn runs ahead of them", () => {

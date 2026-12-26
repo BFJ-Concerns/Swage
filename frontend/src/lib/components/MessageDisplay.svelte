@@ -1025,7 +1025,7 @@
           <span class="margin-note">held for the next turn</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+          {@render pendingMessage(held.content, held.attachments)}
           {#if queueStands && index === queued.length - 1}
             <p class="waiting-note" role="status">
               {queued.length === 1
@@ -1044,7 +1044,7 @@
           <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
         </header>
         <div class="body">
-          <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
             <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
           {/if}
@@ -1066,6 +1066,13 @@
     </div>
   {/if}
 </div>
+
+{#snippet pendingMessage(content: string, attachments: MessageAttachment[] | null | undefined)}
+  <div class="message-content user-content slip queued-content">{content}{@render attachedImages(attachments)}</div>
+  {#if content}
+    <div class="colophon message-actions"><CopyMessage text={content} /></div>
+  {/if}
+{/snippet}
 
 <!-- When a message was sent: the time, and the day where it was not today. -->
 {#snippet sentAt(timestamp: string)}
