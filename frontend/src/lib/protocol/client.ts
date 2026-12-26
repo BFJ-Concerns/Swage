@@ -99,6 +99,7 @@ import type { SetConversationModelRequest } from "./SetConversationModelRequest"
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
+import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
@@ -728,6 +729,11 @@ export async function switchSkill(name: string, body: SkillSwitchRequest): Promi
 /** Change the settings named in the body, as a merge patch over the saved settings, and keep the rest as they stand. */
 export async function changeSettings(body: SettingsChangeRequest): Promise<SettingsResponse> {
   return request<SettingsResponse>("POST", `/api/settings/changes`, body);
+}
+
+/** Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does. */
+export async function getSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return request<SettingsChoicesResponse>("GET", `/api/settings/choices`);
 }
 
 /** Whether the gateway gates this connection and whether it is admitted. */

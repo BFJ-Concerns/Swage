@@ -18,32 +18,90 @@ afterEach(() => {
 it("names every Automation input and visibly labels approval-default, context and permission fields", () => {
   const settings = emptySettings();
   settings.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+  settings.tools.bundles = { research: ["web_search"] };
   component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
   flushSync();
   for (const input of document.querySelectorAll("input, textarea, select")) {
     expect.soft(input).toHaveAccessibleName();
   }
-  for (const name of [
-    "Approval timeout", "Context assembly", "Context assembly timeout",
-    "Context token budget", "Tool allow rules", "Tool deny rules", "Tool bundles",
-  ]) {
+  for (const name of ["Approval timeout", "Context assembly", "Context assembly timeout", "Context token budget"]) {
     const label = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === name);
     expect.soft(label, `${name}: visible associated label`).toBeDefined();
     const input = label?.control;
     expect.soft(input, `${name}: labelled control`).toBeTruthy();
     if (input) expect.soft(input).toHaveAccessibleName(name);
   }
+  // A list is named by its visible words, and the field that adds to it by those words too.
+  for (const name of ["Tool allow rules", "Tool deny rules"]) {
+    const label = [...document.querySelectorAll("label")].find((label) => label.textContent?.trim() === name);
+    expect.soft(label, `${name}: visible associated label`).toBeDefined();
+    expect.soft(label?.control, `${name}: labelled control`).toHaveAccessibleName(`Add to ${name}`);
+    expect.soft(document.querySelector(`[role="group"][aria-label="${name}"]`), `${name}: the list`).not.toBeNull();
+  }
+  const bundles = [...document.querySelectorAll('[role="group"]')].find((group) => group.querySelector('[aria-label="Name for a new bundle"]'));
+  expect(bundles).toHaveAccessibleName("Tool bundles");
 });
 
-it("locates an empty bundle JSON input at line 1 column 1", () => {
-  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings: emptySettings() } });
+it("says what each tool a rule names does, and which entry the installation does not have", () => {
+  const settings = emptySettings();
+  settings.tools.allow = ["*", "research"];
+  settings.tools.deny = ["shell", "browser_*", "gone_tool"];
+  settings.tools.bundles = { research: ["web_search", "web_fetch"] };
+  component = mount(AutomationSettingsPanel, {
+    target: document.body,
+    props: {
+      settings,
+      choices: {
+        catalogues: [{
+          catalogue: "tool",
+          choices: [
+            { value: "shell", description: "Runs a command on the machine.", group: "Built in" },
+            { value: "web_search", description: "Searches the web.", group: "Built in" },
+            { value: "web_fetch", description: "Reads a page.", group: "Built in" },
+          ],
+        }],
+      },
+    },
+  });
   flushSync();
-  const editor = document.querySelector<HTMLTextAreaElement>('[aria-label="Tool bundles"]')!;
-  editor.value = "";
-  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  const entries = (list: string) => [...document.querySelectorAll(`[role="group"][aria-label="${list}"] li`)]
+    .map((entry) => entry.querySelector(".what")!.textContent!.replace(/\s+/g, " ").trim());
+
+  expect(entries("Tool allow rules")).toEqual([
+    "* Every tool, but the few that are offered only where named.",
+    "research Stands for web_search, web_fetch.",
+  ]);
+  expect(entries("Tool deny rules")).toEqual([
+    "shell Runs a command on the machine.",
+    "browser_* A pattern: every tool whose name it matches is withheld.",
+    "gone_tool Not among what is offered here now.",
+  ]);
+  expect(entries("Tools in research")).toEqual(["web_search Searches the web.", "web_fetch Reads a page."]);
+});
+
+it("keeps a bundle that an approval rule names under its name, whichever form the rule takes", () => {
+  const settings = emptySettings();
+  settings.tools.bundles = { risky: ["shell"], slow: ["web_fetch"], reading: ["file_read"] };
+  // A rule that names a tool, or a bundle since removed, holds no bundle here.
+  settings.tools.require_approval = ["risky", { tool: "slow", timeout: 30 }, "file_read", "gone"];
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
   flushSync();
-  expect(editor).toHaveAttribute("aria-invalid", "true");
-  expect(document.querySelector('[role="alert"]')).toHaveTextContent("invalid JSON at line 1, column 1");
+  const name = (bundle: string) => document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${bundle}"]`)!;
+  const remove = (bundle: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="Remove the bundle ${bundle}"]`)!;
+  for (const bundle of ["risky", "slow"]) {
+    expect(name(bundle).readOnly, bundle).toBe(true);
+    expect(remove(bundle), bundle).toBeDisabled();
+  }
+  expect(name("reading").readOnly).toBe(false);
+  expect(remove("reading")).toBeEnabled();
+});
+
+it("holds back its judgement of an entry until the installation's tools have been read", () => {
+  const settings = emptySettings();
+  settings.tools.deny = ["shell"];
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
+  flushSync();
+  expect(document.querySelector('[role="group"][aria-label="Tool deny rules"] li')).toHaveTextContent(/^shell\s*Remove$/);
 });
 
 it("sets the shell command time limit among the tools", () => {

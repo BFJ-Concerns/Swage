@@ -1092,7 +1092,7 @@ pub(crate) fn voice_endpoint_chosen_by(
 }
 
 /// Whether `protocol` speaks OpenAI's audio API.
-fn serves_audio(protocol: &swage_config::Protocol) -> bool {
+pub(crate) fn serves_audio(protocol: &swage_config::Protocol) -> bool {
     matches!(
         protocol,
         swage_config::Protocol::OpenAi

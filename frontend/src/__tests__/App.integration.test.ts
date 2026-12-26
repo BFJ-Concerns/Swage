@@ -201,6 +201,7 @@ vi.mock("../lib/api/settings", () => ({
   })),
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(),
   fetchProviderSecrets: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   restartGateway: vi.fn(),
@@ -535,6 +536,7 @@ describe("App", () => {
       secrets: [],
       problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [] });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),
     );

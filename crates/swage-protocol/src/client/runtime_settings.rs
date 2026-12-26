@@ -536,10 +536,11 @@ runtime_settings! {
     /// not cover — alone in an unattended turn, and first in an attended one,
     /// where the person takes the cases it is not sure of.
     section judge in "automation" as JudgeConfig / PartialJudgeConfig {
-        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.
+        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.
         model: String = String::new() => {
             label: "Judge model",
             levels: [Global],
+            offers: OfferedModel,
             input_label: "Judge model",
         },
     }
@@ -564,11 +565,12 @@ runtime_settings! {
 
     /// Admission policy for image references submitted with a turn.
     section attachments in "automation" as AttachmentsConfig / PartialAttachmentsConfig {
-        /// Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
+        /// The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
         #[schemars(length(min = 1), inner(regex(pattern = ACCEPTED_SCHEME_PATTERN)))]
         accepted_schemes: Vec<String> = vec!["https".into(), "data".into()] => {
             label: "Image reference schemes",
             levels: [Global, Topic, Agent],
+            offers: ImageReferenceScheme,
             input_label: "Accepted image reference schemes",
             item_rule: "a letter followed by letters, digits, +, - or . (without a colon)",
         },
@@ -602,18 +604,21 @@ runtime_settings! {
         provider: Option<String> = None => {
             label: "Voice provider",
             levels: [Global],
+            offers: VoiceProvider,
             input_label: "Voice provider",
         },
         /// Model id sent with speech-to-text requests, such as whisper-1.
         transcription_model: Option<String> = None => {
             label: "Transcription model",
             levels: [Global],
+            offers: VoiceModel,
             input_label: "Transcription model",
         },
         /// Model id sent with text-to-speech requests, such as tts-1.
         speech_model: Option<String> = None => {
             label: "Speech model",
             levels: [Global],
+            offers: VoiceModel,
             input_label: "Speech model",
         },
     }
@@ -656,6 +661,7 @@ runtime_settings! {
         assembly: String = "default".into() => {
             label: "Context assembly",
             levels: [Global, Topic, Agent],
+            offers: ContextAssembly,
             input_label: "Context assembly",
         },
         /// Named context assemblies registered as hidden alternatives to the

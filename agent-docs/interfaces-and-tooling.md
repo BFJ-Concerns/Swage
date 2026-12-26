@@ -148,6 +148,56 @@ writing to it:
 |---|---|---|
 | `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every algorithm it read is allowed: SHA-384 or SHA-512 for a hash, post-quantum, P-384 or P-521 for a public-key algorithm Swage chose. Digests, files and keys it could not read are listed and counted in the last line without failing it, so 0 with an unread count above zero does not cover the whole data root; the operator's own keys under `secrets` never fail it. 1 when one it read is not allowed; 2 when the data root cannot be read |
 
+## What Settings offers as choices
+
+A setting that names something the installation holds is picked from a list
+in place of typed as an exact name. `GET /api/settings/choices`
+(`settings/choices.rs`, `SettingsChoicesResponse` in
+`swage-protocol/src/client/settings_choices.rs`) returns every
+`SettingsCatalogue` as the gateway stands when asked. Each `SettingsChoice`
+has the `value` the setting holds and, where there is one, a `label` to show
+in its place, a `description` and a `group` heading:
+
+| Catalogue | Offers | Read from |
+|---|---|---|
+| `tool` | Every tool an agent can be offered, with the opening sentence of the description an agent is given | The active tool registry, then each serving plugin's tools; `EXPLICIT_GRANT_TOOLS` under a heading of their own |
+| `offered_model` | Switched-on model keys, under their provider | `models.entries` |
+| `completion_model` | Those of them a plugin completion can use | The same, less providers that run an installed program |
+| `context_assembly` | `default` and every `assemblies/<name>.js`, saying which scopes keep it | The installation's directory, each topic's and each of their agents' |
+| `voice_provider` | Providers whose protocol has the audio API | `providers.entries` |
+| `voice_model` | The voice provider's listed model ids, those that answer no chat first | The provider's saved listing |
+| `image_reference_scheme` | `https`, `data` and `http` | A fixed list |
+
+A catalogue lists what is known and limits nothing for Swage's own settings:
+each still takes a value its catalogue lacks, such as `*`, a deny pattern or
+a model no listing names, and is validated as before. A setting declares its
+catalogue with `offers: <Catalogue>` in `settings_section!`, which emits
+`x-settings-offers` into the runtime settings schema and so into the
+generated `settings-controls.ts`; `RuntimeSettingsFields.svelte` draws any
+such field as a picker without naming the setting. A plugin's settings field
+names its catalogue in `selector` and is limited to it (see [Reply controls
+and plugin settings](#reply-controls-and-plugin-settings)). A new kind of
+choice is a new `SettingsCatalogue` variant and its arm in
+`settings::choices::read`.
+
+The pickers are `frontend/src/lib/components/choices/`: `ChoiceCombobox`
+(an editable combobox with a list box, which matches what is typed against
+each choice's name, value, description and heading), `ChoiceField` for one
+value and `ChoiceList` for several. Nothing is taken while a person types: a
+choice is taken when it is picked, and typed text on Enter or, in a
+`ChoiceField`, on leaving the field. The Settings page counts text typed and
+not yet taken as an unsaved change and takes it when the page is left. It
+reads the choices when it opens and again after each save, since a save can
+change what is offered.
+
+`settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
+neither renames nor removes a bundle that an entry of
+`tools.require_approval` names: Security saves that list by its own route, so
+the entry would keep the old name, which `expand_require_approval_entries`
+(`turn/workspace.rs`) no longer finds among the bundles, and the bundle's
+tools would run without their gate. A bundle's new name is taken when its
+field is left, and counts as unsaved until then.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and
@@ -3934,14 +3984,19 @@ section's dimension when declared and returns the offered model keys
 as unknown by both while it is off (`plugin/settings.rs`, `target`); its
 override is kept.
 
-A text field with `selector = "completion_model"` requires `default = ""`.
-To change the selection, send an exact offered catalogue key for a provider
-that supports plugin completions, or the empty string for the conversation
-model. For the latter, the plugin omits `model` when calling
-`swage.complete`. The tool lists the selector by field in `selectors`
-and its choices in `keys.completion_model`. If a saved key becomes unavailable,
-reads still return it. A save may keep that field's current value when
-editing other fields. Once replaced or cleared, the key must be available
+A text field's `selector` names the `SettingsCatalogue` its value is chosen
+from (see [What Settings offers as
+choices](#what-settings-offers-as-choices)) and requires `default = ""`
+(`swage-plugin/src/manifest.rs`). To change the selection, send a value the
+catalogue offers now, or the empty string for nothing chosen. For
+`completion_model` that is an offered catalogue key for a provider that
+supports plugin completions, and the empty string is the conversation model:
+the plugin omits `model` when calling `swage.complete`. The tool lists the
+selector by field in `selectors` and each used catalogue's values in `keys`
+under the catalogue's name, such as `keys.completion_model`. If a saved value
+stops being offered, reads still return it. A save may keep that field's
+current value when editing other fields (`plugin/settings.rs`,
+`validate_settings`). Once replaced or cleared, the value must be offered
 again before it can be selected.
 
 SQLite keys settings by plugin, section, dimension and catalogue key.

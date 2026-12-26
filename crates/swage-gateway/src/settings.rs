@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use swage_core::ScopeLocation;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -15,6 +14,7 @@ use crate::secret::{
 use crate::state::AppState;
 
 mod anthropic_discovery;
+pub(crate) mod choices;
 mod google_discovery;
 mod listing_call;
 pub(crate) mod listing_refresh;
@@ -239,42 +239,12 @@ pub(crate) fn configured_provider_protocol(
 }
 
 /// A global save can name an assembly used only in a topic or agent scope.
-/// Accept it when any known hierarchy resolves it; turn-time resolution still
+/// Accept it when any known scope keeps it; turn-time resolution still
 /// chooses the assembly for the particular session's scope and agent.
 async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), ApiError> {
     let name = name.trim();
-    if name == "default" {
+    if choices::keeps_context_assembly(state, name).await? {
         return Ok(());
-    }
-    let resolves = |scope: &ScopeLocation, agent: Option<&str>| {
-        let hierarchy = swage_config::configuration_hierarchy(&state.config_root, scope, agent);
-        let levels = hierarchy
-            .iter()
-            .map(|(level, path)| (level.clone(), path.as_path()))
-            .collect::<Vec<_>>();
-        swage_context::js_assembly::resolve_js_assembly(name, &levels).is_some()
-    };
-    if resolves(&ScopeLocation::General, None) {
-        return Ok(());
-    }
-    for topic in state
-        .topic_store
-        .list_scopes()
-        .await
-        .map_err(swage_core::GatewayError::from)?
-    {
-        let scope = topic.location();
-        if resolves(&scope, None) {
-            return Ok(());
-        }
-        let definitions =
-            crate::service::effective_agent_definitions(state.storage.as_ref(), topic.id).await?;
-        if definitions
-            .iter()
-            .any(|definition| resolves(&scope, Some(&definition.definition.id)))
-        {
-            return Ok(());
-        }
     }
     Err(ApiError::validation(format!(
         "unknown context assembly '{name}': no assembly resolves in any known scope"
@@ -3067,6 +3037,7 @@ pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
 mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
+    use swage_core::ScopeLocation;
     use swage_storage::store::SecretStore;
 
     /// Whatever protocol's reader gave them, models with a blank id name
