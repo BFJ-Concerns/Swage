@@ -2298,7 +2298,8 @@ webhooks, `swage run` and a device's link to its gateway) first offers:
   `host:port`, port 443 where none is given, global only. A save applies to the
   next connection; removing an entry closes the connections that needed it.
   `swage run` and `swage device connect` read the list from the `config.toml`
-  of the machine they run on.
+  of the machine they run on; `swage device connect` follows changes to it
+  while it runs.
 - An old server's certificate is checked against the same roots, for its host
   and its dates. Someone on the network between can read or change what is sent
   to a server that connects only by `old_servers`.

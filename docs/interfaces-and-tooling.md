@@ -257,6 +257,9 @@ For `swage run` or a device whose gateway is behind such a server, add it to
 old_servers = ["gateway.example:8443"]
 ```
 
+A device that is already running takes up a change to that file within a few
+seconds.
+
 A server is refused whatever you add if it has only SSL 3.0 or older, or only
 cipher suites that use single DES, are export-grade, encrypt nothing or check
 no certificate.
