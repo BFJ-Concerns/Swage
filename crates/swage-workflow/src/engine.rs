@@ -2091,13 +2091,16 @@ mod tests {
         );
     }
 
+    type AnsweringModel = (Option<String>, Option<String>);
+    type CallScript<T> = Box<dyn Fn(&AgentCallRequest) -> T + Send + Sync>;
+
     /// What a test's script says of one call: its reply, and the model and
     /// family recorded as answering it. A part left out is taken from the
     /// host's lists as usual.
     #[derive(Default)]
     struct Scripted {
         output: Option<Result<Value, WorkflowHostError>>,
-        answered_by: Option<(Option<String>, Option<String>)>,
+        answered_by: Option<AnsweringModel>,
     }
 
     /// The model and family that answer each call asking for the model
@@ -2106,11 +2109,8 @@ mod tests {
     /// is a call naming no model.
     type StandIns<'a> = &'a [(Option<&'a str>, &'a str, Option<&'a str>)];
 
-    fn stood_in_for(
-        stand_ins: StandIns<'_>,
-    ) -> Box<dyn Fn(&AgentCallRequest) -> Option<(Option<String>, Option<String>)> + Send + Sync>
-    {
-        let stand_ins: BTreeMap<Option<String>, (Option<String>, Option<String>)> = stand_ins
+    fn stood_in_for(stand_ins: StandIns<'_>) -> CallScript<Option<AnsweringModel>> {
+        let stand_ins: BTreeMap<Option<String>, AnsweringModel> = stand_ins
             .iter()
             .map(|(asked_for, model, family)| {
                 (
@@ -2135,11 +2135,11 @@ mod tests {
         /// The model and family recorded as answering each call that
         /// answers, in the order those calls settle. A call past the end of
         /// the list is answered by a model the host cannot name.
-        answerers: Mutex<VecDeque<(Option<String>, Option<String>)>>,
+        answerers: Mutex<VecDeque<AnsweringModel>>,
         /// What a test says of a call by reading its request, ahead of the
         /// two lists above. It lets calls made side by side be answered by
         /// what they asked for, whichever reaches the host first.
-        script: Option<Box<dyn Fn(&AgentCallRequest) -> Scripted + Send + Sync>>,
+        script: Option<CallScript<Scripted>>,
         workflow_calls: Mutex<Vec<WorkflowCallRequest>>,
         workflow_output: Value,
         timer_calls: Mutex<Vec<u64>>,
