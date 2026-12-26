@@ -715,7 +715,7 @@
       {@render choicesNotice()}
       <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {onNavigate} {refusals} />
     {:else if tab === "logins" && settings}
-      <LoginsPanel bind:settings {refusals} />
+      <LoginsPanel bind:settings savedStore={(saved ?? settings).logins} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

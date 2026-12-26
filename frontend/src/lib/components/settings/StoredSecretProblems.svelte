@@ -19,22 +19,22 @@
 
   let { problems, secrets, changed }: Props = $props();
 
-  let replacing = $state<string | null>(null);
-  let replacement = $state("");
+  /** The new values being typed, by secret. */
+  let replacements = $state<Record<string, string>>({});
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state("");
 
-  const keptBySwage = (id: string) => secrets.find((secret) => secret.id === id)?.backend_kind === "managed";
+  const takesAValue = (id: string) => secrets.some((secret) => secret.id === id && (secret.backend_kind === "managed" || secret.in_own_store));
 
-  async function change<T>(act: () => Promise<T>, done: string | ((came: T) => string), failed: string): Promise<void> {
+  async function change<T>(act: () => Promise<T>, done: string | ((came: T) => string), failed: string, finished?: () => void): Promise<void> {
     if (busy) return;
     busy = true;
     error = null;
     notice = "";
     try {
       const came = await act();
-      stopReplacing();
+      finished?.();
       notice = typeof done === "string" ? done : done(came);
       await changed();
     } catch (err) {
@@ -47,20 +47,19 @@
   function replace(event: SubmitEvent, problem: SecretProblem): void {
     event.preventDefault();
     void change(
-      () => generated.rotateSecret(problem.secret_id, { value: replacement }),
+      () => generated.rotateSecret(problem.secret_id, { value: replacements[problem.secret_id] }),
       `${problem.name} has its new value.`,
       "Failed to save the value.",
+      () => stopReplacing(problem.secret_id),
     );
   }
 
   function startReplacing(id: string): void {
-    replacing = id;
-    replacement = "";
+    replacements[id] = "";
   }
 
-  function stopReplacing(): void {
-    replacing = null;
-    replacement = "";
+  function stopReplacing(id: string): void {
+    delete replacements[id];
   }
 </script>
 
@@ -73,7 +72,7 @@
           <li>
             <p><strong>{problem.name}</strong><br />{problem.detail}</p>
             <div class="actions">
-              {#if keptBySwage(problem.secret_id) && replacing !== problem.secret_id}
+              {#if takesAValue(problem.secret_id) && !(problem.secret_id in replacements)}
                 <button type="button" class="btn small" aria-label={`Give ${problem.name} a new value`} disabled={busy} onclick={() => startReplacing(problem.secret_id)}>New value</button>
               {/if}
               {#if problem.kind === "left_in_own_store"}
@@ -86,11 +85,11 @@
                 onclick={() => change(() => generated.revokeSecret(problem.secret_id), `${problem.name} is revoked. If it is your Telegram bot token, restart Swage to stop the bot using it.`, "Failed to revoke the secret.")}
               >Revoke</button>{/if}
             </div>
-            {#if replacing === problem.secret_id}
+            {#if problem.secret_id in replacements}
               <form class="actions" onsubmit={(event) => replace(event, problem)}>
-                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${problem.name}`} bind:value={replacement} {@attach (field) => field.focus()} />
-                <button type="submit" class="btn small primary" disabled={busy || !replacement}>Save</button>
-                <button type="button" class="btn small" disabled={busy} onclick={stopReplacing}>Cancel</button>
+                <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${problem.name}`} bind:value={replacements[problem.secret_id]} {@attach (field) => field.focus()} />
+                <button type="submit" class="btn small primary" disabled={busy || !replacements[problem.secret_id]}>Save</button>
+                <button type="button" class="btn small" disabled={busy} onclick={() => stopReplacing(problem.secret_id)}>Cancel</button>
               </form>
             {/if}
           </li>

@@ -42,6 +42,15 @@ describe("a login as it is entered", () => {
     expect(end.getHours()).toBe(23);
   });
 
+  it("keeps the moment it ends when something else is changed", () => {
+    const kept_until = { kind: "date" as const, at: "2027-01-31T14:05:06.789Z" };
+    const draft = draftOf(login({ details: { kept_until } }));
+    expect(draftDetails({ ...draft, purpose: "Backups" }).kept_until).toEqual(kept_until);
+    const moved = draftDetails({ ...draft, lastDay: "2027-03-01" }).kept_until;
+    expect(moved?.kind === "date" && dayOf(new Date(moved.at))).toBe("2027-03-01");
+    expect(endWords(kept_until, () => "")).not.toContain("end of");
+  });
+
   it("opens to be changed as it was saved", () => {
     const details = {
       purpose: "Backups", username: "ada", agents: ["writer"], waits_for_yes: true,
@@ -82,6 +91,8 @@ describe("a stored login in words", () => {
     expect(fetchCommand(login({ name: "mail" }))).toBe("swage-login mail");
     expect(fetchCommand(login())).toBe("swage-login 'work mail'");
     expect(fetchCommand(login({ name: "ada's" }))).toBe(`swage-login 'ada'\\''s'`);
+    expect(fetchCommand(login({ name: "-odd" }))).toBe("swage-login -- -odd");
+    expect(fetchCommand(login({ name: "login:mail" }))).toBe("swage-login login:login:mail");
     expect(fetchCommand(login({ scope_kind: "site", scope_id: "https://example.org" }))).toBeNull();
   });
 });

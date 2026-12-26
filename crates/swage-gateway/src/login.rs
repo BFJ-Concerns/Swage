@@ -148,18 +148,17 @@ impl NoLogin {
 }
 
 /// The name in what a program `asked` for, which can also be written as an
-/// agent is shown it, `login:` and the name. A login whose own name begins
-/// so is found by it.
+/// agent is shown it, `login:` and the name. Where a login's own name begins
+/// so, the one an agent is shown under what was asked for is meant first.
 pub(crate) fn name_asked_for<'a>(logins: &[SecretRecord], asked: &'a str) -> &'a str {
     let asked = asked.trim();
+    let is_called = |name: &str| {
+        logins
+            .iter()
+            .any(|login| same_login_name(&login.name, name))
+    };
     match asked.strip_prefix("login:") {
-        Some(name)
-            if !logins
-                .iter()
-                .any(|login| same_login_name(&login.name, asked)) =>
-        {
-            name.trim()
-        }
+        Some(name) if is_called(name) || !is_called(asked) => name.trim(),
         _ => asked,
     }
 }
@@ -309,17 +308,22 @@ mod tests {
             login("work mail", (GLOBAL_SCOPE, None), any()),
             login("login:odd", (GLOBAL_SCOPE, None), any()),
             login("odd", (GLOBAL_SCOPE, None), any()),
+            login("login:lone", (GLOBAL_SCOPE, None), any()),
         ];
         for (asked, name) in [
             ("work mail", "work mail"),
             (" login:work mail ", "work mail"),
-            ("login:odd", "login:odd"),
+            ("login:odd", "odd"),
+            ("login:login:odd", "login:odd"),
+            ("login:lone", "login:lone"),
             ("odd", "odd"),
             ("login:post", "post"),
         ] {
             assert_eq!(name_asked_for(&logins, asked), name, "{asked}");
         }
-        let shown = resource(&logins[0]).to_string();
-        assert_eq!(name_asked_for(&logins, &shown), logins[0].name);
+        for login in &logins {
+            let shown = resource(login).to_string();
+            assert_eq!(name_asked_for(&logins, &shown), login.name);
+        }
     }
 }

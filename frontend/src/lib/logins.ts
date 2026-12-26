@@ -50,6 +50,8 @@ export interface LoginDraft {
   end: LoginEnd;
   /** The last day it is kept, as a date input writes one. */
   lastDay: string;
+  /** The moment it ends as stored, which stands until another day is chosen. */
+  endsAt: string | null;
   sessionId: string | null;
   scheduleId: string;
 }
@@ -58,7 +60,7 @@ export function emptyDraft(over: Partial<LoginDraft> = {}): LoginDraft {
   return {
     name: "", kind: "password", value: "", username: "", purpose: "", address: "",
     anyAgent: true, agents: [], waitsForYes: false,
-    end: "removed", lastDay: "", sessionId: null, scheduleId: "",
+    end: "removed", lastDay: "", endsAt: null, sessionId: null, scheduleId: "",
     ...over,
   };
 }
@@ -97,6 +99,7 @@ export function draftOf(login: SecretResponse): LoginDraft {
     waitsForYes: details.waits_for_yes ?? false,
     end: until?.kind ?? "removed",
     lastDay: until?.kind === "date" ? dayOf(new Date(until.at)) : "",
+    endsAt: until?.kind === "date" ? until.at : null,
     sessionId: until?.kind === "conversation" ? until.session_id : null,
     scheduleId: until?.kind === "schedule" ? until.schedule_id : "",
   });
@@ -131,6 +134,7 @@ function keptUntil(draft: LoginDraft): KeptUntil | null {
     case "removed":
       return null;
     case "date": {
+      if (draft.endsAt && dayOf(new Date(draft.endsAt)) === draft.lastDay) return { kind: "date", at: draft.endsAt };
       // Through the whole of the last day, by the clock on this device.
       const [year, month, day] = draft.lastDay.split("-").map(Number);
       return { kind: "date", at: new Date(year, month - 1, day, 23, 59, 59).toISOString() };
@@ -201,8 +205,12 @@ export function endWords(until: KeptUntil | null | undefined, scheduleWords: (id
   switch (until?.kind) {
     case undefined:
       return null;
-    case "date":
-      return `Kept until the end of ${new Date(until.at).toLocaleDateString(undefined, { dateStyle: "medium" })}`;
+    case "date": {
+      const end = new Date(until.at);
+      const day = end.toLocaleDateString(undefined, { dateStyle: "medium" });
+      if (end.getHours() === 23 && end.getMinutes() === 59) return `Kept until the end of ${day}`;
+      return `Kept until ${end.toLocaleTimeString(undefined, { timeStyle: "short" })} on ${day}`;
+    }
     case "conversation":
       return "Kept until the conversation it was added for is archived or deleted";
     case "schedule":
@@ -213,6 +221,10 @@ export function endWords(until: KeptUntil | null | undefined, scheduleWords: (id
 /** The command a program an agent runs prints this login with; null for a login no program is given. */
 export function fetchCommand(login: SecretResponse): string | null {
   if (login.scope_kind !== "global") return null;
-  const plain = /^[\w@%+=:,./][\w@%+=:,./-]*$/.test(login.name);
-  return `swage-login ${plain ? login.name : `'${login.name.replaceAll("'", `'\\''`)}'`}`;
+  // `login:` before a name is how an agent is shown one, so a name that
+  // begins so itself is given with it.
+  const name = /^\s*login:/.test(login.name) ? `login:${login.name}` : login.name;
+  const plain = /^[\w@%+=:,./-]+$/.test(name);
+  const word = plain ? name : `'${name.replaceAll("'", `'\\''`)}'`;
+  return `swage-login ${name.startsWith("-") ? "-- " : ""}${word}`;
 }

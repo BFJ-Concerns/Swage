@@ -11,8 +11,14 @@ vi.mock("../protocol/client", () => ({
   declineLoginRequest: vi.fn(), allowStoredLogin: vi.fn(),
 }));
 vi.mock("../api/agent-definitions", () => ({
-  listEffectiveAgentDefinitions: vi.fn(async () => [{ id: "writer", display_name: "Writer" }]),
+  listEffectiveAgentDefinitions: vi.fn(async (topic: string | null) => [
+    { id: "writer", display_name: "Writer", source_scope: "global" },
+    ...(topic ? [{ id: "gardener", display_name: "Gardener", source_scope: "topic" }] : []),
+  ]),
   globalAgentDefinitions: vi.fn(async () => ({ definitions: [{ id: "tidier", display_name: "Tidier" }] })),
+}));
+vi.mock("../api/topics", () => ({
+  listTopics: vi.fn(async () => [{ id: "general", name: "General", isGeneral: true }, { id: "t1", name: "Allotment" }]),
 }));
 vi.mock("../api/operator", () => ({
   listSchedules: vi.fn(async () => ({ schedules: [{ id: "n1", message: "Back up the notes" }] })),
@@ -32,11 +38,11 @@ afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllM
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
 }
-async function open(settings = emptySettings()) {
+async function open(settings = emptySettings(), savedStore = settings.logins) {
   component = mount(LoginsPanel, {
     target: document.body,
     props: {
-      settings, refusals: {},
+      settings, savedStore, refusals: {},
       openChannel: () => ({ onSignal: () => {}, onReconnect: () => {}, close: () => {} }),
     },
   });
@@ -152,7 +158,7 @@ it("offers what the person's own password store keeps to be replaced and removed
   const settings = emptySettings();
   settings.logins = { save_command: "pass insert", read_command: "pass show", remove_command: "pass rm" };
   holds(
-    secret({ backend_kind: "command", external_reference: "pass show" }),
+    secret({ backend_kind: "command", external_reference: "pass show", in_own_store: true }),
     secret({ id: "l2", name: "Elsewhere", backend_kind: "env", external_reference: "MAIL_PASSWORD" }),
   );
   await open(settings);
@@ -226,4 +232,59 @@ it("puts a secret that needs attention above the logins", async () => {
   } as never);
   await open();
   expect(document.querySelector('[aria-label="Stored secrets that need attention"]')!.textContent).toContain("Swage cannot read it.");
+});
+
+it("keeps what is typed in one form while another is saved", async () => {
+  const request = {
+    id: "r1", session_id: "s1", agent_id: "writer", name: "mail", purpose: "To send the newsletter",
+    material_kind: "password", state: "waiting", created_at: "2026-12-01T00:00:00Z",
+  };
+  holds(secret(), secret({ id: "l2", name: "Bank" }));
+  asks(request);
+  vi.mocked(generated.changeSecret).mockResolvedValue(secret() as never);
+  await open();
+  button("Add a login").click();
+  button("Enter mail").click();
+  button("Replace the value of Bank").click();
+  button("Change Library card").click();
+  await settle();
+  const [asked, added, bank] = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'));
+  type(asked, "for-the-agent");
+  type(added, "a-new-one");
+  type(bank, "for-the-bank");
+  const change = Array.from(document.querySelectorAll("form")).find((form) => !form.querySelector('input[type="password"]'))!;
+  change.requestSubmit();
+  await settle();
+  expect(generated.changeSecret).toHaveBeenCalled();
+  expect(Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]')).map((input) => input.value))
+    .toEqual(["for-the-agent", "a-new-one", "for-the-bank"]);
+});
+
+it("tells where a login is kept by the commands that are saved, not by those being typed", async () => {
+  const typed = emptySettings();
+  typed.logins = { save_command: "pass insert", read_command: "pass show", remove_command: "pass rm" };
+  holds(secret({ backend_kind: "command", external_reference: "pass show", in_own_store: false }));
+  await open(typed, { save_command: "", read_command: "", remove_command: "" });
+  expect(document.body.textContent).toContain("Read with the command pass show");
+  expect(document.body.textContent).toContain("Swage keeps logins itself, encrypted.");
+  button("Remove Library card").click();
+  await settle();
+  expect(document.body.textContent).toContain("Its value stays where it is kept");
+});
+
+it("shows the reference a login kept for one website is given to an agent by", async () => {
+  holds(secret({ scope_kind: "site", scope_id: "https://example.org" }));
+  await open();
+  expect(document.querySelector('[aria-label="Your logins"]')!.textContent).toContain("secret://managed/l1");
+});
+
+it("offers the agents that only one topic has", async () => {
+  await open();
+  button("Add a login").click();
+  await settle();
+  document.querySelectorAll<HTMLInputElement>('fieldset input[type="radio"]')[1].click();
+  await settle();
+  const offered = document.querySelector("fieldset")!.textContent;
+  expect(offered).toContain("Gardener (in Allotment)");
+  expect(offered!.match(/Writer/g)).toHaveLength(1);
 });
