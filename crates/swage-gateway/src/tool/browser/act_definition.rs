@@ -33,7 +33,7 @@ pub(super) const DESCRIPTION: &str = "Act on the page this session's browser is 
      page under `images`, naming the file it is saved in.\n\n\
      If the website opens a message box, the result is a snapshot of the box in place of \
      the page, with an empty `title` and no screenshot, and other browser calls apart \
-     from `browser_snapshot` are refused until it is answered. Answer it here by clicking \
+     from `browser_snapshot` and `browser_hand_over` are refused until it is answered. Answer it here by clicking \
      a button's `ref`, or when it has a textbox, typing into it and clicking OK (or \
      setting `submit` to `true` to do both). Answering acts on the site as a button on \
      the page does — OK can delete, send or leave a half-filled form — and returns the \

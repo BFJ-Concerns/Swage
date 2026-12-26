@@ -1672,6 +1672,244 @@ async fn browser_act_clicks_selects_and_submits_typed_text() {
     );
 }
 
+/// Give a browser call far less time than a page left waiting would take.
+async fn soon<T>(what: &str, call: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .unwrap_or_else(|_| panic!("{what} was left waiting"))
+}
+
+/// Click what `page` calls `name`, and return what the browser then shows.
+async fn click_on(turn: &BrowserTurn, page: &str, name: &str) -> String {
+    let reference =
+        extract_ref_for_name(page, name).unwrap_or_else(|| panic!("no {name} in {page}"));
+    soon(name, turn.click(&reference))
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
+        .0
+        .output
+}
+
+/// The ref of a message box's field, which has no name.
+fn box_field(shown: &str) -> String {
+    shown
+        .lines()
+        .find(|line| line.trim_start().starts_with("- textbox"))
+        .and_then(|line| line.split("ref=").nth(1))
+        .unwrap_or_else(|| panic!("no field in {shown}"))
+        .to_owned()
+}
+
+/// An agent is told of each kind of message box a website opens and answers
+/// it by its buttons, and what the page made of the answer comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_answers_each_kind_of_message_box() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        fixture.host(),
+        BrowserScreenshotPolicy::default(),
+    ));
+    let turn = host.turn("boxes");
+
+    let loading = soon("a box on load", turn.navigate(&fixture.url("/box-on-load")))
+        .await
+        .expect("the box is returned");
+    assert!(
+        loading.output.contains("We use cookies."),
+        "{}",
+        loading.output
+    );
+    let page = click_on(&turn, &loading.output, "OK").await;
+    assert!(page.contains("The page itself"), "{page}");
+
+    let page = soon("opening the page", turn.navigate(&fixture.url("/boxes")))
+        .await
+        .expect("open the page")
+        .output;
+    let notice = click_on(&turn, &page, "Notice").await;
+    assert!(notice.contains("Saved."), "{notice}");
+    assert!(!notice.contains("Cancel"), "{notice}");
+    let page = click_on(&turn, &notice, "OK").await;
+    assert!(page.contains("notice read"), "{page}");
+
+    for (answer, outcome) in [("Cancel", "files kept"), ("OK", "files deleted")] {
+        let page = soon("reading", turn.snapshot()).await.expect("read").output;
+        let asked = click_on(&turn, &page, "Delete").await;
+        assert!(asked.contains("Delete 3 files?"), "{asked}");
+        let page = click_on(&turn, &asked, answer).await;
+        assert!(page.contains(outcome), "{page}");
+    }
+
+    let page = soon("reading", turn.snapshot()).await.expect("read").output;
+    let asked = click_on(&turn, &page, "Name").await;
+    assert!(asked.contains("[value=\"Ada\"]"), "{asked}");
+    let typed = soon(
+        "typing",
+        turn.type_text(&box_field(&asked), " Lovelace", false, false),
+    )
+    .await
+    .expect("type in the box")
+    .0
+    .output;
+    assert!(typed.contains("[value=\"Ada Lovelace\"]"), "{typed}");
+    let page = click_on(&turn, &typed, "OK").await;
+    assert!(page.contains("called Ada Lovelace"), "{page}");
+    let asked = click_on(&turn, &page, "Name").await;
+    let page = soon(
+        "typing and accepting",
+        turn.type_text(&box_field(&asked), "Grace", true, true),
+    )
+    .await
+    .expect("answer the box")
+    .0
+    .output;
+    assert!(page.contains("called Grace"), "{page}");
+
+    let asked = click_on(&turn, &page, "Send").await;
+    let told = click_on(&turn, &asked, "OK").await;
+    assert!(told.contains("Sent."), "the page's next box: {told}");
+    let page = click_on(&turn, &told, "OK").await;
+    assert!(page.contains("sent and told"), "{page}");
+    host.shutdown().await;
+}
+
+/// A page that asks before it is left keeps an address from opening until the
+/// agent has said which it wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_decides_whether_to_leave_a_page_that_asks() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("leaving");
+    let page = turn
+        .navigate(&fixture.url("/unsent"))
+        .await
+        .expect("open the form");
+    let note = extract_ref_for_name(&page.output, "Note").expect("Note");
+    turn.type_text(&note, "half a thought", true, false)
+        .await
+        .expect("type a note");
+
+    for (answer, heading) in [("Stay", "Unsent form"), ("Leave", "Nothing answered")] {
+        let asked = soon("leaving", turn.navigate(&fixture.url("/boxes")))
+            .await
+            .expect("the question is returned");
+        assert_eq!(asked.url, fixture.url("/unsent"));
+        let page = click_on(&turn, &asked.output, answer).await;
+        assert!(page.contains(heading), "{answer}: {page}");
+    }
+    let next = soon("the next page", turn.navigate(&fixture.url("/help")))
+        .await
+        .expect("a later address opens");
+    assert_eq!(next.url, fixture.url("/help"));
+    host.shutdown().await;
+}
+
+/// A box that opens between two calls turns away whatever does not answer
+/// it, and reading the page shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_box_nobody_was_told_of_is_told_to_the_next_call() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("late-box");
+    let page = turn
+        .navigate(&fixture.url("/boxes"))
+        .await
+        .expect("open the page")
+        .output;
+    let page = click_on(&turn, &page, "Wait").await;
+    let delete = extract_ref_for_name(&page, "Delete").expect("Delete");
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+
+    let click = soon("a click", turn.click(&delete)).await.unwrap_err();
+    let open = soon("an address", turn.navigate(&fixture.url("/help")))
+        .await
+        .unwrap_err();
+    for refused in [click, open] {
+        assert_eq!(
+            refused.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused(),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("message box open"),
+            "{refused}"
+        );
+    }
+    let shown = soon("reading", turn.snapshot()).await.expect("read").output;
+    assert!(shown.contains("Time is up."), "{shown}");
+    let page = click_on(&turn, &shown, "OK").await;
+    assert!(page.contains("time was up"), "{page}");
+    host.shutdown().await;
+}
+
+/// A stored secret goes into a message box of the website it is for and no
+/// other's, and is not shown back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_typed_in_a_message_box_is_kept_to_its_website() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("box-secret");
+    let page = turn
+        .navigate(&fixture.url("/boxes"))
+        .await
+        .expect("open the page")
+        .output;
+    let asked = click_on(&turn, &page, "Name").await;
+    let field = box_field(&asked);
+    let elsewhere = soon(
+        "typing",
+        turn.type_secret(
+            &field,
+            "s3cret-word",
+            "https://elsewhere.example",
+            true,
+            true,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        elsewhere.to_string().contains("was not entered"),
+        "{elsewhere}"
+    );
+    let site = fixture.url("");
+    let typed = soon(
+        "typing",
+        turn.type_secret(&field, "s3cret-word", &site, true, false),
+    )
+    .await
+    .expect("type the secret")
+    .0
+    .output;
+    assert!(!typed.contains("s3cret-word"), "{typed}");
+    let page = click_on(&turn, &typed, "OK").await;
+    assert!(!page.contains("s3cret-word"), "{page}");
+    assert!(!page.contains("alertdialog"), "{page}");
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_survives_settings_save_and_grant_update() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -3091,6 +3329,60 @@ fn put_right(back: usize, text: &'static str) -> impl Fn(&Value) -> Value {
         inputs.push(json!({"kind": "text", "text": text}));
         Value::Array(inputs)
     }
+}
+
+/// A box an agent's click opened is there for the person who takes the page,
+/// and the agent reads what came of their answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_answers_the_message_box_an_agent_left_open() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let page = agent
+        .navigate(&pages.site.url("/boxes"))
+        .await
+        .expect("open the page");
+    let (asked, _) = agent
+        .click(&extract_ref_for_name(&page.output, "Delete").expect("Delete"))
+        .await
+        .expect("the click returns the box");
+    assert!(asked.output.contains("Delete 3 files?"), "{}", asked.output);
+
+    let (status, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{taken}");
+    let taken = taken["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &taken, |view| view["dialog"].is_object()).await;
+    assert_eq!(shown["dialog"]["kind"], "confirm");
+    act(
+        &pages.router,
+        &taken,
+        json!([{"kind": "answer_dialog", "accept": true}]),
+    )
+    .await;
+    view_until(&pages.router, &taken, |view| {
+        part(view, "heading", "files deleted").is_some()
+    })
+    .await;
+    let (status, body) = send_json(
+        &pages.router,
+        &format!("/api/browser-pages/{taken}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let read = agent.snapshot().await.expect("the page is back");
+    assert!(read.output.contains("files deleted"), "{}", read.output);
+    pages.host.shutdown().await;
 }
 
 /// The agent reads the names and addresses a person typed as it reads any
@@ -5195,6 +5487,9 @@ impl FixtureServer {
             .route("/help", get(help_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
+            .route("/boxes", get(boxes_page))
+            .route("/box-on-load", get(box_on_load_page))
+            .route("/unsent", get(unsent_page))
             .route("/mutate", get(mutate_page))
             .route("/set-cookie", get(set_cookie))
             .route("/signed-in", get(signed_in))
@@ -5509,6 +5804,50 @@ async fn single_action_page() -> Html<&'static str> {
     )
 }
 
+/// A button for each kind of message box, with what came of it said in the
+/// heading.
+async fn boxes_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Boxes</title>
+        <h1 id="said">Nothing answered</h1>
+        <button onclick="alert('Saved.'); say('notice read')">Notice</button>
+        <button onclick="say(confirm('Delete 3 files?') ? 'files deleted' : 'files kept')">Delete</button>
+        <button onclick="say('called ' + prompt('What is your name?', 'Ada'))">Name</button>
+        <button onclick="if (confirm('Send it?')) { alert('Sent.'); say('sent and told') }">Send</button>
+        <button onclick="setTimeout(() => { alert('Time is up.'); say('time was up') }, 2500)">Wait</button>
+        <script>
+        function say(text) { document.getElementById('said').textContent = text; }
+        </script>"#,
+    )
+}
+
+async fn box_on_load_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Welcome</title>
+        <script>alert('We use cookies.');</script>
+        <h1>The page itself</h1>"#,
+    )
+}
+
+/// Asks before it is left once anything has been done on it.
+async fn unsent_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Unsent</title>
+        <h1>Unsent form</h1>
+        <label for="note">Note</label>
+        <input id="note">
+        <script>
+        addEventListener('beforeunload', event => {
+            event.preventDefault();
+            event.returnValue = 'unsent';
+        });
+        </script>"#,
+    )
+}
+
 async fn mutate_page() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
@@ -5600,6 +5939,7 @@ impl SignInSite {
             )
             .route("/framed-email", get(framed_email_page))
             .route("/touch", get(touch_page))
+            .route("/boxes", get(boxes_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
             .route("/allowed", get(allowed_page));
         let listener = TcpListener::bind(("127.0.0.1", 0))

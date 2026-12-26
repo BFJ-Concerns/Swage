@@ -5099,6 +5099,21 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
+A page showing a JavaScript dialog (`alert`, `confirm`, `prompt` or the
+`beforeunload` question) answers nothing else until the dialog is answered, so
+the call that met it returns at once with the dialog as its snapshot: an
+`alertdialog` with the dialog's message, a `button` for each answer and, for a
+`prompt`, a `textbox`, each with a `ref`. `click` and `type` on those refs
+answer it, with the effect and the approval those actions always have; `submit`
+on the `textbox` accepts. The result is the page after the answer, or its next
+dialog. Until then `browser_navigate` and any other action are refused before
+they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
+gives it to the person with the page. An address opened from a page that asks
+whether to be left opens once its `Leave` is clicked. The call's audit event
+holds the dialog under `message_box`. `browser/message_box.rs` listens for the
+dialogs of every page, for the agent and the person alike; those of a window
+the agent's page opened are heard only while the person has the page.
+
 `browser_hand_over` raises a `sign_in` question on every preset, and where
 permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
 a snapshot of the page once the person hands it back. It is refused, with

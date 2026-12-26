@@ -20,17 +20,15 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, DialogType, EventJavascriptDialogOpening,
-    Frame, GetFrameTreeParams, GetNavigationHistoryParams, HandleJavaScriptDialogParams,
-    NavigateParams, NavigateToHistoryEntryParams, ReloadParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, Frame, GetFrameTreeParams,
+    GetNavigationHistoryParams, NavigateParams, NavigateToHistoryEntryParams, ReloadParams,
 };
-use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, TargetId};
+use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
-use futures::StreamExt;
 use reqwest::Url;
 use swage_protocol::client::browser_page::{
-    BrowserPageDialog, BrowserPageDialogKind, BrowserPageInput, BrowserPagePicture,
-    BrowserPageSummary, BrowserPageView, BrowserPointerPhase,
+    BrowserPageDialog, BrowserPageInput, BrowserPagePicture, BrowserPageSummary, BrowserPageView,
+    BrowserPointerPhase,
 };
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +36,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use uuid::Uuid;
 
+use super::super::message_box::MessageBoxes;
 use super::super::render::{RefEntry, ax_value_string};
 use super::super::session_pages::PageUse;
 use super::super::{BrowserProcess, OwnPort, PageSession, SiteGate, destination_of};
@@ -126,9 +125,8 @@ struct Now {
     size: Size,
     /// The windows the page has opened, newest last, which is on top.
     popups: Vec<Page>,
-    dialogs: HashMap<TargetId, BrowserPageDialog>,
-    /// Hears each page's dialogs, for as long as it is kept.
-    listening: HashMap<TargetId, AbortOnDropHandle<()>>,
+    /// The message boxes of the page and of each window it has opened.
+    boxes: HashMap<TargetId, Arc<MessageBoxes>>,
     /// The address being opened.
     opening: Option<AbortOnDropHandle<()>>,
     typed: Typed,
@@ -163,6 +161,7 @@ impl PersonPage {
     ) -> Arc<Self> {
         session.release_unfinished_navigation().await;
         let now = Instant::now();
+        let boxes = HashMap::from([(session.page.target_id().clone(), Arc::clone(&session.boxes))]);
         let person = Arc::new(Self {
             id: Uuid::new_v4(),
             session_id,
@@ -179,8 +178,7 @@ impl PersonPage {
             now: std::sync::Mutex::new(Now {
                 size: AGENTS_SIZE,
                 popups: Vec::new(),
-                dialogs: HashMap::new(),
-                listening: HashMap::new(),
+                boxes,
                 opening: None,
                 typed: Typed::default(),
                 pressed: false,
@@ -232,32 +230,27 @@ impl PersonPage {
 
     /// Set up `page`, or a window it opened, for the person.
     async fn take_up(self: &Arc<Self>, page: &Page) -> Result<(), CdpError> {
-        let mut dialogs = page
-            .event_listener::<EventJavascriptDialogOpening>()
-            .await?;
-        let person = Arc::downgrade(self);
-        let target = page.target_id().clone();
-        let listening = tokio::spawn(async move {
-            while let Some(dialog) = dialogs.next().await {
-                let Some(person) = person.upgrade() else {
-                    break;
-                };
-                person
-                    .now()
-                    .dialogs
-                    .insert(target.clone(), dialog_shown(&dialog));
-                person.changed.notify_waiters();
-            }
-        });
-        self.now()
-            .listening
-            .insert(page.target_id().clone(), AbortOnDropHandle::new(listening));
-        self.lay_out(page).await?;
+        let target = page.target_id();
+        // The page itself has been listened to since it opened, so a box it
+        // was showing its agent is there for the person.
+        if !self.now().boxes.contains_key(target) {
+            let boxes = MessageBoxes::listen(page).await?;
+            self.now().boxes.insert(target.clone(), boxes);
+        }
         // The page is in no window, and so in none that has the focus. Without
-        // this it draws no cursor and may ignore what is typed.
-        page.execute(SetFocusEmulationEnabledParams::new(true))
-            .await
-            .map(drop)
+        // focus it draws no cursor and may ignore what is typed. A page that
+        // is showing a box takes both of these once that is answered, so
+        // neither waits for the other to be sent.
+        self.answer(page, async {
+            let (laid_out, focused) = tokio::join!(
+                self.lay_out(page),
+                page.execute(SetFocusEmulationEnabledParams::new(true))
+            );
+            laid_out?;
+            focused.map(drop)
+        })
+        .await;
+        Ok(())
     }
 
     /// The page the person sees: the newest window the page has opened, as a
@@ -295,21 +288,23 @@ impl PersonPage {
         Ok(self.now().popups.last().unwrap_or(&self.page).clone())
     }
 
+    fn boxes_of(&self, page: &Page) -> Option<Arc<MessageBoxes>> {
+        self.now().boxes.get(page.target_id()).cloned()
+    }
+
     fn dialog_on(&self, page: &Page) -> Option<BrowserPageDialog> {
-        self.now().dialogs.get(page.target_id()).cloned()
+        let open = self.boxes_of(page)?.now()?;
+        Some(open.shown.clone())
     }
 
     /// Resolves when `page` is showing a dialog, which holds up everything
     /// else asked of it.
     async fn dialog_opens(&self, page: &Page) {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.dialog_on(page).is_some() {
-                return;
+        match self.boxes_of(page) {
+            Some(boxes) => {
+                boxes.opens(None).await;
             }
-            changed.await;
+            None => std::future::pending().await,
         }
     }
 
@@ -370,9 +365,11 @@ impl PersonPage {
                 } else {
                     LOOK_AGAIN
                 };
+                let top = self.now().popups.last().unwrap_or(&self.page).clone();
                 tokio::select! {
                     () = tokio::time::sleep(pause) => {}
                     () = changed => {}
+                    () = self.dialog_opens(&top), if view.dialog.is_none() => {}
                 }
             }
         })
@@ -389,17 +386,14 @@ impl PersonPage {
                 self.answer(&page, reading::read(&page))
             ),
         };
-        let (title, dialog, problem) = {
+        let dialog = self.dialog_on(&page);
+        let (title, problem) = {
             let mut now = self.now();
             now.site = site_of(&address);
             if let Some(read) = &read {
                 now.title.clone_from(&read.title);
             }
-            (
-                now.title.clone(),
-                now.dialogs.get(page.target_id()).cloned(),
-                now.problem.clone(),
-            )
+            (now.title.clone(), now.problem.clone())
         };
         let Reading {
             parts,
@@ -813,40 +807,38 @@ impl PersonPage {
     }
 
     async fn answer_dialog(&self, page: &Page, accept: bool, text: Option<String>) {
-        if self.now().dialogs.remove(page.target_id()).is_none() {
+        let Some(boxes) = self.boxes_of(page) else {
             return;
-        }
+        };
+        let Some(open) = boxes.now() else {
+            return;
+        };
         if let Some(text) = &text {
             let mut now = self.now();
             // A message does not say what it wants the text for.
             now.typed.add(text, &CursorField::UNTOLD);
             now.typed.end_run();
         }
-        let mut answer = HandleJavaScriptDialogParams::new(accept);
-        answer.prompt_text = text;
-        self.answer(page, page.execute(answer)).await;
+        let answer = boxes.answer(open.number, accept, text);
+        match tokio::time::timeout(ANSWER_WAIT, answer).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => debug!(%error, "a page's message box could not be answered"),
+            Err(_) => debug!("a page's message box was not answered in time"),
+        }
     }
 
     /// Close `page` whatever it would say to being left.
     async fn close_target(&self, page: &Page) {
         let target = page.target_id().clone();
-        let close = async {
-            self.process
-                .browser
-                .read()
-                .await
-                .execute(CloseTargetParams::new(target.clone()))
-                .await
-        };
+        let close = self.process.close_page(target.clone());
         match tokio::time::timeout(ANSWER_WAIT, close).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(())) => {}
             Ok(Err(error)) => debug!(%error, "a page the person used could not be closed"),
             Err(_) => debug!("a page the person used did not close in time"),
         }
         let mut now = self.now();
         now.popups.retain(|popup| *popup.target_id() != target);
-        now.dialogs.remove(&target);
-        now.listening.remove(&target);
+        now.boxes.remove(&target);
     }
 
     /// End the person's use of the page. One they finished with goes back to
@@ -932,6 +924,7 @@ impl PersonPage {
             .await?;
         let address = session.page.url().await?.unwrap_or_default();
         session.refs.clear();
+        session.told_box = None;
         let mut gate = session.sites.lock().unwrap_or_else(|e| e.into_inner());
         gate.stopped.clear();
         gate.with_person = false;
@@ -1063,22 +1056,6 @@ fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
 fn not_answering(error: CdpError) -> PersonPageError {
     debug!(%error, "the browser did not answer for a page the person is using");
     PersonPageError::BrowserStopped
-}
-
-fn dialog_shown(dialog: &EventJavascriptDialogOpening) -> BrowserPageDialog {
-    BrowserPageDialog {
-        kind: match dialog.r#type {
-            DialogType::Alert => BrowserPageDialogKind::Alert,
-            DialogType::Confirm => BrowserPageDialogKind::Confirm,
-            DialogType::Prompt => BrowserPageDialogKind::Prompt,
-            DialogType::Beforeunload => BrowserPageDialogKind::Leaving,
-        },
-        message: dialog.message.clone(),
-        suggestion: dialog
-            .default_prompt
-            .clone()
-            .filter(|suggestion| !suggestion.is_empty()),
-    }
 }
 
 fn site_of(address: &str) -> Option<String> {

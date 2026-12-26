@@ -2670,7 +2670,10 @@ document instead, as a flat list of elements, and one too long is cut at
 its end, `... (snapshot truncated - full snapshot saved)`, with nothing
 collapsed or kept in front. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
-model that reads images sees the page it is driving. Explicit tool grants
+model that reads images sees the page it is driving. When a website opens a
+message box, such as one asking whether to delete something, the agent is
+shown the box in place of the page and answers it by clicking its buttons,
+under the same permission as any other click. Explicit tool grants
 and approval settings use `browser_act` for all four actions. The
 `browser_actions` bundle grants that tool. A remembered approval applies
 to the action shown on the approval card and within the scope you choose.

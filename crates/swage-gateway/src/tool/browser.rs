@@ -830,6 +830,7 @@ mod tests {
             full_snapshot: None,
             refs: Default::default(),
             registered_values: Default::default(),
+            message_box: None,
         };
         let shot = observation_json(
             observation(),
@@ -1372,6 +1373,7 @@ mod tests {
             full_snapshot: Some("page shows fixture+password".into()),
             refs: Default::default(),
             registered_values: browser.registered_values(),
+            message_box: None,
         };
         let absolute = tool_output_artifact_path(&ctx, "snapshot.txt").absolute;
         let artifact = write_full_snapshot(&ctx, browser, &observation)
