@@ -2018,7 +2018,9 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-surfaces pane of any session and at `/library`.
+surfaces pane of any session and at `/library`. Opened from a session, its
+address names that session (`/library?session={id}`), so **Back to
+session** returns there after a reload as well.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
