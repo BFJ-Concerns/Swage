@@ -1,0 +1,181 @@
+// The decisions a workflow run asks for, as its page and its card read them.
+//
+// A script asks in one of two ways. A hold names the question and the
+// verdicts it takes, and the gateway checks the answer. A script can also
+// post a `decision.needed` event carrying the same things with a nonce, and
+// wait for a `decision.answer` event that echoes the nonce: the script
+// checks that answer for itself. Both are one thing to the person who has
+// to answer, so both are read here into one shape.
+
+import { DECISION_ANSWER, DECISION_NEEDED } from "./api/workflow-runs";
+import type { WorkflowJournalEntry } from "./protocol/WorkflowJournalEntry";
+import type { WorkflowRunDetailResponse } from "./protocol/WorkflowRunDetailResponse";
+import type { WorkflowRunEventSource } from "./protocol/WorkflowRunEventSource";
+import type { WorkflowRunState } from "./protocol/WorkflowRunState";
+
+export interface RefusedAnswer {
+  id: string;
+  verdict: string;
+  source: WorkflowRunEventSource;
+  at: string;
+}
+
+export interface RunDecision {
+  /** Stable for the life of the question, whichever way it was asked. */
+  key: string;
+  /** The hold to answer, where the question is a hold. */
+  holdId: string | null;
+  /** The nonce to echo, where the question was posted as an event. */
+  nonce: string | null;
+  /** The script's own name for where in its work the question arose. */
+  stage: string | null;
+  content: string;
+  verdicts: string[];
+  /** `closed` is a question the run ended, or moved on, without an answer to. */
+  state: "open" | "answered" | "closed";
+  verdict: string | null;
+  note: string | null;
+  answeredBy: WorkflowRunEventSource | null;
+  answeredAt: string | null;
+  refused: RefusedAnswer[];
+}
+
+const ENDED: ReadonlySet<WorkflowRunState> = new Set(["completed", "failed", "cancelled"]);
+
+/** Whether a run in this state can still take an answer. */
+export function runTakesAnswers(state: WorkflowRunState): boolean {
+  return !ENDED.has(state);
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function strings(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null;
+}
+
+/** An answer event a script took for the question with this nonce. */
+function answerTo(
+  journal: WorkflowJournalEntry[],
+  nonce: string,
+  verdicts: string[],
+): { entry: WorkflowJournalEntry; verdict: string; note: string | null; source: WorkflowRunEventSource } | null {
+  for (const entry of journal) {
+    const result = entry.result;
+    if (!result || result.kind !== "await_event" || result.event_kind !== DECISION_ANSWER) continue;
+    const payload = record(result.payload);
+    if (!payload || payload.nonce !== nonce) continue;
+    // A script goes on waiting past a verdict it did not offer, or a note
+    // that is not text, so neither is the answer it took.
+    const verdict = payload.verdict;
+    if (typeof verdict !== "string" || !verdicts.includes(verdict)) continue;
+    if (payload.note !== undefined && payload.note !== null && typeof payload.note !== "string") continue;
+    const note = typeof payload.note === "string" && payload.note.trim() !== "" ? payload.note : null;
+    return { entry, verdict, note, source: result.source };
+  }
+  return null;
+}
+
+/** The questions a script posted as events, in the order it asked them. */
+function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
+  const live = runTakesAnswers(detail.run.state);
+  const decisions: RunDecision[] = [];
+  for (const entry of detail.journal) {
+    const result = entry.result;
+    if (!result || result.kind !== "event" || result.event_kind !== DECISION_NEEDED) continue;
+    // Only the script's own question counts: an outside poster cannot put
+    // a question on the page in the run's name.
+    if (result.source.surface !== "script") continue;
+    const payload = record(result.payload);
+    const nonce = payload?.nonce;
+    const verdicts = strings(payload?.options);
+    if (!payload || typeof nonce !== "string" || nonce === "" || !verdicts || verdicts.length === 0) continue;
+    const answer = answerTo(detail.journal, nonce, verdicts);
+    decisions.push({
+      key: `event:${nonce}`,
+      holdId: null,
+      nonce,
+      stage: typeof payload.stage === "string" && payload.stage !== "" ? payload.stage : null,
+      content: typeof payload.content === "string" ? payload.content : "",
+      verdicts,
+      state: answer ? "answered" : live ? "open" : "closed",
+      verdict: answer?.verdict ?? null,
+      note: answer?.note ?? null,
+      answeredBy: answer?.source ?? null,
+      answeredAt: answer?.entry.completed_at ?? null,
+      refused: [],
+    });
+  }
+  return decisions;
+}
+
+/** Every decision the run has asked for: its holds, then what it posted as events. */
+export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
+  const live = runTakesAnswers(detail.run.state);
+  const holds: RunDecision[] = detail.holds.map((hold) => ({
+    key: `hold:${hold.id}`,
+    holdId: hold.id,
+    nonce: null,
+    stage: null,
+    content: hold.content,
+    verdicts: hold.verdicts,
+    // An open hold on an ended run is one the ending has not closed yet.
+    state: hold.state === "open" && !live ? "closed" : hold.state,
+    verdict: hold.verdict ?? null,
+    note: hold.note ?? null,
+    answeredBy: hold.answered_by ?? null,
+    answeredAt: hold.answered_at ?? null,
+    refused: hold.rejections.map((rejection) => ({
+      id: rejection.id,
+      verdict: rejection.attempted_verdict,
+      source: rejection.source,
+      at: rejection.rejected_at,
+    })),
+  }));
+  return [...holds, ...eventDecisions(detail)];
+}
+
+/** Who gave an answer, as a reader would say it. */
+export function describeAnswerer(source: WorkflowRunEventSource | null): string {
+  if (!source) return "";
+  if (source.surface === "agent") return source.agent_id ? `agent ${source.agent_id}` : "an agent";
+  if (source.surface === "operator") return "a person";
+  return source.surface;
+}
+
+export type RunStandingTone = "going" | "waiting" | "done" | "trouble";
+
+export interface RunStanding {
+  label: string;
+  tone: RunStandingTone;
+  /** Whether the run has ended, so that nothing more will change it. */
+  ended: boolean;
+}
+
+/** How a run stands, in a word or two, for a card that links to it. */
+export function runStanding(detail: WorkflowRunDetailResponse): RunStanding {
+  const state = detail.run.state;
+  switch (state) {
+    case "completed":
+      return { label: "Finished", tone: "done", ended: true };
+    case "failed":
+      return { label: "Failed", tone: "trouble", ended: true };
+    case "cancelled":
+      return { label: "Cancelled", tone: "done", ended: true };
+    case "interrupted":
+      return { label: "Interrupted", tone: "trouble", ended: false };
+    case "running":
+    case "parked": {
+      const waiting = runDecisions(detail).filter((decision) => decision.state === "open").length;
+      if (waiting > 0) {
+        return { label: waiting === 1 ? "Waiting for a decision" : `Waiting for ${waiting} decisions`, tone: "waiting", ended: false };
+      }
+      return state === "parked"
+        ? { label: "Waiting", tone: "waiting", ended: false }
+        : { label: "Running", tone: "going", ended: false };
+    }
+  }
+}

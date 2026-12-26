@@ -8,9 +8,21 @@
 
   A run still going says so; the account appears only once the run has ended,
   because it is the record of an ending rather than a progress reading.
+
+  A decision the run asks for is answered here: a control for each verdict
+  it takes and a place for a note, with what was answered shown afterwards.
+  A run the gateway stopped under, and could not carry on by itself, is
+  resumed here too.
 -->
 <script lang="ts">
-  import { cancelWorkflowRun } from "../api/workflow-runs";
+  import {
+    answerWorkflowRunDecision,
+    answerWorkflowRunHold,
+    cancelWorkflowRun,
+    resumeWorkflowRun,
+  } from "../api/workflow-runs";
+  import { describeAnswerer, runDecisions, runTakesAnswers, type RunDecision } from "../workflow-decisions";
+  import RenderedMarkdown from "./RenderedMarkdown.svelte";
   import { describeRedispatchCause } from "../run-attempts";
   import { formatRunTime } from "../run-times";
   import { conversationPath } from "../router";
@@ -43,11 +55,75 @@
     }
   }
 
+  let resumingRunId = $state<string | null>(null);
+  let resumeError = $state("");
+  async function resume() {
+    if (!run || resuming) return;
+    const runId = run.id;
+    resumingRunId = runId;
+    resumeError = "";
+    try {
+      await resumeWorkflowRun(runId);
+    } catch (error) {
+      resumeError = error instanceof Error ? error.message : String(error);
+      resumingRunId = null;
+    }
+  }
+
   const run = $derived(detail?.run ?? null);
   const cancelling = $derived(cancellingRunId === run?.id && (run?.state === "running" || run?.state === "parked"));
+  const resuming = $derived(resumingRunId === run?.id && run?.state === "interrupted");
   const account = $derived(run?.terminal_account ?? null);
   const parked = $derived(run?.state === "parked");
-  const openHolds = $derived((detail?.holds ?? []).filter((hold) => hold.state === "open"));
+
+  // ---- Decisions --------------------------------------------------------------
+
+  const decisions = $derived(detail ? runDecisions(detail) : []);
+  const takesAnswers = $derived(run ? runTakesAnswers(run.state) : false);
+  // The questions still to answer come first; the rest are the record.
+  const orderedDecisions = $derived([
+    ...decisions.filter((decision) => decision.state === "open"),
+    ...decisions.filter((decision) => decision.state !== "open"),
+  ]);
+
+  // A question's key is its own within a run; two runs of one script ask
+  // under the same keys, so what is kept here is kept by run as well.
+  function slot(decision: RunDecision): string {
+    return `${run?.id ?? ""}:${decision.key}`;
+  }
+
+  /** What the person has written beside each open question, by its slot. */
+  let notes = $state<Record<string, string>>({});
+  /** The answer on its way to the gateway, where one is. */
+  let answering = $state<{ key: string; verdict: string } | null>(null);
+  /** Why the last answer to a question did not go through, by its slot. */
+  let answerErrors = $state<Record<string, string>>({});
+  /**
+   * An answer the gateway took that the run's record does not show yet: a
+   * question asked as an event is answered when the script next reads its
+   * events, which follows the answer by a moment.
+   */
+  let sent = $state<Record<string, { verdict: string; note: string }>>({});
+
+  async function answer(decision: RunDecision, verdict: string) {
+    if (!run || answering) return;
+    const key = slot(decision);
+    const note = notes[key] ?? "";
+    answering = { key, verdict };
+    answerErrors = { ...answerErrors, [key]: "" };
+    try {
+      if (decision.holdId !== null) await answerWorkflowRunHold(run.id, decision.holdId, verdict, note);
+      else if (decision.nonce !== null) await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note);
+      sent = { ...sent, [key]: { verdict, note: note.trim() } };
+    } catch (error) {
+      answerErrors = {
+        ...answerErrors,
+        [key]: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      answering = null;
+    }
+  }
 
   // The four standings, in the order a reader wants them: what came back,
   // what broke, what the ending stopped, and what nothing ever settled.
@@ -105,6 +181,8 @@
   const waits = $derived((detail?.journal ?? []).filter((entry) =>
     entry.status === "started" && entry.kind === "await_event",
   ));
+  const timerWake = $derived(parked ? detail?.timer_wake_at ?? null : null);
+  const shownWaits = $derived(parked ? waits : []);
 
   function awaitedKinds(request: unknown): string {
     if (request && typeof request === "object" && "kinds" in request && Array.isArray(request.kinds)) {
@@ -159,12 +237,18 @@
   {:else if run}
     <header>
       <h2>{run.script_name ?? "Inline workflow"}</h2>
-      <p class="state">{cancelling ? "Cancelling…" : run.state}</p>
+      <p class="state">{cancelling ? "Cancelling…" : resuming ? "Resuming…" : run.state}</p>
       <p class="identity">Run {run.id}</p>
       {#if run.state === "running" || run.state === "parked"}
         <button type="button" class="btn small" onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel the run"}</button>
       {/if}
       {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
+      {#if run.state === "interrupted"}
+        <p class="detail">The gateway stopped while this run was going, and the run has not carried on since.</p>
+        <button type="button" class="btn small" onclick={resume} disabled={resuming}>{resuming ? "Resuming…" : "Resume run"}</button>
+        <p class="detail">Resuming carries on from the run's record. Work that was cut off part-way is done again.</p>
+      {/if}
+      {#if resumeError && run.state === "interrupted"}<p class="notice error" role="alert"><span>{resumeError}</span></p>{/if}
       <p>Started {@render recordedTime(run.created_at)}{#if run.completed_at} · Ended {@render recordedTime(run.completed_at)}{/if}</p>
       {#if run.dispatching_session_id}
         <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>The session that started it</a>
@@ -179,6 +263,15 @@
             <li class="detail">{@render recordedTime(interruption.detected_at)} — {describeInterruption(interruption)}</li>
           {/each}
         </ul>
+      </section>
+    {/if}
+
+    {#if orderedDecisions.length > 0}
+      <section class="decisions" aria-label="Decisions">
+        <h3>Decisions</h3>
+        {#each orderedDecisions as decision (decision.key)}
+          {@render decisionRecord(decision)}
+        {/each}
       </section>
     {/if}
 
@@ -224,7 +317,7 @@
                           {/if}
                         </span>
                         <span class="detail">{describeTermination(worker)}</span>
-                        {#if result?.kind === "agent_call"}<span class="output">{renderOutput(result.output)}</span>{/if}
+                        {#if result?.kind === "agent_call"}{@render workerOutput(result.output)}{/if}
                         {#each worker.redispatch_causes as cause}
                           {@const reason = describeRedispatchCause(cause)}
                           {#if reason}
@@ -252,7 +345,7 @@
             {#each account.partial_results.results as result (result.journal_entry_id)}
               <li>
                 <span class="worker">{result.label ?? `worker ${result.seq}`}</span>
-                <span class="output">{renderOutput(result.output)}</span>
+                {@render workerOutput(result.output)}
                 {#if result.placement && !placements.includes(result.placement)}
                   <span class="placement">{result.placement}</span>
                 {/if}
@@ -263,20 +356,13 @@
       {/if}
     {:else}
       {#if run.handover}{@render handoverRecord(run.handover)}{/if}
-      {#if parked || openHolds.length > 0}
+      {#if timerWake || shownWaits.length > 0}
         <section class="awaited" aria-label="Awaited work">
           <h3>Waiting for</h3>
-          {#if parked && detail?.timer_wake_at}<p>Timer wakes at {@render recordedTime(detail.timer_wake_at)}</p>{/if}
-          {#each openHolds as hold (hold.id)}
-            <p>Decision hold: {hold.content}</p>
-            <p>Permitted verdicts: {hold.verdicts.join(", ")}</p>
-            <p>An agent answers this decision through its granted tool.</p>
+          {#if timerWake}<p>Timer wakes at {@render recordedTime(timerWake)}</p>{/if}
+          {#each shownWaits as wait (wait.id)}
+            <p>Awaiting {awaitedKinds(wait.request)}</p>
           {/each}
-          {#if parked}
-            {#each waits as wait (wait.id)}
-              <p>Awaiting {awaitedKinds(wait.request)}</p>
-            {/each}
-          {/if}
         </section>
       {/if}
       <p class="run-note">This run has not ended, so there is no account of how it ended yet.</p>
@@ -313,7 +399,7 @@
       {#if "error" in call && !handover.failure.includes(call.error)}<p class="output">{call.error}</p>{/if}
     {/if}
     {#if handover.classification === "interrupted"}
-      <p class="detail">A replay would repeat the journal up to entry {handover.last_journal_seq}.</p>
+      <p class="detail">The run ended at this call and cannot be carried on from it. Starting the workflow again does its work from the beginning; what its workers finished is listed under Workers.</p>
       {#if handover.events.length > 0}
         <h4>Events ({handover.events_delivered_to_failed_call} delivered to the failed call, {handover.events_pending} pending)</h4>
         <ul>
@@ -327,6 +413,64 @@
       {/if}
     {/if}
   </section>
+{/snippet}
+
+{#snippet decisionRecord(decision: RunDecision)}
+  {@const key = slot(decision)}
+  {@const awaited = sent[key]}
+  {@const error = answerErrors[key]}
+  <div class="decision" class:open={decision.state === "open"}>
+    {#if decision.stage}<h4>{decision.stage}</h4>{/if}
+    <div class="question"><RenderedMarkdown text={decision.content} /></div>
+    {#if decision.state === "answered"}
+      <p class="answered">
+        Answered <strong>{decision.verdict}</strong>{#if decision.answeredBy}{" "}by {describeAnswerer(decision.answeredBy)}{/if}{#if decision.answeredAt}{" "}at {@render recordedTime(decision.answeredAt)}{/if}
+      </p>
+      {#if decision.note}<div class="note"><RenderedMarkdown text={decision.note} /></div>{/if}
+    {:else if decision.state === "open" && awaited}
+      <p class="answered" role="status">
+        Sent <strong>{awaited.verdict}</strong>. The run takes it when it next reads its events.
+      </p>
+      {#if awaited.note}<div class="note"><RenderedMarkdown text={awaited.note} /></div>{/if}
+    {:else if decision.state === "open" && takesAnswers}
+      {@const noteId = `note-${decision.key}`}
+      <div class="answer">
+        <label for={noteId}>Note (optional)</label>
+        <textarea
+          class="input"
+          id={noteId}
+          rows="2"
+          value={notes[key] ?? ""}
+          oninput={(event) => { notes = { ...notes, [key]: event.currentTarget.value }; }}
+          disabled={answering !== null}
+        ></textarea>
+        <div class="verdicts" role="group" aria-label="Answer">
+          {#each decision.verdicts as verdict (verdict)}
+            {@const going = answering?.key === key && answering.verdict === verdict}
+            <button type="button" class="btn small" onclick={() => answer(decision, verdict)} disabled={answering !== null}>
+              {going ? "Sending…" : verdict}
+            </button>
+          {/each}
+        </div>
+      </div>
+      {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
+    {:else}
+      <p class="detail">The run ended before this was answered.</p>
+    {/if}
+    {#each decision.refused as refusal (refusal.id)}
+      <p class="detail">
+        {describeAnswerer(refusal.source)} answered {refusal.verdict} at {@render recordedTime(refusal.at)}, which this decision does not take.
+      </p>
+    {/each}
+  </div>
+{/snippet}
+
+{#snippet workerOutput(output: unknown)}
+  {#if typeof output === "string"}
+    <div class="output rendered"><RenderedMarkdown text={output} /></div>
+  {:else}
+    <span class="output">{renderOutput(output)}</span>
+  {/if}
 {/snippet}
 
 {#snippet recordedTime(stamp: string)}
@@ -347,6 +491,10 @@
         <dd>{@render outputValue(item)}</dd>
       {/each}
     </dl>
+  {:else if typeof value === "string" && value.includes("\n")}
+    <!-- Prose a worker wrote runs over lines; a value on one line is most
+         often a name, a path or an address, which Markdown would mangle. -->
+    <RenderedMarkdown text={value} />
   {:else}
     <span>{value === null ? "None" : String(value)}</span>
   {/if}
@@ -435,6 +583,54 @@
     font-size: var(--font-body-sm);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .output.rendered {
+    white-space: normal;
+  }
+
+  .decision {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) 0;
+    border-top: var(--rule);
+  }
+
+  .decision h4 {
+    padding: 0;
+  }
+
+  .answer {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+  }
+
+  .answer label {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .answer textarea {
+    width: 100%;
+    max-width: 40rem;
+  }
+
+  .verdicts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .answered,
+  .note {
+    font-size: var(--font-body-sm);
+  }
+
+  .note {
+    padding-left: var(--space-3);
+    border-left: 2px solid var(--rule-strong);
+    color: var(--ink-soft);
   }
 
   dl {
