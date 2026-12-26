@@ -1786,6 +1786,71 @@ describe("SettingsPage", () => {
     expect(payload).not.toHaveProperty("judge");
   });
 
+  it("sends an edited section with the section as the page read it, so the gateway changes only what was edited", async () => {
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    edit("Maximum delegation depth", "6");
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.sessions).toEqual({ ...emptySettings().sessions, max_delegation_depth: 6 });
+    // The reading names the edited section alone: a section left out is kept whole.
+    expect(payload.runtime_baseline).toEqual({ sessions: emptySettings().sessions });
+  });
+
+  it("keeps a number being typed when an agent changes that setting, and saves it once the field is left", async () => {
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "tools", topicId: null, get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+    const limit = field("Shell command time limit in seconds");
+    // Typed, and the field not yet left: the page has not been given the number.
+    keyIn(limit, "45");
+    const live = emptySettings();
+    live.tools.shell_timeout_secs = 120;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    expect(limit.value, "what was typed stays in the field").toBe("45");
+    expect(saveState()).toBe("Changes not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+
+    limit.dispatchEvent(new Event("focusout", { bubbles: true }));
+    await waitForSaveCall();
+    const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(payload.tools?.shell_timeout_secs).toBe(45);
+    expect(payload.runtime_baseline?.tools?.shell_timeout_secs, "measured against the agent's value").toBe(120);
+  });
+
+  it("keeps what is typed into the search address while a save is out, and saves it", async () => {
+    const configured = emptySettings();
+    configured.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configured);
+    const answer = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    let release!: () => void;
+    vi.mocked(settingsApi.saveSettings).mockImplementationOnce((payload) => new Promise((resolve) => {
+      release = () => resolve(answer(payload));
+    }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const address = field("Search base URL");
+    keyIn(address, "https://search.example.org/first");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.search?.base_url).toBe("https://search.example.org/first");
+
+    // The person goes on typing before the gateway has answered.
+    keyIn(address, "https://search.example.org/first/and-more");
+    release();
+    await flushUi();
+    expect(field("Search base URL").value).toBe("https://search.example.org/first/and-more");
+    await vi.waitFor(() => expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2), { timeout: 15_000 });
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].tools?.search?.base_url).toBe("https://search.example.org/first/and-more");
+    await flushUi();
+    expect(saveState()).toBe("All changes saved");
+  });
+
   it("keeps an unsaved edit when an agent changes another setting", async () => {
     const agent = await openWhileAnAgentChanges(() => edit("Judge model", "my-choice"));
     await agent.announce();

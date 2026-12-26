@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import "./settings/controls.css";
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
   import type { SettingsChoicesResponse } from "../settings-choices";
   import { restartAndWait } from "../gateway-restart";
@@ -66,7 +66,8 @@
   // settings is the working copy the panels edit. A save sends the fields a
   // save takes, built from it; the answer marks what was sent as saved and
   // leaves whatever was typed meanwhile as typed. saved is the gateway's last
-  // answer: a field the page refuses is sent as it stands there.
+  // answer: a field the page refuses is sent as it stands there, and a save
+  // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
   let savedRequest = $state("");
@@ -103,17 +104,45 @@
   // the field still in focus, since closing, reloading and Back leave no
   // field.
   let untakenField = $state<HTMLInputElement | null>(null);
+  // The field whose typed text the page put back after the gateway's
+  // values redrew it (keepTypedText).
+  let restoredField: HTMLInputElement | null = null;
   function noteFieldTyped(event: Event): void {
     const field = event.target;
     if (field instanceof HTMLInputElement && (field.type === "number" || "takenOnLeave" in field.dataset)) untakenField = field;
   }
   function noteFieldTaken(event: Event): void {
-    if (event.target === untakenField) untakenField = null;
+    const field = untakenField;
+    if (event.target !== field || !field) return;
+    untakenField = null;
+    const restored = field === restoredField;
+    restoredField = null;
+    // A browser can hold back the change event of a field whose text a
+    // script set while it was in focus. Leaving such a field still gives
+    // what was typed in it.
+    if (restored && event.type === "focusout") field.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  // Taking the gateway's values into the working copy redraws each field
+  // whose value they change, and a field the person is still typing in
+  // would lose what was typed, which the page has not been given yet.
+  // That text is put back once the page has redrawn. It is taken when the
+  // person leaves the field, as their change, made after the other.
+  function keepTypedText(adopt: () => void): void {
+    const field = untakenField;
+    const typed = field?.value ?? "";
+    adopt();
+    if (!field) return;
+    void tick().then(() => {
+      if (field !== untakenField || !field.isConnected || field.value === typed) return;
+      field.value = typed;
+      restoredField = field;
+    });
   }
   function takeTypedField(): void {
     const field = untakenField;
     if (!field) return;
     untakenField = null;
+    restoredField = null;
     // What leaving the field would have raised.
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -390,14 +419,41 @@
     Object.assign(draft, adoptRows(runtimeSections(draft), baseline, runtimeSections(live)));
   }
 
-  // Leave out each runtime section nothing here changed. The gateway keeps a
-  // section a save does not name, so one an agent or another page changed
-  // since this page last read it is not sent back as it was.
-  function withoutUnchangedSections(request: SettingsPayload, last: SettingsResponse): SettingsPayload {
-    const unchanged = Object.entries(runtimeSettingsForSave(last, last, {}))
-      .filter(([section, held]) => requestKey(held) === requestKey(request[section as keyof SettingsPayload]))
-      .map(([section]) => section);
-    return Object.fromEntries(Object.entries(request).filter(([name]) => !unchanged.includes(name))) as SettingsPayload;
+  // Leave out each runtime section nothing here changed, and send each of
+  // the others with the section as this page last read it. The gateway
+  // keeps a section a save does not name, and of a section sent with its
+  // reading it changes only the settings that differ from the reading. So
+  // a setting an agent, another page or another browser changed since this
+  // page read it is not sent back as it was, whether or not its section
+  // holds an edit made here.
+  function withoutUnchangedSettings(request: SettingsPayload, last: SettingsResponse): SettingsPayload {
+    const read: Record<string, unknown> = runtimeSettingsForSave(last, last, {});
+    const unchanged = Object.keys(read)
+      .filter((section) => requestKey(read[section]) === requestKey(request[section as keyof SettingsPayload]));
+    const sent = Object.fromEntries(Object.entries(request).filter(([name]) => !unchanged.includes(name))) as SettingsPayload;
+    const baseline = Object.fromEntries(Object.entries(read).filter(([section]) => !unchanged.includes(section)));
+    if (Object.keys(baseline).length === 0) return sent;
+    return { ...sent, runtime_baseline: JSON.parse(JSON.stringify(baseline)) as SettingsPayload["runtime_baseline"] };
+  }
+
+  // A draft the page refuses is held apart from its row, by the row's
+  // name. Once another client has removed the row there is no field left
+  // to correct or clear the draft in, so it goes with the row, and the
+  // page says so in place of reporting an unsaved change for good.
+  function dropDraftsOfRemovedRows(draft: SettingsResponse): void {
+    const orphaned = (drafts: Record<string, string>, rows: Record<string, unknown>) => Object.keys(drafts).filter((id) => !(id in rows));
+    const withoutRows = (drafts: Record<string, string>, gone: string[]) => Object.fromEntries(Object.entries(drafts).filter(([id]) => !gone.includes(id)));
+    const presets = orphaned(metadataDrafts, draft.generation_presets);
+    const providers = orphaned(baseUrlDrafts, draft.providers);
+    if (presets.length === 0 && providers.length === 0) return;
+    metadataDrafts = withoutRows(metadataDrafts, presets);
+    baseUrlDrafts = withoutRows(baseUrlDrafts, providers);
+    const dropped = [
+      ...presets.map((id) => `the metadata typed for preset ${id}`),
+      ...providers.map((id) => `the address typed for provider ${id}`),
+    ];
+    saveSucceeded = false;
+    status = `Dropped ${dropped.join(" and ")}: ${dropped.length === 1 ? "it was" : "they were"} removed somewhere else while this page was open.`;
   }
 
   let readSettingsRevision = 0;
@@ -413,13 +469,17 @@
     const baseline = saved;
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
-      adoptCatalogue(settings, baseline, live);
-      settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
-      adoptRuntime(settings, runtimeSections(baseline), live);
-      settings.sandbox = live.sandbox;
-      settings.restart_required = live.restart_required;
-      settings.listed_model_counts = live.listed_model_counts;
-      settings.agent_set_addresses = live.agent_set_addresses;
+      const draft = settings;
+      keepTypedText(() => {
+        adoptCatalogue(draft, baseline, live);
+        draft.providers = adoptRows(draft.providers, baseline.providers, live.providers);
+        adoptRuntime(draft, runtimeSections(baseline), live);
+        draft.sandbox = live.sandbox;
+        draft.restart_required = live.restart_required;
+        draft.listed_model_counts = live.listed_model_counts;
+        draft.agent_set_addresses = live.agent_set_addresses;
+        dropDraftsOfRemovedRows(draft);
+      });
       saved = live;
       readings += 1;
       const previous = JSON.parse(savedRequest) as SettingsPayload;
@@ -441,9 +501,15 @@
     if (!settings || !saved || isPersisting) return false;
     normaliseDefaultModel();
     const request = saveRequest(settings, saved);
-    const sentProviders = $state.snapshot(settings.providers);
-    const sentRuntime = runtimeSections($state.snapshot(settings) as SettingsResponse);
-    for (const [section, sent] of Object.entries(runtimeSettingsForSave(settings, saved, refusals))) {
+    // What was sent is kept as a copy. A field bound in place, such as the
+    // web search address, changes the working copy's own object as the
+    // person types, and a record sharing that object would change with it:
+    // what was typed while the save was out would then look like what was
+    // sent, and the answer would be put over it.
+    const sentCopy = $state.snapshot(settings) as SettingsResponse;
+    const sentProviders = sentCopy.providers;
+    const sentRuntime = runtimeSections(sentCopy);
+    for (const [section, sent] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
       sentRuntime[section] = { ...sentRuntime[section], ...sent };
     }
     const sentDraft = requestKey(request);
@@ -456,7 +522,7 @@
     saveSucceeded = false;
     try {
       const answer = await saveSettings({
-        ...withoutUnchangedSections(request, saved),
+        ...withoutUnchangedSettings(request, saved),
         model_baseline: {
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
@@ -473,16 +539,19 @@
           providerCredentialRevisions[id] = (providerCredentialRevisions[id] ?? 0) + 1;
         }
       }
-      settings.providers = adoptRows(settings.providers, sentProviders, answer.providers);
+      const draft = settings;
+      keepTypedText(() => {
+        draft.providers = adoptRows(draft.providers, sentProviders, answer.providers);
+        adoptCatalogue(draft, request, answer);
+        adoptRuntime(draft, sentRuntime, answer);
+        draft.restart_required = answer.restart_required;
+        draft.listed_model_counts = answer.listed_model_counts;
+        draft.agent_set_addresses = answer.agent_set_addresses;
+        draft.can_restart = answer.can_restart;
+      });
       stored.providers = providersForSave(answer, answer);
-      adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
-      adoptRuntime(settings, sentRuntime, answer);
       Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
-      settings.restart_required = answer.restart_required;
-      settings.listed_model_counts = answer.listed_model_counts;
-      settings.agent_set_addresses = answer.agent_set_addresses;
-      settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);
       await onSettingsSaved?.();
@@ -490,6 +559,7 @@
         ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`
         : "Saved automatically. Changes apply to new turns.";
       saveSucceeded = true;
+      dropDraftsOfRemovedRows(draft);
       return true;
     } catch (err) {
       failedSave = {
