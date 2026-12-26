@@ -768,7 +768,7 @@ async fn forward_anthropic_stream(
     let mut tool_acc = ToolUseAccumulator::new();
     let mut thinking_acc = ThinkingAccumulator::new(origin);
     let mut witness = AnthropicStreamWitness::new(metadata.status, metadata.request_id);
-    let mut usage = crate::provider::ReportedUsage::default();
+    let mut usage = crate::usage::ReportedUsage::default();
     let mut stopped = false;
 
     while let Some(result) = sse_stream.next().await {

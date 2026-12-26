@@ -2005,7 +2005,7 @@ impl LlmProvider for OpenAiProvider {
 
             let mut serving_model = None;
             let mut finish = None;
-            let mut usage = crate::provider::ReportedUsage::default();
+            let mut usage = crate::usage::ReportedUsage::default();
 
             let mut ended = false;
             // Heard at the finish event, the provider's last word: what

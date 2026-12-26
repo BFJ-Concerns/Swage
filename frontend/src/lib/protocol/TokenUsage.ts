@@ -6,10 +6,12 @@
  * `input_tokens` counts everything the model read, whether or not a prompt
  * cache served it; the cache counts say how much of that the provider read
  * from or wrote to its prompt cache, and are absent where it did not say.
- * Reported usage arrives in parts that are summed, so each count is the
- * part's own.
+ * Each count is independent. An omitted count says nothing about that
+ * quantity, while zero means the provider explicitly reported zero.
+ * Stream usage chunks are increments. Witnesses, whole replies and
+ * attempt records hold totals for the same call.
  */
-export type TokenUsage = { input_tokens: number, output_tokens: number,
+export type TokenUsage = { input_tokens?: number | null, output_tokens?: number | null,
 /**
  * Of `input_tokens`, how many the provider read from its prompt cache.
  */

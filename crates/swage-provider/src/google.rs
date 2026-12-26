@@ -1385,7 +1385,7 @@ impl LlmProvider for GoogleProvider {
                 origin: Some(origin),
                 ..GeminiStream::default()
             };
-            let mut forwarded = crate::provider::ReportedUsage::default();
+            let mut forwarded = crate::usage::ReportedUsage::default();
             let mut saw_output = false;
             // Heard at the finish reason, the provider's last word: what
             // follows it is read for a bounded time for the usage it

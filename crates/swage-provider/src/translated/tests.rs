@@ -417,16 +417,12 @@ async fn a_completion_without_streaming_reads_text_tool_calls_and_usage() {
     let (recorded, usage) = sent_and_usage(reported);
     let recorded = recorded.expect("the body sent is reported");
     assert_eq!(recorded["body"], sent, "the reported body is the one sent");
-    assert_eq!(
-        usage.map(|u| (u.input_tokens, u.output_tokens)),
-        Some((12, 5))
-    );
+    assert_eq!(usage, Some(TokenUsage::new(12, 5)));
     assert_eq!(recorded["stream"], false);
     assert_eq!(response.content, "Checking.");
     assert_eq!(response.tool_calls[0].call_id, "t-1");
     assert_eq!(response.finish_reason, FinishReason::ToolUse);
-    assert_eq!((response.input_tokens, response.output_tokens), (12, 5));
-    assert!(response.usage_reported);
+    assert_eq!(response.usage, usage);
 }
 
 #[tokio::test]
@@ -454,7 +450,7 @@ async fn a_completion_without_streaming_keeps_absent_usage_absent() {
     );
     assert_eq!(response.content, "Checking.");
     assert!(
-        !response.usage_reported,
+        response.usage.is_none(),
         "an endpoint that gave no counts is not a completion that spent nothing"
     );
 }
@@ -537,8 +533,8 @@ async fn a_completion_without_streaming_refuses_an_empty_reply_as_streaming_does
             "tools={tools}: the refused call still reports the body it sent"
         );
         assert_eq!(
-            usage.map(|u| (u.input_tokens, u.output_tokens)),
-            Some((4, 0)),
+            usage,
+            Some(TokenUsage::new(4, 0)),
             "tools={tools}: the refused call still reports the usage it was given"
         );
     }

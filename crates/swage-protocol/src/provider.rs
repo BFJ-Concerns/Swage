@@ -13,13 +13,17 @@ use crate::client::settings::Effort;
 /// `input_tokens` counts everything the model read, whether or not a prompt
 /// cache served it; the cache counts say how much of that the provider read
 /// from or wrote to its prompt cache, and are absent where it did not say.
-/// Reported usage arrives in parts that are summed, so each count is the
-/// part's own.
+/// Each count is independent. An omitted count says nothing about that
+/// quantity, while zero means the provider explicitly reported zero.
+/// Stream usage chunks are increments. Witnesses, whole replies and
+/// attempt records hold totals for the same call.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
     /// Of `input_tokens`, how many the provider read from its prompt cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u32>,
@@ -44,9 +48,15 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    /// Usage with no account of a prompt cache.
+    /// Usage where the provider gave both counts.
     #[must_use]
     pub fn new(input_tokens: u32, output_tokens: u32) -> Self {
+        Self::reported(Some(input_tokens), Some(output_tokens))
+    }
+
+    /// Exactly the counts given, including a zero on either side.
+    #[must_use]
+    pub fn reported(input_tokens: Option<u32>, output_tokens: Option<u32>) -> Self {
         Self {
             input_tokens,
             output_tokens,
@@ -101,25 +111,36 @@ impl TokenUsage {
         self
     }
 
-    /// `other` added to this usage: a cache count either side reported is
-    /// summed, and stays absent only where neither did.
+    /// Sum increments of one response. A missing count in one part
+    /// leaves the count from other parts alone.
     pub fn add(&mut self, other: &TokenUsage) {
-        fn sum(mine: &mut Option<u32>, theirs: Option<u32>) {
+        self.combine(other, u32::saturating_add);
+    }
+
+    /// Reconcile two accounts of the same total, for instance a witness
+    /// and the sum of the chunks received so far. Keep the largest
+    /// reported value of each count, even across partial reports.
+    pub fn include_totals(&mut self, other: &TokenUsage) {
+        self.combine(other, u32::max);
+    }
+
+    fn combine(&mut self, other: &TokenUsage, both: fn(u32, u32) -> u32) {
+        let count = |mine: &mut Option<u32>, theirs: Option<u32>| {
             if let Some(theirs) = theirs {
-                *mine = Some(mine.unwrap_or(0).saturating_add(theirs));
+                *mine = Some(mine.map_or(theirs, |mine| both(mine, theirs)));
             }
-        }
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        sum(
+        };
+        count(&mut self.input_tokens, other.input_tokens);
+        count(&mut self.output_tokens, other.output_tokens);
+        count(
             &mut self.cache_read_input_tokens,
             other.cache_read_input_tokens,
         );
-        sum(
+        count(
             &mut self.cache_write_input_tokens,
             other.cache_write_input_tokens,
         );
-        sum(
+        count(
             &mut self.cache_write_long_input_tokens,
             other.cache_write_long_input_tokens,
         );
@@ -268,6 +289,7 @@ pub struct ProviderResponseWitness {
     pub terminal_event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Running totals for this response, which may overlap usage chunks.
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]

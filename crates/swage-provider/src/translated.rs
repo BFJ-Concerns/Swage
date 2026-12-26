@@ -386,13 +386,9 @@ impl LlmProvider for TranslatedProvider {
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let reply = self.complete_once(request, report).await?;
-        let usage_reported = reply.usage.is_some();
-        let usage = reply.usage.unwrap_or_default();
         Ok(CompletionResponse {
             content: text_of(&reply.output),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            usage_reported,
+            usage: reply.usage,
             finish_reason: reply.finish_reason,
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
@@ -421,8 +417,6 @@ impl LlmProvider for TranslatedProvider {
                 report,
             )
             .await?;
-        let usage_reported = reply.usage.is_some();
-        let usage = reply.usage.clone().unwrap_or_default();
         let content = text_of(&reply.output);
         let tool_calls = reply
             .output
@@ -434,9 +428,7 @@ impl LlmProvider for TranslatedProvider {
             .collect();
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            usage_reported,
+            usage: reply.usage,
             finish_reason: reply.finish_reason,
             cost: None,
             tool_calls,
