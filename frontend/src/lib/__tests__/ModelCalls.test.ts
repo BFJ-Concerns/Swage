@@ -262,7 +262,7 @@ describe("ModelCalls", () => {
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
     await vi.waitFor(() => expect(rows()).toHaveLength(2));
 
-    const totals = document.querySelector('[aria-label="What the calls came to"]')?.textContent?.replace(/\s+/g, " ");
+    const totals = document.querySelector('[aria-label="Call totals"]')?.textContent?.replace(/\s+/g, " ");
     expect(totals).toContain("2 calls");
     expect(totals).toContain("Tokens not reported");
     expect(totals).toContain("Cache not reported");
