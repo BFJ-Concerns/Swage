@@ -46,7 +46,7 @@ async fn delegated_turn_keeps_its_own_cost() {
         })
         .await
         .unwrap();
-    let recorder = delegation_snapshot_recorder_for_state(state.clone());
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
     recorder
         .record(
             session_id,
