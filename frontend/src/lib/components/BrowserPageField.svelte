@@ -9,8 +9,8 @@
 
   interface Props {
     field: Extract<BrowserPagePart, { kind: "field" }>;
-    /** Resolves to whether the page took the inputs, once that is known. */
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    /** Resolves to what the page did not take, once that is known. */
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { field, onInput }: Props = $props();
@@ -39,9 +39,9 @@
   async function send(...then: BrowserPageInput[]): Promise<void> {
     const sent = draft;
     if (sent === null) return;
-    const taken = await onInput({ kind: "fill", reference: field.reference, text: sent }, ...then);
+    const left = await onInput({ kind: "fill", reference: field.reference, text: sent }, ...then);
     // Not taken, or typed further meanwhile, it is still to send.
-    if (taken && draft === sent) draft = null;
+    if (draft === sent && !left.some((input) => input.kind === "fill")) draft = null;
   }
 
   function keyDown(event: KeyboardEvent): void {

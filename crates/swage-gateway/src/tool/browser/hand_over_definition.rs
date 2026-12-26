@@ -62,9 +62,11 @@ pub(super) const NOT_DONE: &str = "The person was asked and the step was not tak
      opens the website again; otherwise it is as you left it. Do not ask again straight away. \
      Carry on without the step, or say what is left undone without it.";
 
-/// The question's time ran out.
+/// The question's time ran out, or the person opened the page and left it.
 pub(super) const UNANSWERED: &str = "The person was asked, and the time for an answer ran out before they said the step was \
-     done. The page is as you left it. Carry on without the step, or say what is left undone without it.";
+     done. If they had opened the page, it is now closed and `browser_navigate` opens the \
+     website again; otherwise it is as you left it. Carry on without the step, or say what is \
+     left undone without it.";
 
 /// Any browser call, this tool's included, while the person has the page:
 /// because an agent asked, or because they took it unasked.

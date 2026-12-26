@@ -112,7 +112,8 @@
     });
 
   const field = (element, value, type, multiline) => {
-    const secret = type === "password";
+    // Hidden as it is typed, by the field's kind or by how the page draws it.
+    const secret = type === "password" || (getComputedStyle(element).webkitTextSecurity || "none") !== "none";
     kindOf(element);
     add({
       kind: "field",

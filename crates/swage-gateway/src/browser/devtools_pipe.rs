@@ -10,13 +10,31 @@
 //! pipes are joined to one: a loopback listener that admits a single client,
 //! the one that knows the path made for it, and closes as that client
 //! connects.
+//!
+//! The pipes carry one thing of the gateway's own beside what its client
+//! says. A window that a page opens can put up a message box as it loads,
+//! and Chromium tells of a box once, as it opens, to whoever is listening
+//! then. The client is not until it has asked several things of the window,
+//! none of which is answered under a box. So each window is held before
+//! anything in it runs ([`DevToolsPipe::hold_windows`]), over a session the
+//! client never sees.
+//!
+//! A window that may not know its opener, as a link to a new tab opens, runs
+//! apart from it. Chromium starts nothing that could answer the client there
+//! until the window is let go, so it is not held, and a box it puts up in its
+//! first moments goes unheard.
 
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{
     Message,
     handshake::server::{ErrorResponse, Request, Response},
@@ -41,6 +59,111 @@ const CLIENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct DevToolsPipe {
     commands: pipe::Sender,
     answers: BufReader<pipe::Receiver>,
+    windows: Windows,
+    /// The sessions of windows that may run now.
+    released: mpsc::UnboundedReceiver<String>,
+}
+
+/// What of the browser's answers is for the pipe itself.
+struct Windows {
+    /// The session windows are heard of on, and one for each window.
+    sessions: HashSet<String>,
+    opened: Option<mpsc::UnboundedSender<OpenedWindow>>,
+    release: mpsc::UnboundedSender<String>,
+}
+
+/// A window that a page has opened.
+pub(super) struct OpenedWindow {
+    pub(super) window: TargetId,
+    pub(super) opener: TargetId,
+    /// Nothing in the window runs until this is dropped. One that runs apart
+    /// from its opener is not held.
+    _held: Option<Held>,
+}
+
+struct Held {
+    session: String,
+    release: mpsc::UnboundedSender<String>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // With the pipe gone, so is the window.
+        let _ = self.release.send(std::mem::take(&mut self.session));
+    }
+}
+
+/// As much of the browser's message as says whose it is.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Envelope {
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "method", content = "params")]
+enum OfWindows {
+    #[serde(rename = "Target.attachedToTarget", rename_all = "camelCase")]
+    Attached {
+        session_id: String,
+        target_info: AttachedTarget,
+        waiting_for_debugger: bool,
+    },
+    #[serde(rename = "Target.detachedFromTarget", rename_all = "camelCase")]
+    Detached { session_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachedTarget {
+    target_id: TargetId,
+    opener_id: Option<TargetId>,
+    #[serde(default)]
+    can_access_opener: bool,
+}
+
+impl Windows {
+    /// Whether `answer` is for the client, having done what one about a
+    /// window asks for.
+    fn passes_on(&mut self, answer: &str) -> bool {
+        if self.sessions.is_empty() {
+            return true;
+        }
+        let ours = serde_json::from_str::<Envelope>(answer)
+            .ok()
+            .and_then(|envelope| envelope.session_id)
+            .is_some_and(|session| self.sessions.contains(&session));
+        if !ours {
+            return true;
+        }
+        match serde_json::from_str(answer) {
+            Ok(OfWindows::Attached {
+                session_id,
+                target_info,
+                waiting_for_debugger,
+            }) => {
+                self.sessions.insert(session_id.clone());
+                // Dropped, and so released, with nobody left to receive it.
+                let held = waiting_for_debugger.then(|| Held {
+                    session: session_id,
+                    release: self.release.clone(),
+                });
+                if let Some((opener, opened)) = target_info.opener_id.zip(self.opened.as_ref()) {
+                    drop(opened.send(OpenedWindow {
+                        window: target_info.target_id,
+                        opener,
+                        _held: held.filter(|_| target_info.can_access_opener),
+                    }));
+                }
+            }
+            Ok(OfWindows::Detached { session_id }) => {
+                self.sessions.remove(&session_id);
+            }
+            // The answer to one of the pipe's own commands.
+            Err(_) => {}
+        }
+        false
+    }
 }
 
 impl DevToolsPipe {
@@ -68,7 +191,14 @@ impl DevToolsPipe {
                 Ok(())
             });
         }
+        let (release, released) = mpsc::unbounded_channel();
         Ok(Self {
+            windows: Windows {
+                sessions: HashSet::new(),
+                opened: None,
+                release,
+            },
+            released,
             commands: pipe::Sender::from_owned_fd(commands.into())?,
             answers: BufReader::new(pipe::Receiver::from_owned_fd(answers.into())?),
         })
@@ -85,6 +215,43 @@ impl DevToolsPipe {
             Some(_) => Ok(()),
             None => Err(std::io::ErrorKind::UnexpectedEof.into()),
         }
+    }
+
+    /// Tell of each window that a page opens from here on, held where it can
+    /// be.
+    pub(super) async fn hold_windows(
+        &mut self,
+    ) -> std::io::Result<mpsc::UnboundedReceiver<OpenedWindow>> {
+        let attach = json!({ "id": 0, "method": "Target.attachToBrowserTarget" });
+        send(&mut self.commands, attach.to_string().as_bytes()).await?;
+        let session = loop {
+            let answer = receive(&mut self.answers)
+                .await?
+                .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            let answer: Value = serde_json::from_str(&answer)?;
+            if answer["id"] == 0 {
+                break answer["result"]["sessionId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| std::io::Error::other(answer["error"].to_string()))?;
+            }
+        };
+        let hold = json!({
+            "id": 0,
+            "sessionId": session,
+            "method": "Target.setAutoAttach",
+            "params": {
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [{ "type": "page" }],
+            },
+        });
+        send(&mut self.commands, hold.to_string().as_bytes()).await?;
+        self.windows.sessions.insert(session);
+        let (tell, opened) = mpsc::unbounded_channel();
+        self.windows.opened = Some(tell);
+        Ok(opened)
     }
 
     /// The WebSocket address of this pipe, good for one connection. The
@@ -124,18 +291,34 @@ impl DevToolsPipe {
         let (mut to_client, mut from_client) = client.split();
         let answers = async {
             while let Some(answer) = receive(&mut self.answers).await? {
-                to_client.send(Message::text(answer)).await?;
+                if self.windows.passes_on(&answer) {
+                    to_client.send(Message::text(answer)).await?;
+                }
             }
             let _ = to_client.close().await;
             Ok(())
         };
         let commands = async {
-            while let Some(message) = from_client.next().await {
-                if let Message::Text(command) = message? {
-                    send(&mut self.commands, command.as_bytes()).await?;
+            loop {
+                tokio::select! {
+                    message = from_client.next() => match message {
+                        Some(message) => {
+                            if let Message::Text(command) = message? {
+                                send(&mut self.commands, command.as_bytes()).await?;
+                            }
+                        }
+                        None => return Ok(()),
+                    },
+                    Some(session) = self.released.recv() => {
+                        let run = json!({
+                            "id": 0,
+                            "sessionId": session,
+                            "method": "Runtime.runIfWaitingForDebugger",
+                        });
+                        send(&mut self.commands, run.to_string().as_bytes()).await?;
+                    }
                 }
             }
-            Ok(())
         };
         tokio::select! {
             ended = answers => ended,
@@ -260,6 +443,79 @@ mod tests {
         assert_eq!(client.next().await.unwrap().unwrap(), Message::text(long));
 
         assert!(connect_async(&url).await.is_err(), "the address is spent");
+    }
+
+    fn opened(windows: &mut Windows) -> mpsc::UnboundedReceiver<OpenedWindow> {
+        let (tell, opened) = mpsc::unbounded_channel();
+        windows.sessions.insert("own".to_owned());
+        windows.opened = Some(tell);
+        opened
+    }
+
+    fn attached(session: &str, opener: Option<&str>, knows_opener: bool) -> String {
+        let mut target = json!({
+            "targetId": "window",
+            "type": "page",
+            "canAccessOpener": knows_opener,
+        });
+        if let Some(opener) = opener {
+            target["openerId"] = json!(opener);
+        }
+        json!({
+            "method": "Target.attachedToTarget",
+            "params": { "sessionId": session, "targetInfo": target, "waitingForDebugger": true },
+            "sessionId": "own",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_window_is_held_until_it_is_let_go_and_the_client_hears_nothing_of_it() {
+        let mut command = tokio::process::Command::new("true");
+        let mut pipe = DevToolsPipe::attach(&mut command).unwrap();
+        let mut opened = opened(&mut pipe.windows);
+
+        assert!(!pipe.windows.passes_on(&attached("s1", Some("page"), true)));
+        let window = opened.try_recv().unwrap();
+        assert_eq!(window.opener, TargetId::new("page"));
+        assert!(pipe.released.try_recv().is_err(), "still held");
+        assert!(
+            !pipe
+                .windows
+                .passes_on(r#"{"id":0,"result":{},"sessionId":"s1"}"#)
+        );
+        drop(window);
+        assert_eq!(pipe.released.try_recv().unwrap(), "s1");
+
+        // A page the gateway opened itself waits for nobody.
+        assert!(!pipe.windows.passes_on(&attached("s2", None, false)));
+        assert!(opened.try_recv().is_err());
+        assert_eq!(pipe.released.try_recv().unwrap(), "s2");
+
+        // Nor does a window apart from its opener, which is told of.
+        let apart = attached("s4", Some("page"), false);
+        assert!(!pipe.windows.passes_on(&apart));
+        assert_eq!(pipe.released.try_recv().unwrap(), "s4");
+        assert_eq!(opened.try_recv().unwrap().opener, TargetId::new("page"));
+
+        for client in [
+            r#"{"id":4,"result":{},"sessionId":"the client's"}"#,
+            r#"{"id":4,"result":{"sessionId":"own"}}"#,
+        ] {
+            assert!(pipe.windows.passes_on(client), "{client}");
+        }
+
+        let gone = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"},"sessionId":"own"}"#;
+        assert!(!pipe.windows.passes_on(gone));
+        assert!(!pipe.windows.sessions.contains("s1"));
+
+        drop(opened);
+        assert!(!pipe.windows.passes_on(&attached("s3", Some("page"), true)));
+        assert_eq!(
+            pipe.released.try_recv().unwrap(),
+            "s3",
+            "nobody was left to hold it"
+        );
     }
 
     #[tokio::test]

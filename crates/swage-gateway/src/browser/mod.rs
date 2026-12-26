@@ -57,10 +57,11 @@ use swage_tool::session_policy::TurnCallPolicy;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 pub use lifecycle::{BrowserConfig, BrowserTurn};
-use message_box::{BoxPart, MessageBox, MessageBoxes, ToldBox};
+use message_box::{BoxPart, ListenedPages, MessageBox, MessageBoxes, ToldBox};
 pub(crate) use own_address::OwnPort;
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, prepare_snapshot, tail_truncate};
@@ -293,6 +294,8 @@ struct SiteGate {
     /// and passwords and codes the person typed. Kept for the page's
     /// lifetime, including after rotation.
     typed_secrets: Vec<String>,
+    /// Whether one of those is a registered secret the agent had entered.
+    entered_secret: bool,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
     /// for a new one would wait out its deadline; this ends the wait.
@@ -726,8 +729,10 @@ struct BrowserProcess {
     browser: Arc<RwLock<Browser>>,
     handler: std::sync::Mutex<Option<JoinHandle<()>>>,
     watched_pages: WatchedPages,
+    listened_pages: ListenedPages,
     /// Held only so that the watch ends with the process.
     _frame_watch: SiteWatch,
+    _windows: AbortOnDropHandle<()>,
 }
 
 #[async_trait]
@@ -1942,20 +1947,21 @@ impl BrowserTurn {
             part == BoxPart::Reply,
             Some(number),
             async |_| {
-                boxes
+                let answered = boxes
                     .answer(number, accept, text)
                     .await
-                    .map_err(|error| match error {
-                        CdpError::Chrome(_) => ToolError::ExecutionFailed {
-                            name: tool_name.to_owned(),
-                            message: message_box_definition::ALREADY_CLOSED.to_owned(),
-                        }
-                        .before_execution(),
-                        error => browser_error(
-                            tool_name,
-                            "failed to answer the website's message box",
-                        )(error),
-                    })
+                    .map_err(browser_error(
+                        tool_name,
+                        "failed to answer the website's message box",
+                    ))?;
+                if answered {
+                    return Ok(());
+                }
+                Err(ToolError::ExecutionFailed {
+                    name: tool_name.to_owned(),
+                    message: message_box_definition::ALREADY_CLOSED.to_owned(),
+                }
+                .before_execution())
             },
         )
         .await
@@ -1969,7 +1975,7 @@ impl BrowserTurn {
         target: Option<RefEntry>,
         receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
-        answering: Option<u64>,
+        answering: Option<u32>,
         command: impl AsyncFnOnce(&Page) -> Result<(), ToolError>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let events = page.page.event_listener().await.ok();
@@ -3023,10 +3029,14 @@ impl PageSession {
             .new_page("about:blank")
             .await
             .map_err(browser_error("browser", "failed to create browser page"))?;
-        let boxes = MessageBoxes::listen(&page).await.map_err(browser_error(
-            "browser",
-            "failed to listen for the page's message boxes",
-        ))?;
+        let boxes = process
+            .listened_pages
+            .listen(&page)
+            .await
+            .map_err(browser_error(
+                "browser",
+                "failed to listen for the page's message boxes",
+            ))?;
         let sites = Arc::new(std::sync::Mutex::new(SiteGate::default()));
         let site_watch = watch_sites(
             &page,
@@ -3064,6 +3074,7 @@ impl PageSession {
             && !value.is_empty()
         {
             let mut gate = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+            gate.entered_secret = true;
             if !gate.typed_secrets.iter().any(|kept| kept == value) {
                 gate.typed_secrets.push(value.to_owned());
             }
@@ -3254,8 +3265,10 @@ impl PageSession {
 
     /// Check the browser's DOM snapshot for visible secret values. After
     /// the browser has entered a secret, unreadable frames also prevent a
-    /// capture. If the whole snapshot fails, there is no evidence that
-    /// its readable content is clear.
+    /// capture, and so they do on the document the person handed back having
+    /// typed a password or a code: one the website goes on to was never given
+    /// it. If the whole snapshot fails, there is no evidence that its readable
+    /// content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
         if self.no_pictures {
@@ -3269,12 +3282,12 @@ impl PageSession {
         let snapshot = CaptureSnapshotParams::new(vec!["visibility".into()]);
         match self.page.execute(snapshot).await {
             Ok(snapshot) => {
-                let typed_secret = !self
+                let entered_secret = self
                     .sites
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .typed_secrets
-                    .is_empty();
+                    .entered_secret;
+                let typed_secret = entered_secret || self.hidden.is_some();
                 snapshot_holds_field(&snapshot.result, &self.kept_fields)
                     || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }
@@ -3351,15 +3364,17 @@ async fn spawn_browser(
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
     let closed = CancellationToken::new();
-    let endpoint = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
-        Ok(()) => devtools
-            .into_address(closed.clone())
-            .await
-            .map_err(pipe_failed),
+    let connected = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
+        Ok(()) => async {
+            let windows = devtools.hold_windows().await?;
+            Ok((devtools.into_address(closed.clone()).await?, windows))
+        }
+        .await
+        .map_err(pipe_failed),
         Err(error) => Err(error),
     };
-    let endpoint = match endpoint {
-        Ok(endpoint) => endpoint,
+    let (endpoint, windows) = match connected {
+        Ok(connected) => connected,
         Err(error) => {
             cleanup_failed_startup_process(
                 child,
@@ -3415,6 +3430,12 @@ async fn spawn_browser(
             return Err(error);
         }
     };
+    let listened_pages = ListenedPages::default();
+    let windows = tokio::spawn(
+        listened_pages
+            .clone()
+            .listen_to_windows(Arc::clone(&browser), windows),
+    );
     Ok(Arc::new(BrowserProcess {
         closed,
         pid: child.pid(),
@@ -3422,7 +3443,9 @@ async fn spawn_browser(
         browser,
         handler: std::sync::Mutex::new(Some(handler)),
         watched_pages,
+        listened_pages,
         _frame_watch: frame_watch,
+        _windows: AbortOnDropHandle::new(windows),
     }))
 }
 

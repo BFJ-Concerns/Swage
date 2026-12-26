@@ -354,6 +354,7 @@ mod tests {
             url_after: Some("https://example.test/form".into()),
             navigated: Some(false),
             message_box: Some(BrowserPageDialog {
+                id: 1,
                 kind: BrowserPageDialogKind::Leaving,
                 message: String::new(),
                 suggestion: None,

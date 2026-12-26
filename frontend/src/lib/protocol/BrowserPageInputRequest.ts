@@ -2,6 +2,7 @@
 import type { BrowserPageInput } from "./BrowserPageInput";
 
 /**
- * Do things on a page, in order: `POST /api/browser-pages/{id}/input`.
+ * Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The
+ * first that cannot be done ends them, and the answer says how far they got.
  */
 export type BrowserPageInputRequest = { inputs: Array<BrowserPageInput>, };

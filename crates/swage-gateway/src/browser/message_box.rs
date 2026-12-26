@@ -4,43 +4,70 @@
 //!
 //! A page showing one answers nothing else until the box is answered. Each
 //! page is listened to from when it opens for as long as it is kept, whoever
-//! is using it, so that a box is there to be told of and answered by the
-//! agent and the person alike.
+//! is using it, and so is each window it opens, so that a box is there to be
+//! told of and answered by the agent and the person alike.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
-use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
-    DialogType, EventFrameNavigated, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
+    DialogType, EventFrameNavigated, EventJavascriptDialogOpening, GetFrameTreeParams,
+    HandleJavaScriptDialogParams,
 };
+use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
+use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use swage_core::secret_masking::mask_record_text;
 use swage_protocol::client::browser_page::{BrowserPageDialog, BrowserPageDialogKind};
-use tokio::sync::watch;
+use tokio::sync::{RwLock, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::debug;
 
+use super::devtools_pipe::OpenedWindow;
 use super::render::{RefEntry, RenderedSnapshot, element_reference, escape_text, tail_truncate};
 use crate::tool::browser::message_box_definition::{LEAVE, LEAVING, SHOWN, STAY};
 
-/// A box a page is showing.
+/// A box a page, or a window it opened, is showing.
 pub(super) struct MessageBox {
-    /// Tells this box from any other of the page's.
-    pub(super) number: u64,
+    /// Tells this box from any other of the page's. A later box has a higher
+    /// one.
+    pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
     /// The address of the document that opened it, a frame's own where it
     /// was one.
     pub(super) url: String,
     /// The page's document when it opened, where that was seen to load.
     pub(super) document: Option<LoaderId>,
+    /// The page or window that is showing it.
+    window: TargetId,
 }
 
-/// The box one page is showing, if any.
+/// The boxes that one page and the windows it has opened are showing. A
+/// window's box holds the page up as its own does: the two run together.
 pub(super) struct MessageBoxes {
+    page: TargetId,
+    /// Oldest first.
+    open: watch::Sender<Vec<Arc<MessageBox>>>,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// How many boxes have opened.
+    boxes: u32,
+    /// The page's document, where it was seen to load.
+    document: Option<LoaderId>,
+    /// The page and each window that is listened to.
+    windows: HashMap<TargetId, Listened>,
+}
+
+struct Listened {
     page: Page,
-    open: Arc<watch::Sender<Option<Arc<MessageBox>>>>,
     _listening: AbortOnDropHandle<()>,
 }
 
@@ -48,63 +75,119 @@ impl MessageBoxes {
     /// Listen for `page`'s boxes, from now until the last use of this is
     /// dropped.
     pub(super) async fn listen(page: &Page) -> Result<Arc<Self>, CdpError> {
+        let boxes = Arc::new(Self {
+            page: page.target_id().clone(),
+            open: watch::Sender::new(Vec::new()),
+            seen: Mutex::default(),
+        });
+        boxes.listen_to(page).await?;
+        Ok(boxes)
+    }
+
+    /// Listen for the boxes of `page`, which is the page itself or a window
+    /// it opened.
+    async fn listen_to(self: &Arc<Self>, page: &Page) -> Result<(), CdpError> {
         let mut navigated = page.event_listener::<EventFrameNavigated>().await?;
         let mut opening = page
             .event_listener::<EventJavascriptDialogOpening>()
             .await?;
-        let open = Arc::new(watch::Sender::new(None));
-        let telling = Arc::clone(&open);
-        let listening = tokio::spawn(async move {
-            let mut document: Option<LoaderId> = None;
-            let mut number = 0;
-            loop {
-                tokio::select! {
-                    // The two kinds of event come apart. A document's own box
-                    // opens after it loads, so the load is always read first.
-                    biased;
-                    Some(event) = navigated.next() => {
-                        if event.frame.parent_id.is_none() {
-                            document = Some(event.frame.loader_id.clone());
+        let window = page.target_id().clone();
+        let boxes = Arc::downgrade(self);
+        let listening = tokio::spawn({
+            let window = window.clone();
+            async move {
+                loop {
+                    let event = tokio::select! {
+                        // The two kinds of event come apart. A document's own
+                        // box opens after it loads, so the load is always
+                        // read first.
+                        biased;
+                        Some(event) = navigated.next() => Happened::Navigated(event),
+                        Some(event) = opening.next() => Happened::Opened(event),
+                        else => Happened::Closed,
+                    };
+                    let Some(boxes) = boxes.upgrade() else { return };
+                    match event {
+                        Happened::Navigated(event) if event.frame.parent_id.is_none() => {
+                            if window == boxes.page {
+                                boxes.seen().document = Some(event.frame.loader_id.clone());
+                            }
                             // A box goes with the document it was on.
-                            telling.send_if_modified(|open| open.take().is_some());
+                            boxes.close_on(&window);
+                        }
+                        Happened::Navigated(_) => {}
+                        Happened::Opened(event) => boxes.show(&window, &event),
+                        Happened::Closed => {
+                            boxes.close_on(&window);
+                            boxes.seen().windows.remove(&window);
+                            return;
                         }
                     }
-                    Some(event) = opening.next() => {
-                        number += 1;
-                        telling.send_replace(Some(Arc::new(MessageBox {
-                            number,
-                            shown: shown(&event),
-                            url: event.url.clone(),
-                            document: document.clone(),
-                        })));
-                    }
-                    else => break,
                 }
             }
         });
-        Ok(Arc::new(Self {
-            page: page.clone(),
-            open,
-            _listening: AbortOnDropHandle::new(listening),
-        }))
+        self.seen().windows.insert(
+            window,
+            Listened {
+                page: page.clone(),
+                _listening: AbortOnDropHandle::new(listening),
+            },
+        );
+        Ok(())
     }
 
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn show(&self, window: &TargetId, event: &EventJavascriptDialogOpening) {
+        let (number, document) = {
+            let mut seen = self.seen();
+            seen.boxes += 1;
+            (seen.boxes, seen.document.clone())
+        };
+        let opened = Arc::new(MessageBox {
+            number,
+            shown: shown(number, event),
+            url: event.url.clone(),
+            document,
+            window: window.clone(),
+        });
+        self.open.send_modify(|open| {
+            open.retain(|other| other.window != *window);
+            open.push(opened);
+        });
+    }
+
+    fn close_on(&self, window: &TargetId) {
+        self.close(|open| open.window == *window);
+    }
+
+    fn close(&self, closed: impl Fn(&MessageBox) -> bool) {
+        self.open.send_if_modified(|open| {
+            let before = open.len();
+            open.retain(|open| !closed(open));
+            open.len() != before
+        });
+    }
+
+    /// The box to answer next: the newest.
     pub(super) fn now(&self) -> Option<Arc<MessageBox>> {
-        self.open.borrow().clone()
+        self.open.borrow().last().cloned()
     }
 
-    /// Resolves with the box the page is showing, once it is showing one
-    /// other than the one numbered `besides`.
-    pub(super) async fn opens(&self, besides: Option<u64>) -> Arc<MessageBox> {
+    /// Resolves with the box to answer next, once there is one that opened
+    /// after the one numbered `after`.
+    pub(super) async fn opens(&self, after: Option<u32>) -> Arc<MessageBox> {
         let mut open = self.open.subscribe();
         let found = open
             .wait_for(|open| {
-                open.as_ref()
-                    .is_some_and(|open| Some(open.number) != besides)
+                open.last()
+                    .is_some_and(|open| after.is_none_or(|after| open.number > after))
             })
             .await
             .ok()
-            .and_then(|open| open.clone());
+            .and_then(|open| open.last().cloned());
         match found {
             Some(open) => open,
             None => std::future::pending().await,
@@ -125,32 +208,129 @@ impl MessageBoxes {
     }
 
     /// Answer the box numbered `number`, with the `text` entered where it
-    /// asks for some. [`CdpError::Chrome`] says that no box was there.
+    /// asks for some. Gives whether it was still there to be answered.
     pub(super) async fn answer(
         &self,
-        number: u64,
+        number: u32,
         accept: bool,
         text: Option<String>,
-    ) -> Result<(), CdpError> {
+    ) -> Result<bool, CdpError> {
+        let window = self
+            .open
+            .borrow()
+            .iter()
+            .find(|open| open.number == number)
+            .map(|open| open.window.clone());
+        let page = window.and_then(|window| {
+            let seen = self.seen();
+            seen.windows.get(&window).map(|window| window.page.clone())
+        });
+        let Some(page) = page else {
+            return Ok(false);
+        };
         let mut answer = HandleJavaScriptDialogParams::new(accept);
         answer.prompt_text = text;
-        let answered = self.page.execute(answer).await.map(drop);
-        if matches!(answered, Ok(()) | Err(CdpError::Chrome(_))) {
-            // The page may have opened its next one already.
-            self.open.send_if_modified(|open| {
-                let answered = open.as_ref().is_some_and(|open| open.number == number);
-                if answered {
-                    *open = None;
-                }
-                answered
-            });
-        }
-        answered
+        let answered = match page.execute(answer).await {
+            Ok(_) => true,
+            // No box is showing.
+            Err(CdpError::Chrome(_)) => false,
+            Err(error) => return Err(error),
+        };
+        // The page may have opened its next one already.
+        self.close(|open| open.number == number);
+        Ok(answered)
     }
 }
 
-fn shown(event: &EventJavascriptDialogOpening) -> BrowserPageDialog {
+enum Happened {
+    Navigated(Arc<EventFrameNavigated>),
+    Opened(Arc<EventJavascriptDialogOpening>),
+    Closed,
+}
+
+/// The pages whose boxes are listened to, so that a window's are heard with
+/// those of the page that opened it.
+#[derive(Clone, Default)]
+pub(super) struct ListenedPages(Arc<Mutex<HashMap<TargetId, Weak<MessageBoxes>>>>);
+
+/// How long a window is held for it to be listened to. One that takes longer
+/// goes on unheard, rather than not at all.
+const WINDOW_HELD: Duration = Duration::from_secs(5);
+
+impl ListenedPages {
+    /// Listen for the boxes of `page` and of the windows it opens.
+    pub(super) async fn listen(&self, page: &Page) -> Result<Arc<MessageBoxes>, CdpError> {
+        let boxes = MessageBoxes::listen(page).await?;
+        self.keep(page, &boxes);
+        Ok(boxes)
+    }
+
+    fn keep(&self, page: &Page, boxes: &Arc<MessageBoxes>) {
+        let mut pages = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pages.retain(|_, boxes| boxes.strong_count() > 0);
+        pages.insert(page.target_id().clone(), Arc::downgrade(boxes));
+    }
+
+    fn of(&self, page: &TargetId) -> Option<Arc<MessageBoxes>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(page)?
+            .upgrade()
+    }
+
+    /// Listen to each window as it is opened, until the browser is gone.
+    pub(super) async fn listen_to_windows(
+        self,
+        browser: Arc<RwLock<Browser>>,
+        mut opened: mpsc::UnboundedReceiver<OpenedWindow>,
+    ) {
+        let mut listening = JoinSet::new();
+        while let Some(window) = opened.recv().await {
+            while listening.try_join_next().is_some() {}
+            let pages = self.clone();
+            let browser = Arc::clone(&browser);
+            listening.spawn(async move {
+                let heard =
+                    tokio::time::timeout(WINDOW_HELD, pages.listen_to_window(&browser, &window));
+                match heard.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        debug!(%error, "a window's message boxes could not be listened for");
+                    }
+                    Err(_) => debug!("a window was not ready to be listened to in time"),
+                }
+            });
+        }
+    }
+
+    async fn listen_to_window(
+        &self,
+        browser: &RwLock<Browser>,
+        window: &OpenedWindow,
+    ) -> Result<(), CdpError> {
+        // A page of nobody's, as one Chromium opened itself.
+        let Some(boxes) = self.of(&window.opener) else {
+            return Ok(());
+        };
+        let page = loop {
+            // The client lists a window once it has begun to set it up.
+            match browser.read().await.get_page(window.window.clone()).await {
+                Ok(page) => break page,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        self.keep(&page, &boxes);
+        boxes.listen_to(&page).await?;
+        // The client takes a page's requests in order, so it is listening
+        // once it has answered one.
+        page.execute(GetFrameTreeParams::default()).await.map(drop)
+    }
+}
+
+fn shown(number: u32, event: &EventJavascriptDialogOpening) -> BrowserPageDialog {
     BrowserPageDialog {
+        id: number,
         kind: match event.r#type {
             DialogType::Alert => BrowserPageDialogKind::Alert,
             DialogType::Confirm => BrowserPageDialogKind::Confirm,
@@ -176,7 +356,7 @@ pub(super) enum BoxPart {
 
 /// A box as an agent was last shown it.
 pub(super) struct ToldBox {
-    pub(super) number: u64,
+    pub(super) number: u32,
     /// What stands in the box's field. No outline shows a secret in it.
     pub(super) reply: String,
     parts: Vec<(BoxPart, RefEntry)>,
@@ -312,12 +492,14 @@ mod tests {
         MessageBox {
             number: 3,
             shown: BrowserPageDialog {
+                id: 3,
                 kind,
                 message: message.into(),
                 suggestion: None,
             },
             url: "https://example.test/".into(),
             document: None,
+            window: TargetId::new("page"),
         }
     }
 

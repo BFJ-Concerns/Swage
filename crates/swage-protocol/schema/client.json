@@ -652,6 +652,12 @@
     "BrowserPageDialog": {
       "description": "A message a page is showing through the browser.",
       "properties": {
+        "id": {
+          "description": "Tells this message from any other of the page's, for the answer to\nname it by.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "kind": {
           "$ref": "#/$defs/BrowserPageDialogKind"
         },
@@ -667,6 +673,7 @@
         }
       },
       "required": [
+        "id",
         "kind",
         "message"
       ],
@@ -793,8 +800,14 @@
           "type": "object"
         },
         {
-          "description": "Type where the page's cursor is.",
+          "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it.",
           "properties": {
+            "into": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "text",
               "type": "string"
@@ -925,10 +938,15 @@
           "type": "object"
         },
         {
-          "description": "Answer the message the page is showing.",
+          "description": "Answer the message named `id`. One that has closed takes no answer, and\nneither does the one that came after it.",
           "properties": {
             "accept": {
               "type": "boolean"
+            },
+            "id": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
             },
             "kind": {
               "const": "answer_dialog",
@@ -944,6 +962,7 @@
           },
           "required": [
             "kind",
+            "id",
             "accept"
           ],
           "type": "object"
@@ -982,7 +1001,7 @@
       ]
     },
     "BrowserPageInputRequest": {
-      "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`.",
+      "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The\nfirst that cannot be done ends them, and the answer says how far they got.",
       "properties": {
         "inputs": {
           "items": {
@@ -993,6 +1012,35 @@
       },
       "required": [
         "inputs"
+      ],
+      "type": "object"
+    },
+    "BrowserPageInputResponse": {
+      "description": "How far the inputs of a [`BrowserPageInputRequest`] got, so that only what\nthe page did not take is done again.",
+      "properties": {
+        "done": {
+          "description": "How many of them the page took whole, from the first.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stopped": {
+          "description": "Why the rest were not carried out, in words for the person. Absent\nwhere all of them were.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "typed": {
+          "description": "Where the one after those is a `text`, how many of its characters the\npage took, counted as Unicode code points.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "done",
+        "typed"
       ],
       "type": "object"
     },
@@ -2025,7 +2073,7 @@
       "description": "The person is done with a page: `POST /api/browser-pages/{id}/close`.",
       "properties": {
         "finished": {
-          "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands. Otherwise the page closes\nand the agent is told that it was not done.",
+          "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands, unless the website is\nshowing a message or a window of its own, which has to be dealt with\nfirst. Otherwise the page closes and the agent is told that it was not\ndone.",
           "type": "boolean"
         }
       },
@@ -19704,6 +19752,9 @@
     "browser_page_input": {
       "$ref": "#/$defs/BrowserPageInputRequest"
     },
+    "browser_page_input_response": {
+      "$ref": "#/$defs/BrowserPageInputResponse"
+    },
     "browser_page_view": {
       "$ref": "#/$defs/BrowserPageView"
     },
@@ -20337,6 +20388,7 @@
     "browser_page_view_query",
     "browser_page_view",
     "browser_page_input",
+    "browser_page_input_response",
     "close_browser_page",
     "pending_questions",
     "answer_pending_question",
