@@ -1132,7 +1132,7 @@
     margin-top: var(--space-2);
   }
 
-  /* Notices about something that just failed sit over the page, bottom centre. */
+  /* Several notices can outgrow the screen together, even if each fits. */
   .toasts {
     position: fixed;
     bottom: var(--space-5);
@@ -1142,7 +1142,10 @@
     display: grid;
     gap: var(--space-2);
     width: min(34rem, calc(100vw - 2rem));
-    pointer-events: none;
+    grid-auto-rows: max-content;
+    max-height: 70dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .toast {
@@ -1152,7 +1155,14 @@
     padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
     border-left: 2px solid var(--error);
     font-size: var(--font-body-sm);
-    pointer-events: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .toast .icon-btn {
+    position: sticky;
+    top: var(--space-2);
+    align-self: flex-start;
+    flex-shrink: 0;
   }
 
   .toast span,
@@ -1169,6 +1179,5 @@
   .toast-text {
     display: grid;
     gap: var(--space-1);
-    overflow-wrap: anywhere;
   }
 </style>
