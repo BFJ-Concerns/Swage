@@ -133,15 +133,14 @@ async fn evaluate_run_gate(
         .unwrap_or_default();
     let prompt = build_run_gate_prompt(&request.criteria, &events);
     let provider = crate::startup::catalogue_entry_provider(state, &config, &entry_key).await;
-    // The check runs in no session. It is the work of whichever session
-    // dispatched the run, and is recorded as that session's.
-    let dispatched_by = crate::workflow::dispatching_session(state, &run)
+    // The run keeps its ancestry even if the dispatching session is gone.
+    let behind = crate::work_behind::of_workers_run(state, run_id)
         .await
         .map_err(|error| gate_error(error.to_string()))?;
-    let made_for = crate::model_calls::outside_a_session(
+    let made_for = crate::model_calls::outside_a_session_for_any(
         state,
         swage_provider::attribution::ModelCallPurpose::WorkflowWakeCheck,
-        dispatched_by,
+        &behind.sessions,
     )
     .await;
     let completion = swage_provider::attribution::made_for(

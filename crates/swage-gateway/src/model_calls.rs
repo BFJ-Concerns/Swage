@@ -14,7 +14,7 @@
 //! that belong to none, so those can still be found.
 //!
 //! A call made outside any session is recorded under the session whose
-//! work set it going where one did ([`outside_a_session`]): a workflow
+//! work set it going where one did ([`outside_a_session_for_any`]): a workflow
 //! run's wake check under the session that dispatched the run, a
 //! schedule's check under the conversation the schedule returns to.
 //!
@@ -53,21 +53,6 @@ const MODEL_CALL_PAGE_DEFAULT: usize = 100;
 
 /// Microcents in a US dollar, the unit a provider reports a call's cost in.
 const MICROCENTS_PER_DOLLAR: f64 = 100_000_000.0;
-
-/// What a call made outside any session is for, named as the work of
-/// `session` where that session set it going and is still stored. A
-/// session that has since been deleted is not named: its record went with
-/// it, and a call recorded under it would be refused.
-pub(crate) async fn outside_a_session(
-    state: &AppState,
-    purpose: ModelCallPurpose,
-    session: Option<Uuid>,
-) -> MadeFor {
-    match session {
-        Some(session) => outside_a_session_for_any(state, purpose, &[session]).await,
-        None => MadeFor::outside_a_session(purpose, None),
-    }
-}
 
 /// What a call made outside any session is for, named as the work of the
 /// first session in `candidates` that is still stored. Used where a call
@@ -730,15 +715,15 @@ mod tests {
         let purpose = ModelCallPurpose::WorkflowWakeCheck;
 
         assert_eq!(
-            outside_a_session(&state, purpose, Some(conversation)).await,
+            outside_a_session_for_any(&state, purpose, &[conversation]).await,
             MadeFor::outside_a_session(purpose, Some(conversation))
         );
         assert_eq!(
-            outside_a_session(&state, purpose, Some(Uuid::new_v4())).await,
+            outside_a_session_for_any(&state, purpose, &[Uuid::new_v4()]).await,
             MadeFor::outside_a_session(purpose, None)
         );
         assert_eq!(
-            outside_a_session(&state, purpose, None).await,
+            outside_a_session_for_any(&state, purpose, &[]).await,
             MadeFor::outside_a_session(purpose, None)
         );
         assert_eq!(

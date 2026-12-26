@@ -736,3 +736,25 @@ async fn only_the_controls_without_an_ending_are_ended_when_the_gateway_starts()
         assert_eq!(endings[0].metadata["outcome"], outcome);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_check_keeps_the_conversation_after_its_dispatcher_is_deleted() {
+    use swage_provider::attribution::{MadeFor, ModelCallPurpose};
+    let on = Installation::new().await;
+    let parent = on.conversation().await;
+    let child = on
+        .open(SessionOrigin::Delegation {
+            parent_session_id: parent,
+        })
+        .await;
+    let run = on.run_from(Some(child)).await;
+    on.delete(child).await;
+    let purpose = ModelCallPurpose::WorkflowWakeCheck;
+    let behind = of_workers_run(&on.state, run.id)
+        .await
+        .expect("retained ancestry");
+    assert_eq!(
+        crate::model_calls::outside_a_session_for_any(&on.state, purpose, &behind.sessions).await,
+        MadeFor::outside_a_session(purpose, Some(parent))
+    );
+}
