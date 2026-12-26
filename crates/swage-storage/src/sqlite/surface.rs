@@ -612,6 +612,7 @@ impl SurfaceStore for SqliteStorage {
                     changed: false,
                 }));
             }
+            audit.summary = format!("{}: {}", audit.summary, entry.name);
             audit.metadata["name"] = serde_json::json!(&entry.name);
             audit.metadata["description"] = serde_json::json!(&entry.description);
             audit.metadata["tags"] = serde_json::json!(&entry.tags);
@@ -1527,6 +1528,7 @@ mod tests {
             .iter()
             .find(|event| event.metadata["name"] == "Morning standup")
             .expect("the second change records the entry's new name");
+        assert_eq!(second.summary, "library entry changed: Morning standup");
         assert_eq!(second.metadata["prior"]["name"], "Standup");
         assert_eq!(
             second.metadata["prior"]["tags"],

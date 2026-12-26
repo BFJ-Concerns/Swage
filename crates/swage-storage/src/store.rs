@@ -2574,7 +2574,8 @@ pub trait SurfaceStore: Send + Sync {
     /// that two changes arriving together each leave a true record: the
     /// name, description and tags it now has are written to
     /// `audit.metadata` under those names, and the ones it had under
-    /// `prior`. Where the entry already has everything asked for, nothing
+    /// `prior`. The summary ends with the resulting name.
+    /// Where the entry already has everything asked for, nothing
     /// is written or recorded. `None` when there is no such entry.
     async fn update_library_entry(
         &self,

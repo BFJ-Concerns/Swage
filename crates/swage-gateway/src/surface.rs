@@ -383,6 +383,13 @@ pub async fn library_entry_response(
     entry_id: Uuid,
 ) -> Result<LibraryEntryResponse, GatewayError> {
     let entry = entry_or_invalid(state.storage.as_ref(), entry_id).await?;
+    describe_library_entry(state, entry).await
+}
+
+async fn describe_library_entry(
+    state: &AppState,
+    entry: LibraryEntry,
+) -> Result<LibraryEntryResponse, GatewayError> {
     let origin = state.topic_store.get(entry.origin_topic_id).await?;
     let modules = state.storage.list_library_entry_modules(entry.id).await?;
     Ok(LibraryEntryResponse {
@@ -423,7 +430,6 @@ pub async fn update_library_entry(
     author: impl Into<Author<'_>>,
 ) -> Result<LibraryEntryResponse, GatewayError> {
     let author = author.into();
-    let entry = entry_or_invalid(state.storage.as_ref(), entry_id).await?;
     let name = request.name.as_deref().map(str::trim);
     if name.is_some_and(str::is_empty) {
         return Err(GatewayError::ValidationError(
@@ -441,10 +447,9 @@ pub async fn update_library_entry(
         id: Uuid::new_v4().to_string(),
         session_id: None,
         entity_kind: "surface_library_entry".into(),
-        entity_id: entry.id.to_string(),
+        entity_id: entry_id.to_string(),
         event_kind: "surface_library_entry_updated".into(),
-        // The name this request gives the entry, or the one it was asked by.
-        summary: format!("library entry changed: {}", name.unwrap_or(&entry.name)),
+        summary: "library entry changed".into(),
         // Who made the change; the store adds what the entry had and has.
         metadata: author.signed(json!({})),
     };
@@ -455,21 +460,18 @@ pub async fn update_library_entry(
     };
     let update = state
         .storage
-        .update_library_entry(entry.id, change, audit)
+        .update_library_entry(entry_id, change, audit)
         .await?
         .ok_or_else(|| {
-            GatewayError::Storage(StorageError::NotFound {
-                entity: "surface library entry".into(),
-                id: entry_id.to_string(),
-            })
+            GatewayError::ValidationError(format!("no library entry with id {entry_id}"))
         })?;
     if update.changed {
         let _ = state
             .broadcast
-            .send(ServerEvent::LibraryUpdated { entry_id: entry.id });
+            .send(ServerEvent::LibraryUpdated { entry_id });
     }
 
-    library_entry_response(state, entry.id).await
+    describe_library_entry(state, update.entry).await
 }
 
 pub async fn delete_library_entry(
