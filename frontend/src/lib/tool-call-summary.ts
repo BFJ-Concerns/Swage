@@ -31,6 +31,15 @@ export interface ToolRunSummary {
   durationMs: number | null;
 }
 
+/** Count from the call's start, even in a view opened part-way through. */
+export function countCallSeconds(start: number | undefined, show: (seconds: number) => void): () => void {
+  const began = start ?? Date.now();
+  const count = () => show(Math.max(0, Math.floor((Date.now() - began) / 1_000)));
+  count();
+  const timer = setInterval(count, 1_000);
+  return () => clearInterval(timer);
+}
+
 /** The innermost active call, including a tool invoked by another tool. */
 export function runningTool(calls: readonly ToolCallView[]): ToolCallView | null {
   const active = calls.findLast((call) => call.status == null);

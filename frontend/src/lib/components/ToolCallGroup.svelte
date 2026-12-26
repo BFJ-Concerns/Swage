@@ -14,7 +14,7 @@
   import ToolCallDisplay, { OPENED_INSIDE_CONTEXT } from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
   import {
-    didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
+    countCallSeconds, didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
   } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
@@ -80,11 +80,7 @@
   let elapsedSeconds = $state(0);
   $effect(() => {
     if (runningId === undefined) return;
-    const began = runningSince ?? Date.now();
-    const count = () => { elapsedSeconds = Math.max(0, Math.floor((Date.now() - began) / 1_000)); };
-    count();
-    const timer = setInterval(count, 1_000);
-    return () => clearInterval(timer);
+    return countCallSeconds(runningSince, (seconds) => { elapsedSeconds = seconds; });
   });
 </script>
 

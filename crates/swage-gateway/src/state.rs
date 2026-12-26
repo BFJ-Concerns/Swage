@@ -1559,14 +1559,6 @@ mod tests {
     fn what_began_is_sent_again_saying_how_long_ago_it_did() {
         let mut turn = RunningTurn::new(Uuid::new_v4());
         let began = [
-            ServerEvent::ToolStart {
-                call_id: "read".into(),
-                tool: "file_read".into(),
-                arguments: "{}".into(),
-                parent_call_id: None,
-                summary: None,
-                began_ms_ago: None,
-            },
             ServerEvent::TurnStarted {
                 turn_id: turn.turn_id,
                 thread_id: Uuid::new_v4(),
@@ -1587,6 +1579,14 @@ mod tests {
             ServerEvent::ToolPreparing {
                 index: 0,
                 tool: "file_read".into(),
+                began_ms_ago: None,
+            },
+            ServerEvent::ToolStart {
+                call_id: "read".into(),
+                tool: "file_read".into(),
+                arguments: serde_json::json!({}),
+                parent_call_id: None,
+                summary: None,
                 began_ms_ago: None,
             },
         ];
@@ -1611,7 +1611,14 @@ mod tests {
             serde_json::json!({ "type": "context_compaction", "active": false })
         );
         let replay: Vec<ServerEvent> = turn.replay().collect();
-        assert_eq!(replay.len(), 5);
+        assert_eq!(replay.len(), began.len() + 1);
+        assert!(replay.iter().any(|frame| matches!(
+            frame,
+            ServerEvent::ToolStart {
+                began_ms_ago: Some(_),
+                ..
+            }
+        )));
         assert!(matches!(
             replay[0],
             ServerEvent::TurnStarted {

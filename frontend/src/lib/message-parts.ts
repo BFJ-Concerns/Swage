@@ -226,32 +226,30 @@ export function endingOnPassage(drawn: DrawnPart[]): DrawnPart[] {
  * hang under a call it holds itself, is not drawn.
  */
 export function nestCalls(calls: readonly ToolCallView[]): ToolCallView[] {
-  const enclosing = (index: number): number => {
-    const parent = calls[index].parent_call_id;
-    for (let other = index - 1; other >= 0; other--) {
-      if (calls[other].call_id === parent) return other;
-    }
-    return calls.findIndex((call, other) => other > index && call.call_id === parent);
-  };
-  const owners = calls.map((call, index) => call.parent_call_id ? enclosing(index) : -1);
-  // Whether following the owners from `index` ends at a call that names no
-  // parent. The walk is bounded, so calls that name each other end it.
-  const reachesTop = (index: number): boolean => {
-    let at = index;
-    for (let steps = 0; steps <= calls.length; steps++) {
-      if (!calls[at].parent_call_id) return true;
-      at = owners[at];
-      if (at < 0) return false;
-    }
-    return false;
-  };
-  const made = new Map<number, number[]>();
+  const next = new Map<string, number>();
+  const following: (number | undefined)[] = [];
+  for (let index = calls.length - 1; index >= 0; index--) {
+    const call = calls[index];
+    if (call.parent_call_id) following[index] = next.get(call.parent_call_id);
+    next.set(call.call_id, index);
+  }
+  const latest = new Map<string, number>();
+  const children = new Map<number, number[]>();
   calls.forEach((call, index) => {
-    if (!call.parent_call_id || !reachesTop(index)) return;
-    made.set(owners[index], [...(made.get(owners[index]) ?? []), index]);
+    if (call.parent_call_id) {
+      const owner = latest.get(call.parent_call_id) ?? following[index];
+      if (owner !== undefined) {
+        const siblings = children.get(owner);
+        if (siblings) siblings.push(index);
+        else children.set(owner, [index]);
+      }
+    }
+    latest.set(call.call_id, index);
   });
+  // Each child has at most one parent. Starting only at roots leaves
+  // orphans and cycles unreachable.
   const hung = (index: number): ToolCallView => {
-    const nested = made.get(index);
+    const nested = children.get(index);
     return nested
       ? { ...calls[index], sub_calls: [...(calls[index].sub_calls ?? []), ...nested.map(hung)] }
       : calls[index];

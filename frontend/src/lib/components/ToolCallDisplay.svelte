@@ -23,10 +23,10 @@
 
 <script lang="ts">
   import type { ToolCallView } from "../types";
-  import { getContext, onDestroy, untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { childLeftIncomplete, childWasStopped, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
-  import { durationWords } from "../tool-call-summary";
+  import { countCallSeconds, durationWords } from "../tool-call-summary";
   import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
@@ -79,9 +79,6 @@
 
   // Elapsed seconds displayed while the call is in-progress.
   let elapsedSeconds = $state(0);
-
-  // Timer handle — only active while isLive and no result yet.
-  let timer: ReturnType<typeof setInterval> | null = null;
 
   // ---- Derived values -------------------------------------------------------
 
@@ -206,28 +203,9 @@
 
   // ---- Elapsed timer --------------------------------------------------------
 
-  // When the call began, where the page knows: a call found already
-  // running, on coming back to its conversation, shows its own time.
-  const beganAt = $derived(toolCall.started_at_ms);
-
   $effect(() => {
-    // One count at a time: an earlier one ends when the call does, or when
-    // the page learns a different start for it.
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
     if (!isInProgress) return;
-    const began = beganAt ?? Date.now();
-    const count = () => {
-      elapsedSeconds = Math.max(0, Math.floor((Date.now() - began) / 1_000));
-    };
-    count();
-    timer = setInterval(count, 1_000);
-  });
-
-  onDestroy(() => {
-    if (timer !== null) clearInterval(timer);
+    return countCallSeconds(toolCall.started_at_ms, (seconds) => { elapsedSeconds = seconds; });
   });
 
   // ---- Helpers --------------------------------------------------------------
