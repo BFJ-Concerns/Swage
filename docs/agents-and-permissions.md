@@ -279,7 +279,8 @@ the conversation it came from is deleted.
 `surface` lists and reads any conversation's surfaces and the surface library,
 and makes the changes the surface panel and the library make: create and
 rename a surface, write, move and remove its modules, leave, edit, resolve and
-delete notes, save a surface to the library and delete a library entry. A note
+delete notes, save a surface to the library, change a library entry's name,
+description or tags, and delete a library entry. A note
 it leaves or edits is recorded as that agent's.
 
 `workflow` lists a topic's saved workflows and reads one with its script, so

@@ -18,7 +18,8 @@
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
-    addDraftPictures, draftOf, drafts, moveDraft, removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
+    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, moveDraft, removeDraftPictures,
+    UNSTARTED_SESSION, writeDraftText,
     type DraftPicture,
   } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
@@ -104,6 +105,9 @@
   const modelLabels = $derived(labelModels(modelOptions, modelNames));
   const stream = $derived(store?.streamFor?.(sessionId));
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
+  const awaitingFirstSend = $derived(Boolean(
+    stream?.unansweredRequest && stream.awaitingConnection.has(stream.unansweredRequest),
+  ));
   const stopping = $derived(stream?.stopRequested ?? false);
 
   // A session this composer is creating: until the creation settles, what
@@ -161,10 +165,15 @@
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
     refusal = { sessionId, threadId, reason: send.reason };
-    writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
-    addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
+    const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
-    })));
+    }));
+    appendToDraft(
+      draftKey,
+      send.content,
+      pictures,
+      send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
+    );
     store?.takeRefusedSend?.(sessionId, send.client_id);
   }
 
@@ -259,7 +268,7 @@
       listingFailure = null;
     } catch (error) {
       // Not something the person did: said beside the list, not as an alert.
-      if (generation === attachmentGeneration) listingFailure = `Could not list this session's files: ${describe(error, "the gateway did not answer")}`;
+      if (generation === attachmentGeneration) listingFailure = `Could not load this session's files: ${describe(error, "the gateway did not answer")}`;
     } finally {
       materialReads -= 1;
       rereadStaleMaterials();
@@ -305,7 +314,7 @@
   // for them when the composer stands on none.
   async function targetSession(): Promise<string | null> {
     if (sessionId) return sessionId;
-    if (!canAttach) throw new Error("Choose an available model to start a conversation for this attachment.");
+    if (!canAttach) throw new Error("Choose a model to start a session for this attachment.");
     creatingSession = true;
     const created = await store?.ensureConversation?.(offeredOverride || null, selectedAgentId || null, selectedEffort || null) ?? null;
     await tick();
@@ -354,7 +363,7 @@
           if (body.includes("\u0000")) throw new Error("Choose a text file or a PNG or JPEG image.");
           target ??= await targetSession();
           if (generation !== attachmentGeneration) return;
-          if (!target) throw new Error("Could not create a session for the file. Please try again.");
+          if (!target) throw new Error("Could not start a session for the file. Try again.");
           await register(generation, target, file.name, file.name, file, body);
         } catch (error) {
           errors.push(`${name}: ${describe(error, "Could not attach the file.")}`);
@@ -381,10 +390,10 @@
         !(file.webkitRelativePath || file.name).split("/").some((segment) => segment.startsWith(".")));
       skipped += files.length - candidates.length;
       if (candidates.length > FOLDER_FILE_LIMIT) {
-        throw new Error(`That folder holds ${candidates.length} files; attach a folder of at most ${FOLDER_FILE_LIMIT}.`);
+        throw new Error(`That folder has ${candidates.length} files; the limit is ${FOLDER_FILE_LIMIT}.`);
       }
       const target = await targetSession();
-      if (!target) throw new Error("Could not create a session for the folder. Please try again.");
+      if (!target) throw new Error("Could not start a session for the folder. Try again.");
       for (const file of candidates) {
         if (generation !== attachmentGeneration) return;
         if (file.size > MATERIAL_BYTE_LIMIT || file.size === 0) { skipped += 1; continue; }
@@ -523,7 +532,7 @@
     const served = choices?.served_default;
     if (served) return switchOn ? (served === "off" ? "Reasoning off" : "On") : effortLabels[served];
     if (choices && !switchOn && choices.levels.length === 0) return "no effort setting";
-    return "not known";
+    return "unknown";
   });
   // Whether sending makes the model chosen in the composer the session's
   // own, as the gateway does where the message names a model other than the
@@ -665,12 +674,12 @@
     }
   });
 
-  const EFFORT_CHANGING = "The effort is still changing. Send again once it has.";
+  const EFFORT_CHANGING = "Still updating reasoning effort. Send again in a moment.";
 
   export function sendBlockedReason(): string | null {
     if (closed) return closed;
     if (topicConfigurationError) return topicConfigurationError;
-    if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
+    if (hasNoConfiguredModels) return "Enable a model in Settings before sending.";
     if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
     if (effortChanging) return EFFORT_CHANGING;
     return null;
@@ -712,21 +721,26 @@
     const sentFrom = draftKey;
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
+    const retryOf = draft.retry && draft.retry.threadId === threadId ? draft.retry.turnId : undefined;
     const clearSentDraft = () => {
       removeDraftPictures(sentFrom, sentImages);
       if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
+      clearDraftRetry(sentFrom);
       refusal = null;
       textarea?.focus();
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
+    const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
     if (!sessionId) creatingSession = true;
-    const result = sendRequest(text, attachments);
+    const result = sendRequest(prompt, attachments);
     stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
-        await tick();
+        // Clear the sent draft immediately before yielding to a tick so an
+        // immediate reload cannot find the sent text still in the box.
         if (sentTo) clearSentDraft();
+        await tick();
         settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
@@ -813,7 +827,11 @@
       onfocus={() => { dismissed = false; trackCaret(); }}
       bind:this={textarea}
       bind:value={() => content, (value) => writeDraftText(draftKey, value)}
-      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
+      placeholder={awaitingFirstSend
+        ? "Write another message. It waits until the connection returns."
+        : isStreamingHere
+          ? "Write the next message (sends when this turn ends)."
+          : "Write a message. Type / for skills. Shift+Enter for a new line."}
       rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
@@ -862,7 +880,7 @@
       </ul>
     {/if}
     {#if pendingReads > 0}<p class="feedback" role="status">Attaching…</p>{/if}
-    {#if effortChanging}<p class="feedback" role="status">Changing the effort…</p>{/if}
+    {#if effortChanging}<p class="feedback" role="status">Updating effort…</p>{/if}
     {#if attachmentNotice}<p class="feedback" role="status">{attachmentNotice}</p>{/if}
     {#if listingFailure}<p class="feedback" role="status">{listingFailure}</p>{/if}
     {#if attachmentError}<p class="feedback bad" role="alert">{attachmentError}</p>{/if}
@@ -888,7 +906,7 @@
         </span>
       </div>
     {/if}
-    {#if effortError}<p class="feedback bad" role="alert">The effort was not changed: {effortError}</p>{/if}
+    {#if effortError}<p class="feedback bad" role="alert">Could not change effort: {effortError}</p>{/if}
     {#if stopError}
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
@@ -916,8 +934,8 @@
       </p>
     {:else if hasNoConfiguredModels}
       <p class="feedback model-guidance">
-        No chat models are available.
-        <button type="button" class="text-btn" onclick={() => onNavigate?.("/settings/providers")}>Check the model catalogue in Settings</button>.
+        No models are enabled.
+        <button type="button" class="text-btn" onclick={() => onNavigate?.("/settings/providers")}>Configure a provider in Settings</button>.
       </p>
     {/if}
 
@@ -939,10 +957,10 @@
               chooseEffort(value);
             }}
             aria-label="Effort"
-            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${noEffortSent ? ". Nothing says what this model's default is: Swage sends no effort, and the model reasons as its provider has it" : ""}`}
+            title={`${sessionId ? "How hard the model reasons, from the next reply on" : "How hard the model reasons"}${noEffortSent ? ". This model's default is unknown, so Swage sends no effort setting and uses the provider's default" : ""}`}
             disabled={!store || (!sessionId && isStreamingHere)}
           >
-            <option value="">Model's default ({defaultEffortWords})</option>
+            <option value="">Model default ({defaultEffortWords})</option>
             {#if unofferedEffort}
               <option value={unofferedEffort} disabled>{effortLabels[unofferedEffort]} ({choices ? "not offered by this model" : "this model's levels are unknown"})</option>
             {/if}
@@ -984,7 +1002,9 @@
               class="btn small primary reactive action queue"
               onclick={send}
               disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
-              title="Hold this message and send it when the turn ends"
+              title={awaitingFirstSend
+                ? "Wait and send this message once the connection returns"
+                : "Hold this message and send it when the turn ends"}
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
         {:else}

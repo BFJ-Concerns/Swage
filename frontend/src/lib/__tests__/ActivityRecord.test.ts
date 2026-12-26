@@ -59,7 +59,7 @@ describe("ActivityRecord", () => {
     await vi.waitFor(() => expect(document.querySelector('section[aria-label="Model calls"]')).not.toBeNull());
     expect(buttonNamed("Model calls")?.getAttribute("aria-pressed")).toBe("true");
     await vi.waitFor(() => expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: "session-1", limit: 100 }));
-    await vi.waitFor(() => expect(document.body.textContent).toContain("This session has caused no model call."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls for this session."));
   });
 
   it("names the whole record and renders configuration, tool, surface and knowledge events", async () => {
@@ -151,10 +151,10 @@ describe("ActivityRecord", () => {
     expect(buttonNamed("Show older events")).toBeUndefined();
 
     const form = document.querySelector('form[aria-label="Narrow the events"]') as HTMLFormElement;
-    const kindInput = inputLabelled(form, "Kind of event");
+    const kindInput = inputLabelled(form, "Event type");
     kindInput.value = "surface_annotation_created";
     kindInput.dispatchEvent(new Event("input", { bubbles: true }));
-    const sessionInput = inputLabelled(form, "Session id");
+    const sessionInput = inputLabelled(form, "Session ID");
     sessionInput.value = " session-1 ";
     sessionInput.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
@@ -194,7 +194,7 @@ describe("ActivityRecord", () => {
     const onNavigate = vi.fn();
     component = mount(ActivityRecord, { target: document.body, props: { onNavigate } });
     await vi.waitFor(() => expect(document.querySelector(".audit-entry")).not.toBeNull());
-    const link = Array.from(document.querySelectorAll("a")).find((anchor) => anchor.textContent === "Open the session");
+    const link = Array.from(document.querySelectorAll("a")).find((anchor) => anchor.textContent === "Open session");
     expect(link?.getAttribute("href")).toBe("/conversations/session%201");
     link!.click();
     expect(onNavigate).toHaveBeenCalledWith("/conversations/session%201");
@@ -274,7 +274,7 @@ describe("ActivityRecord", () => {
     await vi.waitFor(() => expect(document.querySelector(".configuration-entry")).not.toBeNull());
     expect(document.querySelectorAll(".changed-fields tbody tr")).toHaveLength(0);
     expect(document.querySelector(".configuration-entry .quiet")?.textContent)
-      .toBe("Nothing differs between the two recorded states.");
+      .toBe("No changes recorded.");
   });
 
   it("shows a loading state while the history request is pending", () => {
@@ -282,10 +282,10 @@ describe("ActivityRecord", () => {
     vi.mocked(fetchOperatorHistory).mockReturnValue(new Promise(() => {}));
 
     component = mount(ActivityRecord, { target: document.body });
-    expect(document.body.textContent).toContain("Reading the events…");
+    expect(document.body.textContent).toContain("Loading events…");
 
     showView("Setting changes");
-    expect(document.body.textContent).toContain("Reading the record…");
+    expect(document.body.textContent).toContain("Loading record…");
   });
 
   it("shows request failures without inventing history", async () => {
@@ -387,7 +387,7 @@ describe("ActivityRecord", () => {
     expect(assembly.textContent).toContain("turn turn-1");
     expect(document.body.textContent).not.toContain("request total:");
 
-    const inspectButton = buttonNamed("Read the turn context");
+    const inspectButton = buttonNamed("View turn context");
     expect(inspectButton).toBeDefined();
     inspectButton?.click();
 

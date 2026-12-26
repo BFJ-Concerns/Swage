@@ -232,10 +232,10 @@ describe("ConversationChannel thread controls", () => {
 
     const transcript = document.querySelector('[role="region"][aria-label="Conversation messages"]')!;
     expect(transcript.querySelector('[role="status"] > span')?.textContent).toBe(
-      "Some of this session could not be read, so the messages and queued messages shown may be incomplete.",
+      "Some messages in this session could not be loaded, so the history or queue may be incomplete.",
     );
     expect(transcript.textContent).not.toContain("No messages yet");
-    const retry = buttonWithText("Read it again");
+    const retry = buttonWithText("Reload");
     expect(retry).toBeDefined();
     retry!.click();
     expect(store.selectThread).toHaveBeenCalledWith("branch-1");
@@ -288,7 +288,7 @@ describe("ConversationChannel thread controls", () => {
 
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("closed to new messages");
   });
 
   it("keeps what was being written when the branch in view is set aside, and sends nothing from there", () => {
@@ -300,7 +300,7 @@ describe("ConversationChannel thread controls", () => {
     const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');
     expect(field?.value).toBe("written before the branch was set aside");
     expect(document.querySelector('[aria-label="Attachments"]')?.textContent).toContain("chart.png");
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("What you wrote here is kept");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Your draft is kept and moves with you.");
     expect(buttonWithText("Send")?.disabled).toBe(true);
 
     // Clearing the field does not take it from under the person.
@@ -486,7 +486,7 @@ describe("ConversationChannel session header controls", () => {
     const store = makeConversationStore([], null);
     component = mountChannel(store, undefined, { onNavigate });
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
-    flushSync(() => buttonWithText("Use its browser yourself")!.click());
+    flushSync(() => buttonWithText("Open its browser")!.click());
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
   });
 
@@ -517,14 +517,14 @@ describe("ConversationChannel session header controls", () => {
     const question = document.querySelector(".menu-question")!;
     // What a yes deletes, what it may leave, and what it never touches.
     expect(question.textContent).toContain("Delete this session and its messages?");
-    expect(question.textContent).toContain("The folder Swage made for its agent’s files is deleted too, unless something else uses it.");
-    expect(question.textContent).toContain("Folders you attached are not touched.");
+    expect(question.textContent).toContain("Its workspace folder is deleted too unless something else uses it.");
+    expect(question.textContent).toContain("Attached folders are not touched.");
     expect(question.textContent).toContain("This cannot be undone.");
     // Nothing runs in it and no schedule does, so neither is spoken of.
     expect(question.textContent).not.toContain("stopped");
     expect(question.textContent).not.toContain("schedule");
     expect(deleteConversation).not.toHaveBeenCalled();
-    flushSync(() => buttonWithText("Keep it")!.click());
+    flushSync(() => buttonWithText("Cancel")!.click());
     expect(deleteConversation).not.toHaveBeenCalled();
     expect(buttonWithText("Delete session")).toBeUndefined();
 

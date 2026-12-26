@@ -5485,6 +5485,14 @@
               "$ref": "#/components/schemas/LibraryEntrySummary"
             },
             "type": "array"
+          },
+          "entries_not_shown": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11594,6 +11602,15 @@
               "active": {
                 "type": "boolean"
               },
+              "began_ms_ago": {
+                "description": "How long ago the preparation began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "type": {
                 "const": "context_compaction",
                 "type": "string"
@@ -11608,6 +11625,15 @@
           {
             "description": "A proposed call, indexed within this provider attempt. Only\n`tool_start` means execution has begun.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the model began the call, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "index": {
                 "format": "uint32",
                 "minimum": 0,
@@ -11849,7 +11875,7 @@
             "type": "object"
           },
           {
-            "description": "The shared surface library changed: an entry was saved or removed.\nClients showing the catalogue refetch it — the event is the signal,\nnot the content.",
+            "description": "The shared surface library changed: an entry was saved, changed or\nremoved.\nClients showing the catalogue refetch it — the event is the signal,\nnot the content.",
             "properties": {
               "entry_id": {
                 "format": "uuid",
@@ -12031,7 +12057,7 @@
             "type": "object"
           },
           {
-            "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
+            "description": "The saved request and its turn state, sent as soon as the gateway\nholds the message and its attachments, again when its turn ends,\nand when inbound hooks rewrite a queued request.\nMatch by the originating client ID if present, or by the saved\nmessage ID.",
             "properties": {
               "message": {
                 "$ref": "#/components/schemas/MessageView"
@@ -12079,8 +12105,17 @@
             "type": "object"
           },
           {
-            "description": "The gateway assigned a turn to this submitted request. The turn's\nfirst frame, live and in a replay.",
+            "description": "A turn has begun, whoever or whatever started it. The turn's first\nframe, live and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "client_id": {
                 "description": "Correlates a WebSocket submission with its local request.",
                 "format": "uuid",
@@ -12112,6 +12147,15 @@
           {
             "description": "A batch of queued messages became a turn. The turn's first frame,\nlive and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "queued_ids": {
                 "items": {
                   "format": "uuid",
@@ -15122,7 +15166,7 @@
           },
           "tags": {
             "default": [],
-            "description": "Labels that narrow the surface library's catalogue for this topic's\nsessions. They grant nothing and add nothing on their own.",
+            "description": "Labels whose entries in the surface library are listed first for\nthis topic's sessions. They grant nothing and add nothing on their own.",
             "items": {
               "type": "string"
             },
@@ -16114,6 +16158,36 @@
         ],
         "type": "object"
       },
+      "UpdateLibraryEntryRequest": {
+        "description": "Change a library entry's name, description or tags. A field left out\nstays as it is, and so do the modules the entry saved and every surface\nalready started from it.",
+        "properties": {
+          "description": {
+            "description": "The entry's new description, which cannot be blank. An agent later\nchooses the entry by it: say what the surface does and when to use\nit.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The entry's new name, which cannot be blank.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "The entry's whole list of tags, replacing the one it has: to add a\ntag, send those to keep along with it. Absent leaves the tags as they\nare; an empty list clears them. Each is trimmed and lower-cased, and\na repeated one is kept once. Agents in a topic with one of these tags\nare shown the entry ahead of those that carry none of the topic's.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateScheduleRequest": {
         "description": "Partially update a schedule.\n\nThe session policy is fixed at creation — delete and recreate to change\nwhere runs execute.",
         "properties": {
@@ -16215,7 +16289,7 @@
             ]
           },
           "tags": {
-            "description": "Replace the topic's tags — the labels that narrow the surface\nlibrary's catalogue for the topic's sessions. Absent leaves them as\nthey are; an empty list clears them.",
+            "description": "Replace the topic's tags — the labels whose entries in the surface\nlibrary are listed first for the topic's sessions. Absent leaves them\nas they are; an empty list clears them.",
             "items": {
               "type": "string"
             },
@@ -22581,7 +22655,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it."
+        "summary": "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`."
       }
     },
     "/api/surface-library/{entry_id}": {
@@ -22637,6 +22711,46 @@
           }
         },
         "summary": "Read a library entry with its module rows."
+      },
+      "put": {
+        "operationId": "update_library_entry",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLibraryEntryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryEntryResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched."
       }
     },
     "/api/surfaces/{surface_id}": {

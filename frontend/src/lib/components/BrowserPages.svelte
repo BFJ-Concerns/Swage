@@ -33,7 +33,7 @@
     try {
       open = (await generated.listBrowserPages()).pages;
     } catch (err) {
-      loadError = err instanceof Error ? err.message : "The pages you have open could not be read.";
+      loadError = err instanceof Error ? err.message : "Could not load open pages.";
     }
   }
 
@@ -45,7 +45,7 @@
       const page = await generated.openBrowserPage({ session_id: sessionId, address: address.trim() });
       onNavigate?.(browserPagePath(page.id));
     } catch (err) {
-      error = err instanceof Error ? err.message : "The website did not open. Try again.";
+      error = err instanceof Error ? err.message : "Could not open website. Try again.";
     } finally {
       opening = false;
     }
@@ -96,7 +96,7 @@
         {#each open as page (page.id)}
           {@const path = browserPagePath(page.id)}
           <li>
-            <a href={path} onclick={(event) => follow(event, path)}>{page.site ?? "A page that is still opening"}</a>
+            <a href={path} onclick={(event) => follow(event, path)}>{page.site ?? "Opening page…"}</a>
             <span class="lead">{page.session_id ? "From a session, opened" : "Opened"} {momentWords(page.opened_at)}</span>
           </li>
         {/each}

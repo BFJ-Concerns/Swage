@@ -2730,7 +2730,10 @@ pub async fn restart_status(state: &AppState) -> Result<RestartStatusResponse, A
 /// Stop the gateway and start it again. What a start reads is checked
 /// first, so that a restart is refused, and the gateway goes on, where the
 /// fresh start would fail on it.
-pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
+pub async fn restart_gateway(
+    state: &AppState,
+    caller: Option<&crate::config_change::AgentCaller>,
+) -> Result<RestartStatusResponse, ApiError> {
     let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
             "this gateway cannot start itself again; stop it and start it where it was started"
@@ -2749,6 +2752,22 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             ))
         })?;
     let answer = restart_status(state).await?;
+    // The turn that asked, where one did, for it to end as completed.
+    let requester = match caller.and_then(|agent| Some((agent.session_id, agent.turn_id?))) {
+        Some((session_id, turn_id)) => match state.storage.get_turn(turn_id).await {
+            Ok(turn) => turn.map(|turn| crate::state::RestartRequester {
+                session_id,
+                thread_id: turn.thread_id,
+                turn_id,
+                agent_id: turn.agent_id,
+            }),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read the turn that asked for a restart");
+                None
+            }
+        },
+        None => None,
+    };
     // Nothing is waited for from here on, or a stop asked for meanwhile
     // would be turned into a restart.
     if state.shutdown_signal.is_cancelled() {
@@ -2756,7 +2775,10 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             "the gateway is already stopping".to_owned(),
         ));
     }
-    state.end_run("the gateway is restarting".to_owned(), true);
+    if let Some(requester) = requester {
+        state.set_restart_requester(requester);
+    }
+    state.begin_restart();
     Ok(answer)
 }
 
