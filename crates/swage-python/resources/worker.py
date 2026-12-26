@@ -159,12 +159,14 @@ def main():
     reader = connection.makefile("rb")
 
     # Only the interpreter writes to the second connection. The launcher
-    # keeps its own stdout, so its diagnostics cannot enter the printout.
-    # Configure the original stream before dup2 changes its seekability.
+    # keeps its own streams, so its diagnostics cannot enter the printout.
+    # Redirect the descriptors so child processes share the same capture.
     sys.stdout.reconfigure(encoding="utf-8", write_through=True)
+    sys.stderr.reconfigure(encoding="utf-8", write_through=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as output:
         output.connect(socket_path)
         os.dup2(output.fileno(), sys.stdout.fileno())
+        os.dup2(output.fileno(), sys.stderr.fileno())
     _send(connection, {"type": "ready"})
 
     message = _recv(reader)

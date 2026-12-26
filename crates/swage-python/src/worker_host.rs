@@ -268,7 +268,10 @@ impl PythonWorkerRuntime {
         if let Some(bridge) = &bridge {
             command.envs(bridge.endpoint.environment());
         }
-        command.stdin(Stdio::piped()).stdout(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = WorkerProcess {
             child: ChildProcessManager::spawn(command).map_err(|error| {
                 PythonWorkerError::SpawnFailed(format!("child spawn failed: {error}"))
@@ -297,7 +300,7 @@ impl PythonWorkerRuntime {
 
         let startup_result = async {
             // Each worker has its own listener. The bootstrap connects
-            // the control socket first and stdout second, before user code.
+            // the control socket first and the printout second, before user code.
             let accept = async || {
                 let limit = Duration::from_secs(self.config.startup_timeout_secs);
                 tokio::select! {
@@ -439,7 +442,7 @@ impl PythonWorkerRuntime {
             .take()
             .ok_or_else(|| PythonWorkerError::Protocol("worker output already consumed".into()))?;
         let stopped_by = std::sync::OnceLock::new();
-        // The status socket may never answer. Drain the unbuffered stdout
+        // The status socket may never answer. Drain the unbuffered printout
         // stream while waiting, including while a nested call is in progress.
         let run = async {
             tokio::pin!(stop);
@@ -1389,6 +1392,29 @@ print("checked")
         if worker.child.is_running() {
             worker.force_kill().await;
         }
+    }
+
+    #[tokio::test]
+    async fn the_printout_includes_standard_error_from_python_and_its_children() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let directory = TempDir::new().unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                r#"import subprocess, sys
+print("first")
+print("second", file=sys.stderr)
+subprocess.run(["sh", "-c", "echo third >&2"], check=True)
+print("fourth")
+"#,
+                directory.path(),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.result.traceback, None);
+        assert_eq!(execution.stdout, "first\nsecond\nthird\nfourth\n");
     }
 
     #[tokio::test]
