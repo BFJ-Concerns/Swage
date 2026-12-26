@@ -28,6 +28,42 @@ pub(crate) enum AuthorityChange {
     Removal,
 }
 
+/// A delegated turn inherits cancellation from its starter. Retain just
+/// the cause, so a detached child never holds its starter's gate open.
+#[derive(Clone, Default)]
+pub(crate) struct AuthorityStop {
+    own: Arc<OnceLock<AuthorityChange>>,
+    starter: Option<Arc<AuthorityStop>>,
+}
+
+impl AuthorityStop {
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            starter: Some(Arc::new(self.clone())),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn permission_message(&self) -> Option<&'static str> {
+        if let Some(change) = self.own.get() {
+            return (*change == AuthorityChange::Permissions)
+                .then_some(crate::permission_preset::STOPPED_BY_SWITCH);
+        }
+        let mut current = self.starter.as_deref()?;
+        loop {
+            match current.own.get() {
+                Some(AuthorityChange::Permissions) => {
+                    return Some(
+                        "Stopped because permissions changed in a conversation that started this work.",
+                    );
+                }
+                Some(AuthorityChange::Removal) => return None,
+                None => current = current.starter.as_deref()?,
+            }
+        }
+    }
+}
+
 struct RunningWork {
     stop: CancellationToken,
     /// Set when a transition stops the work, shared with its admission.
@@ -48,9 +84,19 @@ impl SessionAuthority {
     }
 
     pub(crate) async fn admit(&self, session: Uuid, stop: CancellationToken) -> Arc<Admission> {
+        self.admit_with_stop(session, stop, &AuthorityStop::default())
+            .await
+    }
+
+    pub(crate) async fn admit_with_stop(
+        &self,
+        session: Uuid,
+        stop: CancellationToken,
+        cause: &AuthorityStop,
+    ) -> Arc<Admission> {
         let gate = self.gate(session);
         let ended = CancellationToken::new();
-        let stopped_by_transition = Arc::new(OnceLock::new());
+        let stopped_by_transition = Arc::clone(&cause.own);
         let mut running = gate.lock().await;
         running.retain(|work| !work.ended.is_cancelled());
         running.push(RunningWork {
@@ -83,6 +129,13 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    pub(crate) fn authority_stop(&self) -> AuthorityStop {
+        AuthorityStop {
+            own: self.stopped_by_transition.clone(),
+            starter: None,
+        }
+    }
+
     /// Which change to the session's authority stopped this work, as
     /// against a person's Stop or a shutdown cancelling it.
     pub(crate) fn stopped_by(&self) -> Option<AuthorityChange> {
@@ -126,6 +179,43 @@ impl SessionTransition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn helpers_inherit_the_permission_stop_without_holding_the_starter_open() {
+        let authority = SessionAuthority::default();
+        let session = Uuid::new_v4();
+        let stop = CancellationToken::new();
+        let admission = authority.admit(session, stop.clone()).await;
+        let starter = admission.authority_stop();
+        let helper = starter.child();
+        let nested = helper.child();
+        let sibling = starter.child();
+        let removed = sibling.child();
+        removed.own.set(AuthorityChange::Removal).unwrap();
+        assert_eq!(nested.permission_message(), None);
+        tokio::spawn(async move {
+            stop.cancelled().await;
+            drop(admission);
+        });
+        authority
+            .transition(session)
+            .await
+            .stop_and_drain(AuthorityChange::Permissions)
+            .await;
+        assert_eq!(
+            starter.permission_message(),
+            Some(crate::permission_preset::STOPPED_BY_SWITCH)
+        );
+        assert_eq!(
+            nested.permission_message(),
+            Some("Stopped because permissions changed in a conversation that started this work.")
+        );
+        assert_eq!(helper.permission_message(), nested.permission_message());
+        assert_eq!(sibling.permission_message(), nested.permission_message());
+        assert_eq!(removed.permission_message(), None);
+        let next = authority.admit(session, CancellationToken::new()).await;
+        assert_eq!(next.authority_stop().child().permission_message(), None);
+    }
 
     #[tokio::test]
     async fn a_transition_stops_every_admission_and_waits_for_each_to_end() {

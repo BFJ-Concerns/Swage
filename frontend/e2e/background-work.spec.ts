@@ -101,6 +101,33 @@ test("a delegated agent's page shows its work so far and as it happens", async (
   await followsTheWorkFromPartWay(page, await sessionAtWorkOn(request, gate, parent), gate);
 });
 
+for (const switched of ["starter", "helper"] as const) {
+  test(`a helper says a change to the ${switched}'s permissions stopped it`, async ({ page, request, context }) => {
+    const gate = randomUUID();
+    await page.goto("/");
+    await page.getByRole("textbox", { name: "Message" }).fill(`hand on: stream reasoning ${gate}`);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page).toHaveURL(/\/conversations\//);
+    const parent = new URL(page.url()).pathname.split("/").at(-1)!;
+    const helper = await context.newPage();
+    await helper.goto(`/conversations/${await sessionAtWorkOn(request, gate, parent)}`);
+    await expect(helper.locator(".assistant.streaming .preparation")).toBeVisible();
+    if (switched === "helper") {
+      await release("preparing", gate);
+      await release("thinking", gate);
+      await expect(helper.locator(".assistant.streaming .assistant-content")).toHaveText("One result");
+    }
+    const source = switched === "starter" ? page : helper;
+    await source.getByLabel("Permission preset").selectOption("read_only");
+    const explanation = helper.getByText(switched === "starter"
+      ? "Stopped because permissions changed in a conversation that started this work."
+      : "Stopped because this conversation's permissions were changed.", { exact: true });
+    await expect(explanation).toBeVisible();
+    await helper.reload();
+    await expect(explanation).toBeVisible();
+  });
+}
+
 test("the wait for a reply is timed from when it began, in every window", async ({ page, request, context }) => {
   const gate = randomUUID();
   // Its first reply is held back for as long as this test wants.
