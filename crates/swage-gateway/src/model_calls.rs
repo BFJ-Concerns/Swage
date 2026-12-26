@@ -63,20 +63,38 @@ pub(crate) async fn outside_a_session(
     purpose: ModelCallPurpose,
     session: Option<Uuid>,
 ) -> MadeFor {
-    let stored = match session {
-        Some(session) => match state.storage.get_session(session).await {
-            Ok(found) => found.map(|found| found.id),
+    match session {
+        Some(session) => outside_a_session_for_any(state, purpose, &[session]).await,
+        None => MadeFor::outside_a_session(purpose, None),
+    }
+}
+
+/// What a call made outside any session is for, named as the work of the
+/// first session in `candidates` that is still stored. Used where a call
+/// has a chain of sessions behind it — such as a fresh schedule's gate
+/// check — and an intermediate one may have been deleted.
+pub(crate) async fn outside_a_session_for_any(
+    state: &AppState,
+    purpose: ModelCallPurpose,
+    candidates: &[Uuid],
+) -> MadeFor {
+    let mut stored = None;
+    for &session in candidates {
+        match state.storage.get_session(session).await {
+            Ok(Some(found)) => {
+                stored = Some(found.id);
+                break;
+            }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(
                     %session,
                     %error,
-                    "a model call is recorded under no session: its session could not be read"
+                    "a model call could not check its causing session"
                 );
-                None
             }
-        },
-        None => None,
-    };
+        }
+    }
     MadeFor::outside_a_session(purpose, stored)
 }
 
@@ -716,6 +734,11 @@ mod tests {
         assert_eq!(
             outside_a_session(&state, purpose, None).await,
             MadeFor::outside_a_session(purpose, None)
+        );
+        assert_eq!(
+            outside_a_session_for_any(&state, purpose, &[Uuid::new_v4(), conversation]).await,
+            MadeFor::outside_a_session(purpose, Some(conversation)),
+            "falls back to the first ancestor session still stored"
         );
     }
 }
