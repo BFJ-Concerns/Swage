@@ -7,13 +7,14 @@ use swage_core::StorageError;
 
 use crate::model::{
     GateConfig, GateDecision, NewDeliveryRecord, NewSchedule, NewScheduleRun, Schedule,
-    ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript, ScriptRun,
-    SessionPolicy, UpdateSchedule,
+    ScheduleCreator, ScheduleRun, ScheduleRunState, ScheduleRunUpdate, ScheduleScript,
+    ScheduleTrouble, ScriptRun, SessionPolicy, UpdateSchedule,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::ScheduleStore;
 
-const TERMINAL_RUN_STATES_SQL: &str = "'completed', 'completed_empty', 'failed', 'skipped'";
+const TERMINAL_RUN_STATES_SQL: &str =
+    "'completed', 'completed_empty', 'failed', 'stopped', 'skipped'";
 
 fn parse_uuid(s: &str) -> rusqlite::Result<Uuid> {
     s.parse::<Uuid>().map_err(|e| {
@@ -556,14 +557,7 @@ impl ScheduleStore for SqliteStorage {
             let skip_reason = run.skip_reason.map(|reason| reason.to_string());
             // A run born terminal (an overlap skip) is complete the moment it
             // is recorded; a pending run has not finished.
-            let completed_at = matches!(
-                run.state,
-                ScheduleRunState::Completed
-                    | ScheduleRunState::CompletedEmpty
-                    | ScheduleRunState::Failed
-                    | ScheduleRunState::Skipped
-            )
-            .then(|| now.to_rfc3339());
+            let completed_at = run.state.is_terminal().then(|| now.to_rfc3339());
 
             conn.execute(
                 "INSERT INTO schedule_runs
@@ -676,16 +670,10 @@ impl ScheduleStore for SqliteStorage {
             // stamps started_at, any terminal state stamps completed_at.
             let started_at =
                 matches!(update.state, Some(ScheduleRunState::Running)).then(|| now.clone());
-            let completed_at = matches!(
-                update.state,
-                Some(
-                    ScheduleRunState::Completed
-                        | ScheduleRunState::CompletedEmpty
-                        | ScheduleRunState::Failed
-                        | ScheduleRunState::Skipped
-                )
-            )
-            .then_some(now);
+            let completed_at = update
+                .state
+                .is_some_and(ScheduleRunState::is_terminal)
+                .then_some(now);
 
             conn.execute(
                 "UPDATE schedule_runs
@@ -717,6 +705,66 @@ impl ScheduleStore for SqliteStorage {
                     id.to_string(),
                     &script_json,
                 ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE schedule_runs SET state = 'completed', error_message = NULL
+                 WHERE id = ?1 AND state = 'failed'",
+                params![id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ScheduleTrouble>, StorageError> {
+        self.with_conn(move |conn| {
+            let told = conn
+                .query_row(
+                    "SELECT trouble_told FROM schedules WHERE id = ?1",
+                    params![id.to_string()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            told.map(|told| parse_enum(0, &told)).transpose()
+        })
+        .await
+    }
+
+    async fn record_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE schedules SET trouble_told = ?2 WHERE id = ?1",
+                params![id.to_string(), trouble.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE schedules SET trouble_told = NULL WHERE id = ?1 AND trouble_told = ?2",
+                params![id.to_string(), trouble.to_string()],
             )?;
             Ok(())
         })
@@ -789,7 +837,8 @@ impl ScheduleStore for SqliteStorage {
 pub(super) const CONVERSATION_DELETED: &str =
     "The conversation this run was working in was deleted.";
 
-/// Fail every open run `which` selects, for `reason`, and leave each the
+/// End every open run `which` selects, for `reason`: as stopped where its
+/// script was still running, and as failed otherwise. Leave each the
 /// no-delivery entry its history owes, unless its deliveries already account
 /// for it. The caller's transaction holds both, so neither is there without
 /// the other. `which` is a condition on `schedule_runs`, and `by` its
@@ -828,7 +877,13 @@ pub(super) fn end_open_runs(
         }
         tx.execute(
             "UPDATE schedule_runs
-             SET state = 'failed', error_message = ?2, completed_at = ?3,
+             SET state = CASE
+                     WHEN script_json IS NOT NULL
+                          AND json_extract(script_json, '$.result') IS NULL
+                     THEN 'stopped'
+                     ELSE 'failed'
+                 END,
+                 error_message = ?2, completed_at = ?3,
                  -- A script still running for the run ends with it.
                  script_json = CASE
                      WHEN script_json IS NOT NULL
@@ -1057,6 +1112,121 @@ mod tests {
         assert_eq!(recovered.result, Some(ScriptResult::Stopped));
         assert!(recovered.ended_at.is_some());
         assert_eq!(recovered.script, started.script);
+        let run = storage.get_schedule_run(cut_off).await.unwrap().unwrap();
+        assert_eq!(run.state, ScheduleRunState::Stopped);
+        assert_eq!(run.error_message.as_deref(), Some("gateway stopped"));
+    }
+
+    /// The trouble told of outlasts the runs that had it, and only its own
+    /// end clears it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trouble_a_schedule_was_told_of_is_kept_with_it() {
+        use crate::model::ScheduleTrouble::{AgentMissing, ScriptFailed};
+
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let id = storage
+            .create_schedule(fresh_schedule(topic_id))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
+
+        storage
+            .record_schedule_trouble_told(id, ScriptFailed)
+            .await
+            .unwrap();
+        storage
+            .clear_schedule_trouble_told(id, AgentMissing)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.schedule_trouble_told(id).await.unwrap(),
+            Some(ScriptFailed)
+        );
+        storage
+            .clear_schedule_trouble_told(id, ScriptFailed)
+            .await
+            .unwrap();
+        assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
+    }
+
+    /// The latest run to have sent something is the one read, past a later
+    /// one that sent nothing, and a run whose output has arrived is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedules_deliveries_are_read_by_run_and_settle_it() {
+        use crate::store::DeliveryStore;
+
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let schedule = storage
+            .create_schedule(fresh_schedule(topic_id))
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for (state, target, status) in [
+            (ScheduleRunState::Completed, "local_storage", "sent"),
+            (ScheduleRunState::Failed, "local_storage", "failed"),
+            (ScheduleRunState::Skipped, "no_delivery", "not_delivered"),
+        ] {
+            let run = storage
+                .create_schedule_run(NewScheduleRun::pending(
+                    schedule.id,
+                    ScheduleRunTrigger::Tick,
+                    None,
+                ))
+                .await
+                .unwrap();
+            storage
+                .update_schedule_run(
+                    run.id,
+                    ScheduleRunUpdate {
+                        state: Some(state),
+                        error_message: Some("why".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            storage
+                .create_delivery_record(NewDeliveryRecord {
+                    session_id: None,
+                    run_id: Some(run.id),
+                    turn_id: None,
+                    target: serde_json::json!({ "kind": target }),
+                    content: "said".into(),
+                    status: status.into(),
+                    error: None,
+                })
+                .await
+                .unwrap();
+            runs.push(run.id);
+        }
+
+        let latest = storage
+            .list_latest_schedule_deliveries(schedule.id)
+            .await
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].run_id, Some(runs[1]));
+        let of_run = storage.list_delivery_records_by_run(runs[0]).await.unwrap();
+        assert_eq!(of_run.len(), 1);
+        assert_eq!(of_run[0].status, "sent");
+        let all = storage
+            .list_delivery_records_by_schedule(schedule.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            all.iter().map(|record| record.run_id).collect::<Vec<_>>(),
+            runs.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+
+        for id in &runs {
+            storage.complete_delivered_run(*id).await.unwrap();
+        }
+        let delivered = storage.get_schedule_run(runs[1]).await.unwrap().unwrap();
+        assert_eq!(delivered.state, ScheduleRunState::Completed);
+        assert_eq!(delivered.error_message, None);
+        let skipped = storage.get_schedule_run(runs[2]).await.unwrap().unwrap();
+        assert_eq!(skipped.state, ScheduleRunState::Skipped);
     }
 
     async fn make_storage_with_session() -> (SqliteStorage, Uuid, Uuid) {

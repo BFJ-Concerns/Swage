@@ -171,7 +171,7 @@ async fn delivery_record_write_failure_is_returned_without_masking_delivery_fail
     assert!(
         delivery_error
             .to_string()
-            .contains("invalid webhook target URL"),
+            .contains("is not a web address"),
         "{delivery_error}"
     );
 }

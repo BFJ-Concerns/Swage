@@ -22,6 +22,9 @@ pub struct AgentDefinitionChange {
     pub agent_id: String,
     pub topic_id: Option<Uuid>,
     pub summary: String,
+    /// The schedules whose runs no longer start, because the agent they ran
+    /// as was deleted and no other has its id where they run.
+    pub schedules_without_agent: Vec<swage_storage::Schedule>,
 }
 
 /// A definition in a topic's effective registry.
@@ -328,6 +331,7 @@ pub async fn upsert_agent_definition(
         agent_id,
         topic_id,
         summary,
+        schedules_without_agent: Vec::new(),
     })
 }
 
@@ -376,11 +380,14 @@ pub async fn delete_agent_definition(
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::AgentDefinitionsChanged);
     recorded?;
+    let schedules_without_agent =
+        crate::schedule::schedules_without_agent(state, agent_id).await?;
 
     Ok(AgentDefinitionChange {
         agent_id: agent_id.to_owned(),
         topic_id,
         summary,
+        schedules_without_agent,
     })
 }
 

@@ -653,6 +653,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
+    pub(crate) schedule_troubles_told: HashMap<Uuid, swage_storage::ScheduleTrouble>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
     pub(crate) materials: HashMap<Uuid, Material>,
@@ -2199,13 +2200,7 @@ impl ScheduleStore for MockStorage {
     }
 
     async fn create_schedule_run(&self, run: NewScheduleRun) -> Result<ScheduleRun, StorageError> {
-        let terminal = matches!(
-            run.state,
-            ScheduleRunState::Completed
-                | ScheduleRunState::CompletedEmpty
-                | ScheduleRunState::Failed
-                | ScheduleRunState::Skipped
-        );
+        let terminal = run.state.is_terminal();
         let created = ScheduleRun {
             id: Uuid::new_v4(),
             schedule_id: run.schedule_id,
@@ -2270,13 +2265,7 @@ impl ScheduleStore for MockStorage {
             if matches!(state, ScheduleRunState::Running) && run.started_at.is_none() {
                 run.started_at = Some(chrono::Utc::now());
             }
-            if matches!(
-                state,
-                ScheduleRunState::Completed
-                    | ScheduleRunState::CompletedEmpty
-                    | ScheduleRunState::Failed
-                    | ScheduleRunState::Skipped
-            ) {
+            if state.is_terminal() {
                 run.completed_at = Some(chrono::Utc::now());
             }
         }
@@ -2304,6 +2293,48 @@ impl ScheduleStore for MockStorage {
         Ok(())
     }
 
+    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError> {
+        if let Some(run) = self.db.lock().await.schedule_runs.get_mut(&id)
+            && run.state == ScheduleRunState::Failed
+        {
+            run.state = ScheduleRunState::Completed;
+            run.error_message = None;
+        }
+        Ok(())
+    }
+
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<swage_storage::ScheduleTrouble>, StorageError> {
+        Ok(self.db.lock().await.schedule_troubles_told.get(&id).copied())
+    }
+
+    async fn record_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        self.db
+            .lock()
+            .await
+            .schedule_troubles_told
+            .insert(id, trouble);
+        Ok(())
+    }
+
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<(), StorageError> {
+        let told = &mut self.db.lock().await.schedule_troubles_told;
+        if told.get(&id) == Some(&trouble) {
+            told.remove(&id);
+        }
+        Ok(())
+    }
+
     async fn prune_schedule_runs(
         &self,
         now: chrono::DateTime<chrono::Utc>,
@@ -2317,15 +2348,7 @@ impl ScheduleStore for MockStorage {
         let mut terminal: Vec<(Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = db
             .schedule_runs
             .values()
-            .filter(|run| {
-                matches!(
-                    run.state,
-                    ScheduleRunState::Completed
-                        | ScheduleRunState::CompletedEmpty
-                        | ScheduleRunState::Failed
-                        | ScheduleRunState::Skipped
-                )
-            })
+            .filter(|run| run.state.is_terminal())
             .map(|run| (run.id, run.schedule_id, run.created_at))
             .collect();
 
@@ -2366,10 +2389,7 @@ impl ScheduleStore for MockStorage {
         let now = chrono::Utc::now();
         let mut recovered = 0;
         for run in db.schedule_runs.values_mut() {
-            if matches!(
-                run.state,
-                ScheduleRunState::Pending | ScheduleRunState::Running
-            ) {
+            if !run.state.is_terminal() {
                 run.state = ScheduleRunState::Failed;
                 run.error_message = Some(error_message.to_string());
                 run.completed_at = Some(now);
@@ -4876,6 +4896,27 @@ impl swage_storage::store::DeliveryStore for MockStorage {
     async fn list_delivery_records_by_session(
         &self,
         _session_id: Uuid,
+    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_delivery_records_by_run(
+        &self,
+        _run_id: Uuid,
+    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_delivery_records_by_schedule(
+        &self,
+        _schedule_id: Uuid,
+    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn list_latest_schedule_deliveries(
+        &self,
+        _schedule_id: Uuid,
     ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
         Ok(Vec::new())
     }

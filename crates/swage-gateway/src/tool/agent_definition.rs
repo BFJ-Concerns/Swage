@@ -684,11 +684,19 @@ impl Tool for AgentDefinitionTool {
                     service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
-                Ok(json!({
+                let mut answer = json!({
                     "id": change.agent_id,
                     "scope": scope_word(change.topic_id),
                     "summary": change.summary,
-                }))
+                });
+                if !change.schedules_without_agent.is_empty() {
+                    answer["schedules_that_no_longer_run"] = change
+                        .schedules_without_agent
+                        .iter()
+                        .map(|schedule| json!({ "id": schedule.id, "message": schedule.message }))
+                        .collect();
+                }
+                Ok(answer)
             }
             other => Err(invalid(format!(
                 "unknown action '{other}'; use one of {}",

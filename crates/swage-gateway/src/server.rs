@@ -692,6 +692,10 @@ fn api_routes() -> Router<AppState> {
             "/api/schedules/{id}/runs",
             get(handlers::schedules::list_schedule_runs),
         )
+        .route(
+            "/api/schedules/{id}/runs/{run_id}/send",
+            post(handlers::schedules::send_schedule_run_again),
+        )
         // Runtime presence and liveness.
         .route("/api/presence", get(handlers::devices::presence_snapshot))
         .route(

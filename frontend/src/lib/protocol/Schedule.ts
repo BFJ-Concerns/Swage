@@ -8,6 +8,7 @@ import type { ScheduleSpec } from "./ScheduleSpec";
 import type { ScheduleStatus } from "./ScheduleStatus";
 import type { ScriptRun } from "./ScriptRun";
 import type { SessionPolicy } from "./SessionPolicy";
+import type { UndeliveredRun } from "./UndeliveredRun";
 
 /**
  * A schedule as returned by the API.
@@ -27,4 +28,13 @@ gate_warnings?: Array<GateWarning>, script?: ScheduleScript | null,
  * failed, and the opening of what it wrote. The run itself keeps the
  * whole.
  */
-last_script_run?: ScriptRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
+last_script_run?: ScriptRun | null,
+/**
+ * Whether the agent this schedule runs as no longer exists, so that no
+ * run of it can start. Never set on a schedule that has finished.
+ */
+agent_missing?: boolean,
+/**
+ * Set while what the latest run sent has not reached every destination.
+ */
+undelivered?: UndeliveredRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };

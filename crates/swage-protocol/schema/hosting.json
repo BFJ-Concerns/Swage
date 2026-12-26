@@ -20,6 +20,13 @@
         "agent_id": {
           "type": "string"
         },
+        "schedules_without_agent": {
+          "description": "The schedules that ran as an agent this deleted, whose runs no longer\nstart.",
+          "items": {
+            "$ref": "#/$defs/ScheduleWithoutAgent"
+          },
+          "type": "array"
+        },
         "summary": {
           "type": "string"
         },
@@ -2891,6 +2898,51 @@
       },
       "type": "object"
     },
+    "RunDelivery": {
+      "description": "What became of a run's output, or of word that the run went wrong, at one\ndestination: the latest attempt to send it there.",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "problem": {
+          "description": "Why it was not sent, where it was not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/RunDeliveryStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/DeliveryTarget"
+        }
+      },
+      "required": [
+        "target",
+        "status",
+        "at"
+      ],
+      "type": "object"
+    },
+    "RunDeliveryStatus": {
+      "description": "How an attempt to send something to a destination went.",
+      "oneOf": [
+        {
+          "enum": [
+            "sent",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "not_sent",
+          "description": "The destination takes deliveries and sends none, as the development\nchannels do.",
+          "type": "string"
+        }
+      ]
+    },
     "RunDetailResponse": {
       "oneOf": [
         {
@@ -3274,6 +3326,10 @@
     "Schedule": {
       "description": "A schedule as returned by the API.",
       "properties": {
+        "agent_missing": {
+          "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start. Never set on a schedule that has finished.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -3352,6 +3408,17 @@
         },
         "status": {
           "$ref": "#/$defs/ScheduleStatus"
+        },
+        "undelivered": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UndeliveredRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set while what the latest run sent has not reached every destination."
         },
         "updated_at": {
           "format": "date-time",
@@ -3520,6 +3587,11 @@
           "const": "manual",
           "description": "An operator fired the schedule by hand.",
           "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "An agent fired the schedule outside its timing.",
+          "type": "string"
         }
       ]
     },
@@ -3620,6 +3692,24 @@
         }
       ]
     },
+    "ScheduleWithoutAgent": {
+      "description": "A schedule whose agent was deleted.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message": {
+          "description": "What each run of the schedule asks the agent to do.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "message"
+      ],
+      "type": "object"
+    },
     "ScriptFollowUp": {
       "description": "What a schedule does once its script has ended well.",
       "oneOf": [
@@ -3630,7 +3720,7 @@
         },
         {
           "const": "deliver_output",
-          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+          "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing, and\nneither does one that ends with the line that says there is nothing\nto do.",
           "type": "string"
         }
       ]
@@ -4329,6 +4419,27 @@
       "required": [
         "thread_id",
         "agent_id"
+      ],
+      "type": "object"
+    },
+    "UndeliveredRun": {
+      "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive.",
+      "properties": {
+        "deliveries": {
+          "description": "The destinations it did not reach.",
+          "items": {
+            "$ref": "#/$defs/RunDelivery"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "deliveries"
       ],
       "type": "object"
     },

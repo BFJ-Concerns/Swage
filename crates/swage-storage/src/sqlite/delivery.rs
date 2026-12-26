@@ -131,6 +131,64 @@ impl DeliveryStore for SqliteStorage {
         })
         .await
     }
+
+    async fn list_delivery_records_by_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at
+                 FROM delivery_records
+                 WHERE run_id = ?1
+                 ORDER BY delivered_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![run_id.to_string()], row_to_delivery)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn list_delivery_records_by_schedule(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at
+                 FROM delivery_records
+                 WHERE run_id IN (SELECT id FROM schedule_runs WHERE schedule_id = ?1)
+                 ORDER BY delivered_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![schedule_id.to_string()], row_to_delivery)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            // A run that sent nothing has a record of its own saying so.
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at
+                 FROM delivery_records
+                 WHERE run_id = (
+                     SELECT run.id FROM schedule_runs AS run
+                     WHERE run.schedule_id = ?1
+                       AND EXISTS (
+                           SELECT 1 FROM delivery_records AS sent
+                           WHERE sent.run_id = run.id AND sent.status <> 'not_delivered')
+                     ORDER BY run.created_at DESC LIMIT 1)
+                 ORDER BY delivered_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![schedule_id.to_string()], row_to_delivery)?;
+            rows.collect()
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

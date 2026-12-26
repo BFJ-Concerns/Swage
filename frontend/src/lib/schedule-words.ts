@@ -1,6 +1,10 @@
 // How a schedule and its runs are put into words, wherever they are shown.
 
+import { channelName } from "./channel-names";
 import type { Register } from "./components/StatusBadge.svelte";
+import { messagePreview } from "./message-preview";
+import type { DeliveryTarget } from "./protocol/DeliveryTarget";
+import type { RunDelivery } from "./protocol/RunDelivery";
 import type { Schedule } from "./protocol/Schedule";
 import type { ScheduleRun } from "./protocol/ScheduleRun";
 import type { ScheduleScript } from "./protocol/ScheduleScript";
@@ -37,6 +41,56 @@ export function whenWords(spec: ScheduleSpec): string {
   return parts.count === 1 ? `Every ${parts.unit}` : `Every ${parts.count} ${parts.unit}s`;
 }
 
+/** What a schedule is called where its whole instruction would be too long: the instruction's opening. */
+export function scheduleName(schedule: Schedule, longest = 120): string {
+  const words = messagePreview(schedule.message);
+  return words.length > longest ? `${words.slice(0, longest - 1).trimEnd()}…` : words;
+}
+
+/** Why no run of a schedule can start, and what mends it; null when its agent is there. */
+export function agentMissingWords(schedule: Schedule): string | null {
+  if (!schedule.agent_missing) return null;
+  return schedule.session.policy === "fresh"
+    ? `The agent this schedule runs as, “${schedule.session.agent_id}”, has been deleted, so the schedule does not run. Make an agent with that id again, or delete this schedule and make one that runs as another agent.`
+    : "The agent of the session this schedule continues has been deleted, so the schedule does not run. Make that agent again, or delete this schedule and make one that continues another session.";
+}
+
+/** Where a schedule sends its output, beyond keeping it with its runs. */
+export function scheduleDestinations(schedule: Schedule): DeliveryTarget[] {
+  const { home_target: home, explicit_targets: explicit } = schedule.routing;
+  return [...(home ? [home] : []), ...(explicit ?? [])].filter((target) => target.kind !== "local_storage");
+}
+
+/** What a destination is called. A web address is cut to its host, since the rest can hold a key. */
+export function destinationWords(target: DeliveryTarget): string {
+  if (target.kind === "channel") return `${channelName(target.integration)} · ${target.conversation}`;
+  if (target.kind === "surface") return "a surface in the session it continues";
+  if (target.kind === "local_storage") return "the gateway’s own log";
+  return URL.canParse(target.url) ? new URL(target.url).host : target.url;
+}
+
+/** How sending to one destination went, and why where it did not arrive. */
+export function deliveryWords(delivery: RunDelivery): string {
+  const to = destinationWords(delivery.target);
+  if (delivery.status === "sent") return `Sent to ${to}`;
+  if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
+  return `Could not be sent to ${to}${problemWords(delivery)}`;
+}
+
+/** What a schedule last sent that did not arrive, and why; null when all of it did. */
+export function undeliveredWords(schedule: Schedule): string | null {
+  const missed = schedule.undelivered?.deliveries ?? [];
+  if (missed.length === 0) return null;
+  return missed
+    .map((delivery) => `What it last sent did not reach ${destinationWords(delivery.target)}${problemWords(delivery)}`)
+    .join(" ");
+}
+
+function problemWords(delivery: RunDelivery): string {
+  const problem = delivery.problem?.trim().replace(/\.$/, "");
+  return problem ? `: ${problem}.` : ".";
+}
+
 export function scheduleStatusWords(schedule: Schedule): string {
   if (schedule.status === "paused") return "Paused";
   if (schedule.status === "completed") return "Finished";
@@ -53,7 +107,7 @@ export function scriptWords(script: ScheduleScript): string {
 
 const SCRIPT_RESULT_WORDS: Record<ScriptResult, string> = {
   nothing_to_do: "found nothing to do",
-  wake_agent: "handed on to the agent",
+  wake_agent: "finished",
   done: "did its job",
   failed: "failed",
   stopped: "was stopped before it finished",
@@ -85,9 +139,9 @@ export function atItsScript(run: ScheduleRun): boolean {
   return run.state === "pending" && Boolean(run.script) && !run.script?.result;
 }
 
-/** Whether a run ended because its script was stopped, which is no failure of the script's. */
-function scriptStopped(run: ScheduleRun): boolean {
-  return run.state === "failed" && run.script?.result === "stopped";
+/** Whether a script running for this schedule can be stopped. */
+export function scriptRunning(schedule: Schedule): boolean {
+  return Boolean(schedule.last_script_run) && !schedule.last_script_run?.result;
 }
 
 const RUN_STATE_WORDS: Record<ScheduleRun["state"], string> = {
@@ -96,38 +150,44 @@ const RUN_STATE_WORDS: Record<ScheduleRun["state"], string> = {
   completed: "Finished",
   completed_empty: "Finished, nothing said",
   failed: "Failed",
+  stopped: "Stopped",
   skipped: "Skipped",
 };
 
 export function runStateWords(run: ScheduleRun): string {
-  if (atItsScript(run)) return "Running its script";
-  return scriptStopped(run) ? "Stopped" : RUN_STATE_WORDS[run.state];
+  return atItsScript(run) ? "Running its script" : RUN_STATE_WORDS[run.state];
 }
 
 /** What came of asking for a run now: a run goes on after the answer, so only one that never began has an outcome to tell. */
 export function runNowWords(run: ScheduleRun): string {
   if (run.state === "skipped") return `The run was skipped. ${runOutcomeWords(run)}`;
-  if (scriptStopped(run)) return runOutcomeWords(run);
+  if (run.state === "stopped") return runOutcomeWords(run);
   if (run.state === "failed") return `The run failed. ${runOutcomeWords(run)}`;
   return "Run started.";
 }
 
 export function runRegister(run: ScheduleRun): Register {
   if (run.state === "completed" || run.state === "completed_empty") return "calm";
-  if (scriptStopped(run)) return "not-yet";
   if (run.state === "failed") return "trouble";
   if (run.state === "running" || atItsScript(run)) return "in-motion";
   return "not-yet";
 }
 
+const RUN_TRIGGER_WORDS: Record<ScheduleRun["trigger"], string> = {
+  manual: "Started by hand",
+  agent: "Started by an agent",
+  tick: "Started on time",
+};
+
 /** What started a run. */
 export function runTriggerWords(run: ScheduleRun): string {
-  return run.trigger === "manual" ? "Started by hand" : "Started on time";
+  return RUN_TRIGGER_WORDS[run.trigger];
 }
 
 /** What a run came to: what it said, why it failed, or why it was skipped. */
 export function runOutcomeWords(run: ScheduleRun): string {
   if (run.state === "failed") return run.error_message ?? "The run failed and recorded no reason.";
+  if (run.state === "stopped") return run.error_message ?? "Its script was stopped before it finished.";
   if (run.state === "skipped") {
     if (run.skip_reason === "script") return "The script found nothing to do.";
     return run.skip_reason === "gate"
@@ -135,7 +195,7 @@ export function runOutcomeWords(run: ScheduleRun): string {
       : "The run before it was still going.";
   }
   if (run.state === "completed_empty" && run.script?.script.then === "deliver_output") {
-    return "The script wrote nothing, so nothing was sent.";
+    return "The script had nothing to send.";
   }
   if (run.state === "completed_empty") return "The agent finished without writing a reply.";
   return run.output_text ?? "";

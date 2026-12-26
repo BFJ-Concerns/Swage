@@ -983,6 +983,20 @@ pub struct AgentDefinitionMutationResponse {
     pub agent_id: String,
     pub topic_id: Option<Uuid>,
     pub summary: String,
+    /// The schedules that ran as an agent this deleted, whose runs no longer
+    /// start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub schedules_without_agent: Vec<ScheduleWithoutAgent>,
+}
+
+/// A schedule whose agent was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScheduleWithoutAgent {
+    pub id: Uuid,
+    /// What each run of the schedule asks the agent to do.
+    pub message: String,
 }
 
 /// Result of regenerating a topic's knowledge-base browse mirror — a

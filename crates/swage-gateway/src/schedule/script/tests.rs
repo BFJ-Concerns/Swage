@@ -44,6 +44,17 @@ fn only_a_script_that_ends_well_and_says_so_has_nothing_to_do() {
             ended(0, "{\"wakeAgent\": false}\nand then this"),
             ScriptResult::WakeAgent,
         ),
+        // A line that holds more than that says something else.
+        (
+            WakeAgent,
+            ended(0, "{\"wakeAgent\": false, \"queue\": 3}"),
+            ScriptResult::WakeAgent,
+        ),
+        (
+            WakeAgent,
+            ended(0, "{\"wakeAgent\": \"no\"}"),
+            ScriptResult::WakeAgent,
+        ),
         // A script that fails has failed, whatever it says.
         (WakeAgent, ended(1, silent), Failed),
         (WakeAgent, Ok(CommandEnding::Stopped), Stopped),
@@ -66,6 +77,12 @@ fn only_a_script_that_ends_well_and_says_so_has_nothing_to_do() {
             Failed,
         ),
         (DeliverOutput, ended(0, "all well"), Done),
+        (DeliverOutput, ended(0, silent), NothingToDo),
+        (
+            DeliverOutput,
+            ended(0, "{\"wakeAgent\": false, \"queue\": 3}"),
+            Done,
+        ),
         (DeliverOutput, ended(0, ""), Done),
         (DeliverOutput, ended(2, "all well"), Failed),
     ] {
@@ -307,6 +324,18 @@ async fn a_script_that_is_the_whole_job_has_its_output_sent_with_no_model() {
         .await;
     let run = fixture.run(quiet).await;
     assert_eq!(run.state, ScheduleRunState::CompletedEmpty, "{run:?}");
+    assert_eq!(fixture.sent().await.len(), 1);
+
+    // Nor is anything where it says there is nothing to do.
+    let idle = fixture
+        .schedule(
+            "echo looked; echo '{\"wakeAgent\": false}'",
+            ScriptFollowUp::DeliverOutput,
+        )
+        .await;
+    let run = fixture.run(idle).await;
+    assert_eq!(run.state, ScheduleRunState::Skipped, "{run:?}");
+    assert_eq!(run.skip_reason, Some(SkipReason::Script));
     assert_eq!(fixture.sent().await.len(), 1);
     assert_eq!(fixture.times_asked(), 0);
 }
@@ -636,14 +665,22 @@ impl Fixture {
     async fn give_long_script(&self, schedule_id: Uuid) {
         let marks = self.marks(schedule_id);
         let marks = marks.display();
+        self.give_script(
+            schedule_id,
+            format!(
+                "echo half; echo begun >> '{marks}'; sleep 2; echo went-on >> '{marks}'; sleep 120"
+            ),
+        )
+        .await;
+    }
+
+    async fn give_script(&self, schedule_id: Uuid, command: String) {
         crate::schedule::update_schedule(
             &self.state,
             schedule_id,
             wire::UpdateScheduleRequest {
                 script: Some(wire::ScheduleScriptUpdate::Set(ScheduleScript {
-                    command: format!(
-                        "echo half; echo begun >> '{marks}'; sleep 2; echo went-on >> '{marks}'; sleep 120"
-                    ),
+                    command,
                     then: ScriptFollowUp::DeliverOutput,
                     timeout_secs: None,
                 })),
@@ -714,7 +751,7 @@ async fn a_running_script_is_stopped_and_its_schedule_stays() {
     let run = Fixture::ended(firing).await.unwrap().run;
 
     assert_eq!(answered.id, run.id);
-    assert_eq!(run.state, ScheduleRunState::Failed, "{run:?}");
+    assert_eq!(run.state, ScheduleRunState::Stopped, "{run:?}");
     assert_eq!(
         run.error_message.as_deref(),
         Some("You stopped the script before it finished.")
@@ -846,4 +883,321 @@ async fn a_script_that_is_the_whole_job_takes_no_model_check() {
     )
     .await
     .unwrap_err();
+}
+
+/// One that ends by itself just after its schedule was deleted has no run
+/// left to end, and what it wrote goes nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_outlives_its_schedule_sends_nothing() {
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture
+        .schedule("true", ScriptFollowUp::DeliverOutput)
+        .await;
+    let marks = fixture.marks(schedule);
+    fixture
+        .give_script(
+            schedule,
+            format!("echo begun >> '{}'; sleep 1; echo done", marks.display()),
+        )
+        .await;
+    let firing = fixture.begin(schedule).await;
+
+    crate::schedule::delete_schedule(&fixture.state, schedule)
+        .await
+        .unwrap();
+
+    Fixture::ended(firing).await.unwrap_err();
+    assert!(fixture.sent().await.is_empty());
+}
+
+/// Whoever starts a run is answered while its script goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_answers_before_a_long_script_has_ended() {
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture
+        .schedule("true", ScriptFollowUp::DeliverOutput)
+        .await;
+    fixture.give_long_script(schedule).await;
+
+    let run = crate::schedule::fire_now(&fixture.state, schedule, RouteCaller::PERSON)
+        .await
+        .unwrap()
+        .begun_within(&fixture.state, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    assert_eq!(run.state, ScheduleRunState::Pending, "{run:?}");
+    let script = run.script.expect("the script it is running");
+    assert_eq!(script.result, None);
+    crate::schedule::stop_script(&fixture.state, schedule, RouteCaller::PERSON)
+        .await
+        .expect("the script goes on until it is stopped");
+}
+
+/// A script whose ending the store would not take reads as over, so nobody
+/// is offered a way to stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_whose_ending_was_not_recorded_is_not_left_running() {
+    let fixture = fixture(0, |_| {}).await;
+    let schedule = fixture.schedule("true", ScriptFollowUp::WakeAgent).await;
+    fixture
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_ending BEFORE UPDATE ON schedule_runs
+                 WHEN json_extract(NEW.script_json, '$.exit_code') IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT, 'ending refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+
+    let run = fixture.run(schedule).await;
+
+    assert_eq!(run.state, ScheduleRunState::Failed, "{run:?}");
+    let script = run.script.expect("the run keeps its script");
+    assert_eq!(script.result, Some(ScriptResult::Failed));
+    assert!(script.ended_at.is_some());
+    assert_eq!(fixture.times_asked(), 0);
+}
+
+/// Whether a failure has been told is kept with the schedule: it does not
+/// depend on how many runs are kept, and word that reached nobody is sent
+/// again by the next failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn word_of_a_failure_is_sent_until_it_arrives_and_then_no_more() {
+    let fixture = fixture(0, |_| {}).await;
+    let forgotten = async || {
+        fixture
+            .storage
+            .prune_schedule_runs(Utc::now(), std::time::Duration::from_secs(3600), 0)
+            .await
+            .unwrap()
+    };
+    let schedule = fixture.schedule("exit 4", ScriptFollowUp::WakeAgent).await;
+    for _ in 0..2 {
+        fixture.run(schedule).await;
+        assert_eq!(forgotten().await, 1);
+    }
+    assert_eq!(fixture.sent().await.len(), 1, "told once, whatever is kept");
+
+    let unreachable = crate::schedule::create_schedule(
+        &fixture.state,
+        wire::CreateScheduleRequest {
+            routing: Some(to_address("http://127.0.0.1:1/".into())),
+            ..request("exit 4", ScriptFollowUp::WakeAgent)
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap()
+    .id;
+    for _ in 0..2 {
+        let run = fixture.run(unreachable).await;
+        assert_eq!(run.deliveries.len(), 1, "{run:?}");
+        assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Failed);
+    }
+}
+
+fn to_address(url: String) -> crate::channel_gateway::DeliveryRoutingRequest {
+    crate::channel_gateway::DeliveryRoutingRequest {
+        explicit_targets: vec![crate::channel_gateway::DeliveryTarget::Webhook { url }],
+        store_local_output: false,
+        ..crate::channel_gateway::DeliveryRoutingRequest::local_only()
+    }
+}
+
+/// Output that could not be sent is on the run and the schedule as unsent,
+/// and is sent again without the script being run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
+    let fixture = fixture(0, |_| {}).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let schedule = crate::schedule::create_schedule(
+        &fixture.state,
+        wire::CreateScheduleRequest {
+            routing: Some(to_address(format!("http://{address}/"))),
+            ..request("echo run >> runs; wc -l < runs", ScriptFollowUp::DeliverOutput)
+        },
+        ScheduleCreator::User,
+    )
+    .await
+    .unwrap()
+    .id;
+    let listed = async || {
+        crate::schedule::get_schedule_wire(&fixture.state, schedule)
+            .await
+            .unwrap()
+    };
+    let send_again = async |run| {
+        crate::schedule::send_run_again(&fixture.state, schedule, run, RouteCaller::PERSON).await
+    };
+
+    let run = fixture.run(schedule).await;
+    assert_eq!(run.state, ScheduleRunState::Failed, "{run:?}");
+    let undelivered = listed().await.undelivered.expect("it did not arrive");
+    assert_eq!(undelivered.run_id, run.id);
+    assert_eq!(undelivered.deliveries.len(), 1, "{undelivered:?}");
+    let problem = undelivered.deliveries[0].problem.clone().unwrap();
+    assert!(problem.contains("could not be reached"), "{problem}");
+    send_again(run.id)
+        .await
+        .expect_err("nothing answers there yet");
+
+    let (taken, mut takes) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let taken = taken.clone();
+            async move { taken.send(body).unwrap() }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let sent = send_again(run.id).await.unwrap();
+
+    assert_eq!(
+        takes.recv().await.unwrap()["content"]
+            .as_str()
+            .map(str::trim),
+        Some("1")
+    );
+    assert_eq!(sent.state, ScheduleRunState::Completed, "{sent:?}");
+    assert_eq!(sent.error_message, None);
+    assert!(
+        sent.deliveries
+            .iter()
+            .all(|delivery| delivery.status == wire::RunDeliveryStatus::Sent),
+        "{sent:?}"
+    );
+    assert_eq!(listed().await.undelivered, None);
+    let error = send_again(run.id).await.unwrap_err().to_string();
+    assert!(error.contains("nothing was sent again"), "{error}");
+    server.abort();
+}
+
+/// A run whose agent has been deleted starts neither its script nor a
+/// session, on whichever of the two the agent was kept from, and says what
+/// to do. Whoever the schedule delivers to is told once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
+    let fixture = fixture(1, |_| {}).await;
+    let reader = || swage_storage::NewAgentDefinition {
+        light_work: false,
+        id: "reader".into(),
+        topic_id: None,
+        display_name: "Reader".into(),
+        description: "Reads.".into(),
+        instructions: "Read.".into(),
+        model_id: None,
+        tool_permissions: Some(json!({ "deny": ["shell"] })),
+        skills: Vec::new(),
+        output_schema: None,
+        output_max_retries: None,
+    };
+    let as_reader = |script| wire::CreateScheduleRequest {
+        session: SessionPolicy::Fresh {
+            topic_id: None,
+            agent_id: "reader".into(),
+        },
+        script,
+        ..request("true", ScriptFollowUp::DeliverOutput)
+    };
+    let make = async |request| {
+        crate::schedule::create_schedule(&fixture.state, request, ScheduleCreator::User).await
+    };
+
+    let refused = make(as_reader(None)).await.unwrap_err().to_string();
+    assert!(refused.contains("no agent “reader”"), "{refused}");
+
+    crate::service::upsert_agent_definition(&fixture.state, reader(), "test", None)
+        .await
+        .unwrap();
+    let ran = fixture._dir.path().join("ran");
+    let scripted = make(as_reader(Some(ScheduleScript {
+        command: format!("touch '{}'", ran.display()),
+        then: ScriptFollowUp::DeliverOutput,
+        timeout_secs: None,
+    })))
+    .await
+    .unwrap()
+    .id;
+    let asking = make(as_reader(None)).await.unwrap().id;
+    let deleted =
+        crate::service::delete_agent_definition(&fixture.state, "reader", None, "test", None)
+            .await
+            .unwrap();
+    let mut left: Vec<_> = deleted
+        .schedules_without_agent
+        .iter()
+        .map(|schedule| schedule.id)
+        .collect();
+    left.sort();
+    let mut expected = vec![scripted, asking];
+    expected.sort();
+    assert_eq!(left, expected);
+
+    for schedule in [scripted, asking] {
+        for time in 0..2 {
+            let run = fixture.run(schedule).await;
+            assert_eq!(run.state, ScheduleRunState::Failed, "{run:?}");
+            assert_eq!(run.session_id, None);
+            assert!(run.script.is_none(), "{run:?}");
+            let message = run.error_message.expect("why it did not run");
+            assert!(message.contains("“reader”, has been deleted"), "{message}");
+            assert_eq!(run.deliveries.len(), usize::from(time == 0), "{time}");
+        }
+        let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
+            .await
+            .unwrap();
+        assert!(listed.agent_missing);
+        crate::schedule::resume_schedule(&fixture.state, schedule)
+            .await
+            .unwrap_err();
+        crate::schedule::pause_schedule(&fixture.state, schedule)
+            .await
+            .expect("it can still be paused");
+    }
+    assert!(!ran.exists(), "the script ran without its agent");
+    assert_eq!(fixture.times_asked(), 0);
+    let sent = fixture.sent().await;
+    assert_eq!(sent.len(), 2, "one for each schedule: {sent:?}");
+    assert!(sent[0].content.contains("Look after the queue."), "{sent:?}");
+
+    // With the agent back the schedule runs again, and its going a second
+    // time is told of again.
+    crate::service::upsert_agent_definition(&fixture.state, reader(), "test", None)
+        .await
+        .unwrap();
+    let run = fixture.run(asking).await;
+    assert_eq!(run.state, ScheduleRunState::Completed, "{run:?}");
+    crate::service::delete_agent_definition(&fixture.state, "reader", None, "test", None)
+        .await
+        .unwrap();
+    let run = fixture.run(asking).await;
+    assert_eq!(run.deliveries.len(), 1, "{run:?}");
+}
+
+/// An agent is told that a run is the first only where none came before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_after_a_skipped_one_is_not_called_the_first() {
+    let fixture = fixture(1, |_| {}).await;
+    let schedule = fixture
+        .schedule(
+            "test -e seen || { touch seen; echo '{\"wakeAgent\": false}'; }",
+            ScriptFollowUp::WakeAgent,
+        )
+        .await;
+
+    assert_eq!(fixture.run(schedule).await.state, ScheduleRunState::Skipped);
+    assert_eq!(
+        fixture.run(schedule).await.state,
+        ScheduleRunState::Completed
+    );
+
+    let asked = format!("{:?}", fixture.asked.lock().unwrap()[0].messages);
+    assert!(asked.contains("was skipped"), "{asked}");
+    assert!(!asked.contains("first run"), "{asked}");
 }

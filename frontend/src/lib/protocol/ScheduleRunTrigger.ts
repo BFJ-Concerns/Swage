@@ -3,4 +3,4 @@
 /**
  * What caused a run to be created.
  */
-export type ScheduleRunTrigger = "tick" | "manual";
+export type ScheduleRunTrigger = "tick" | "manual" | "agent";

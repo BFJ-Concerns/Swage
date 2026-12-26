@@ -9568,6 +9568,51 @@
         },
         "type": "object"
       },
+      "RunDelivery": {
+        "description": "What became of a run's output, or of word that the run went wrong, at one\ndestination: the latest attempt to send it there.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why it was not sent, where it was not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunDeliveryStatus"
+          },
+          "target": {
+            "$ref": "#/components/schemas/DeliveryTarget"
+          }
+        },
+        "required": [
+          "target",
+          "status",
+          "at"
+        ],
+        "type": "object"
+      },
+      "RunDeliveryStatus": {
+        "description": "How an attempt to send something to a destination went.",
+        "oneOf": [
+          {
+            "enum": [
+              "sent",
+              "failed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "not_sent",
+            "description": "The destination takes deliveries and sends none, as the development\nchannels do.",
+            "type": "string"
+          }
+        ]
+      },
       "SandboxConfig": {
         "additionalProperties": false,
         "properties": {
@@ -10054,6 +10099,10 @@
       "Schedule": {
         "description": "A schedule as returned by the API.",
         "properties": {
+          "agent_missing": {
+            "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start. Never set on a schedule that has finished.",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -10132,6 +10181,17 @@
           },
           "status": {
             "$ref": "#/components/schemas/ScheduleStatus"
+          },
+          "undelivered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UndeliveredRun"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set while what the latest run sent has not reached every destination."
           },
           "updated_at": {
             "format": "date-time",
@@ -10245,6 +10305,13 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "deliveries": {
+            "description": "Where the run's output, or word that it went wrong, was sent and\nwhether it arrived. Empty where the run sent nothing.",
+            "items": {
+              "$ref": "#/components/schemas/RunDelivery"
+            },
+            "type": "array"
           },
           "error_message": {
             "type": [
@@ -10378,6 +10445,11 @@
             "type": "string"
           },
           {
+            "const": "stopped",
+            "description": "Ended because its script was stopped before it finished, which is no\nfailure — see the run's `error_message` for who or what stopped it.",
+            "type": "string"
+          },
+          {
             "const": "skipped",
             "description": "Deliberately not executed — see the run's `skip_reason`.",
             "type": "string"
@@ -10395,6 +10467,11 @@
           {
             "const": "manual",
             "description": "An operator fired the schedule by hand.",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "An agent fired the schedule outside its timing.",
             "type": "string"
           }
         ]
@@ -10556,7 +10633,7 @@
           },
           {
             "const": "deliver_output",
-            "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing.",
+            "description": "The script is the whole job: what it wrote is delivered as it stands\nand no model runs. A script that wrote nothing delivers nothing, and\nneither does one that ends with the line that says there is nothing\nto do.",
             "type": "string"
           }
         ]
@@ -15600,6 +15677,27 @@
           "id",
           "slot",
           "filler"
+        ],
+        "type": "object"
+      },
+      "UndeliveredRun": {
+        "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive.",
+        "properties": {
+          "deliveries": {
+            "description": "The destinations it did not reach.",
+            "items": {
+              "$ref": "#/components/schemas/RunDelivery"
+            },
+            "type": "array"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "deliveries"
         ],
         "type": "object"
       },

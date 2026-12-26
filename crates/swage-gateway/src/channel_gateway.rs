@@ -21,8 +21,9 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, Role};
+use swage_protocol::client::schedule::{RunDelivery, RunDeliveryStatus};
 use swage_storage::{
-    NewDeliveryRecord, PendingChannelOrigin,
+    DeliveryRecord, NewDeliveryRecord, PendingChannelOrigin,
     model::{ChannelInboundMessage, NewSession},
 };
 
@@ -755,7 +756,7 @@ pub async fn deliver_to_targets(
                     Some("development channel target is a deliberate no-op".to_string()),
                 ),
                 Err(error) => {
-                    let error_text = error.to_string();
+                    let error_text = reason_words(&error);
                     if delivery_failure.is_none() {
                         delivery_failure = Some(error);
                     }
@@ -842,6 +843,51 @@ impl DeliveryAttribution {
     }
 }
 
+/// Why something failed, without the label that a refused request is answered
+/// under: a run and its deliveries were nobody's request.
+pub(crate) fn reason_words(error: &GatewayError) -> String {
+    match error {
+        GatewayError::ValidationError(reason) => reason.clone(),
+        error => error.to_string(),
+    }
+}
+
+/// The latest attempt at each destination, in the order the destinations
+/// were first tried. A record that nothing was sent names no destination and
+/// is left out. `records` are oldest first.
+pub(crate) fn latest_attempts(
+    records: Vec<DeliveryRecord>,
+) -> Vec<(DeliveryTarget, DeliveryRecord)> {
+    let mut latest: Vec<(DeliveryTarget, DeliveryRecord)> = Vec::new();
+    for record in records {
+        let Some(target) = parse_delivery_target(record.target.clone()) else {
+            continue;
+        };
+        match latest.iter_mut().find(|(seen, _)| *seen == target) {
+            Some((_, attempt)) => *attempt = record,
+            None => latest.push((target, record)),
+        }
+    }
+    latest
+}
+
+/// What a run's deliveries came to, for whoever reads of the run.
+pub(crate) fn run_deliveries(records: Vec<DeliveryRecord>) -> Vec<RunDelivery> {
+    latest_attempts(records)
+        .into_iter()
+        .map(|(target, record)| RunDelivery {
+            target,
+            status: match record.status.as_str() {
+                "sent" => RunDeliveryStatus::Sent,
+                "not_sent" => RunDeliveryStatus::NotSent,
+                _ => RunDeliveryStatus::Failed,
+            },
+            problem: record.error,
+            at: record.delivered_at,
+        })
+        .collect()
+}
+
 enum DeliveryOutcome {
     Sent,
     NotSent,
@@ -900,7 +946,9 @@ async fn deliver_to_target(
             ..
         } => {
             let telegram = state.telegram.as_ref().ok_or_else(|| {
-                GatewayError::ValidationError("telegram channel is not configured".into())
+                GatewayError::ValidationError(
+                    "Telegram is not set up on this gateway, which has no bot token".into(),
+                )
             })?;
             telegram
                 .send_message(conversation, content)
@@ -909,11 +957,11 @@ async fn deliver_to_target(
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {
-                GatewayError::ValidationError(format!("invalid webhook target URL: {error}"))
+                GatewayError::ValidationError(format!("“{url}” is not a web address ({error})"))
             })?;
             let client = WEBHOOK_CLIENT.as_ref().map_err(|reason| {
                 GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed: no client to send it could be built: {reason}"
+                    "nothing could be sent to a web address from here ({reason})"
                 ))
             })?;
             let response = client
@@ -925,12 +973,14 @@ async fn deliver_to_target(
                 .send()
                 .await
                 .map_err(|error| {
-                    GatewayError::DeliveryFailed(format!("webhook delivery failed: {error}"))
+                    GatewayError::DeliveryFailed(format!(
+                        "the web address could not be reached ({error})"
+                    ))
                 })?;
 
             if !response.status().is_success() {
                 return Err(GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed with status {}",
+                    "the web address did not take it, and answered with status {}",
                     response.status()
                 )));
             }
@@ -1031,7 +1081,7 @@ mod tests {
             serde_json::to_value(crate::error::error_code(&error)).unwrap(),
             "delivery_failed"
         );
-        assert!(error.to_string().contains("webhook delivery failed"));
+        assert!(error.to_string().contains("the web address"));
         assert!(!error.to_string().contains("validation error"));
         assert!(!error.is_retriable());
         let records = state

@@ -91,15 +91,14 @@ impl TelegramClient {
                 .send()
                 .await
                 .map_err(|error| {
-                    GatewayError::ValidationError(format!(
-                        "telegram sendMessage failed: {}",
+                    GatewayError::DeliveryFailed(format!(
+                        "Telegram could not be reached ({})",
                         error.without_url()
                     ))
                 })?;
             if !response.status().is_success() {
-                return Err(GatewayError::ValidationError(format!(
-                    "telegram sendMessage failed with status {}",
-                    response.status()
+                return Err(GatewayError::DeliveryFailed(refused_message(
+                    response.status(),
                 )));
             }
         }
@@ -557,6 +556,18 @@ async fn record_telegram_audit(
         })
         .await?;
     Ok(())
+}
+
+/// Why Telegram did not take a message, for the person whose bot sent it.
+fn refused_message(status: reqwest::StatusCode) -> String {
+    let why = match status.as_u16() {
+        401 | 404 => "Telegram does not accept the bot's token",
+        403 => "the bot is blocked in that chat, or has been removed from it",
+        400 => "Telegram knows no such chat, or would not take the text",
+        429 => "the bot has sent too much for now",
+        _ => "Telegram did not take the message",
+    };
+    format!("{why} (status {status})")
 }
 
 pub fn split_telegram_message(content: &str) -> Vec<String> {

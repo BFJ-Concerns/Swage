@@ -163,6 +163,9 @@ CREATE TABLE schedules (
     gate_observations TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
+    -- The trouble whoever this delivers to was last sent word of, 'script_failed'
+    -- or 'agent_missing', and NULL once it is over or where none was sent.
+    trouble_told   TEXT CHECK (trouble_told IN ('script_failed', 'agent_missing')),
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -312,6 +315,9 @@ CREATE TABLE delivery_records (
 
 CREATE INDEX idx_delivery_records_session_id
         ON delivery_records(session_id, delivered_at);
+
+CREATE INDEX idx_delivery_records_run_id
+        ON delivery_records(run_id, delivered_at);
 
 CREATE TABLE audit_events (
     id           TEXT NOT NULL PRIMARY KEY,

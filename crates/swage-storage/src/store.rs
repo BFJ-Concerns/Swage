@@ -23,15 +23,16 @@ use crate::model::{
     PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
     PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
     ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
-    SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
-    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
-    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
-    WorkflowScriptVersion, WorkspaceAttachment,
+    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScheduleTrouble, ScriptRun,
+    SecretChangeMaker, SecretRecord, SecretRotation, Session, SessionActivity,
+    SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable, SkillSwitchRecord,
+    SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
+    SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
+    TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
+    TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -390,6 +391,22 @@ pub trait DeliveryStore: Send + Sync {
     async fn list_delivery_records_by_session(
         &self,
         session_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of one schedule run, oldest first.
+    async fn list_delivery_records_by_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of every run kept of a schedule, oldest first.
+    async fn list_delivery_records_by_schedule(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of the schedule's latest run to have sent anything or
+    /// tried to, oldest first.
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
     ) -> Result<Vec<DeliveryRecord>, StorageError>;
 }
 
@@ -2030,6 +2047,33 @@ pub trait ScheduleStore: Send + Sync {
         update: ScheduleRunUpdate,
     ) -> Result<(), StorageError>;
 
+    /// End as completed a run that failed only because its output did not
+    /// arrive, now that it has, and drop what the failure said. A run in any
+    /// other state is left alone.
+    async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError>;
+
+    /// The trouble whoever the schedule delivers to was last sent word of,
+    /// while it lasts.
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ScheduleTrouble>, StorageError>;
+
+    /// Record that word of `trouble` was sent.
+    async fn record_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
+    /// Record that `trouble` is over, so that word is sent if it begins
+    /// again. Another trouble told since is left.
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
     /// Reap terminal schedule-run rows outside the configured local history
     /// window. Pending and running rows are always retained.
     async fn prune_schedule_runs(
@@ -2997,6 +3041,24 @@ mod tests {
             unimplemented!()
         }
         async fn list_delivery_records_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_run(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_schedule(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_latest_schedule_deliveries(
             &self,
             _: Uuid,
         ) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -4397,6 +4459,29 @@ mod tests {
             &self,
             _: Uuid,
             _: ScheduleRunUpdate,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn complete_delivered_run(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_trouble_told(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<ScheduleTrouble>, StorageError> {
+            unimplemented!()
+        }
+        async fn record_schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn clear_schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

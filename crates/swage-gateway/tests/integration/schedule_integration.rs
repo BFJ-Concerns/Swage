@@ -3110,7 +3110,7 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
         "output the turn produced stays on the failed run"
     );
     assert!(run.error_message.as_deref().unwrap().starts_with(
-        "This run could not send its output: validation error: invalid webhook target URL:"
+        "This run could not send its output: “not-a-valid-url” is not a web address"
     ));
 }
 
@@ -3154,11 +3154,7 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     assert_eq!(run.state, ScheduleRunState::Failed);
     assert_eq!(run.output_text.as_deref(), Some("retained output"));
     let message = run.error_message.unwrap();
-    assert_eq!(message.matches("delivery failed").count(), 1, "{message}");
-    assert!(
-        message.starts_with("This run could not send its output: webhook delivery failed: "),
-        "{message}"
-    );
+    assert_eq!(message.matches("could not be reached").count(), 1, "{message}");
     assert!(message.contains(&url), "{message}");
     let records = state.storage.list_delivery_records().await.unwrap();
     let delivery = records
@@ -3169,7 +3165,8 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     assert_eq!(
         message,
         format!(
-            "This run could not send its output: {}.",
+            "This run could not send its output: {}. What it was to send is kept, and can be sent \
+             again.",
             delivery.error.as_ref().unwrap()
         )
     );
@@ -3686,7 +3683,7 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
                 Some("retained queued output")
             );
             assert!(settled.error_message.unwrap().starts_with(
-                "This run could not send its output: validation error: invalid webhook target URL:"
+                "This run could not send its output: “not-a-valid-url” is not a web address"
             ));
         } else {
             assert!(

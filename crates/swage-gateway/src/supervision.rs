@@ -300,6 +300,7 @@ fn classify_schedule_run_status(
         }
         ScheduleRunState::Completed | ScheduleRunState::CompletedEmpty => RunStatus::Completed,
         ScheduleRunState::Failed => RunStatus::Failed,
+        ScheduleRunState::Stopped => RunStatus::Cancelled,
         ScheduleRunState::Skipped => RunStatus::Skipped,
     }
 }
