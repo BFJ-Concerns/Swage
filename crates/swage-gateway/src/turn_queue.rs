@@ -484,7 +484,7 @@ async fn drain_claimed(
             step_failure_plan: None,
             held_turn_end: None,
             model_choice: None,
-            on_configured_model: false,
+            model_from: crate::turn::ModelFrom::Session,
             // Each admitted row's own skills are read from its account.
             skill_names: Vec::new(),
         };

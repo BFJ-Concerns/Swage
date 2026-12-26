@@ -85,7 +85,7 @@ pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
 pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
-    ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, WORKER_MODEL_METADATA_KEY,
+    ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, ModelFrom, WORKER_MODEL_METADATA_KEY,
     agent_model_choice, conversation_model, delegated_selection, own_provider_scope,
     recorded_catalogue_scope, recorded_worker_model, restore_conversation_model,
     settle_child_model,
@@ -299,14 +299,6 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// Leave the model `session` holds out of this reading of it, so that what
-/// is resolved for it runs on the model its agent's configuration names. The
-/// stored session keeps its own.
-fn without_own_model(session: &mut swage_storage::Session) {
-    session.selected_model_id = None;
-    session.unmatched_model_choice = None;
-}
-
 /// The hooks at `turn_end` a turn holds until it has ended.
 type TurnEndHooks = Vec<(
     swage_protocol::client::turn_graph::HookMode,
@@ -333,14 +325,14 @@ impl HeldTurnEnd {
     /// row records: the hooks the turn resolved, under the model and
     /// configuration it ran with, or, where it ended before resolving them,
     /// the hooks [`tell_turn_end`] would resolve for it under `graph`, on the
-    /// configured model as the pass's turn runs
-    /// ([`TurnInput::on_configured_model`]).
+    /// model from `model_from`, where the pass's turn takes its own.
     pub(crate) async fn tell(
         self,
         state: &AppState,
         session_id: Uuid,
         turn_id: Uuid,
         graph: Arc<crate::turn_graph::ActiveGraph>,
+        model_from: ModelFrom,
     ) {
         let kept = self
             .0
@@ -354,8 +346,15 @@ impl HeldTurnEnd {
                 }
             }
             None => {
-                resolve_and_tell_turn_end(state, session_id, turn_id, Some(graph), None, true)
-                    .await;
+                resolve_and_tell_turn_end(
+                    state,
+                    session_id,
+                    turn_id,
+                    Some(graph),
+                    None,
+                    model_from,
+                )
+                .await;
             }
         }
     }
@@ -447,18 +446,25 @@ pub(crate) async fn tell_turn_end(
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
 ) {
-    resolve_and_tell_turn_end(state, session_id, turn_id, graph, workflow_run_id, false).await;
+    resolve_and_tell_turn_end(
+        state,
+        session_id,
+        turn_id,
+        graph,
+        workflow_run_id,
+        ModelFrom::Session,
+    )
+    .await;
 }
 
-/// [`tell_turn_end`], for a turn that ran on its agent's configured model
-/// where `on_configured_model`, and otherwise on its conversation's.
+/// [`tell_turn_end`], for a turn whose model came from `model_from`.
 async fn resolve_and_tell_turn_end(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
-    on_configured_model: bool,
+    model_from: ModelFrom,
 ) {
     match heap_future::build(|| {
         resolve_turn_end(
@@ -467,7 +473,7 @@ async fn resolve_and_tell_turn_end(
             turn_id,
             graph,
             workflow_run_id,
-            on_configured_model,
+            model_from,
         )
     })
     .await
@@ -488,7 +494,7 @@ async fn resolve_turn_end(
     turn_id: Uuid,
     graph: Option<Arc<crate::turn_graph::ActiveGraph>>,
     workflow_run_id: Option<Uuid>,
-    on_configured_model: bool,
+    model_from: ModelFrom,
 ) -> Result<Option<(TurnEndHooks, TurnState)>, GatewayError> {
     let Some(turn) = state.storage.get_turn(turn_id).await? else {
         return Ok(None);
@@ -501,9 +507,7 @@ async fn resolve_turn_end(
         .get_session(session_id)
         .await?
         .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
-    if on_configured_model {
-        without_own_model(&mut session);
-    }
+    model_from.leave_out_own_model(&mut session);
     let topic =
         state
             .topic_store
@@ -517,6 +521,9 @@ async fn resolve_turn_end(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
+    model_from
+        .put_in_place(state, &mut config, &mut session)
+        .await?;
     let graph = match graph {
         Some(graph) => graph,
         None => served_graph(state, topic.id, workflow_run_id).await?,
@@ -544,33 +551,7 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider: Arc<dyn swage_provider::LlmProvider> = if let Err(error) =
-        ensure_any_model_offered(
-            &config.models,
-            "this conversation",
-            "Switch one on and try again.",
-        ) {
-        config.models.default.clear();
-        Arc::new(swage_provider::UnsupportedLlmProvider::new(
-            error.to_string(),
-        ))
-    } else if let Some(refusal) =
-        unmatched_model_refusal(&session, "Choose an offered model and try again.")
-    {
-        config.models.default.clear();
-        Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
-    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
-        Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
-            format!(
-                "The conversation's model '{}' is {}.",
-                config.models.default,
-                model_unavailable_reason(&config.models, &config.models.default)
-            ),
-            &config.models.default,
-        ))
-    } else {
-        crate::startup::conversation_completion_provider(state, &config).await
-    };
+    let provider = offered_completion_provider(state, &mut config, &session).await;
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -586,6 +567,43 @@ async fn resolve_turn_end(
     )
     .await;
     Ok(Some((hooks.attached, turn.state)))
+}
+
+/// The provider the completions of a hook or a step go to beside a turn of
+/// `session` under `config`, whose default is the turn's model. Where that
+/// model is not offered, the provider refuses each request with the reason,
+/// so none goes to another model.
+pub(crate) async fn offered_completion_provider(
+    state: &AppState,
+    config: &mut swage_config::ResolvedConfig,
+    session: &swage_storage::Session,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    if let Err(error) = ensure_any_model_offered(
+        &config.models,
+        "this conversation",
+        "Switch one on and try again.",
+    ) {
+        config.models.default.clear();
+        Arc::new(swage_provider::UnsupportedLlmProvider::new(
+            error.to_string(),
+        ))
+    } else if let Some(refusal) =
+        unmatched_model_refusal(session, "Choose an offered model and try again.")
+    {
+        config.models.default.clear();
+        Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
+    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+            format!(
+                "The conversation's model '{}' is {}.",
+                config.models.default,
+                model_unavailable_reason(&config.models, &config.models.default)
+            ),
+            &config.models.default,
+        ))
+    } else {
+        crate::startup::conversation_completion_provider(state, config).await
+    }
 }
 
 /// Tell the hooks at `turn_end` that `turn_id` ended in `final_state`.
@@ -686,7 +704,7 @@ async fn coordinate_turn(
         step_failure_plan,
         held_turn_end,
         model_choice,
-        on_configured_model,
+        model_from,
         skill_names,
     } = input;
 
@@ -802,9 +820,7 @@ async fn coordinate_turn(
         pin_default_model,
     ) = match Box::pin(async {
         let _settings = state.config_updates.lock().await;
-        if on_configured_model {
-            without_own_model(&mut session);
-        }
+        model_from.leave_out_own_model(&mut session);
         let (mut config, output_retries) = resolve_turn_admission_config(
             state,
             &scope,
@@ -813,6 +829,7 @@ async fn coordinate_turn(
             &behind,
         )
         .await?;
+        heap_future::build(|| model_from.put_in_place(state, &mut config, &mut session)).await?;
         // The person's choice of model, sent with this message, becomes the
         // conversation's own once the turn holds the session.
         if let Some(choice) = model_choice.as_deref() {
@@ -826,7 +843,7 @@ async fn coordinate_turn(
             )
             .await?;
         }
-        let pin_default_model = !on_configured_model
+        let pin_default_model = model_from == ModelFrom::Session
             && session.unmatched_model_choice.is_none()
             && requested_model.is_none()
             && session

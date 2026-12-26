@@ -234,9 +234,17 @@ in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
 The sweep (`curate_due_sessions` in `memory_curation.rs`) runs at start and
 60 seconds after each sweep ends, and begins at most `PASSES_PER_SWEEP` (3) passes, in
 sequence, latest-spoken conversation first; a failed pass counts. Archived
-conversations are not swept. A pass's turn runs on the model the curator's
-configuration names as the turn starts (`TurnInput::on_configured_model`):
-it ignores the curator session's `selected_model_id` and pins none. A
+conversations are not swept. A pass over a conversation runs on the model that
+conversation's next turn would run on, read afresh for each pass
+(`pass_model`, `ModelFrom::Conversation`), with the entry, endpoint and
+generation settings the conversation's configuration gives it; a model that
+turn would be refused for fails the pass, never replaced by another. Where
+the curator's agent file names a model (`models.default`), a pass runs on
+that (`ModelFrom::AgentConfiguration`); a topic's or the installation's
+default does not count as one. An instruction follows no conversation and
+runs on the curator's resolved configuration. The steps around the pass and
+the hooks at its `turn_end` read the same model. Every pass ignores the
+curator session's `selected_model_id` and pins none. A
 failed pass keeps `memory_curation_retry` `{failures, not_before}` in the
 attended session's metadata: 5 minutes, doubling, at most 6 hours; a
 completed pass removes it.

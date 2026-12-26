@@ -346,9 +346,17 @@ Swage looks for quiet conversations as it starts, and again a minute after
 it finishes each time, and begins at most three passes each time, one after
 another. A gateway started over many conversations with something unread works
 through them a few at a time, the ones you spoke in last first. Each pass runs
-on the model the curator is configured to use at that moment. That is your
-default model unless the topic or the curator's own agent configuration names
-another, so changing the default changes it wherever neither does. A pass that
+on the model the conversation it reads would use for its next reply, so
+choosing another model for a conversation changes it for the passes after
+that. To give memory a model of its own, set `default` under `[models]` in the
+curator's own `config.toml`, which is in
+`general/agents/memory-curator/` for conversations in General and
+`topics/<slug>/agents/memory-curator/` for a topic's. A topic's default model
+and your own are not models for memory. If the conversation's model is switched
+off or no longer offered, the pass fails as a message sent there would, and
+nothing is sent to another model. An instruction you give in the **Memory**
+tab belongs to no conversation. It runs on the model in the curator's own
+`config.toml`, or else on the topic's default or yours. A pass that
 fails is not tried again for at least five minutes, and that wait doubles with
 each further failure, up to six hours. An archived conversation gets no pass.
 When a new turn brings it back, the next pass reads whatever was left unread.
