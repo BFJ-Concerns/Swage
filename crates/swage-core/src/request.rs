@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use swage_protocol::provider::{
-    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenUsage,
+    FinishReason, ProviderContentBlockWitness, ProviderResponseWitness, TokenCount, TokenUsage,
 };
 
 use crate::message::ChatMessage;
@@ -232,8 +232,9 @@ pub enum StreamChunk {
     /// adapter that produced it is the one that sends it back.
     NativeReasoning(crate::message::NativeReasoning),
     /// Tokens the provider has reported for the request. A stream may send
-    /// several; each adds to the ones before, so their sum is the request's
-    /// total. They come before the terminal chunk (`Done`, `Error` or
+    /// several. Apply each with [`TokenUsage::add`] in order so a retracted
+    /// count starts afresh while other counts continue to accumulate.
+    /// They come before the terminal chunk (`Done`, `Error` or
     /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
     /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or

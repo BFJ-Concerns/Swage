@@ -2,11 +2,26 @@
 
 pub mod message;
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::client::settings::Effort;
+
+/// An independently reported token count within one provider call.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenCount {
+    Input,
+    Output,
+    CacheReadInput,
+    CacheWriteInput,
+    CacheWriteLongInput,
+}
 
 /// Token usage statistics.
 ///
@@ -45,6 +60,11 @@ pub struct TokenUsage {
     /// does, Gemini's explicit cache keeps the lifetime its write began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_lifetime_renewed_by_reads: Option<bool>,
+    /// Withdraw these earlier counts before applying this report. Each
+    /// stays unknown until reported again, starting from a fresh total.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub retracted: BTreeSet<TokenCount>,
 }
 
 impl TokenUsage {
@@ -111,8 +131,35 @@ impl TokenUsage {
         self
     }
 
-    /// Sum increments of one response. A missing count in one part
-    /// leaves the count from other parts alone.
+    /// Mark an earlier count as unreliable in this report. Simply omitting
+    /// it would leave the reader's previous value intact.
+    pub fn retract(&mut self, count: TokenCount) {
+        self.clear_count(count);
+        self.retracted.insert(count);
+    }
+
+    /// Clear a count locally, returning whether it was known. Use
+    /// [`Self::retract`] to tell another reader to forget it too.
+    pub fn clear_count(&mut self, count: TokenCount) -> bool {
+        let value = match count {
+            TokenCount::Input => &mut self.input_tokens,
+            TokenCount::Output => &mut self.output_tokens,
+            TokenCount::CacheReadInput => &mut self.cache_read_input_tokens,
+            TokenCount::CacheWriteInput => &mut self.cache_write_input_tokens,
+            TokenCount::CacheWriteLongInput => &mut self.cache_write_long_input_tokens,
+        };
+        value.take().is_some()
+    }
+
+    /// Forget withdrawn counts in a parallel account of this call without
+    /// importing any of the report's numbers.
+    pub fn clear_retracted(&mut self, report: &Self) {
+        for &count in &report.retracted {
+            self.clear_count(count);
+        }
+    }
+
+    /// Sum increments of one response. Omission leaves a count alone.
     pub fn add(&mut self, other: &TokenUsage) {
         self.combine(other, u32::saturating_add);
     }
@@ -125,6 +172,10 @@ impl TokenUsage {
     }
 
     fn combine(&mut self, other: &TokenUsage, both: fn(u32, u32) -> u32) {
+        // Retractions are instructions in a report. The accumulated total
+        // carries only the counts that remain known.
+        self.retracted.clear();
+        self.clear_retracted(other);
         let count = |mine: &mut Option<u32>, theirs: Option<u32>| {
             if let Some(theirs) = theirs {
                 *mine = Some(mine.map_or(theirs, |mine| both(mine, theirs)));

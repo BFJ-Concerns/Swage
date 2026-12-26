@@ -14519,6 +14519,17 @@
       ],
       "type": "string"
     },
+    "TokenCount": {
+      "description": "An independently reported token count within one provider call.",
+      "enum": [
+        "input",
+        "output",
+        "cache_read_input",
+        "cache_write_input",
+        "cache_write_long_input"
+      ],
+      "type": "string"
+    },
     "TokenUsage": {
       "description": "Token usage statistics.\n\n`input_tokens` counts everything the model read, whether or not a prompt\ncache served it; the cache counts say how much of that the provider read\nfrom or wrote to its prompt cache, and are absent where it did not say.\nEach count is independent. An omitted count says nothing about that\nquantity, while zero means the provider explicitly reported zero.\nStream usage chunks are increments. Witnesses, whole replies and\nattempt records hold totals for the same call.",
       "properties": {
@@ -14580,6 +14591,14 @@
             "integer",
             "null"
           ]
+        },
+        "retracted": {
+          "description": "Withdraw these earlier counts before applying this report. Each\nstays unknown until reported again, starting from a fresh total.",
+          "items": {
+            "$ref": "#/$defs/TokenCount"
+          },
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "type": "object"
