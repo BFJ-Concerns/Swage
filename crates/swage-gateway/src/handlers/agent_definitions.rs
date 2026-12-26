@@ -253,7 +253,7 @@ fn conversation_model_catalogue(
                     .entries
                     .into_iter()
                     .map(|(key, model)| {
-                        let name = model.listed.name.unwrap_or_else(|| key.clone());
+                        let name = model.shown_name().unwrap_or(&key).to_owned();
                         (key, name)
                     })
                     .collect(),

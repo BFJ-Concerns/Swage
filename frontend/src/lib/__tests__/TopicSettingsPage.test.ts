@@ -407,6 +407,17 @@ describe("TopicSettingsPage", () => {
     expect(overviewValue("Model")).toBe("local:topic-model");
   });
 
+  it("calls the topic's default model by the name its owner gave it, with its key a pointer away", async () => {
+    component = mount(TopicSettingsPage, { target: document.body, props: {
+      topic: { ...topic, effective_default_model: "local:topic-model" }, tab: "overview",
+      modelNames: { "local:topic-model": "Homelab fast one" },
+    } });
+    await flushUi();
+    expect(overviewValue("Model")).toBe("Homelab fast one");
+    const value = [...document.querySelectorAll("dd")].find((entry) => entry.textContent === "Homelab fast one")!;
+    expect(value.title).toBe("local:topic-model");
+  });
+
   it("loads topic-scoped data for the overview", async () => {
     component = mount(TopicSettingsPage, {
       target: document.body,

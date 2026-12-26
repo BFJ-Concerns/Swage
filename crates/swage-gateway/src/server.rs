@@ -717,6 +717,10 @@ fn api_routes() -> Router<AppState> {
             "/api/settings/changes",
             post(handlers::settings::change_settings),
         )
+        .route(
+            "/api/settings/choices",
+            get(handlers::settings::get_settings_choices),
+        )
         // The token gate on a binding beyond loopback: whether this request
         // is admitted, and pairing (crate::access_gate).
         .route("/api/access", get(handlers::access::access_status))
@@ -765,6 +769,10 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/api/settings/providers/{id}/models/refresh",
             post(handlers::providers::discover_provider_models),
+        )
+        .route(
+            "/api/settings/providers/{id}/models/check",
+            post(handlers::providers::check_provider_model),
         )
         .route(
             "/api/settings/provider-capabilities",

@@ -17,6 +17,7 @@ import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse"
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
+import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
@@ -55,6 +56,7 @@ import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
+import type { ModelCheckResponse } from "./ModelCheckResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
 import type { OpenBrowserPageRequest } from "./OpenBrowserPageRequest";
@@ -99,6 +101,7 @@ import type { SetConversationModelRequest } from "./SetConversationModelRequest"
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
+import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
@@ -730,6 +733,11 @@ export async function changeSettings(body: SettingsChangeRequest): Promise<Setti
   return request<SettingsResponse>("POST", `/api/settings/changes`, body);
 }
 
+/** Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does. */
+export async function getSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return request<SettingsChoicesResponse>("GET", `/api/settings/choices`);
+}
+
 /** Whether the gateway gates this connection and whether it is admitted. */
 export async function accessStatus(): Promise<AccessStatusResponse> {
   return request<AccessStatusResponse>("GET", `/api/access`);
@@ -860,6 +868,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Ask a configured provider's model what it does, with a few small requests, and keep what is found. */
+export async function checkProviderModel(id: string, body: CheckModelRequest): Promise<ModelCheckResponse> {
+  return request<ModelCheckResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/check`, body);
 }
 
 /** Answer what a turn does with a provider's model rows, saved or draft. */

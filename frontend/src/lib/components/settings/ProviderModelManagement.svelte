@@ -7,11 +7,16 @@
 -->
 <script lang="ts">
   import Icon from "../Icon.svelte";
+  import { checkProviderModel } from "../../api/settings";
   import { settingsLabels } from "../../protocol/settings-labels";
+  import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
   import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
+  import type { ModelAnswer as SettledAnswer } from "../../protocol/ModelAnswer";
+  import { statedAnswer } from "../../model-answer-words";
   import type { ModelSettings, SettingsResponse } from "../../types";
+  import { ownName } from "../../model-names";
 
   interface Props {
     context: SettingsResponse["context"];
@@ -25,6 +30,8 @@
     missingSignIn: string | null;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but one whose turns run in an installed program. */
     listingReadOnItsOwn: boolean;
+    /** Whether a saved model here can be asked what it does: not one a program or a plugin sends its requests for. */
+    canBeChecked: boolean;
     supportsReasoningReplay: boolean;
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
@@ -49,14 +56,16 @@
     onselect: (id: string) => void;
     onquery: (id: string, query: string) => void;
     onrefresh: (id: string) => void;
+    /** Why a name cannot be given to a model: another model has it. Null where it can. */
+    nameRefusal: (modelKey: string, name: string) => string | null;
   }
 
-  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, nameRefusal }: Props = $props();
 
-  /** The provider's rows a search names by model id, listed name or catalogue key. */
+  /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
   const needle = $derived((selected ? query : "").trim().toLowerCase());
   const matchingModels = $derived(needle
-    ? models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? ""]
+    ? models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? "", ...model.aliases]
         .some((text) => text.toLowerCase().includes(needle)))
     : models);
   // A provider can list hundreds of models. The page draws the first of
@@ -116,6 +125,67 @@
     return Boolean(model.default_effort) || Object.values(set).some((value) => value != null);
   }
 
+  // The name being typed for a model, from the first keystroke until the
+  // field is left: the text as typed, and the other names the model had when
+  // the typing began. The field keeps the text a person is part-way through,
+  // an empty one included, and the other names stay as they were under it:
+  // none is moved into the field or dropped while a name is being replaced.
+  let nameTyped = $state<{ key: string; text: string; others: string[] } | null>(null);
+
+  /** The names a model has with `text` in its name's field and `others` beside it. */
+  function namesWith(text: string, others: readonly string[]): string[] {
+    const name = text.trim();
+    const rest = others.filter((other) => other !== name);
+    return name ? [name, ...rest] : rest;
+  }
+
+  /** The typing under way in this model's name field; none once its names have been changed from anywhere else. */
+  function typing(modelKey: string, model: ModelSettings): { text: string; others: string[] } | null {
+    if (nameTyped?.key !== modelKey) return null;
+    const names = namesWith(nameTyped.text, nameTyped.others);
+    return names.length === model.aliases.length && names.every((name, index) => name === model.aliases[index]) ? nameTyped : null;
+  }
+
+  function nameText(modelKey: string, model: ModelSettings): string {
+    return typing(modelKey, model)?.text ?? ownName(model) ?? "";
+  }
+
+  /** The names the model answers to beside the one it is shown by. */
+  function otherNames(modelKey: string, model: ModelSettings): string[] {
+    const typed = typing(modelKey, model);
+    return typed ? typed.others.filter((other) => other !== typed.text.trim()) : model.aliases.slice(1);
+  }
+
+  /**
+   * Give the model its name, the first of the names it answers to. With the
+   * field emptied the model keeps its other names, and is shown by the first
+   * of them, since a model is shown by the first name it has.
+   */
+  function setName(modelKey: string, model: ModelSettings, text: string): void {
+    const others = typing(modelKey, model)?.others ?? model.aliases.slice(1);
+    nameTyped = { key: modelKey, text, others };
+    model.aliases = namesWith(text, others);
+  }
+
+  /** The name's field was left: it shows the model's name as it now stands. */
+  function nameLeft(modelKey: string): void {
+    if (nameTyped?.key === modelKey) nameTyped = null;
+  }
+
+  /** Change another of the names the model answers to, or with an empty one remove it. */
+  function setOtherName(modelKey: string, model: ModelSettings, other: string, text: string): void {
+    nameLeft(modelKey);
+    const name = text.trim();
+    const names = [...model.aliases];
+    const index = names.indexOf(other);
+    if (index < 0) return;
+    if (name && !names.includes(name)) names[index] = name;
+    else if (!name) names.splice(index, 1);
+    model.aliases = names;
+  }
+
+  const nameLabel = settingsLabels["models.*.aliases"];
+
   const effortLabel = settingsLabels["models.*.default_effort"];
   const effortLabels: Record<Effort, string> = {
     off: "Off", minimal: "Minimal", low: "Low", medium: "Medium",
@@ -147,11 +217,35 @@
     effort_change_costs_cache: { yes: "Lost", no: "Kept" },
   };
 
-  /** The option that leaves a row to what its provider's listing declares, else its protocol, naming the answer it then takes. */
-  function inheritedLabel(field: ModelAnswer, listed: boolean | null | undefined, answer: ProtocolDefault | null): string {
+  /**
+   * The option that clears a row's own answer, naming the answer it then
+   * takes. `found` is that answer as the gateway settled it, with its source,
+   * and is all a row needs; a row the gateway has not yet settled, one not
+   * saved, falls back to its listing's answer, else its protocol's.
+   */
+  function inheritedLabel(field: ModelAnswer, listed: boolean | null | undefined, answer: ProtocolDefault | null, found?: SettledAnswer | null): string {
+    if (found) return statedAnswer(found, answerWords[field]);
     if (listed != null) return `From listing (${listed ? answerWords[field].yes : answerWords[field].no})`;
     if (!answer) return "Protocol default";
     return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
+  }
+
+  const apiWords: Record<OpenAiApi, string> = { chat_completions: "Chat Completions", responses: "Responses" };
+
+  // How the last check asked for here went, by row. What it found comes with
+  // the settings and is stated beside each answer.
+  let checks = $state<Record<string, { checking: true } | { checking: false; said: string; failed: boolean }>>({});
+  async function checkAgain(modelKey: string, modelId: string): Promise<void> {
+    checks[modelKey] = { checking: true };
+    try {
+      const { failed, through, requests } = await checkProviderModel(providerId, modelId);
+      const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
+      checks[modelKey] = failed
+        ? { checking: false, failed: true, said: `The model could not be checked: ${failed}. ${sent} What was known before still stands.` }
+        : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}` };
+    } catch (err) {
+      checks[modelKey] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
+    }
   }
 
   /** Set one of a model's answers; "" leaves what its listing or protocol gives. */
@@ -169,7 +263,7 @@
   }
 </script>
 
-{#snippet answerSetting(modelKey: string, model: ModelSettings, field: ModelAnswer, label: string, help: string, listed: boolean | null | undefined, answer: ProtocolDefault | null)}
+{#snippet answerSetting(modelKey: string, model: ModelSettings, field: ModelAnswer, label: string, help: string, listed: boolean | null | undefined, answer: ProtocolDefault | null, found?: SettledAnswer | null)}
   <div class="detail">
     <label for={`${modelKey}-${field}`}>{label}</label>
     <select
@@ -180,11 +274,11 @@
       value={answerValue(model.capabilities?.[field])}
       onchange={(event) => setModelAnswer(model, field, event.currentTarget.value)}
     >
-      <option value="">{inheritedLabel(field, listed, answer)}</option>
+      <option value="">{inheritedLabel(field, listed, answer, found)}</option>
       <option value="true">{answerWords[field].yes}</option>
       <option value="false">{answerWords[field].no}</option>
     </select>
-    <small id={`${modelKey}-${field}-help`}>{help}{answer ? ` Protocol default: ${answer.grounds}.` : ""}</small>
+    <small id={`${modelKey}-${field}-help`}>{help}{found ? ` ${found.why}` : answer ? ` Protocol default: ${answer.grounds}.` : ""}</small>
   </div>
 {/snippet}
 
@@ -251,8 +345,13 @@
             onclick={() => { model.offered = !offered; }}
           ></button>
           <div class="model-main">
-            <span class="model-id">{model.model_id}</span>
-            <span class="model-sub">{model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ` : ""}{contextWords(model)}{model.generation_preset ? ` · ${model.generation_preset}` : ""}</span>
+            {#if ownName(model)}
+              <span class="model-name">{ownName(model)}</span>
+              <span class="model-sub"><span class="model-id">{model.model_id}</span> · {model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ` : ""}{contextWords(model)}{model.generation_preset ? ` · ${model.generation_preset}` : ""}</span>
+            {:else}
+              <span class="model-id">{model.model_id}</span>
+              <span class="model-sub">{model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ` : ""}{contextWords(model)}{model.generation_preset ? ` · ${model.generation_preset}` : ""}</span>
+            {/if}
           </div>
           <div class="model-tags">
             {#if isDefault}<span class="tag fact-strong">Default</span>{/if}
@@ -280,8 +379,56 @@
           ><Icon name="chevron-down" /></button>
         </div>
         {#if open}
+          {@const refusedName = model.aliases.map((name) => nameRefusal(modelKey, name)).find((reason) => reason) ?? null}
+          {@const others = otherNames(modelKey, model)}
           <div class="model-settings" id={`${modelKey}-settings`}>
             <p class="model-key">Catalogue key <code>{modelKey}</code>{model.from_listing ? ". Offered because the provider's listing names it." : ""}</p>
+            <div class="detail">
+              <label for={`${modelKey}-name`}>{nameLabel}</label>
+              <input
+                id={`${modelKey}-name`}
+                type="text"
+                class="input"
+                aria-label={`${nameLabel} for ${modelKey}`}
+                aria-describedby={`${modelKey}-name-help${refusedName ? ` ${modelKey}-name-error` : ""}`}
+                aria-invalid={!!refusedName}
+                value={nameText(modelKey, model)}
+                oninput={(event) => setName(modelKey, model, event.currentTarget.value)}
+                onblur={() => nameLeft(modelKey)}
+                placeholder={model.listed?.name || model.model_id}
+                autocomplete="off"
+              />
+              <small id={`${modelKey}-name-help`}>Your own name for this model. It is shown in place of the key wherever a model is chosen, and the model answers to it wherever one is named, an agent's definition included. {others.length > 0 ? "Leave it empty and the model is shown by the first of its other names." : "Leave it empty to go by the name above."}</small>
+              {#if refusedName}<p id={`${modelKey}-name-error`} class="setting-error field-error" role="alert">{refusedName}</p>{/if}
+            </div>
+            {#if others.length > 0}
+              <div class="detail">
+                <span id={`${modelKey}-other-names`}>Other names</span>
+                <ul class="other-names" aria-labelledby={`${modelKey}-other-names`}>
+                  {#each others as other (other)}
+                    <li>
+                      <input type="text" class="input" aria-label={`Another name for ${modelKey}`} value={other} onchange={(event) => setOtherName(modelKey, model, other, event.currentTarget.value)} autocomplete="off" />
+                      <button type="button" class="btn small quiet" aria-label={`Remove the name ${other} from ${modelKey}`} onclick={() => setOtherName(modelKey, model, other, "")}>Remove</button>
+                    </li>
+                  {/each}
+                </ul>
+                <small>The model answers to these too wherever a model is named. Only the name above is shown.</small>
+              </div>
+            {/if}
+            {#if canBeChecked && model.answers}
+              {@const check = checks[modelKey]}
+              {@const { api, several_tool_calls: severalCalls } = model.answers}
+              <div class="found">
+                {#if api}<p>Uses OpenAI's {apiWords[api.answer]} API. {api.why}</p>{/if}
+                {#if model.checked?.through?.length}<p>Checked through {model.checked.through.join(", ")}.</p>{/if}
+                {#if severalCalls && severalCalls.source === "check"}<p>{severalCalls.answer ? "Makes several tool calls in one reply when it is let." : "Makes one tool call in a reply."} Swage asks for one at a time.</p>{/if}
+                <div class="check-line">
+                  <button type="button" class="btn small" disabled={check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
+                  <small>Sends the model a few small requests to find out what it does here. They are listed with your other model calls. What you set below still wins.</small>
+                </div>
+                {#if check && !check.checking}<p class:check-failed={check.failed} role="status">{check.said}</p>{/if}
+              </div>
+            {/if}
             {#if efforts.length || model.default_effort}
               <div class="detail">
                 <label for={`${modelKey}-effort`}>{effortLabel}</label>
@@ -314,12 +461,12 @@
                 <small>Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back wherever Swage knows the form the provider takes it in.</small>
               </div>
             {/if}
-            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}
-            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning)}
+            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning, model.found?.accepts_supplied_reasoning)}
+            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning, model.found?.drops_earlier_reasoning)}
             {#if carriesImages}
-              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages)}
+              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages, model.found?.reads_images)}
             {/if}
-            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools)}
+            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools, model.found?.supports_tools)}
             {#if !model.from_listing}
               <div class="detail remove">
                 <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
@@ -420,12 +567,18 @@
     display: grid;
   }
 
-  .model-id {
+  .model-id,
+  .model-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     word-break: normal;
     font-size: var(--font-body-sm);
+  }
+
+  /* Under a name the person gave, the model's id is a detail of the line below. */
+  .model-sub .model-id {
+    font-size: inherit;
   }
 
   .model-sub {
@@ -436,7 +589,8 @@
     font-size: var(--font-label-md);
   }
 
-  .withheld .model-id {
+  .withheld .model-id,
+  .withheld .model-name {
     color: var(--ink-mute);
   }
 
@@ -492,6 +646,34 @@
     color: var(--ink-soft);
   }
 
+  .found {
+    display: grid;
+    gap: var(--space-2);
+    font-size: var(--font-body-sm);
+  }
+
+  .found p,
+  .found small {
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .found .check-failed {
+    color: var(--warning);
+  }
+
+  .check-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .check-line small {
+    flex: 1 1 16rem;
+  }
+
   .detail {
     display: grid;
     grid-template-columns: minmax(9rem, 14rem) minmax(0, 16rem);
@@ -505,6 +687,27 @@
     max-width: var(--measure);
     color: var(--ink-mute);
     font-size: var(--font-label-md);
+  }
+
+  .detail .setting-error {
+    grid-column: 1 / -1;
+    max-width: var(--measure);
+  }
+
+  .other-names {
+    display: grid;
+    gap: var(--space-1);
+    list-style: none;
+  }
+
+  .other-names li {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .other-names .input {
+    flex: 1;
+    min-width: 0;
   }
 
   .detail.remove {

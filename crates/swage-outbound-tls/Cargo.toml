@@ -11,7 +11,7 @@ workspace = true
 [features]
 # The TLS peer this crate's own tests connect to (`test_peer`), for another
 # crate's tests of a client it builds here.
-test-fixtures = ["dep:tokio", "dep:tokio-rustls"]
+test-fixtures = []
 
 [dependencies]
 rustls = { version = "0.23.43", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
@@ -21,17 +21,33 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 # release, so a client's peer is verified as it was when reqwest configured
 # its own TLS.
 rustls-platform-verifier = "0.7"
+# The same roots, for the second handshake: the platform verifier reads the
+# machine's store through this and keeps what it read to itself.
+rustls-native-certs = "0.8"
+# Speaks to a server too old for rustls (`old_ways`). OpenSSL is compiled into
+# the binary from openssl-src, never taken from the machine: a system's own
+# build leaves out what old servers need.
+openssl = { version = "0.10.83", features = ["vendored"] }
+# Two things openssl has no call for: the size of the key a peer exchanged and
+# the hash it signed with.
+openssl-sys = "0.9.119"
+tokio-openssl = "0.6"
+# How openssl hands out the pointer those two are asked through.
+foreign-types = "0.3"
 # `http_client_builder` offers a peer HTTP/2, which the workspace's reqwest
 # is built to speak.
 reqwest = { workspace = true }
-# The feature is the one that compiles tungstenite's rustls connector. The
-# connector is always handed a configuration made here, so tungstenite's own
-# loading of the machine's roots never runs.
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# Only its handshake over a connection made here: it is compiled with no TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+http = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, optional = true }
-tokio-rustls = { version = "0.26", default-features = false, optional = true }
-
-[dev-dependencies]
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+# Triple DES, which Windows still accepts, and RC4 and the other ciphers only a
+# server a person allows may use. openssl's own `vendored` feature compiles
+# none of them.
+openssl-src = { version = "400", features = ["camellia", "idea", "legacy", "seed", "weak-crypto"] }

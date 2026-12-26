@@ -1621,6 +1621,11 @@
           "type": "string"
         },
         {
+          "const": "model_check",
+          "description": "A small request to find out what a model on its provider does.",
+          "type": "string"
+        },
+        {
           "const": "plugin",
           "description": "A call a plugin made for itself.",
           "type": "string"
