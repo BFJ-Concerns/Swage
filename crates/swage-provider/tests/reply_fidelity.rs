@@ -1052,3 +1052,59 @@ async fn partial_stream_reports_preserve_each_count_including_zero() {
         assert_eq!(summed_usage(&chunks), expected, "{chunks:?}");
     }
 }
+
+#[tokio::test]
+async fn an_interrupted_reply_already_names_the_serving_model_on_the_call_and_attempt() {
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+
+    async fn until_text(provider: impl FnOnce(ProviderConfig) -> RetryProvider, frames: String) {
+        let (config, release, server) = held_open_server(frames);
+        let mut stream = provider(config).stream(request());
+        let mut witnessed = None;
+        let mut attempt = None;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                StreamChunk::ProviderResponseWitness(w) => witnessed = w.model,
+                StreamChunk::ProviderAttempt(record) => attempt = Some(record.model_id),
+                StreamChunk::Usage(_) => assert_eq!(witnessed.as_deref(), Some("served")),
+                StreamChunk::Delta { .. } => break,
+                _ => {}
+            }
+        }
+        drop(stream);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(witnessed.as_deref(), Some("served"));
+        assert_eq!(attempt.as_deref(), Some("served"));
+    }
+    until_text(|c| RetryProvider::new(AnthropicProvider::from_config(c),RetryConfig::default()),events(&[
+        json!({"type":"message_start","message":{"model":"served","usage":{"input_tokens":12,"output_tokens":1}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}})
+    ],true)).await;
+    until_text(
+        |c| RetryProvider::new(ResponsesProvider::from_config(c), RetryConfig::default()),
+        events(
+            &[
+                json!({"type":"response.created","response":{"model":"served"}}),
+                json!({"type":"response.output_text.delta","delta":"Hi"}),
+            ],
+            true,
+        ),
+    )
+    .await;
+    until_text(
+        |c| RetryProvider::new(OpenAiProvider::from_config(c), RetryConfig::default()),
+        events(
+            &[json!({"model":"served","choices":[{"delta":{"content":"Hi"}}]})],
+            false,
+        ),
+    )
+    .await;
+    until_text(|c| RetryProvider::new(GoogleProvider::from_config(c),RetryConfig::default()),events(&[
+        json!({"modelVersion":"served","candidates":[{"content":{"parts":[{"text":"Hi"}]}}]})
+    ],false)).await;
+}

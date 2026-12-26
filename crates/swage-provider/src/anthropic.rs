@@ -617,7 +617,11 @@ impl AnthropicStreamWitness {
         match event_type {
             Some("message_start") => {
                 if let Ok(payload) = serde_json::from_str::<MessageStartPayload>(&event.data) {
-                    if let Some(model) = payload.message.model.filter(|model| !model.is_empty()) {
+                    if let Some(model) = payload
+                        .message
+                        .model
+                        .filter(|model| !model.trim().is_empty())
+                    {
                         self.witness.model = Some(model);
                     }
                     if let Some(usage) = payload.message.usage {
@@ -757,6 +761,18 @@ async fn forward_anthropic_stream(
                 metadata.wrapped.as_ref(),
             )
             .await;
+        }
+        // The caller can stop as soon as it sees usage or output. Give
+        // both the recorder and the retry attempt the serving model first.
+        if event.event_type.as_deref() == Some("message_start")
+            && witness.witness.model.is_some()
+            && tx
+                .send(StreamChunk::ProviderResponseWitness(
+                    witness.witness.clone(),
+                ))
+                .is_err()
+        {
+            return;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
