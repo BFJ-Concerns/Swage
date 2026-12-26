@@ -742,10 +742,16 @@ key, else the first offered key in sort order. A save that names another
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
-Settings opens a saved provider's models, on **Read listing**, and
+a saved provider's section is opened in Settings (a closed one is not
+asked), on **Read listing**, and
 by `settings`' `discover_provider_models`
 (`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read). No read changes an owner setting or
+the provider cannot be read, and 502 `provider_refused_key` where its
+endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
+reason or an `INVALID_ARGUMENT` whose message names the API key, or its
+adapter reported an authentication failure; an `openrouter` provider with a
+key is also asked at `<base>/key`, since its listing answers any key, and a
+401 or 403 there is the same refusal). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -859,8 +865,27 @@ choose a kind. For **OpenAI compatible**, enter **Provider name** and
 **Base URL**, then choose **Connect**. Paste the credential into **API key**.
 This tab autosaves; wait for the saved notice and stored-credential indicator
 before continuing.
-A new key becomes an encrypted managed `provider_key` secret and the saved
-provider entry receives its `api_key_secret_ref`. No shell export is needed.
+A provider's section (`section[data-provider-id]`, header
+`button.provider-collapse`) starts closed on every visit; one added on that
+visit, one a link names (`/settings/providers?provider=<id>`) and one
+holding a refused Base URL start open. **Base URL** is the first field of
+every provider that takes a key, above **API key**.
+A new key becomes an encrypted managed `provider_key` secret named
+`<provider display name> API key`, with `metadata.provider_id` and a
+`metadata.description` line, and the saved provider entry receives its
+`api_key_secret_ref`. No shell export is needed. The key field replaces
+that secret on a later paste; over a key read from the environment or a
+file, one whose `metadata.provider_id` is another provider's, or one
+another provider also names, the page sends the pasted key with no
+`api_key_secret_ref`, which stores a new secret for this provider and
+leaves the other where it is. The save holds to the same rule for any
+client: a pasted key sent with an `api_key_secret_ref` that another provider
+in the request also names is stored as a new secret, never as a rotation of
+the shared one. **Use another saved
+key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
+with `provider_refused_key` is said at the key field (**Key refused**) while
+the provider has a key, and beside the models as a key not yet entered
+while it has none.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -902,7 +927,15 @@ as a diagnosis model is kept on and its switch disabled;
 provider's models, or to the ones a typed search found. **Make default** on
 a row (or the **Default model** selector) chooses the default; on the row
 of a default Swage chose, **Keep as default** makes it the person's choice;
-a chosen default's row has neither. Wait for autosave confirmation. Discovery reads the saved credential;
+a chosen default's row has neither. A row's settings open with **Name**
+(`input[aria-label="Name for <key>"]`), the first of the model's `aliases`
+and what the composer, the default and Light work choices, an agent's
+definition and a topic's settings show in place of the key (`frontend/src/lib/model-names.ts`;
+`ModelEndpointConfig::shown_name` for the names served with a
+conversation's model choices); other aliases are listed under it, and
+with the field emptied the first of them is the name. A save
+that gives a model a name another model has as key or alias is refused with
+422, naming the other model. Wait for autosave confirmation. Discovery reads the saved credential;
 an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
@@ -2091,6 +2124,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |

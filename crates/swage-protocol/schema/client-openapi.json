@@ -4429,6 +4429,11 @@
             "type": "string"
           },
           {
+            "const": "provider_refused_key",
+            "description": "An upstream model provider refused the key it was sent, or asked for\none where none was sent: a new key is what mends it.",
+            "type": "string"
+          },
+          {
             "const": "sign_in_unsupported",
             "description": "The selected provider offers no sign-in flow of the requested kind.",
             "type": "string"

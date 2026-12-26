@@ -795,6 +795,33 @@ including any prefix such as `/v1`; Swage appends `/responses` or
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
+A provider opens as you add it, with its **Base URL** first, since that says
+where the key is sent, and its **API key** below. For a provider with an
+address of its own, such as OpenAI or Anthropic, leave **Base URL** empty
+unless you go through a proxy. On a later visit every provider is a closed
+heading that says what it is, how many models it offers and whether it has a
+key; choose a heading to open it. A link that names a provider, such as the
+one beside a turn that failed on it, opens the page on that provider.
+
+**API key** is one control. It says which key the provider uses now and where
+that key is kept: stored on this machine for this provider, another saved
+key, an environment variable or a file. Paste a key there to store one for
+the provider, or to replace the one stored for it; a key kept in the
+environment or a file, or one another provider also uses, is left where it
+is and the pasted key is stored for this provider in its place, so a key
+pasted for one provider never changes the key another sends. The control
+names the other providers that use the same key. **Use
+another saved key** switches to a key Swage already holds, and **Use no
+key** leaves the provider without one. A stored key is never shown again.
+When the provider refuses the key, the field says so in place of its stored
+mark, and a new key goes in the same field. Swage learns of a refusal as it
+reads the provider's models: most providers answer a key they do not know
+with HTTP 401 or 403, Google answers HTTP 400 and says the key is not valid,
+and OpenRouter, which lists its models for any key, is asked about the key
+itself. An address that wants a key
+where the provider has none says so beside the models, as a step not yet
+taken.
+
 Codex, Antigravity and Claude subscription run each turn in the installed
 program and take no address and no key. You sign in to Codex on its row in
 Settings → Providers, and to the other two in a terminal. [Providers that run an
@@ -1126,6 +1153,20 @@ The models Swage offers are two things combined:
   a default effort, and whether it is offered. A row takes what its model's
   listing declares, matched by provider and model ID, whatever its key.
 
+A model can have a name of your own. Open a model's row in Settings and fill
+in **Name**: the composer, the **Default model** and **Light work model**
+choices, an agent's definition and a topic's settings then show that name
+in place of the model's key, and the key stays in view on the row and when
+you point at the name. The name is the first of the model's `aliases`, so the model also
+answers to it wherever a model is named: an agent's definition, a workflow's
+`model`, `swage run --model`. A model with no name of yours is shown by the
+name its provider's listing gives it, and with neither by its key. The row
+shows any other aliases the configuration holds, to be changed or removed;
+they stay where they are while you retype the name, and a model whose name
+you leave empty is shown by the first of them.
+A name another model has, as its key or as one of its aliases, is refused
+as you type it, with the model that has it, and is not saved.
+
 Each model's row in Settings opens with a switch, labelled for screen
 readers **Offer** and the model's key. A model switched off
 (`offered = false` on its row) is offered nowhere a model is chosen: not in
@@ -1245,7 +1286,8 @@ removing the chosen one from the provider's models leaves none chosen.
 Swage follows each listing as it changes. It reads a provider's listing
 again:
 
-- when Settings opens a saved provider's models, and on **Read listing**;
+- when a saved provider's section is opened in Settings, and on **Read
+  listing**; a section left closed is not asked;
 - when an agent asks for a provider's models with the `settings` tool;
 - when a script calls `POST /api/settings/providers/{id}/models/refresh`, which
   answers with the models, or with 502 and the reason where the provider
@@ -1638,7 +1680,8 @@ api_key_secret_ref = "secret://file/<returned-id>"
 ### Registering a managed secret
 
 For a key that is not already in a file, **Settings → Providers** stores it
-as a managed secret. An API client can also send `POST /api/secrets` with
+as a managed secret, named after its provider (“Anthropic API key”) with a
+line saying what it is. An API client can also send `POST /api/secrets` with
 the key inline in the JSON body:
 
 ```json
@@ -2464,6 +2507,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
