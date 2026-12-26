@@ -1877,6 +1877,17 @@ when the channel reconnects. A view shows "could not load" from the state,
 and "none yet" only for a list that was read and is empty. A view or store
 that reads something the gateway holds and shows it keeps it the same way.
 
+What a person is writing in the surfaces pane or on the library's page and
+has not saved is the store's as well (`drafts`,
+`frontend/src/lib/stores/surface-drafts.ts`): the new-surface form by
+session, the change to a library entry by entry (`drafts.entries`), and by
+surface the new name, the library form, and the module edits, notes and
+rewordings, each by its module or note. `SurfacesPane` and `SurfaceLibrary`
+hold no form of their own, so a draft goes only when the person saves or
+drops it. A form closes after a save only if it still holds what was sent,
+and a refused save leaves its reason in the draft, shown beside the text.
+Drafts last for the life of the page.
+
 ### Annotations
 
 Annotations are notes hung on individual modules of a surface, anchored at
@@ -1904,6 +1915,11 @@ annotation and returns `{deleted: true}`. The
 `SurfacesPane` opens the routed surface once the session's list is loaded
 and reports the surface the user opens (`onOpenSurface`) so the shell keeps
 the URL in step; a deep link or Back restores the surface with the session.
+
+`/library?session={id}` (`Route.librarySessionId`; `libraryPath(id)`) is the
+library as opened from a session. `AppLayout` adds entries to that session
+and returns to it from the address when the page holds no open
+conversation, as after a reload.
 
 ### Work-surface reconnect
 

@@ -32,7 +32,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { shownThreadPath } from "../router";
+  import { conversationPath, libraryPath, shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
@@ -281,6 +281,17 @@
     if (activeConversation) onNavigate?.(sessionPath(surfaceId));
   }
 
+  // The session the library was opened from: the one open on this page, or,
+  // on a page reloaded at the library with none open, the one its address
+  // names.
+  const librarySessionId = $derived(activeConversation?.id ?? route?.librarySessionId ?? null);
+
+  /** The way back from the library, optionally to one of the session's surfaces. */
+  function libraryReturnPath(surfaceId: string | null = null): string {
+    if (activeConversation) return sessionPath(surfaceId);
+    return librarySessionId ? conversationPath(librarySessionId, surfaceId) : "/";
+  }
+
   function openTopicSettings(): void {
     const scope = currentTopic ?? general;
     if (scope) onNavigate?.(`/settings/topic/${encodeURIComponent(scope.slug)}/overview`);
@@ -447,13 +458,13 @@
           {#if surfacesStore}
             <SurfaceLibrary
               store={surfacesStore}
-              sessionId={activeConversation?.id ?? null}
+              sessionId={librarySessionId}
               {topics}
               {generalName}
-              onClose={() => onNavigate?.(sessionPath())}
+              onClose={() => onNavigate?.(libraryReturnPath())}
               onSurfaceAdded={(surfaceId) => {
                 onSetSurfacesOpen?.(true);
-                openSurfaceRoute(surfaceId);
+                onNavigate?.(libraryReturnPath(surfaceId));
               }}
             />
           {/if}
@@ -505,7 +516,7 @@
         sessionId={activeConversation.id}
         {routedSurfaceId}
         onOpenSurface={openSurfaceRoute}
-        onOpenLibrary={() => onNavigate?.("/library")}
+        onOpenLibrary={() => onNavigate?.(libraryPath(activeConversation?.id))}
         onClose={() => onSetSurfacesOpen?.(false)}
       />
     </aside>

@@ -691,6 +691,9 @@ async fn an_entry_is_retagged_and_renamed_in_place_and_the_record_keeps_what_it_
     let entry_id = save(&router, &surface_id, &["standup"]).await;
     let uri = format!("/api/surface-library/{entry_id}");
     let mut signals = broadcast.subscribe();
+    let (_, as_saved) = http_json(&router, "GET", "/api/surface-library", None).await;
+    let saved_at = as_saved["entries"][0]["created_at"].clone();
+    assert!(saved_at.is_string(), "the catalogue says when it was saved");
 
     let (status, retagged) = http_json(
         &router,
@@ -723,6 +726,10 @@ async fn an_entry_is_retagged_and_renamed_in_place_and_the_record_keeps_what_it_
     let entries = catalogue["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "no second entry was made");
     assert_eq!(entries[0]["tags"], json!(["ops", "daily"]));
+    assert_eq!(
+        entries[0]["created_at"], saved_at,
+        "a change to its tags leaves the day it was saved"
+    );
     let (_, by_tag) = http_json(&router, "GET", "/api/surface-library?tag=standup", None).await;
     assert_eq!(
         by_tag["entries"],
@@ -741,6 +748,10 @@ async fn an_entry_is_retagged_and_renamed_in_place_and_the_record_keeps_what_it_
     assert_eq!(renamed["name"], "Morning standup");
     assert_eq!(renamed["description"], "Notes for the morning call.");
     assert_eq!(renamed["tags"], json!(["ops", "daily"]));
+    assert_eq!(
+        renamed["created_at"], saved_at,
+        "so does a change to its name"
+    );
 
     let events = storage.list_audit_events().await.unwrap();
     let changes: Vec<_> = events

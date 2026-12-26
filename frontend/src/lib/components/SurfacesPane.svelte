@@ -8,14 +8,24 @@
   A surface belongs to its session. The library is how one reaches another
   session: save it here, add it there. The open surface has an address, so
   the pane opens the one the URL names and reports the one the person opens.
+
+  What the person is writing is not the pane's to hold. Each form and draft
+  is kept in the store's drafts by what it was written for, so it is shown
+  only there, is found again on coming back, and goes only when the person
+  saves it or drops it. A save that fails says so beside what was typed.
 -->
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
+  import { ApiError } from "../api/error";
   import type { SurfacesStore } from "../stores/surfaces";
+  import { NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
+  import type { LibrarySave, Writing } from "../stores/surface-drafts";
+  import type { SurfaceAnnotationView } from "../protocol/SurfaceAnnotationView";
   import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
+  import type { SurfaceResponse } from "../protocol/SurfaceResponse";
   import type { ModuleDelivery } from "../protocol/ModuleDelivery";
 
   // What delivered a module, for its attribution line: the schedule and run,
@@ -45,86 +55,61 @@
 
   let { store, sessionId, routedSurfaceId = null, onOpenSurface, onOpenLibrary, onClose }: Props = $props();
 
-  // The form that makes a surface shows when asked for, and whenever the
-  // session has none: making the first is then the only thing to do here.
-  let creating = $state(false);
-  let createError = $state<string | null>(null);
-  // Counts the views a creation can be asked from: another session, or the
-  // pane gone, and a creation asked for before then opens nothing.
-  let sessionRevision = 0;
-  let adding = $state(false);
+  // The session by its id alone. The id can reach this pane out of a record
+  // that is replaced at every message, and whatever reads it there runs
+  // again each time. Read through here, it runs again for another session
+  // and for nothing else.
+  const session = $derived(sessionId);
+
+  // What is being written is read from the store each time and never held
+  // here: a save can settle after the pane has closed, and what it leaves
+  // is still the person's.
+  //
+  // The form that makes a surface, which is this session's own. It shows
+  // when asked for, and whenever the session has no surface: making the
+  // first is then the only thing to do here.
+  const form = $derived(store.drafts.newSurface(session));
+  // What is being written on the surface on show.
+  const written = $derived(store.activeSurface ? store.drafts.onSurface(store.activeSurface.id) : NOTHING_WRITTEN);
+
   // A list that was read and is empty, as distinct from one not read yet or
   // one whose read failed: only the first means the session has no surfaces.
   const noSurfaces = $derived(store.surfaces.length === 0 && store.listRead === "read");
   // A failed refresh can leave earlier rows or a confirmed creation on show.
   const listFailed = $derived(store.listRead === "failed");
 
-  let newTitle = $state("");
-  let renamingSurfaceId = $state<string | null>(null);
-  let renamedTitle = $state("");
-  let ticking = $state(false);
-  // The library entry a new surface is seeded from, "" for a blank surface.
-  // The picker reads the catalogue; it never mutates it.
-  let newEntryId = $state("");
-  // The module currently being edited by the user, if any, and the revision
-  // the editor opened at: a save names it, so a change made meanwhile is
-  // never written over unseen.
-  let editingModuleId = $state<string | null>(null);
-  let editingSource = $state("");
-  let editingRevision = $state<number | null>(null);
-  // The module as it now stands, when a save was refused because it changed
-  // while the editor was open. Shown beside the edit; replacing it is a
-  // deliberate second act.
-  let staleModule = $state<SurfaceModuleView | null>(null);
-  // A module mutation the gateway refused outright (the module is gone, the
-  // surface is not this session's): shown, and the surface refetched so the
-  // view matches what the gateway holds.
-  let moduleError = $state<string | null>(null);
-
-  async function refetchAfterFailure(error: unknown, surfaceId: string): Promise<void> {
-    stopEditing();
-    annotatingModuleId = null;
-    await reportAndRefreshFailure(error, surfaceId);
-  }
-
-  async function reportAndRefreshFailure(error: unknown, surfaceId: string): Promise<void> {
-    if (store.activeSurface?.id !== surfaceId) return;
-    moduleError = error instanceof Error ? error.message : "Could not save change.";
-    await store.openSurface(surfaceId);
-  }
-  // The module whose note the user is currently composing, if any.
-  let annotatingModuleId = $state<string | null>(null);
-  let annotationBody = $state("");
-  // The note being reworded in place, if any.
-  let editingAnnotationId = $state<string | null>(null);
-  let editingAnnotationBody = $state("");
-  // The save-to-library form for the open surface, when it is showing.
-  let savingToLibrary = $state(false);
-  let saveName = $state("");
-  let saveDescription = $state("");
-  let saveTags = $state("");
-  let saveNotice = $state<string | null>(null);
+  // What was being written for something the surface no longer has: a module
+  // the other party removed, a note since resolved. It is shown apart, for
+  // the person to place or drop, and never left out of sight.
+  const orphans = $derived.by(() => {
+    const surface = store.activeSurface;
+    const modules = new Set(surface?.modules.map((module) => module.id));
+    const openNotes = new Set(
+      surface?.modules.flatMap((module) =>
+        module.annotations.filter((note) => !note.resolved_at).map((note) => note.id),
+      ),
+    );
+    return {
+      edits: Object.entries(written.edits).filter(([moduleId]) => !modules.has(moduleId)),
+      notes: Object.entries(written.notes).filter(([moduleId]) => !modules.has(moduleId)),
+      rewordings: Object.entries(written.rewordings).filter(([noteId]) => !openNotes.has(noteId)),
+    };
+  });
 
   $effect(() => {
-    // A picker selection belongs to one session's view: switching sessions
-    // must not carry a selection into the next create.
-    sessionRevision++;
-    newTitle = "";
-    creating = false;
-    createError = null;
-    newEntryId = "";
-    renamingSurfaceId = null;
-    savingToLibrary = false;
-    saveNotice = null;
-    adding = false;
-    void store.loadSurfaces(sessionId);
+    const shown = session;
+    const from = store;
+    // Only another session, or another store, reads the list again from
+    // here: the store reads it again itself when something changes.
+    untrack(() => void from.loadSurfaces(shown));
   });
 
   // The person left the pane, for the library or Settings or by closing it.
   // A creation still on its way finishes and is listed when they come back;
   // it does not take them out of where they went.
+  let left = false;
   onDestroy(() => {
-    sessionRevision++;
+    left = true;
   });
 
   // The URL names a surface: open it, unless it is already the open one. A
@@ -152,24 +137,6 @@
     // module source is shared work product and may quote anything.
     const raw = marked.parse(source) as string;
     return DOMPurify.sanitize(raw);
-  }
-
-  async function renameSurface(): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface || surface.id !== renamingSurfaceId || !renamedTitle.trim()) return;
-    moduleError = null;
-    try {
-      await store.renameSurface(surface.id, renamedTitle.trim());
-      renamingSurfaceId = null;
-    } catch (error) { await reportAndRefreshFailure(error, surface.id); }
-  }
-
-  async function resolveNote(annotationId: string): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    moduleError = null;
-    try { await store.resolveAnnotation(surface.id, annotationId); }
-    catch (error) { await reportAndRefreshFailure(error, surface.id); }
   }
 
   // Block tokens keep code examples separate from lists. Each descent maps
@@ -239,192 +206,296 @@
     return DOMPurify.sanitize(raw);
   }
 
-  async function toggleChecklist(event: Event, module: SurfaceModuleView): Promise<void> {
-    const target = event.target;
-    if (!(target instanceof HTMLInputElement) || target.type !== "checkbox") return;
-    const offset = Number(target.dataset.taskOffset);
-    target.checked = module.source[offset]?.toLowerCase() === "x";
-    if (target.dataset.taskOffset === undefined || !taskOffsets(module.source).includes(offset) || ticking || editingModuleId !== null) return;
-    const surface = store.activeSurface;
-    if (!surface) return;
-    const source = module.source.slice(0, offset) + (target.checked ? " " : "x") + module.source.slice(offset + 1);
-    ticking = true;
-    editingModuleId = module.id;
-    editingSource = source;
-    editingRevision = module.revision;
-    try { await saveEdit(); } finally { ticking = false; }
+  // Why something was refused, in the gateway's words. A request that got
+  // no answer fails in the browser's ("Failed to fetch"), which say nothing
+  // of what the person was doing: `otherwise` says that.
+  function said(error: unknown, otherwise: string): string {
+    return error instanceof ApiError ? error.message : otherwise;
   }
 
+  // A change the gateway refused can mean the surface is not as it is shown
+  // here (the module is gone, the surface is not this session's), so it is
+  // read again. What was typed stays where it is.
+  async function readAgain(surfaceId: string): Promise<void> {
+    if (store.activeSurface?.id === surfaceId) await store.openSurface(surfaceId);
+  }
+
+  function sayOfSurface(surfaceId: string, error: string | null): void {
+    store.drafts.write(surfaceId, (now) => (now.error === error ? now : { ...now, error }));
+  }
+
+  // Something done to a surface that leaves nothing typed behind: a move, a
+  // removal, a note resolved. A refusal is said at the head of the surface.
+  async function act(surfaceId: string, change: () => Promise<unknown>, otherwise: string): Promise<void> {
+    sayOfSurface(surfaceId, null);
+    try {
+      await change();
+    } catch (error) {
+      sayOfSurface(surfaceId, said(error, otherwise));
+      await readAgain(surfaceId);
+    }
+  }
+
+  // --- A new surface ---
+
   async function createSurface(): Promise<void> {
-    const title = newTitle.trim();
+    const asked = session;
+    const { title: typed, entryId, creating } = store.drafts.newSurface(asked);
+    const title = typed.trim();
     if (!title || creating) return;
-    const revision = sessionRevision;
     const previousRoute = routedSurfaceId;
     const previousSurface = store.selectedSurfaceId;
-    creating = true;
-    adding = true;
-    createError = null;
-    let created;
+    store.drafts.writeNewSurface(asked, { open: true, creating: true, error: null });
+    let created: SurfaceResponse | null;
     try {
-      created = await store.createSurface(sessionId, title, newEntryId || undefined);
-    } catch (err) {
-      if (revision === sessionRevision) {
-        createError = err instanceof Error ? err.message : "Could not create the surface.";
-      }
+      created = await store.createSurface(asked, title, entryId || undefined);
+    } catch (error) {
+      store.drafts.writeNewSurface(asked, { creating: false, error: said(error, "Could not create the surface.") });
       return;
-    } finally {
-      if (revision === sessionRevision) creating = false;
     }
-    if (!created || revision !== sessionRevision) return;
-    newTitle = "";
-    newEntryId = "";
-    adding = false;
+    // The surface is made, so the form that asked for it is done with,
+    // wherever the person is by now: left filled in, it would make a second.
+    store.drafts.writeNewSurface(asked, NO_NEW_SURFACE);
+    // It is opened only for someone still where they asked for it.
+    if (!created || left || session !== asked) return;
     if (previousRoute !== routedSurfaceId || previousSurface !== store.selectedSurfaceId) return;
     void store.openSurface(created);
     onOpenSurface?.(created.id);
   }
 
-  function startSaving(): void {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    savingToLibrary = true;
-    saveName = surface.title;
-    saveDescription = "";
-    saveTags = "";
-    saveNotice = null;
+  // --- The surface's name ---
+
+  function changeTitle(surfaceId: string, change: Partial<Writing>): void {
+    store.drafts.write(surfaceId, (now) => (now.title ? { ...now, title: { ...now.title, ...change } } : now));
   }
 
-  async function saveToLibrary(): Promise<void> {
-    const surface = store.activeSurface;
-    const name = saveName.trim();
-    const description = saveDescription.trim();
-    if (!surface || !name || !description) return;
-    const tags = saveTags.split(",").map((tag) => tag.trim()).filter(Boolean);
+  async function renameSurface(surfaceId: string): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).title;
+    const title = sent?.text.trim();
+    if (!sent || !title || sent.saving) return;
+    changeTitle(surfaceId, { saving: true, error: null });
+    try {
+      await store.renameSurface(surfaceId, title);
+    } catch (error) {
+      changeTitle(surfaceId, { saving: false, error: said(error, "Could not save the title.") });
+      await readAgain(surfaceId);
+      return;
+    }
+    // Saved. Anything typed while the save was out is not in it, and stays.
+    store.drafts.write(surfaceId, (now) => ({
+      ...now,
+      title: now.title && now.title.text !== sent.text ? { ...now.title, saving: false } : null,
+    }));
+  }
+
+  // --- Saving the surface to the library ---
+
+  function startSaving(surface: SurfaceResponse): void {
+    store.drafts.write(surface.id, (now) => ({
+      ...now,
+      librarySave: { name: surface.title, description: "", tags: "", saving: false, error: null },
+      librarySaved: null,
+    }));
+  }
+
+  function changeLibrarySave(surfaceId: string, change: Partial<LibrarySave>): void {
+    store.drafts.write(surfaceId, (now) =>
+      now.librarySave ? { ...now, librarySave: { ...now.librarySave, ...change } } : now,
+    );
+  }
+
+  async function saveToLibrary(surfaceId: string): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).librarySave;
+    if (!sent || sent.saving) return;
+    const name = sent.name.trim();
+    const description = sent.description.trim();
+    if (!name || !description) return;
+    const tags = sent.tags.split(",").map((tag) => tag.trim()).filter(Boolean);
     const duplicate = store.library.some((entry) => entry.name === name);
-    await store.saveToLibrary(surface.id, name, description, tags);
-    savingToLibrary = false;
-    saveNotice = duplicate
-      ? `Saved to the library as a second entry named “${name}”. The earlier one is unchanged.`
-      : `Saved to the library as “${name}”.`;
+    changeLibrarySave(surfaceId, { saving: true, error: null });
+    try {
+      await store.saveToLibrary(surfaceId, name, description, tags);
+    } catch (error) {
+      changeLibrarySave(surfaceId, {
+        saving: false,
+        error: said(error, "Could not save this surface to the library."),
+      });
+      return;
+    }
+    store.drafts.write(surfaceId, (now) => {
+      const held = now.librarySave;
+      // A form changed while the save was out holds something not saved.
+      const typedSince = held &&
+        (held.name !== sent.name || held.description !== sent.description || held.tags !== sent.tags)
+        ? { ...held, saving: false }
+        : null;
+      return {
+        ...now,
+        librarySave: typedSince,
+        librarySaved: duplicate
+          ? `Saved to the library as a second entry named “${name}”. The earlier one is unchanged.`
+          : `Saved to the library as “${name}”.`,
+      };
+    });
   }
 
-  function startEditing(module: SurfaceModuleView): void {
-    editingModuleId = module.id;
-    editingSource = module.source;
-    editingRevision = module.revision;
-    staleModule = null;
+  // --- A module's source ---
+
+  function startEditing(surfaceId: string, module: SurfaceModuleView): void {
+    store.drafts.edits.open(surfaceId, module.id, { ...writing(module.source), revision: module.revision, newer: null });
   }
 
-  function stopEditing(): void {
-    editingModuleId = null;
-    editingRevision = null;
-    staleModule = null;
-  }
-
-  async function saveEdit(): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface || editingModuleId === null) return;
-    moduleError = null;
+  async function saveEdit(surfaceId: string, moduleId: string): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).edits[moduleId];
+    if (!sent || sent.saving) return;
+    store.drafts.edits.change(surfaceId, moduleId, { saving: true, error: null });
     let newer: SurfaceModuleView | null;
     try {
-      newer = await store.writeModule(surface.id, editingModuleId, editingSource, editingRevision);
+      newer = await store.writeModule(surfaceId, moduleId, sent.text, sent.revision);
     } catch (error) {
-      stopEditing();
-      await reportAndRefreshFailure(error, surface.id);
+      // If the module is gone, the read shows the edit as a draft without one.
+      store.drafts.edits.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not save this module.") });
+      await readAgain(surfaceId);
       return;
     }
     if (newer) {
-      staleModule = newer;
+      store.drafts.edits.change(surfaceId, moduleId, { saving: false, newer });
       return;
     }
-    stopEditing();
-  }
-
-  // The module the draft was for is gone (the other party removed it): the
-  // draft becomes a new module, or is discarded — never lost in state.
-  async function appendDraft(): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    moduleError = null;
-    try {
-      await store.writeModule(surface.id, null, editingSource, null);
-    } catch (error) {
-      await refetchAfterFailure(error, surface.id);
+    if (store.drafts.onSurface(surfaceId).edits[moduleId]?.text === sent.text) {
+      store.drafts.edits.close(surfaceId, moduleId);
       return;
     }
-    stopEditing();
+    // More was typed while the save was out. It goes on from what was just
+    // saved, where the module read back is that and nobody else's change.
+    const saved = store.activeSurface?.id === surfaceId
+      ? store.activeSurface.modules.find((module) => module.id === moduleId)
+      : undefined;
+    store.drafts.edits.change(surfaceId, moduleId, {
+      saving: false,
+      ...(saved && saved.source === sent.text ? { revision: saved.revision } : {}),
+    });
   }
 
   // The user has seen the newer version and still wants their edit: save
   // again naming the revision they have now seen.
-  function replaceAnyway(): void {
-    if (!staleModule) return;
-    editingRevision = staleModule.revision;
-    staleModule = null;
-    void saveEdit();
+  function replaceAnyway(surfaceId: string, moduleId: string): void {
+    const newer = store.drafts.onSurface(surfaceId).edits[moduleId]?.newer;
+    if (!newer) return;
+    store.drafts.edits.change(surfaceId, moduleId, { revision: newer.revision, newer: null });
+    void saveEdit(surfaceId, moduleId);
   }
 
-  async function appendModule(): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    moduleError = null;
+  // The module the draft was for is gone (the other party removed it): the
+  // draft becomes a new module, or is discarded — never lost in state.
+  async function appendDraft(surfaceId: string, moduleId: string): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).edits[moduleId];
+    if (!sent || sent.saving) return;
+    store.drafts.edits.change(surfaceId, moduleId, { saving: true, error: null });
     try {
-      await store.writeModule(surface.id, null, "", null);
+      await store.writeModule(surfaceId, null, sent.text, null);
     } catch (error) {
-      await refetchAfterFailure(error, surface.id);
+      store.drafts.edits.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not add this module.") });
+      await readAgain(surfaceId);
+      return;
+    }
+    if (store.drafts.onSurface(surfaceId).edits[moduleId]?.text === sent.text) store.drafts.edits.close(surfaceId, moduleId);
+    else store.drafts.edits.change(surfaceId, moduleId, { saving: false });
+  }
+
+  // One tick is saved at a time: the next is worked out from the source
+  // that tick leaves.
+  let ticking = false;
+
+  // A tick is saved as it is made, against the revision on show, and is
+  // nobody's draft. It goes through no editor, so it cannot take the place
+  // of an edit the person has open.
+  async function toggleChecklist(event: Event, surfaceId: string, module: SurfaceModuleView): Promise<void> {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement) || target.type !== "checkbox") return;
+    const offset = Number(target.dataset.taskOffset);
+    // The box shows what is saved until the tick is.
+    target.checked = module.source[offset]?.toLowerCase() === "x";
+    if (target.dataset.taskOffset === undefined || !taskOffsets(module.source).includes(offset) || ticking) return;
+    const source = module.source.slice(0, offset) + (target.checked ? " " : "x") + module.source.slice(offset + 1);
+    ticking = true;
+    try {
+      await act(surfaceId, async () => {
+        const newer = await store.writeModule(surfaceId, module.id, source, module.revision);
+        if (newer) {
+          sayOfSurface(
+            surfaceId,
+            "This module changed before your tick was saved, so nothing was ticked. It is shown as it now reads.",
+          );
+        }
+      }, "Could not save the tick.");
+    } finally {
+      ticking = false;
     }
   }
 
-  async function removeModule(moduleId: string): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    if (editingModuleId === moduleId) stopEditing();
-    moduleError = null;
-    try {
-      await store.deleteModule(surface.id, moduleId);
-    } catch (error) {
-      await refetchAfterFailure(error, surface.id);
+  // --- Notes ---
+
+  // The module whose note the person has just asked to leave. Its box takes
+  // the keyboard as it appears. A note that was already being written when
+  // its surface came back on show takes it from nowhere.
+  let noteAsked: string | null = null;
+
+  function startNote(surfaceId: string, moduleId: string): void {
+    // Asking again for a note already begun leaves what is in it.
+    const box = document.getElementById(noteBoxId(moduleId));
+    if (box) {
+      box.focus();
+      return;
     }
+    noteAsked = moduleId;
+    store.drafts.notes.open(surfaceId, moduleId, writing());
   }
 
-  async function moveModule(moduleId: string, position: number): Promise<void> {
-    const surface = store.activeSurface;
-    if (!surface) return;
-    moduleError = null;
+  function noteBoxId(moduleId: string): string {
+    return `surface-note-${moduleId}`;
+  }
+
+  function takeKeyboardIfAsked(box: HTMLInputElement, moduleId: string): void {
+    if (noteAsked !== moduleId) return;
+    noteAsked = null;
+    box.focus();
+  }
+
+  async function saveNote(surfaceId: string, moduleId: string): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).notes[moduleId];
+    const body = sent?.text.trim();
+    if (!sent || !body || sent.saving) return;
+    store.drafts.notes.change(surfaceId, moduleId, { saving: true, error: null });
     try {
-      await store.moveModule(surface.id, moduleId, position);
+      await store.annotate(surfaceId, moduleId, body);
     } catch (error) {
-      await refetchAfterFailure(error, surface.id);
+      store.drafts.notes.change(surfaceId, moduleId, { saving: false, error: said(error, "Could not save this note.") });
+      await readAgain(surfaceId);
+      return;
     }
+    if (store.drafts.onSurface(surfaceId).notes[moduleId]?.text === sent.text) store.drafts.notes.close(surfaceId, moduleId);
+    else store.drafts.notes.change(surfaceId, moduleId, { saving: false });
   }
 
-  function startAnnotating(moduleId: string): void {
-    annotatingModuleId = moduleId;
-    annotationBody = "";
+  function startRewording(surfaceId: string, note: SurfaceAnnotationView): void {
+    if (!store.drafts.onSurface(surfaceId).rewordings[note.id]) store.drafts.rewordings.open(surfaceId, note.id, writing(note.body));
   }
 
-  function startEditingAnnotation(annotationId: string, body: string): void {
-    editingAnnotationId = annotationId;
-    editingAnnotationBody = body;
-  }
-
-  async function saveAnnotationEdit(tags: string[]): Promise<void> {
-    const surface = store.activeSurface;
-    const body = editingAnnotationBody.trim();
-    if (!surface || editingAnnotationId === null || !body) return;
-    const annotationId = editingAnnotationId;
-    editingAnnotationId = null;
-    await store.updateAnnotation(surface.id, annotationId, body, tags);
-  }
-
-  async function saveAnnotation(): Promise<void> {
-    const surface = store.activeSurface;
-    const body = annotationBody.trim();
-    if (!surface || annotatingModuleId === null || !body) return;
-    const moduleId = annotatingModuleId;
-    annotatingModuleId = null;
-    annotationBody = "";
-    await store.annotate(surface.id, moduleId, body);
+  async function saveRewording(surfaceId: string, noteId: string, tags: string[]): Promise<void> {
+    const sent = store.drafts.onSurface(surfaceId).rewordings[noteId];
+    const body = sent?.text.trim();
+    if (!sent || !body || sent.saving) return;
+    store.drafts.rewordings.change(surfaceId, noteId, { saving: true, error: null });
+    try {
+      await store.updateAnnotation(surfaceId, noteId, body, tags);
+    } catch (error) {
+      store.drafts.rewordings.change(surfaceId, noteId, { saving: false, error: said(error, "Could not save this note.") });
+      await readAgain(surfaceId);
+      return;
+    }
+    if (store.drafts.onSurface(surfaceId).rewordings[noteId]?.text === sent.text) store.drafts.rewordings.close(surfaceId, noteId);
+    else store.drafts.rewordings.change(surfaceId, noteId, { saving: false });
   }
 </script>
 
@@ -453,7 +524,7 @@
       {/each}
       {#if store.surfaces.length > 0 || listFailed}
         <li>
-          <button type="button" class="surface-tab add" aria-expanded={adding} disabled={creating} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
+          <button type="button" class="surface-tab add" aria-expanded={form.open} disabled={form.creating} onclick={() => store.drafts.writeNewSurface(session, { open: !form.open })}><Icon name="plus" size={0.75} /><span>New</span></button>
         </li>
       {/if}
     </ul>
@@ -463,7 +534,7 @@
     <div class="list-state">
       <p class="notice error" role="alert">
         <span>Could not load this session's surfaces.</span>
-        <button type="button" class="text-btn" onclick={() => void store.loadSurfaces(sessionId)}>Try again</button>
+        <button type="button" class="text-btn" onclick={() => void store.loadSurfaces(session)}>Try again</button>
       </p>
     </div>
   {:else if store.surfaces.length === 0 && store.listRead === "pending"}
@@ -482,7 +553,7 @@
     </div>
   {/if}
 
-  {#if adding || noSurfaces}
+  {#if form.open || noSurfaces}
     <form
       class="create"
       aria-label="New surface"
@@ -496,12 +567,22 @@
       {/if}
       <label class="stack">
         <span>New surface title</span>
-        <input class="input" disabled={creating} bind:value={newTitle} autocomplete="off" />
+        <input
+          class="input"
+          disabled={form.creating}
+          autocomplete="off"
+          bind:value={() => form.title, (title: string) => store.drafts.writeNewSurface(session, { title })}
+        />
       </label>
       {#if store.library.length > 0}
         <label class="stack">
           <span>Start from</span>
-          <select class="input" aria-label="From the library" disabled={creating} bind:value={newEntryId}>
+          <select
+            class="input"
+            aria-label="From the library"
+            disabled={form.creating}
+            bind:value={() => form.entryId, (entryId: string) => store.drafts.writeNewSurface(session, { entryId })}
+          >
             <option value="">A blank surface</option>
             {#each store.library as entry (entry.id)}
               <option value={entry.id} title={entry.description}>{entry.name}</option>
@@ -515,11 +596,11 @@
           <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
         </p>
       {/if}
-      {#if createError}<p class="notice error" role="alert">{createError}</p>{/if}
+      {#if form.error}<p class="notice error" role="alert">{form.error}</p>{/if}
       <div class="row">
-        <button type="submit" class="btn small primary" disabled={creating || !newTitle.trim()}>{creating ? "Creating…" : "Create"}</button>
+        <button type="submit" class="btn small primary" disabled={form.creating || !form.title.trim()}>{form.creating ? "Creating…" : "Create"}</button>
         {#if !noSurfaces}
-          <button type="button" class="btn small quiet" disabled={creating} onclick={() => (adding = false)}>Cancel</button>
+          <button type="button" class="btn small quiet" disabled={form.creating} onclick={() => store.drafts.writeNewSurface(session, { open: false, error: null })}>Cancel</button>
         {/if}
       </div>
     </form>
@@ -527,69 +608,100 @@
 
   <section class="surface" aria-label="Surface">
     {#if store.activeSurface}
+      {@const surface = store.activeSurface}
       <div class="surface-head">
-        {#if renamingSurfaceId === store.activeSurface.id}
-          <form class="rename" onsubmit={(event) => { event.preventDefault(); void renameSurface(); }}>
-            <input class="input" aria-label="Surface title" bind:value={renamedTitle} />
-            <button type="submit" class="btn small primary" disabled={!renamedTitle.trim()}>Save title</button>
-            <button type="button" class="btn small quiet" onclick={() => (renamingSurfaceId = null)}>Cancel</button>
+        {#if written.title}
+          {@const title = written.title}
+          <form class="rename" onsubmit={(event) => { event.preventDefault(); void renameSurface(surface.id); }}>
+            <input class="input" aria-label="Surface title" bind:value={() => title.text, (text: string) => changeTitle(surface.id, { text })} />
+            <button type="submit" class="btn small primary" disabled={title.saving || !title.text.trim()}>{title.saving ? "Saving…" : "Save title"}</button>
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, title: null }))}>Cancel</button>
           </form>
         {:else}
-          <h3>{store.activeSurface.title}</h3>
-          <button type="button" class="btn small quiet" aria-label="Rename surface" onclick={() => { renamedTitle = store.activeSurface!.title; renamingSurfaceId = store.activeSurface!.id; }}><Icon name="edit" /><span>Rename</span></button>
-          {#if !savingToLibrary}
-            <button type="button" class="btn small quiet" onclick={startSaving}>Save to library</button>
+          <h3>{surface.title}</h3>
+          <button type="button" class="btn small quiet" aria-label="Rename surface" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, title: writing(surface.title) }))}><Icon name="edit" /><span>Rename</span></button>
+          {#if !written.librarySave}
+            <button type="button" class="btn small quiet" onclick={() => startSaving(surface)}>Save to library</button>
           {/if}
         {/if}
       </div>
-      {#if saveNotice && !savingToLibrary}<p class="notice success" role="status">{saveNotice}</p>{/if}
-      {#if store.activeSurface.shape_only}
+      {#if written.title?.error}<p class="notice error" role="alert">{written.title?.error}</p>{/if}
+      {#if written.librarySaved}
+        <p class="notice success" role="status">
+          <span>{written.librarySaved}</span>
+          <button type="button" class="text-btn" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, librarySaved: null }))}>Dismiss</button>
+        </p>
+      {/if}
+      {#if surface.shape_only}
         <p class="lineage">This copy has the saved layout only. Its modules start empty, because the saved content stays where it was saved.</p>
       {/if}
-      {#if store.activeSurface.seeded_from_name}
-        <p class="lineage">Started from the library entry <strong>{store.activeSurface.seeded_from_name}</strong>. Edits here do not change the entry.</p>
+      {#if surface.seeded_from_name}
+        <p class="lineage">Started from the library entry <strong>{surface.seeded_from_name}</strong>. Edits here do not change the entry.</p>
       {/if}
-      {#if savingToLibrary}
+      {#if written.librarySave}
+        {@const save = written.librarySave}
         <form
           class="save-form"
           aria-label="Save to the library"
           onsubmit={(event) => {
             event.preventDefault();
-            void saveToLibrary();
+            void saveToLibrary(surface.id);
           }}
         >
-          <label class="stack"><span>Name</span><input class="input" aria-label="Library name" bind:value={saveName} /></label>
-          <label class="stack"><span>Description</span><textarea class="input" aria-label="Library description" rows="3" bind:value={saveDescription}></textarea></label>
-          <label class="stack"><span>Tags, separated by commas</span><input class="input" aria-label="Library tags" bind:value={saveTags} /></label>
+          <label class="stack"><span>Name</span><input class="input" aria-label="Library name" bind:value={() => save.name, (name: string) => changeLibrarySave(surface.id, { name })} /></label>
+          <label class="stack"><span>Description</span><textarea class="input" aria-label="Library description" rows="3" bind:value={() => save.description, (description: string) => changeLibrarySave(surface.id, { description })}></textarea></label>
+          <label class="stack"><span>Tags, separated by commas</span><input class="input" aria-label="Library tags" bind:value={() => save.tags, (tags: string) => changeLibrarySave(surface.id, { tags })} /></label>
           <p class="hint">Sessions in the same topic get the content. Sessions elsewhere get the layout with empty modules. Notes stay with this session.</p>
+          {#if save.error}<p class="notice error" role="alert">{save.error}</p>{/if}
           <div class="row">
-            <button type="submit" class="btn small primary" disabled={!saveName.trim() || !saveDescription.trim()}>Save</button>
-            <button type="button" class="btn small quiet" onclick={() => (savingToLibrary = false)}>Cancel</button>
+            <button type="submit" class="btn small primary" disabled={save.saving || !save.name.trim() || !save.description.trim()}>{save.saving ? "Saving…" : "Save"}</button>
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.write(surface.id, (now) => ({ ...now, librarySave: null }))}>Cancel</button>
           </div>
         </form>
       {/if}
-      {#if moduleError}
-        <p class="notice error" role="alert">{moduleError}</p>
+      {#if written.error}
+        <p class="notice error" role="alert">{written.error}</p>
       {/if}
-      {#if store.activeSurface.modules.length > 1}
+      {#if surface.modules.length > 1}
         <nav class="module-nav" aria-label="Modules">
-          {#each store.activeSurface.modules as module, index (module.id)}
+          {#each surface.modules as module, index (module.id)}
             <a href={`#surface-module-${module.id}`}>{moduleLabel(module, index)}</a>
           {/each}
         </nav>
       {/if}
-      {#if editingModuleId !== null && !store.activeSurface.modules.some((candidate) => candidate.id === editingModuleId)}
+      {#each orphans.edits as [moduleId, edit] (moduleId)}
         <article class="module orphaned-draft" aria-label="Draft of a removed module">
           <p class="notice warning">The module you were editing has been removed. Your draft is below.</p>
-          <textarea class="input mono" bind:value={editingSource} rows="8"></textarea>
+          <textarea class="input mono" aria-label="Draft of the removed module, in Markdown" rows="8" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, moduleId, { text })}></textarea>
+          {#if edit.error}<p class="notice error" role="alert">{edit.error}</p>{/if}
           <div class="module-actions shown">
-            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add as new module</button>
-            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard draft</button>
+            <button type="button" class="btn small" disabled={edit.saving} onclick={() => void appendDraft(surface.id, moduleId)}>Add as new module</button>
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.edits.close(surface.id, moduleId)}>Discard draft</button>
           </div>
         </article>
-      {/if}
-      {#each store.activeSurface.modules as module, index (module.id)}
-        {@const openNotes = module.annotations.filter((note) => !note.resolved_at)}
+      {/each}
+      {#each orphans.notes as [moduleId, note] (moduleId)}
+        <article class="module orphaned-draft" aria-label="Note for a removed module">
+          <p class="notice warning">The module this note was for has been removed. Your note is below.</p>
+          <div class="annotation-form">
+            <input class="input" aria-label="Note for the removed module" bind:value={() => note.text, (text: string) => store.drafts.notes.change(surface.id, moduleId, { text })} />
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.notes.close(surface.id, moduleId)}>Discard note</button>
+          </div>
+        </article>
+      {/each}
+      {#each orphans.rewordings as [noteId, rewording] (noteId)}
+        <article class="module orphaned-draft" aria-label="Rewording of a note that is gone">
+          <p class="notice warning">The note you were rewording has been resolved or removed. Your wording is below.</p>
+          <div class="annotation-form">
+            <input class="input" aria-label="Wording for the note that is gone" bind:value={() => rewording.text, (text: string) => store.drafts.rewordings.change(surface.id, noteId, { text })} />
+            <button type="button" class="btn small quiet" onclick={() => store.drafts.rewordings.close(surface.id, noteId)}>Discard wording</button>
+          </div>
+        </article>
+      {/each}
+      {#each surface.modules as module, index (module.id)}
+        {@const openNotes = module.annotations.filter((annotation) => !annotation.resolved_at)}
+        {@const edit = written.edits[module.id]}
+        {@const note = written.notes[module.id]}
         <article class="module" id={`surface-module-${module.id}`} data-kind={module.kind}>
           {#if module.delivery}
             <p class="module-delivery">
@@ -597,36 +709,37 @@
               <time datetime={module.delivery.delivered_at}>{new Date(module.delivery.delivered_at).toLocaleString()}</time>
             </p>
           {/if}
-          {#if editingModuleId === module.id}
-            {#if staleModule}
+          {#if edit}
+            {#if edit.newer}
               <div class="stale-notice" role="alert">
                 <p class="notice warning">This module changed while you were editing it. It now reads:</p>
                 <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
-                <div class="module-content prose-tables">{@html renderDocument(staleModule.source)}</div>
+                <div class="module-content prose-tables">{@html renderDocument(edit.newer.source)}</div>
                 <div class="module-actions shown">
-                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace with my edit</button>
-                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep current version</button>
+                  <button type="button" class="btn small" onclick={() => replaceAnyway(surface.id, module.id)}>Replace with my edit</button>
+                  <button type="button" class="btn small quiet" onclick={() => store.drafts.edits.close(surface.id, module.id)}>Keep current version</button>
                 </div>
               </div>
             {/if}
-            <textarea class="input mono" aria-label="Module source, in Markdown" bind:value={editingSource} rows="10"></textarea>
+            <textarea class="input mono" aria-label="Module source, in Markdown" rows="10" bind:value={() => edit.text, (text: string) => store.drafts.edits.change(surface.id, module.id, { text })}></textarea>
+            {#if edit.error}<p class="notice error" role="alert">{edit.error}</p>{/if}
             <div class="module-actions shown">
-              {#if !staleModule}
-                <button type="button" class="btn small primary" onclick={() => void saveEdit()}>Save</button>
+              {#if !edit.newer}
+                <button type="button" class="btn small primary" disabled={edit.saving} onclick={() => void saveEdit(surface.id, module.id)}>{edit.saving ? "Saving…" : "Save"}</button>
               {/if}
-              <button type="button" class="btn small quiet" onclick={stopEditing}>Cancel</button>
+              <button type="button" class="btn small quiet" onclick={() => store.drafts.edits.close(surface.id, module.id)}>Cancel</button>
             </div>
           {:else if module.kind === "document"}
             {#if module.source.trim()}
               <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
               <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events — native checkboxes supply keyboard activation -->
-              <div class="module-content prose-tables" onclick={(event) => void toggleChecklist(event, module)}>{@html renderChecklist(module.source)}</div>
+              <div class="module-content prose-tables" onclick={(event) => void toggleChecklist(event, surface.id, module)}>{@html renderChecklist(module.source)}</div>
             {:else}
               <p class="module-empty">This module is empty.</p>
             {/if}
             <div class="module-actions">
-              <button type="button" class="btn small quiet" onclick={() => startEditing(module)}><Icon name="edit" /><span>Edit</span></button>
-              <button type="button" class="btn small quiet" onclick={() => startAnnotating(module.id)}>Add note</button>
+              <button type="button" class="btn small quiet" onclick={() => startEditing(surface.id, module)}><Icon name="edit" /><span>Edit</span></button>
+              <button type="button" class="btn small quiet" onclick={() => startNote(surface.id, module.id)}>Add note</button>
               <span class="spacer"></span>
               <button
                 type="button"
@@ -634,38 +747,40 @@
                 aria-label="Move module up"
                 title="Move up"
                 disabled={index === 0}
-                onclick={() => void moveModule(module.id, index - 1)}
+                onclick={() => void act(surface.id, () => store.moveModule(surface.id, module.id, index - 1), "Could not move this module.")}
               ><Icon name="chevron-down" /></button>
               <button
                 type="button"
                 class="icon-btn"
                 aria-label="Move module down"
                 title="Move down"
-                disabled={index === store.activeSurface.modules.length - 1}
-                onclick={() => void moveModule(module.id, index + 1)}
+                disabled={index === surface.modules.length - 1}
+                onclick={() => void act(surface.id, () => store.moveModule(surface.id, module.id, index + 1), "Could not move this module.")}
               ><Icon name="chevron-down" /></button>
-              <button type="button" class="icon-btn" aria-label="Delete module" title="Delete" onclick={() => void removeModule(module.id)}><Icon name="trash" /></button>
+              <button type="button" class="icon-btn" aria-label="Delete module" title="Delete" onclick={() => void act(surface.id, () => store.deleteModule(surface.id, module.id), "Could not delete this module.")}><Icon name="trash" /></button>
             </div>
           {/if}
 
           {#if openNotes.length > 0}
             <ul class="annotations" aria-label="Notes on this module">
               {#each openNotes as annotation (annotation.id)}
+                {@const rewording = written.rewordings[annotation.id]}
                 <li data-annotation-id={annotation.id}>
                   <span class="annotation-author">{annotation.author}{annotation.edited_by && annotation.edited_by !== annotation.author ? `, edited by ${annotation.edited_by}` : ""}</span>
-                  {#if editingAnnotationId === annotation.id}
+                  {#if rewording}
                     <form
                       class="annotation-form"
                       aria-label="Edit note"
                       onsubmit={(event) => {
                         event.preventDefault();
-                        void saveAnnotationEdit(annotation.tags);
+                        void saveRewording(surface.id, annotation.id, annotation.tags);
                       }}
                     >
-                      <input class="input" aria-label="Note text" bind:value={editingAnnotationBody} />
-                      <button type="submit" class="btn small primary">Save</button>
-                      <button type="button" class="btn small quiet" onclick={() => (editingAnnotationId = null)}>Cancel</button>
+                      <input class="input" aria-label="Note text" bind:value={() => rewording.text, (text: string) => store.drafts.rewordings.change(surface.id, annotation.id, { text })} />
+                      <button type="submit" class="btn small primary" disabled={rewording.saving || !rewording.text.trim()}>Save</button>
+                      <button type="button" class="btn small quiet" onclick={() => store.drafts.rewordings.close(surface.id, annotation.id)}>Cancel</button>
                     </form>
+                    {#if rewording.error}<p class="notice error" role="alert">{rewording.error}</p>{/if}
                   {:else}
                     <!-- Notes are other parties' words: sanitised like module
                          source, and rendered as what someone said, never as
@@ -680,17 +795,13 @@
                       <button
                         type="button"
                         class="text-btn annotation-edit"
-                        onclick={() => startEditingAnnotation(annotation.id, annotation.body)}
+                        onclick={() => startRewording(surface.id, annotation)}
                       >Edit</button>
-                      <button type="button" class="text-btn" title="Mark this note as dealt with" onclick={() => void resolveNote(annotation.id)}>Resolve</button>
+                      <button type="button" class="text-btn" title="Mark this note as dealt with" onclick={() => void act(surface.id, () => store.resolveAnnotation(surface.id, annotation.id), "Could not resolve this note.")}>Resolve</button>
                       <button
                         type="button"
                         class="text-btn annotation-remove"
-                        onclick={() =>
-                          void store.removeAnnotation(
-                            store.activeSurface!.id,
-                            annotation.id,
-                          )}
+                        onclick={() => void act(surface.id, () => store.removeAnnotation(surface.id, annotation.id), "Could not remove this note.")}
                       >Remove</button>
                     </span>
                   {/if}
@@ -699,29 +810,30 @@
             </ul>
           {/if}
 
-          {#if annotatingModuleId === module.id}
+          {#if note}
             <form
               class="annotation-form"
               onsubmit={(event) => {
                 event.preventDefault();
-                void saveAnnotation();
+                void saveNote(surface.id, module.id);
               }}
             >
-              <!-- svelte-ignore a11y_autofocus -->
               <input
                 class="input"
+                id={noteBoxId(module.id)}
                 aria-label="Note on this module"
                 placeholder="Note on this module"
-                bind:value={annotationBody}
-                autofocus
+                bind:value={() => note.text, (text: string) => store.drafts.notes.change(surface.id, module.id, { text })}
+                use:takeKeyboardIfAsked={module.id}
               />
-              <button type="submit" class="btn small primary" disabled={!annotationBody.trim()}>Save note</button>
-              <button type="button" class="btn small quiet" onclick={() => (annotatingModuleId = null)}>Cancel</button>
+              <button type="submit" class="btn small primary" disabled={note.saving || !note.text.trim()}>Save note</button>
+              <button type="button" class="btn small quiet" onclick={() => store.drafts.notes.close(surface.id, module.id)}>Cancel</button>
             </form>
+            {#if note.error}<p class="notice error" role="alert">{note.error}</p>{/if}
           {/if}
         </article>
       {/each}
-      <button type="button" class="btn small quiet append" onclick={() => void appendModule()}><Icon name="plus" size={0.75} /><span>Add module</span></button>
+      <button type="button" class="btn small quiet append" onclick={() => void act(surface.id, () => store.writeModule(surface.id, null, "", null), "Could not add a module.")}><Icon name="plus" size={0.75} /><span>Add module</span></button>
     {:else if store.selectedSurfaceId && store.activeRead === "pending"}
       <p class="empty" role="status">Loading surface…</p>
     {:else if !store.selectedSurfaceId && store.surfaces.length > 0}
@@ -1045,6 +1157,11 @@
     flex: 1;
     width: auto;
     min-width: 8rem;
+  }
+
+  /* A refused save is said under the note it was for, the width of the row. */
+  .annotations .notice {
+    flex-basis: 100%;
   }
 
   .append {

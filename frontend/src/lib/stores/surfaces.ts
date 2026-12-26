@@ -16,6 +16,10 @@
 // (`keptRead`, in `kept-read.ts`): a read that settles late never replaces a
 // newer one, a view can tell a list that is empty from one that could not be
 // read, and a read that failed is made again without anyone asking.
+//
+// What the person is writing on a surface and has not saved is kept beside
+// them (`drafts`, in `surface-drafts.ts`): it is theirs, no read replaces it,
+// and it outlives the pane that shows it.
 
 import { fromStore, get, writable } from "svelte/store";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
@@ -28,6 +32,8 @@ import { openSharedWorkSurfaceChannel } from "../api/work-surface";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import { keptRead } from "./kept-read";
 import type { ReadState } from "./kept-read";
+import { createSurfaceDrafts } from "./surface-drafts";
+import type { SurfaceDrafts } from "./surface-drafts";
 
 export interface SurfacesStore {
   readonly surfaces: SurfaceSummary[];
@@ -41,6 +47,8 @@ export interface SurfacesStore {
   readonly library: LibraryEntrySummary[];
   /** Whether the catalogue is known. */
   readonly libraryRead: ReadState;
+  /** What the person is writing on surfaces and has not saved. */
+  readonly drafts: SurfaceDrafts;
   // Read the session's surfaces and, unless only titles are wanted, the
   // catalogue. It resolves once each read has answered or failed, and never
   // rejects: `listRead` and `libraryRead` say what came of them. Calling it
@@ -117,6 +125,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   const active = keptRead<SurfaceResponse | null>(null);
   const list = keptRead<SurfaceSummary[]>([]);
   const catalogue = keptRead<LibraryEntrySummary[]>([]);
+  const drafts = createSurfaceDrafts();
 
   let currentSessionId: string | null = null;
 
@@ -223,6 +232,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     get libraryRead() {
       return catalogue.state;
     },
+    drafts,
 
     async loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void> {
       turnTo(sessionId);

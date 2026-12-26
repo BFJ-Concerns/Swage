@@ -10,6 +10,7 @@ import type { ConnectionStore } from "../stores/connection";
 import type { TopicStore } from "../stores/topics";
 import type { StreamingStore } from "../stores/streaming";
 import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { MessageView, Topic } from "../types";
 import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 import type { RecentSession } from "../protocol/RecentSession";
@@ -152,6 +153,7 @@ function mockSurfacesStore(): SurfacesStore {
     selectedSurfaceId: surface.id,
     activeRead: "read",
     libraryRead: "read",
+    drafts: createSurfaceDrafts(),
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},
@@ -644,6 +646,20 @@ describe("AppLayout shell navigation", () => {
     expect(placeButton("Sessions").getAttribute("aria-current")).toBe("page");
     flushSync(() => buttonNamed("Close library").click());
     expect(onNavigate).toHaveBeenCalledWith("/");
+  });
+
+  it("goes back from the library to the session its address names, on a page reloaded there", () => {
+    const onNavigate = vi.fn();
+    // A reload at the library opens no session: only the address knows it.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+    });
+
+    expect(document.body.textContent).not.toContain("Open a session to add one of these to it.");
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
   });
 
   it("renders the sessions place with its index, messages, and composer", () => {
@@ -1434,7 +1450,8 @@ describe("surfaces beside the conversation", () => {
     });
 
     flushSync(() => buttonNamed("Library", surfacesPane()!).click());
-    expect(onNavigate).toHaveBeenCalledWith("/library");
+    // The address says which session it was opened from, for the way back.
+    expect(onNavigate).toHaveBeenCalledWith("/library?session=conv-1");
   });
 
   it("starts a new session from the index while the surfaces are open", () => {

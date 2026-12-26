@@ -5422,6 +5422,11 @@
     "LibraryEntrySummary": {
       "description": "A library entry as the catalogue shows it: what it is, what it is for and\nhow it is labelled. Module content is not part of the catalogue.",
       "properties": {
+        "created_at": {
+          "description": "When the surface was saved as this entry: what tells two entries of\none name apart, and what a change to the entry's name, description\nor tags leaves as it was.",
+          "format": "date-time",
+          "type": "string"
+        },
         "description": {
           "type": "string"
         },
@@ -5451,6 +5456,7 @@
           "type": "array"
         },
         "updated_at": {
+          "description": "When the entry's name, description or tags last changed; the time\nit was saved, where none has.",
           "format": "date-time",
           "type": "string"
         }
@@ -5461,6 +5467,7 @@
         "description",
         "tags",
         "origin_topic_deleted",
+        "created_at",
         "updated_at"
       ],
       "type": "object"

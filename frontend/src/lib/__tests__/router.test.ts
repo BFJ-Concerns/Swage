@@ -8,7 +8,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { ApiError } from "../api/error";
 import { browserPagePath, newBrowserPagePath } from "../browser-page";
-import { conversationThreadPath, createRouter, modelCallsPath, parseRoute, shownThreadPath } from "../router";
+import { conversationThreadPath, createRouter, libraryPath, modelCallsPath, parseRoute, shownThreadPath } from "../router";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -34,6 +34,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -56,6 +57,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -98,6 +100,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: "run-42",
@@ -132,6 +135,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -154,6 +158,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -176,6 +181,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: "run-9",
@@ -199,6 +205,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place,
       modelCalls: null,
       workflowRunId: null,
@@ -221,6 +228,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -263,6 +271,15 @@ describe("parseRoute", () => {
     expect(modelCallsPath(null)).toBe("/activity?calls=none");
   });
 
+  it("reads the session the library was opened from out of its address", () => {
+    expect(parseRoute("/library")).toMatchObject({ path: "/library", library: true, librarySessionId: null });
+    expect(parseRoute(libraryPath("session 1"))).toMatchObject({
+      path: "/library", library: true, librarySessionId: "session 1", conversationId: null,
+    });
+    expect(libraryPath("session 1")).toBe("/library?session=session%201");
+    expect(libraryPath(null)).toBe("/library");
+  });
+
   it("maps the memory settings route and the page its notice link names", () => {
     expect(parseRoute("/settings/memory")).toMatchObject({ settingsTab: "memory", settingsMemoryPage: null });
     expect(parseRoute("/settings/providers?provider=openai-2")).toMatchObject({ settingsTab: "providers", settingsProvider: "openai-2" });
@@ -292,6 +309,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -312,6 +330,7 @@ describe("parseRoute", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -622,6 +641,7 @@ describe("init with conversation store", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,
@@ -908,6 +928,7 @@ describe("init with conversation store", () => {
       branchId: null,
       surfaceId: null,
       library: false,
+      librarySessionId: null,
       place: null,
       modelCalls: null,
       workflowRunId: null,

@@ -874,6 +874,7 @@ impl Tool for SurfaceLibraryTool {
                 "carries_topic_tag": surface::carries_topic_tag(entry, &topic_tags),
                 "origin_topic_id": entry.origin_topic_id,
                 "origin_topic_deleted": entry.origin_topic_deleted,
+                "created_at": entry.created_at,
                 "updated_at": entry.updated_at,
             })
         };
@@ -1424,9 +1425,11 @@ mod tests {
         assert_eq!(catalogue["entries"].as_array().unwrap().len(), 2);
         for entry in catalogue["entries"].as_array().unwrap() {
             let original = saved.iter().find(|e| e["id"] == entry["id"]).unwrap();
+            assert_eq!(entry["created_at"], original["created_at"]);
             assert_eq!(entry["updated_at"], original["updated_at"]);
             assert!(entry.get("origin_topic_id").is_some());
         }
+        assert_ne!(saved[0]["created_at"], saved[1]["created_at"]);
         assert_ne!(saved[0]["updated_at"], saved[1]["updated_at"]);
     }
 
