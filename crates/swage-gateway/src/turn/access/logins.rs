@@ -718,7 +718,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_login_is_checked_again_when_the_password_store_unlocks() {
         for change in ["revoke", "mark", "expire", "withdraw"] {
             let (store, listener) = swage_sandbox::SocketManager::create("store").unwrap();
@@ -766,7 +766,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_password_store_read_ends_with_the_program_or_its_one_command_grant() {
         for once in [false, true] {
             let (store, listener) = swage_sandbox::SocketManager::create("store").unwrap();
