@@ -3109,9 +3109,11 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
         Some("hard-won output"),
         "output the turn produced stays on the failed run"
     );
-    assert!(run.error_message.as_deref().unwrap().starts_with(
-        "This run could not send its output: “not-a-valid-url” is not a web address"
-    ));
+    assert!(
+        run.error_message.as_deref().unwrap().starts_with(
+            "This run could not send its output: “not-a-valid-url” is not a web address"
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3154,7 +3156,11 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     assert_eq!(run.state, ScheduleRunState::Failed);
     assert_eq!(run.output_text.as_deref(), Some("retained output"));
     let message = run.error_message.unwrap();
-    assert_eq!(message.matches("could not be reached").count(), 1, "{message}");
+    assert_eq!(
+        message.matches("could not be reached").count(),
+        1,
+        "{message}"
+    );
     assert!(message.contains(&url), "{message}");
     let records = state.storage.list_delivery_records().await.unwrap();
     let delivery = records

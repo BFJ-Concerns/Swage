@@ -910,14 +910,7 @@ pub(crate) async fn fire_now(
         Some(_) => ScheduleRunTrigger::Agent,
         None => ScheduleRunTrigger::Manual,
     };
-    fire(
-        state,
-        schedule,
-        trigger,
-        None,
-        FiredBy { caller, fired_in },
-    )
-    .await
+    fire(state, schedule, trigger, None, FiredBy { caller, fired_in }).await
 }
 
 /// Stop the script a schedule is running, for `caller`, and leave the

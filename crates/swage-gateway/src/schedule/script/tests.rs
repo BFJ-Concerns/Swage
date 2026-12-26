@@ -1019,7 +1019,10 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
         &fixture.state,
         wire::CreateScheduleRequest {
             routing: Some(to_address(format!("http://{address}/"))),
-            ..request("echo run >> runs; wc -l < runs", ScriptFollowUp::DeliverOutput)
+            ..request(
+                "echo run >> runs; wc -l < runs",
+                ScriptFollowUp::DeliverOutput,
+            )
         },
         ScheduleCreator::User,
     )
@@ -1164,7 +1167,10 @@ async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
     assert_eq!(fixture.times_asked(), 0);
     let sent = fixture.sent().await;
     assert_eq!(sent.len(), 2, "one for each schedule: {sent:?}");
-    assert!(sent[0].content.contains("Look after the queue."), "{sent:?}");
+    assert!(
+        sent[0].content.contains("Look after the queue."),
+        "{sent:?}"
+    );
 
     // With the agent back the schedule runs again, and its going a second
     // time is told of again.

@@ -169,9 +169,7 @@ async fn delivery_record_write_failure_is_returned_without_masking_delivery_fail
     .await
     .expect_err("delivery and recording should both fail");
     assert!(
-        delivery_error
-            .to_string()
-            .contains("is not a web address"),
+        delivery_error.to_string().contains("is not a web address"),
         "{delivery_error}"
     );
 }

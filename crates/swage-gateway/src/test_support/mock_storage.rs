@@ -2307,7 +2307,13 @@ impl ScheduleStore for MockStorage {
         &self,
         id: Uuid,
     ) -> Result<Option<swage_storage::ScheduleTrouble>, StorageError> {
-        Ok(self.db.lock().await.schedule_troubles_told.get(&id).copied())
+        Ok(self
+            .db
+            .lock()
+            .await
+            .schedule_troubles_told
+            .get(&id)
+            .copied())
     }
 
     async fn record_schedule_trouble_told(

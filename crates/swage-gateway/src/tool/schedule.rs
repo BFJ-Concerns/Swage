@@ -1018,7 +1018,9 @@ fn build_script(
             })
         })
         .transpose()?;
-    let usual_limit = params.get("script_timeout_secs").is_some_and(Value::is_null);
+    let usual_limit = params
+        .get("script_timeout_secs")
+        .is_some_and(Value::is_null);
     if command.is_none()
         && then.is_none()
         && timeout_secs.is_none()
@@ -1257,7 +1259,11 @@ mod tests {
         );
 
         assert_eq!(
-            build_script(&json!({ "script_timeout_secs": null }), Some(changed.clone())).unwrap(),
+            build_script(
+                &json!({ "script_timeout_secs": null }),
+                Some(changed.clone())
+            )
+            .unwrap(),
             Some(wire::ScheduleScript {
                 timeout_secs: None,
                 ..changed
@@ -1451,6 +1457,106 @@ mod tests {
             .expect("the run is recorded as the agent's doing");
         assert_eq!(record.entity_id, answer["run"]["id"]);
         assert_eq!(record.metadata["agent_session_id"], json!(session_id));
+    }
+
+    /// What a run could not send is sent from its record, for the run named.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_again_sends_what_the_named_run_could_not() {
+        use swage_storage::{
+            DeliveryStore, NewDeliveryRecord, NewSchedule, NewScheduleRun, ScheduleKind,
+            ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus, ScheduleStore,
+        };
+        use swage_tool::session_policy::CallEffect;
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let topic = storage.general_scope().await.unwrap();
+        let session_id = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let schedule_id = Uuid::new_v4();
+        storage
+            .create_schedule(NewSchedule {
+                id: schedule_id,
+                message: "Work".into(),
+                status: ScheduleStatus::Paused,
+                kind: ScheduleKind::Interval,
+                expression: "every 1 hour".into(),
+                session_policy: wire::SessionPolicy::Continuation { session_id },
+                creator: ScheduleCreator::User,
+                delivery_routing: json!({}),
+                gate: None,
+                script: None,
+                next_run_at: None,
+                last_run_at: None,
+            })
+            .await
+            .unwrap();
+        let run_id = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                schedule_id,
+                ScheduleRunTrigger::Tick,
+                None,
+            ))
+            .await
+            .unwrap()
+            .id;
+        storage
+            .update_schedule_run(
+                run_id,
+                ScheduleRunUpdate {
+                    state: Some(ScheduleRunState::Failed),
+                    output_text: Some("All done.".into()),
+                    error_message: Some("It was not sent.".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .create_delivery_record(NewDeliveryRecord {
+                session_id: None,
+                run_id: Some(run_id),
+                turn_id: None,
+                target: json!({ "kind": "local_storage" }),
+                content: "All done.".into(),
+                status: "failed".into(),
+                error: Some("why".into()),
+            })
+            .await
+            .unwrap();
+        let send_again = async |params: Value| {
+            ScheduleTool
+                .send_again(&state, &params, caller_in(session_id))
+                .await
+        };
+
+        assert_eq!(
+            ScheduleTool.effect(&json!({"action": "send_again"})),
+            CallEffect::Act
+        );
+        let unnamed = send_again(json!({"schedule_id": schedule_id}))
+            .await
+            .unwrap_err();
+        assert!(unnamed.to_string().contains("run_id"), "{unnamed}");
+
+        let named = json!({"schedule_id": schedule_id, "run_id": run_id});
+        let answer = send_again(named.clone()).await.expect("it is sent");
+        assert_eq!(answer["status"], "sent", "{answer}");
+        assert_eq!(answer["run"]["state"], "completed", "{answer}");
+        assert_eq!(answer["run"]["deliveries"][0]["status"], "sent", "{answer}");
+        send_again(named)
+            .await
+            .expect_err("nothing is left waiting to arrive");
     }
 
     /// A run that never begins is answered as what became of it.
