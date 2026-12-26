@@ -343,6 +343,100 @@ async fn anthropic_reports_both_token_counts_once() {
 }
 
 #[tokio::test]
+async fn anthropic_withdraws_input_until_the_cache_breakdown_is_complete() {
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+    let read = "cache_read_input_tokens";
+    let write = "cache_creation_input_tokens";
+    for (first, second) in [(read, write), (write, read)] {
+        for (input, count, remaining, fails) in [
+            (10, 3, None, false),
+            (10, 3, None, true),
+            (10, 0, None, false),
+            (10, 3, Some(2), false),
+            (0, 0, Some(0), false),
+        ] {
+            let mut frames = vec![
+                json!({"type":"message_start","message":{"model":"served","usage":{"input_tokens":input}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}),
+                json!({"type":"message_delta","usage":{"output_tokens":5,(first):count}}),
+                json!({"type":"message_delta","usage":{(first):count}}),
+            ];
+            if let Some(n) = remaining {
+                frames.push(json!({"type":"message_delta","usage":{(second):n}}));
+            }
+            frames.push(if fails {
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}})
+            } else {
+                json!({"type":"message_stop"})
+            });
+            let (config, server) = server("text/event-stream", events(&frames, true));
+            let chunks: Vec<_> = RetryProvider::new(
+                AnthropicProvider::from_config(config),
+                RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            )
+            .stream(request())
+            .collect()
+            .await;
+            server.join().unwrap();
+            let mut call = swage_provider::CallUsage::default();
+            let mut attempt = None;
+            let mut inputs = Vec::new();
+            for chunk in &chunks {
+                match chunk {
+                    StreamChunk::ProviderAttempt(record) => attempt = Some(record),
+                    StreamChunk::ProviderResponseWitness(w) => {
+                        call.report_totals(w.usage.as_ref().unwrap())
+                    }
+                    StreamChunk::Usage(delta) => {
+                        call.add_increment(delta);
+                        // Both accounts must be right even if stopped at this chunk.
+                        let totals = call.totals();
+                        assert_eq!(attempt.unwrap().usage, totals);
+                        inputs.push(totals.unwrap().input_tokens);
+                    }
+                    _ => {}
+                }
+            }
+            let mut expected = vec![Some(input), None];
+            let restored = remaining.map(|n| input + count + n);
+            if restored.is_some() {
+                expected.push(restored);
+            }
+            assert_eq!(inputs, expected);
+            let totals = call.totals().unwrap();
+            assert_eq!(totals.input_tokens, restored);
+            assert_eq!(totals.output_tokens, Some(5));
+            assert_eq!(
+                totals.cache_read_input_tokens,
+                if first == read {
+                    Some(count)
+                } else {
+                    remaining
+                }
+            );
+            assert_eq!(
+                totals.cache_write_input_tokens,
+                if first == write {
+                    Some(count)
+                } else {
+                    remaining
+                }
+            );
+            let settled = attempt.unwrap();
+            assert!(settled.ended_at_ms.is_some());
+            assert_eq!(settled.usage, Some(totals));
+            assert_eq!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                fails
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn anthropic_rejects_malformed_tool_arguments() {
     let body = events(
         &[

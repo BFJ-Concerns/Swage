@@ -1362,6 +1362,47 @@ mod tests {
     }
 
     #[test]
+    fn a_late_partial_cache_report_withdraws_input_from_the_call_and_its_price() {
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "served".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        for (read, write) in [(Some(3), None), (None, Some(3))] {
+            let mut account =
+                CompletionAccount::new(&CutOffProvider::default(), Some("served"), None, true);
+            let start = TokenUsage::reported(Some(10), None);
+            account.take_chunk(&StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    usage: Some(start.clone()),
+                    ..Default::default()
+                },
+            ));
+            account.take_chunk(&StreamChunk::Usage(start));
+            let mut partial = TokenUsage::reported(None, Some(5)).with_cache(read, write, None);
+            partial.retract(swage_core::TokenCount::Input);
+            account.take_chunk(&StreamChunk::Usage(partial));
+            // No closing witness if the person stops the stream here.
+            account.interrupted = true;
+            let cache = account.judge_prompt_cache().unwrap();
+            let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, Some(&cache));
+            assert!(event.metadata["input_tokens"].is_null());
+            assert_eq!(call.input_tokens, None);
+            assert_eq!(call.output_tokens, Some(5));
+            assert_eq!(call.cache_read_tokens, read.map(u64::from));
+            assert_eq!(call.cache_write_tokens, write.map(u64::from));
+            assert_eq!(
+                crate::model_calls::price(&prices, &call.model, &cache.usage, call.cost_usd),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn a_partial_count_is_not_a_free_call_or_a_missing_report() {
         for usage in [
             TokenUsage::reported(None, Some(0)),

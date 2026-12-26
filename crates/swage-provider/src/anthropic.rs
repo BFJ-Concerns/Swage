@@ -617,7 +617,14 @@ impl AnthropicStreamWitness {
             .cache_read_input_tokens
             .or(self.usage.cache_read_input_tokens);
         self.usage.cache_creation = usage.cache_creation.or(self.usage.cache_creation);
-        self.witness.usage = Some(self.usage.token_usage());
+        let mut totals = self.usage.token_usage();
+        // Once a cache count arrives, the input reported at message_start
+        // is only the uncached part. Withdraw it until we have both parts
+        // of the cache breakdown, even if the stream stops here.
+        if self.usage.input_tokens.is_some() && totals.input_tokens.is_none() {
+            totals.retract(swage_core::TokenCount::Input);
+        }
+        self.witness.usage = Some(totals);
     }
 
     fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
