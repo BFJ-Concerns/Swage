@@ -1,4 +1,4 @@
-//! Selection of installed tools, model providers and reply controls.
+//! Selection of installed tools, model providers, reply controls and web actions.
 //!
 //! A package joins a shared function by listing its location in `variant_of`
 //! and providing the named declaration. Its other declarations belong to the
@@ -31,6 +31,7 @@ pub(crate) enum FunctionKind {
     Tool,
     Provider,
     ReplyControl,
+    WebAction,
 }
 
 impl FunctionKind {
@@ -39,6 +40,7 @@ impl FunctionKind {
             Self::Tool => "tools",
             Self::Provider => "providers",
             Self::ReplyControl => "reply_controls",
+            Self::WebAction => swage_plugin::manifest::WEB_ACTION_NAMESPACE,
         };
         format!("{namespace}.{name}")
     }
@@ -83,9 +85,14 @@ impl Function {
             .reply_controls
             .iter()
             .map(|control| (FunctionKind::ReplyControl, &control.name));
+        let actions = provides
+            .web_actions
+            .keys()
+            .map(|name| (FunctionKind::WebAction, name));
         tools
             .chain(providers)
             .chain(controls)
+            .chain(actions)
             .map(move |(kind, name)| {
                 let location = kind.location(name);
                 let shared = manifest.shares_location(&location);
@@ -148,10 +155,19 @@ impl ScopedFunctions {
             Some(owner) => owner.clone(),
             None => {
                 let names: Vec<_> = candidates.keys().map(String::as_str).collect();
-                let Some(&default) = names.first() else {
+                let location = function.kind.location(&function.name);
+                let default = if function.kind == FunctionKind::WebAction {
+                    // Installing a candidate alone never replaces a built-in.
+                    // An underscore keeps this id outside the plugin namespace.
+                    if !config.locations.contains_key(&location) {
+                        return Ok(None);
+                    }
+                    "built_in"
+                } else if let Some(&first) = names.first() {
+                    first
+                } else {
                     return Ok(None);
                 };
-                let location = function.kind.location(&function.name);
                 let unavailable = || {
                     PluginServiceError::Refused(format!(
                         "The configured selection for '{}' is unavailable",

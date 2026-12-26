@@ -16340,6 +16340,21 @@
         "x-settings-panel": "voice",
         "x-settings-save-route": "general"
       },
+      "WebActionModules": {
+        "description": "Replacements selected for this conversation, by web action name.\nEach value is a base64 WebAssembly module. An absent name uses the\nbuilt-in action. Action inputs and results stay in the browser.",
+        "properties": {
+          "modules": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "modules"
+        ],
+        "type": "object"
+      },
       "WorkerIsolation": {
         "description": "Runtime-managed isolation requested for a dispatched worker.",
         "enum": [
@@ -19693,7 +19708,7 @@
   },
   "info": {
     "title": "Swage client surface",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -20655,6 +20670,38 @@
           }
         },
         "summary": "List turns in a conversation thread, optionally filtered by state or agent."
+      }
+    },
+    "/api/conversations/{id}/web-actions": {
+      "post": {
+        "operationId": "select_web_actions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebActionModules"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Select and record web action replacements for this conversation."
       }
     },
     "/api/directories": {

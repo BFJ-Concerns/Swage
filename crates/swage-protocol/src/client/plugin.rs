@@ -17,6 +17,14 @@ pub struct ProvidedTool {
     pub description: String,
 }
 
+/// Replacements selected for this conversation, by web action name.
+/// Each value is a base64 WebAssembly module. An absent name uses the
+/// built-in action. Action inputs and results stay in the browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+pub struct WebActionModules {
+    pub modules: BTreeMap<String, String>,
+}
+
 /// A control the client can draw on an assistant reply. Its name identifies
 /// the handler within this plugin revision. Labels are plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
