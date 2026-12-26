@@ -36,9 +36,11 @@ export async function saveSettings(payload: SettingsPayload): Promise<SettingsRe
 }
 
 // Name a service address as the person's own: one an agent set is called
-// only where it leads to a public address until the person names it.
-export async function trustServiceAddress(change: Record<string, unknown>): Promise<SettingsResponse> {
-  return generated.changeSettings({ change });
+// only where it leads to a public address until the person names it. The
+// yes holds for the address named, which is the one the person was shown:
+// where the gateway holds another by now, it changes nothing and says so.
+export async function trustServiceAddress(address: Record<string, unknown>): Promise<SettingsResponse> {
+  return generated.changeSettings({ change: address, expecting: address });
 }
 
 export async function discoverModels(

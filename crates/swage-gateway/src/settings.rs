@@ -846,6 +846,23 @@ pub async fn apply_settings_change(
     made_by: ChangeMadeBy,
     change: serde_json::Map<String, Value>,
 ) -> Result<SettingsResponse, ApiError> {
+    apply_settings_change_expecting(state, caller, made_by, change, None).await
+}
+
+/// [`apply_settings_change`] for a change that holds only for the settings
+/// as its caller read them: `expecting` names what the caller read of each
+/// setting the change was made for, and where the gateway holds any of them
+/// otherwise once the change is applied under the configuration lock,
+/// nothing is changed and the refusal names the setting. So a yes to an
+/// address, sent as a change naming that address, takes the address the
+/// person was shown and never puts it back over a later one.
+pub async fn apply_settings_change_expecting(
+    state: &AppState,
+    caller: ConfigChangeCaller<'_>,
+    made_by: ChangeMadeBy,
+    change: serde_json::Map<String, Value>,
+    expecting: Option<serde_json::Map<String, Value>>,
+) -> Result<SettingsResponse, ApiError> {
     if change.is_empty() {
         return Err(ApiError::validation(
             "The change names no setting. Name each setting to change under its section, as \
@@ -873,7 +890,10 @@ pub async fn apply_settings_change(
             .map_err(|error| ApiError::validation(error.to_string()))?;
         refuse_what_a_change_cannot_carry(&config, &base, &running, &change)?;
         let general = swage_protocol::client::runtime_settings::general_save_fields();
-        for section in &named {
+        for section in named
+            .iter()
+            .chain(expecting.iter().flat_map(|read| read.keys()))
+        {
             if let Some(fields) = general.get(section) {
                 let values: serde_json::Map<String, Value> = fields
                     .iter()
@@ -885,6 +905,16 @@ pub async fn apply_settings_change(
                     .collect();
                 base[section.as_str()] = Value::Object(values);
             }
+        }
+        if let Some(read) = &expecting
+            && let Some(setting) = held_otherwise(&base, read)
+        {
+            return Err(ApiError::conflict(format!(
+                "Nothing was changed. `{}` has been changed since it was read, and this change \
+                 was made for what it held then. Read the settings again to see what it holds \
+                 now.",
+                setting.join(".")
+            )));
         }
         let mut changed = base.clone();
         swage_protocol::client::settings_change::lay_over(&mut changed, change.clone());
@@ -904,6 +934,23 @@ pub async fn apply_settings_change(
         })
     })
     .await
+}
+
+/// The path of the first setting `document` holds otherwise than `read`
+/// says, part by part; none where it holds each as read. `read` names only
+/// the settings its caller relies on, in the shape of the document, and a
+/// setting read as `null` is one the document does not hold.
+fn held_otherwise(document: &Value, read: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    read.iter().find_map(|(name, expected)| {
+        let held = document.get(name).unwrap_or(&Value::Null);
+        match expected {
+            Value::Object(fields) => held_otherwise(held, fields).map(|mut path| {
+                path.insert(0, name.clone());
+                path
+            }),
+            _ => (held != expected).then(|| vec![name.clone()]),
+        }
+    })
 }
 
 /// What a model entry of the Settings document tells of the provider's
@@ -5397,9 +5444,128 @@ mod tests {
         );
     }
 
+    /// A yes to an address holds for the address the person was shown: a
+    /// page that read an older address than the gateway now holds changes
+    /// nothing, and one that read the address held is taken.
+    #[tokio::test]
+    async fn trusting_an_address_holds_only_for_the_address_that_was_read() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .expect("the catalogue is saved");
+        let search = |address: &str| {
+            json!({"tools": {"search": {"provider_type": "searxng", "base_url": address}}})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let address = |address: &str| {
+            json!({"tools": {"search": {"base_url": address}}})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        for set in ["https://older.example.org", "https://newer.example.org"] {
+            apply_settings_change(
+                &state,
+                ConfigChangeCaller::OPERATOR_HTTP,
+                ChangeMadeBy::Person,
+                search(set),
+            )
+            .await
+            .expect("the address is set");
+        }
+
+        let stale = address("https://older.example.org");
+        let refused = apply_settings_change_expecting(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            ChangeMadeBy::Person,
+            stale.clone(),
+            Some(stale),
+        )
+        .await
+        .expect_err("the address read is no longer the one held");
+        assert!(
+            refused.message().contains("tools.search.base_url"),
+            "{refused}"
+        );
+        let held = load_settings(&state).await.unwrap();
+        assert_eq!(
+            held.runtime.tools.search.as_ref().unwrap().base_url,
+            "https://newer.example.org",
+            "the older address is not put back"
+        );
+
+        let shown = address("https://newer.example.org");
+        let trusted = apply_settings_change_expecting(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            ChangeMadeBy::Person,
+            shown.clone(),
+            Some(shown),
+        )
+        .await
+        .expect("the address shown is the one held");
+        assert_eq!(
+            trusted.runtime.tools.search.as_ref().unwrap().base_url,
+            "https://newer.example.org"
+        );
+    }
+
+    #[test]
+    fn what_a_change_was_made_for_is_compared_setting_by_setting() {
+        let document = json!({"tools": {"search": {"base_url": "https://a.example"}, "deny": []}});
+        let read = |value: Value| value.as_object().unwrap().clone();
+        assert_eq!(
+            held_otherwise(
+                &document,
+                &read(json!({"tools": {"search": {"base_url": "https://a.example"}}}))
+            ),
+            None
+        );
+        assert_eq!(
+            held_otherwise(
+                &document,
+                &read(json!({"tools": {"search": {"base_url": "https://b.example"}}}))
+            ),
+            Some(vec![
+                "tools".to_owned(),
+                "search".to_owned(),
+                "base_url".to_owned()
+            ])
+        );
+        assert_eq!(
+            held_otherwise(
+                &document,
+                &read(json!({"providers": {"gone": {"base_url": "https://a.example"}}}))
+            ),
+            Some(vec![
+                "providers".to_owned(),
+                "gone".to_owned(),
+                "base_url".to_owned()
+            ])
+        );
+        assert_eq!(
+            held_otherwise(&document, &read(json!({"voice": null}))),
+            None
+        );
+    }
+
     #[test]
     fn a_page_edit_is_the_difference_from_what_the_page_read() {
-        let read = json!({"a": 1, "table": {"kept": true, "gone": 2}, "list": [1, 2], "unset": null});
+        let read =
+            json!({"a": 1, "table": {"kept": true, "gone": 2}, "list": [1, 2], "unset": null});
         assert_eq!(edits_between(&read, &read), None);
         let edited = json!({"a": 1, "table": {"kept": true, "new": 3}, "list": [2], "unset": 7});
         assert_eq!(

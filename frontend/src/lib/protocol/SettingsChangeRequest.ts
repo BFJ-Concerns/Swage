@@ -28,4 +28,12 @@ export type SettingsChangeRequest = {
 /**
  * The settings to change, as a merge patch over the saved document.
  */
-change: Record<string, unknown>, };
+change: Record<string, unknown>, 
+/**
+ * What the caller read of the settings the change was made for, in
+ * the shape of the document and naming only those settings. With it,
+ * the change is made only while the document still holds each as read:
+ * where one has been changed since, nothing is changed and the refusal
+ * names it. A setting read as `null` is one the document did not hold.
+ */
+expecting?: Record<string, unknown> | null, };
