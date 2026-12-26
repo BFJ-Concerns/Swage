@@ -13,6 +13,10 @@ use crate::{AppServerClient, client::ClientError};
 /// stop it once the last turn on it has ended.
 const RETIRED_CHECK: Duration = Duration::from_secs(30);
 
+/// The longest a program has to say its version, which only the record of its
+/// start needs.
+const VERSION_ANSWER: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerConfig {
     pub command: String,
@@ -246,15 +250,7 @@ impl AppServerSupervisor {
         let config = self.config();
         std::fs::create_dir_all(&config.state_dir)
             .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
-        let cli_version = tokio::process::Command::new(&config.command)
-            .arg("--version")
-            .output()
-            .await
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|version| version.trim().to_string())
-            .filter(|version| !version.is_empty());
+        let cli_version = version_of(&config).await;
         let mut command = tokio::process::Command::new(&config.command);
         command
             .arg("app-server")
@@ -373,6 +369,24 @@ impl AppServerSupervisor {
             });
         }
     }
+}
+
+/// What the program says its version is. One that hangs at being asked is
+/// stopped, and started without its version being known.
+async fn version_of(config: &AppServerConfig) -> Option<String> {
+    let mut command = tokio::process::Command::new(&config.command);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let limit = config.request_timeout.min(VERSION_ANSWER);
+    let output = tokio::time::timeout(limit, command.output())
+        .await
+        .ok()?
+        .ok()
+        .filter(|output| output.status.success())?;
+    let version = String::from_utf8(output.stdout).ok()?;
+    Some(version.trim().to_string()).filter(|version| !version.is_empty())
 }
 
 fn register_start_failure(state: &mut SupervisorState) {

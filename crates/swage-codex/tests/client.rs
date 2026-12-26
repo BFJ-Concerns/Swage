@@ -317,6 +317,31 @@ async fn fake_server_handshakes_and_serves_requests() {
     supervisor.shutdown().await;
 }
 
+/// A program that hangs at being asked its version is started all the same:
+/// everything that needs it waits for that start.
+#[cfg(feature = "fake-app-server")]
+#[tokio::test]
+async fn a_program_that_never_says_its_version_is_started_without_it() {
+    let state = tempfile::tempdir().expect("temporary state");
+    let program = state.path().join("codex");
+    let fake = env!("CARGO_BIN_EXE_fake-app-server");
+    swage_sandbox::fixtures::write_executable(
+        &program,
+        &format!("#!/bin/sh\n[ \"$1\" = --version ] && exec sleep 60\nexec '{fake}' \"$@\"\n"),
+    );
+    let supervisor = AppServerSupervisor::new(AppServerConfig {
+        command: program.display().to_string(),
+        state_dir: state.path().to_path_buf(),
+        request_timeout: Duration::from_secs(2),
+    });
+    let started = tokio::time::timeout(Duration::from_secs(20), supervisor.ensure_running())
+        .await
+        .expect("the start does not wait for its version")
+        .expect("start the program");
+    assert_eq!(started.cli_version, None);
+    supervisor.shutdown().await;
+}
+
 #[cfg(feature = "fake-app-server")]
 #[tokio::test]
 async fn fake_server_pins_thread_start_and_stream_order() {
