@@ -2614,11 +2614,7 @@ async fn a_script_reads_who_answered_its_roles_from_the_turns_that_ran() {
         .await
         .expect("run")
         .expect("present");
-    assert_eq!(
-        run.state, "completed",
-        "run error: {:?}",
-        run.error_message
-    );
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
     assert_eq!(
         run.final_output,
         Some(serde_json::json!({

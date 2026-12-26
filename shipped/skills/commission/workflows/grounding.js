@@ -295,10 +295,9 @@ const results = await pipeline(
 // pipeline() aligns its result array to the input items positionally, so a null
 // slot — the whole pipeline stage failed for that candidate, rare since a
 // schema agent inside a pipeline slot collapses to null rather than
-// rejecting (note: an unknown option key is silently dropped, not
-// rejected — pin options carefully) — is recovered by index. A cut/keep list
-// exists to be complete: never let a candidate vanish from it. A failed one keeps,
-// flagged, so the main session knows it went unevaluated rather than silently gone.
+// rejecting (an unknown option key throws UnknownAgentOptionError) — is
+// recovered by index. Keep a failed candidate on the list and flag it so
+// the main session knows it went unevaluated.
 const cut_keep_list = results.map((r, i) => {
   if (!r) {
     const item = items[i];

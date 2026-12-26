@@ -1568,12 +1568,11 @@ mod tests {
     /// answered by the catalogue model `opus`, of the Claude family.
     fn answered_by(answerers: &[(&str, Option<&str>)]) -> Arc<SurfaceHost> {
         let host = SurfaceHost::new();
-        host.answerers
-            .lock()
-            .unwrap()
-            .extend(answerers.iter().map(|(model, family)| {
-                (Some((*model).to_owned()), family.map(str::to_owned))
-            }));
+        host.answerers.lock().unwrap().extend(
+            answerers
+                .iter()
+                .map(|(model, family)| (Some((*model).to_owned()), family.map(str::to_owned))),
+        );
         Arc::new(host)
     }
 
@@ -1654,7 +1653,10 @@ mod tests {
                 .all(|request| request.model.as_deref() == Some("strong")),
             "a call named as a role's work runs on the role's model"
         );
-        assert_eq!(requests[4].model, None, "a call naming no role is no role's");
+        assert_eq!(
+            requests[4].model, None,
+            "a call naming no role is no role's"
+        );
     }
 
     /// A role whose calls were answered by more than one model, or by a model
@@ -2997,7 +2999,9 @@ mod tests {
                 source,
                 decisions(),
                 true,
-                &[builder, builder, verifier, builder, verifier, builder, verifier, builder],
+                &[
+                    builder, builder, verifier, builder, verifier, builder, verifier, builder,
+                ],
             )
             .await;
             let staffing = &output["staffing"];
@@ -3020,7 +3024,9 @@ mod tests {
                 source,
                 decisions(),
                 true,
-                &[builder, builder, verifier, builder, builder, builder, verifier, builder],
+                &[
+                    builder, builder, verifier, builder, builder, builder, verifier, builder,
+                ],
             )
             .await;
             let staffing = &output["staffing"];
