@@ -572,6 +572,10 @@ impl AuditStore for SqliteStorage {
                 predicates.push("entity_id = ?");
                 values.push(Box::new(entity_id));
             }
+            if let Some(prefix) = filter.entity_id_prefix {
+                predicates.push("instr(entity_id, ?) = 1");
+                values.push(Box::new(prefix));
+            }
             if let Some(event_kind) = filter.event_kind {
                 predicates.push("event_kind = ?");
                 values.push(Box::new(event_kind));

@@ -667,6 +667,7 @@
   }
 
   .opening {
+    background: var(--ground);
     padding: var(--space-6);
     color: var(--ink-mute);
   }

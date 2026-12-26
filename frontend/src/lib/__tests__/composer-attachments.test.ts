@@ -558,8 +558,17 @@ it("restores images from a refused send without overwriting a newer draft", asyn
   }, session));
   expect(textarea.value).toBe("My newer draft");
   expect(document.body.textContent).toContain("Image refused by the gateway.");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  const copy = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Copy message");
+  copy()!.click();
+  expect(writeText.mock.calls).toEqual([["The first draft"]]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Copied"));
+  expect(textarea.value).toBe("My newer draft");
+  expect(previewImages()).toHaveLength(0);
   const restore = [...document.querySelectorAll("button")].find((button) => button.textContent === "Add to draft")!;
   flushSync(() => restore.click());
+  expect(copy()).toBeUndefined();
   expect(textarea.value).toBe("My newer draft\n\nThe first draft");
   expect(document.querySelector(".attached-image img")?.getAttribute("src")).toBe(attachments[0].url);
   send(textarea.value);
