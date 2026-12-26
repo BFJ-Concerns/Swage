@@ -103,9 +103,12 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   show(missing);
   await settle();
   const text = (document.body.textContent ?? "").replace(/\s+/g, " ");
-  expect(text).toContain("turns ask before running without isolation");
-  expect(text).toContain("allowing once lets later attended turns in that session do the same");
+  expect(text).toContain("attended Workspace turns ask before falling back to running without isolation");
+  expect(text).toContain("allowing once lets later attended Workspace turns in that session do the same");
+  expect(text).toContain("Read-only, unattended and delegated turns fail without asking");
+  expect(text).toContain("Unrestricted sessions skip the sandbox altogether");
   expect(text).toContain("unless a topic or agent sets otherwise");
+  expect(text).toContain("For turns using that fallback, Landlock still restricts shell and Python writes");
   expect(text).toContain("as far as this machine's kernel supports it");
 });
 
