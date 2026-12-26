@@ -110,7 +110,7 @@
   import { displayedTool } from "../tool-call-outcome";
   import ToolPreparation from "./ToolPreparation.svelte";
   import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
-  import type { WebActions } from "../web-actions";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
@@ -152,7 +152,7 @@
   }
 
   let {
-    actions = null, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
+    actions = unscopedWebActions, store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
     surfaces = [],

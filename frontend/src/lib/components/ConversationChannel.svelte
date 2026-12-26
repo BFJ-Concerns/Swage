@@ -205,6 +205,7 @@
   $effect(() => {
     // Another session in view never inherits an open menu.
     void activeConversation?.id;
+    void activeConversation?.topic_id;
     void activeThreadId;
     downloading = false;
     closeMenu();
@@ -429,7 +430,9 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
-                <button type="button" class="menu-item" onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
+                <button type="button" class="menu-item" disabled={actions.status !== "ready"}
+                  title={actions.status === "pending" ? "Loading transcript options…" : undefined}
+                  onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
                 <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -439,7 +442,11 @@
     {/if}
   </header>
 
-  {#if downloading && activeConversation}
+  {#if actions.status === "failed"}
+    <p class="thread-notice" role="alert">Copy and download are unavailable. Reopen this session to try again.</p>
+  {/if}
+
+  {#if downloading && activeConversation && actions.status === "ready"}
     <TranscriptDownload
       {actions}
       sessionId={activeConversation.id}

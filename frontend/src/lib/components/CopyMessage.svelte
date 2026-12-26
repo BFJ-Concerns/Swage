@@ -43,7 +43,9 @@
   }
 </script>
 
-<button type="button" class="text-btn" onclick={copy}>Copy message</button>
+<button type="button" class="text-btn" disabled={actions.status !== "ready"}
+  title={actions.status === "pending" ? "Loading copy options…" : undefined}
+  onclick={copy}>Copy message</button>
 <span role="status">{feedback}</span>
 
 <style>

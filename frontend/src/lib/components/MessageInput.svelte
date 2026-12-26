@@ -24,7 +24,7 @@
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
-  import type { WebActions } from "../web-actions";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
@@ -70,7 +70,7 @@
 
   let {
     store,
-    actions = null,
+    actions = unscopedWebActions,
     selectedModelId = null,
     modelOptions = [],
     modelNames = {},

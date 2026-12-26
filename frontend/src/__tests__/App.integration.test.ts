@@ -46,6 +46,11 @@ import type {
 
 type MountedComponent = ReturnType<typeof mount>;
 
+vi.mock("../lib/protocol/client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/protocol/client")>(),
+  selectWebActions: async () => ({ modules: {} }),
+}));
+
 const websocketHarness = vi.hoisted(() => {
   type HarnessClient = {
     connect: ReturnType<typeof vi.fn>;

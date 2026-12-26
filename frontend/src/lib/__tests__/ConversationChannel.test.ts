@@ -180,6 +180,7 @@ describe("ConversationChannel thread controls", () => {
     });
     const { save, create } = captureDownload();
     component = mountChannel(makeConversationStore([makeBranch()], thread));
+    await Promise.resolve();
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
     flushSync(() => buttonWithText("Download transcript…")!.click());
     const boxes = [...document.querySelectorAll<HTMLInputElement>('dialog input[type="checkbox"]')];
@@ -195,7 +196,8 @@ describe("ConversationChannel thread controls", () => {
   });
 
   it.each(["copy_message", "download_transcript"])("replaces %s alone with just the selected content", async name => {
-    vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: "selected" } });
+    const selection = Promise.withResolvers<Awaited<ReturnType<typeof selectWebActions>>>();
+    vi.mocked(selectWebActions).mockReturnValueOnce(selection.promise);
     const store = makeConversationStore([], null);
     const saved = store.activeConversation!;
     saved.messages = [{
@@ -227,15 +229,27 @@ describe("ConversationChannel thread controls", () => {
       { ...kept, client_id: "picture", content: "", state: "returned", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }] },
     ]);
     component = mountChannel(store, streaming);
-    await Promise.resolve();
-    flushSync();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    const download = buttonWithText("Download transcript…")!;
+    expect(download.disabled).toBe(true);
+    download.click();
+    expect(document.querySelector("dialog")).toBeNull();
     const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+    for (const button of buttons) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    expect(writeText).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    selection.resolve({ modules: { [name]: "selected" } });
+    await selection.promise;
+    flushSync();
+    expect(download.disabled).toBe(false);
     for (const button of buttons) button.click();
     const texts = ["My question", "My answer", "Refused before reload", "Still on the page"];
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(texts.length));
     expect(document.querySelector("textarea")?.value).toBe("Private newer draft");
-    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
-    flushSync(() => buttonWithText("Download transcript…")!.click());
+    flushSync(() => download.click());
     buttonWithText("Download")!.click();
     await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
     const file = await create.mock.calls[0][0].text();
@@ -259,6 +273,19 @@ describe("ConversationChannel thread controls", () => {
     }
     streaming.forgetSends(saved.id);
     writeDraftText(saved.id, "");
+  });
+
+  it("keeps copying and downloads unavailable when the session choices fail to load", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(selectWebActions).mockRejectedValueOnce(new Error("offline"));
+    const store = makeConversationStore([], null);
+    store.activeConversation!.messages = [{ role: "user", content: "My question", timestamp: store.activeConversation!.created_at }];
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    expect(buttonWithText("Download transcript…")?.disabled).toBe(true);
+    expect(buttonWithText("Copy message")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Reopen this session to try again.");
   });
 
   it("shows no thread switcher while the conversation has no branch", () => {
@@ -369,7 +396,7 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
   });
 
-  it("lets a person clear a waiting send on an abandoned branch without offering to resend it", () => {
+  it("lets a person clear a waiting send on an abandoned branch without offering to resend it", async () => {
     const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
     const sendMessage = vi.fn();
     const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
@@ -380,6 +407,8 @@ describe("ConversationChannel thread controls", () => {
       store.activeConversation!.id, "branch-1", [], [], new Set([sendMessage.mock.lastCall![5]]),
     );
     component = mountChannel(store, streaming);
+    await Promise.resolve();
+    flushSync();
     const row = document.querySelector('[aria-label="Waiting message"]');
     const actions = Array.from(row?.querySelectorAll("button") ?? []);
     expect(row?.textContent).toContain("left waiting on the branch");
@@ -422,7 +451,7 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
   });
 
-  it("shows a message an abandoned branch would not take, so that it can be taken elsewhere", () => {
+  it("shows a message an abandoned branch would not take, so that it can be taken elsewhere", async () => {
     const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
     const sendMessage = vi.fn();
     const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
@@ -433,6 +462,8 @@ describe("ConversationChannel thread controls", () => {
       code: "request_failed", message: "This branch takes no more messages.",
     }, store.activeConversation!.id);
     component = mountChannel(store, streaming);
+    await Promise.resolve();
+    flushSync();
 
     expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value)
       .toBe("sent as the branch was set aside");
