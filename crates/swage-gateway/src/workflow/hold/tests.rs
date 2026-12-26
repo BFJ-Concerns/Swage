@@ -278,6 +278,7 @@ async fn answering_either_concurrent_hold_advances_the_workflow() {
             AnswerWorkflowRunHoldRequest {
                 hold_id: second.id,
                 verdict: "publish".into(),
+                note: None,
             },
             None,
             RunEventSource {
@@ -374,6 +375,7 @@ async fn answering_the_first_concurrent_hold_advances_the_workflow() {
             AnswerWorkflowRunHoldRequest {
                 hold_id: first.id,
                 verdict: "stable".into(),
+                note: None,
             },
             None,
             RunEventSource {
@@ -555,6 +557,7 @@ async fn a_rejected_answer_cannot_be_recorded_after_the_hold_closes() {
         AnswerWorkflowRunHoldRequest {
             hold_id: hold.id,
             verdict: "maybe".into(),
+            note: None,
         },
         None,
         RunEventSource {
@@ -881,6 +884,7 @@ async fn a_hold_recovered_behind_a_settled_sequential_hold_parks() {
         AnswerWorkflowRunHoldRequest {
             hold_id: first_id,
             verdict: "stable".into(),
+            note: None,
         },
         None,
         RunEventSource {
@@ -929,6 +933,7 @@ async fn a_hold_recovered_behind_a_settled_sequential_hold_parks() {
         AnswerWorkflowRunHoldRequest {
             hold_id: second_id,
             verdict: "publish".into(),
+            note: None,
         },
         None,
         RunEventSource {
@@ -970,6 +975,7 @@ async fn an_answer_that_loses_to_a_cancellation_launches_no_engine() {
                 AnswerWorkflowRunHoldRequest {
                     hold_id,
                     verdict: "ship".into(),
+                    note: None,
                 },
                 None,
                 RunEventSource {
@@ -1104,4 +1110,107 @@ async fn a_failed_run_closes_a_decision_it_can_no_longer_receive() {
             .is_empty(),
         "failed runs offer no unanswerable decision"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_given_with_a_verdict_reaches_the_script_and_the_record() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    // Two decisions in sequence: the first is answered with a note, the
+    // second with a note of nothing but spaces, which is no note.
+    let source = r#"
+        const first = await hold({ content: "Ship?", verdicts: ["ship", "hold"] });
+        const second = await hold({ content: "Announce?", verdicts: ["announce", "quiet"] });
+        return { first: first.note, second: second.note };
+    "#;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start held run");
+    wait_for_run_state(&storage, started.id, "parked").await;
+    let operator = || RunEventSource {
+        surface: "operator",
+        agent_id: None,
+        session_id: None,
+        turn_id: None,
+    };
+
+    let first = wait_for_open_hold(&storage, started.id).await;
+    let answered = Box::pin(answer_run_hold(
+        &state,
+        AnswerWorkflowRunHoldRequest {
+            hold_id: first,
+            verdict: "ship".into(),
+            note: Some("  once the changelog is in  ".into()),
+        },
+        None,
+        operator(),
+    ))
+    .await
+    .expect("answer with a note");
+    assert_eq!(
+        answered.hold.note.as_deref(),
+        Some("once the changelog is in"),
+        "the answer shows the note as it was kept"
+    );
+
+    // The run takes the first answer and waits again on the second.
+    let second = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let open = storage
+                .list_workflow_run_holds(started.id)
+                .await
+                .expect("holds")
+                .into_iter()
+                .find(|hold| hold.state == "open");
+            if let Some(hold) = open {
+                return hold.id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second hold opens");
+    Box::pin(answer_run_hold(
+        &state,
+        AnswerWorkflowRunHoldRequest {
+            hold_id: second,
+            verdict: "quiet".into(),
+            note: Some("   ".into()),
+        },
+        None,
+        operator(),
+    ))
+    .await
+    .expect("answer with an empty note");
+
+    let completed = wait_for_run_state(&storage, started.id, "completed").await;
+    assert_eq!(
+        completed.final_output,
+        Some(serde_json::json!({ "first": "once the changelog is in", "second": null })),
+        "the script reads the note beside the verdict, and none where none was given"
+    );
+    let Json(detail) = get_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("run detail");
+    assert_eq!(
+        detail.holds[0].note.as_deref(),
+        Some("once the changelog is in")
+    );
+    assert_eq!(detail.holds[1].note, None);
 }

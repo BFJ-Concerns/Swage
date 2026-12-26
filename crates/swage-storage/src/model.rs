@@ -3455,6 +3455,8 @@ pub struct WorkflowRunHoldRecord {
     pub answer_agent_id: Option<String>,
     pub answer_session_id: Option<Uuid>,
     pub answer_turn_id: Option<Uuid>,
+    /// What the answerer said beside the verdict, where they said anything.
+    pub answer_note: Option<String>,
     pub raised_at: DateTime<Utc>,
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -3494,11 +3496,15 @@ pub struct NewWorkflowRunHoldRejection {
     pub source_turn_id: Option<Uuid>,
 }
 
-/// Attribution for an answer, derived by the gateway from the answering
-/// session — never accepted as a parameter.
+/// An answer to a hold: the verdict, anything the answerer said beside it,
+/// and who answered. The attribution is derived by the gateway from the
+/// answering session — never accepted as a parameter.
 #[derive(Clone, Debug)]
 pub struct WorkflowRunHoldAnswer {
     pub verdict: String,
+    /// What the answerer said beside the verdict. It reaches the script with
+    /// the verdict and decides nothing about whether the answer is accepted.
+    pub note: Option<String>,
     pub surface: String,
     pub agent_id: Option<String>,
     pub session_id: Option<Uuid>,

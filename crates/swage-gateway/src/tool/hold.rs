@@ -124,7 +124,11 @@ impl Tool for WorkflowHoldTool {
                     .to_owned();
                 let response = Box::pin(answer_run_hold(
                     state,
-                    AnswerWorkflowRunHoldRequest { hold_id, verdict },
+                    AnswerWorkflowRunHoldRequest {
+                        hold_id,
+                        verdict,
+                        note: None,
+                    },
                     Some(session.topic_id),
                     RunEventSource {
                         surface: "agent",

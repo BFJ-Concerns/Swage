@@ -274,7 +274,7 @@ fn run_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunEventRe
     })
 }
 
-const RUN_HOLD_COLUMNS: &str = "id, run_id, journal_entry_id, seq, content, verdicts_json, state, verdict, answer_surface, answer_agent_id, answer_session_id, answer_turn_id, raised_at, answered_at";
+const RUN_HOLD_COLUMNS: &str = "id, run_id, journal_entry_id, seq, content, verdicts_json, state, verdict, answer_surface, answer_agent_id, answer_session_id, answer_turn_id, raised_at, answered_at, answer_note";
 
 fn run_hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunHoldRecord> {
     let answered_at: Option<String> = row.get(13)?;
@@ -297,6 +297,7 @@ fn run_hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunHoldReco
         answer_agent_id: row.get(9)?,
         answer_session_id: row.get::<_, Option<String>>(10)?.map(uuid).transpose()?,
         answer_turn_id: row.get::<_, Option<String>>(11)?.map(uuid).transpose()?,
+        answer_note: row.get(14)?,
         raised_at: time(row.get(12)?)?,
         answered_at: answered_at.map(time).transpose()?,
     })
@@ -1150,7 +1151,8 @@ impl WorkflowStore for SqliteStorage {
             let changed = tx.execute(
                 "UPDATE workflow_run_holds \
                  SET state = 'answered', verdict = ?2, answer_surface = ?3, answer_agent_id = ?4, \
-                     answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7 \
+                     answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7, \
+                     answer_note = ?8 \
                  WHERE id = ?1 AND state = 'open' AND EXISTS (\
                      SELECT 1 FROM workflow_runs \
                      WHERE workflow_runs.id = workflow_run_holds.run_id \
@@ -1163,7 +1165,8 @@ impl WorkflowStore for SqliteStorage {
                     answer.agent_id,
                     answer.session_id.map(|id| id.to_string()),
                     answer.turn_id.map(|id| id.to_string()),
-                    now.to_rfc3339()
+                    now.to_rfc3339(),
+                    answer.note,
                 ],
             )?;
             if changed != 1 {
@@ -1775,6 +1778,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "ship".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("decider".into()),
                         session_id: Some(Uuid::new_v4()),
@@ -1803,6 +1807,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "hold".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("latecomer".into()),
                         session_id: None,
@@ -1886,6 +1891,7 @@ mod tests {
                 hold.id,
                 WorkflowRunHoldAnswer {
                     verdict: "ship".into(),
+                    note: None,
                     surface: "agent".into(),
                     agent_id: Some("decider".into()),
                     session_id: Some(Uuid::new_v4()),
@@ -1961,6 +1967,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "ship".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("latecomer".into()),
                         session_id: Some(Uuid::new_v4()),

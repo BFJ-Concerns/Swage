@@ -200,6 +200,9 @@ pub struct WorkflowRunHold {
     pub state: WorkflowRunHoldState,
     /// The accepted verdict, once one has been given.
     pub verdict: Option<String>,
+    /// What the answerer said beside the verdict, where they said anything.
+    /// The script receives it with the verdict.
+    pub note: Option<String>,
     /// Who answered. Derived from the answering session, never a parameter.
     pub answered_by: Option<WorkflowRunEventSource>,
     pub raised_at: DateTime<Utc>,
@@ -234,6 +237,11 @@ pub struct WorkflowRunHoldRejection {
 pub struct AnswerWorkflowRunHoldRequest {
     pub hold_id: Uuid,
     pub verdict: String,
+    /// Anything the answerer wants the script to read beside the verdict.
+    /// It plays no part in whether the answer is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -988,6 +996,10 @@ pub enum WorkflowJournalResult {
         hold_id: Uuid,
         content: String,
         verdict: Option<String>,
+        /// What the answerer said beside the verdict. Absent from a hold
+        /// answered before notes were kept.
+        #[serde(default)]
+        note: Option<String>,
         answered_by: WorkflowRunEventSource,
     },
     CapturedSources {

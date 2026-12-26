@@ -1413,6 +1413,8 @@ CREATE TABLE workflow_run_holds (
     answer_agent_id   TEXT,
     answer_session_id TEXT,
     answer_turn_id    TEXT,
+    -- What the answerer said beside the verdict, where they said anything.
+    answer_note       TEXT,
     raised_at         TEXT NOT NULL,
     answered_at       TEXT,
     UNIQUE (run_id, seq)
