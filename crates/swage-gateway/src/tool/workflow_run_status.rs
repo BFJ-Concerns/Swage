@@ -292,9 +292,17 @@ impl Tool for WorkflowRunStatusTool {
 
     fn description(&self) -> &str {
         "Check workflow runs in this session's topic for progress and decisions waiting \
-         for you. Each run shows its state, `pending_events` and open holds. To answer a \
-         hold as yourself, use `workflow_hold`. Use `run_event_post` when the script asks \
-         for an event. \
+         for you. Each run shows its state and up to five summaries in `pending_events`, \
+         newest first. `pending_event_count` is the total. Only small payloads from \
+         the script's `decision.needed` events appear inline. Other summaries show \
+         `payload_omitted: true`. To read the script's latest pending question even \
+         outside this page, pass `latest_decision_seq` as `event_seq`. Reading leaves \
+         events pending. Use `run_event_post` when the script asks for an event.\n\n\
+         `holds` previews up to five open holds per run. `open_hold_count` is the total. \
+         Large holds show only `id` and `details_omitted: true`. Use `workflow_hold` with \
+         `action: \"list\"` for full details of all open holds in this topic or `action: \"answer\"` \
+         to answer as yourself.\n\n\
+         With `run_id`, give at most one of `event_seq`, `before_event_seq` or `worker_id`. \
          With or without `run_id`, `runs[].workers` shows activity only (`id`, `seq`, \
          `label`, `status`, `agent_definition_id` and `liveness`), without instructions or \
          output. Give both `run_id` and `worker_id` to inspect one worker. Every response \
@@ -312,6 +320,12 @@ impl Tool for WorkflowRunStatusTool {
         let mut schema = swage_protocol::client::workflow::WorkflowRunStatusRequest::json_schema();
         schema["properties"]["run_id"]["description"] = json!(
             "One run in any state, by UUID (the id from workflow_run or run_id from a listing). Omit or leave blank for all running, parked and interrupted runs. A run outside this topic reads as missing."
+        );
+        schema["properties"]["event_seq"]["description"] = json!(
+            "Optional integer. Requires run_id. Give pending_events[].seq or latest_decision_seq to return only that complete event in pending_events. A missing or already delivered event returns an error."
+        );
+        schema["properties"]["before_event_seq"]["description"] = json!(
+            "Optional integer. Requires run_id. Pass the run's next_before_event_seq unchanged to read older summaries in pending_events. A null next_before_event_seq on a summary page means there are no older summaries."
         );
         schema["properties"]["worker_id"]["description"] = json!(
             "Requires run_id. Give the UUID from that run's workers[].id to return only this worker's full journal entry in its workers array, including the request and any result."
