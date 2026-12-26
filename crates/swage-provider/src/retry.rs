@@ -15,7 +15,9 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse,
 };
 
-use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
+use swage_core::{
+    KEY_REFUSED, ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
+};
 
 use crate::attribution::{AttemptId, opening_attempt};
 use crate::provider::{
@@ -152,7 +154,8 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
 /// token is authoritative. Provider body text must never supply a status or
 /// override the envelope.
 pub(crate) fn is_permanent_stream_error(message: &str) -> bool {
-    if message.starts_with("authentication failed for provider ") {
+    if message.starts_with("provider ") && message.ends_with(KEY_REFUSED) && !message.contains(": ")
+    {
         return true;
     }
     let Some(rest) = message.strip_prefix("HTTP error ") else {
@@ -1062,7 +1065,10 @@ mod tests {
             assert_eq!(
                 chunks,
                 vec![StreamChunk::Error {
-                    message: format!("authentication failed for provider {adapter}-test-route"),
+                    message: ProviderError::Auth {
+                        provider: format!("{adapter}-test-route"),
+                    }
+                    .to_string(),
                 }],
                 "the error names the configured route, not the response body"
             );

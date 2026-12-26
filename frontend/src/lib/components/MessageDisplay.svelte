@@ -411,13 +411,20 @@
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
+  // The causes whose own words say what to do next: no connection was made,
+  // the provider refused the key, or a plugin stopped the call. The gateway
+  // writes each for a person (`ProviderError` in swage-core).
+  function plainCause(detail: string): string | undefined {
+    return detail.match(/(?:^|: )((?:the connection (?:to \S+ )?(?:could not be \w+|was not made)|provider \S+ refused the key|the call to provider \S+ was stopped)\b.*?)(?: for url \(\S+\))?$/s)?.[1];
+  }
+
   function errorSummary(detail: string, model?: string | null, interrupted = false): string {
     if (interrupted) return detail;
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause: string | undefined;
+    let reportedCause = plainCause(detail);
     const jsonStart = detail.indexOf("{");
-    if (jsonStart >= 0) {
+    if (!reportedCause && jsonStart >= 0) {
       try {
         const body = JSON.parse(detail.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;

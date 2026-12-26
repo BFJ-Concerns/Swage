@@ -275,13 +275,17 @@
      use super::*;
 --- a/vendor/reqwest/src/error.rs
 +++ b/vendor/reqwest/src/error.rs
-@@ -301,6 +301,11 @@
+@@ -301,6 +301,15 @@
              write!(f, " for url ({url})")?;
          }
  
 +        #[cfg(feature = "__rustls")]
 +        if let Some(refused) = crate::secure_connect::Explained::beneath(self) {
 +            write!(f, ": {refused}")?;
++            return Ok(());
++        }
++        if self.is_timeout() {
++            write!(f, ": {TimedOut}")?;
 +        }
 +
          Ok(())

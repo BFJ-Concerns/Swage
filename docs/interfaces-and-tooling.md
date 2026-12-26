@@ -2171,6 +2171,11 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
 
+While Swage cannot read the bot's messages, the page gives Telegram's status as
+`degraded` and says why under **Problem**: that Telegram refused the bot's
+token, say, or could not be reached, and at which address. Swage keeps trying,
+and the problem goes once it succeeds.
+
 ## Delivery targets
 
 A run's output can be routed to one or more destinations. The four target
@@ -3820,9 +3825,10 @@ as one of several variants at a location is named by that location alone,
 so that a conversation is not told which variant serves it; the record
 names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
-fails with the reason shown in the conversation — a `veto` reason as the
-wrapper wrote it — and `swage.complete` hands the plugin that asked a
-`ProviderError` carrying it.
+fails with the reason shown in the conversation — a `veto` reason in the
+wrapper's own words, after which wrapper and plugin gave it, or after the
+location where variants can stand at it — and `swage.complete` hands the
+plugin that asked a `ProviderError` carrying it.
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the

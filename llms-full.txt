@@ -6079,7 +6079,7 @@ The `request` handler receives:
 |---|---|
 | `{ action: "continue" }` | Passed on as built |
 | `{ action: "rewrite", body?, headers? }` | `body` replaces the body; each of `headers` is set. Omit `body` to change headers only |
-| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason` |
+| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason`, after who gave it |
 
 The `reply` handler receives `{ call_id, part }`:
 
@@ -6094,7 +6094,7 @@ The `reply` handler receives `{ call_id, part }`:
 |---|---|
 | `{ action: "continue" }` | The original part is passed on |
 | `{ action: "rewrite", bytes }` | `bytes` stand in the part's place; empty bytes hold back what has arrived until a later part |
-| `{ action: "veto", reason }` | No more is read and the call fails with `reason` |
+| `{ action: "veto", reason }` | No more is read and the call fails with `reason`, after who gave it |
 
 - A request passes the wrappers in placement order and its reply in reverse.
 - Parts of several calls may interleave. Keep state under `call_id` and drop it

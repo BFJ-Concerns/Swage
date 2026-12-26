@@ -76,6 +76,7 @@
               <h3>{channelName(channel.integration)}</h3>
               <dl>
                 <div><dt>Status</dt><dd>{channel.status}</dd></div>
+                {#if channel.problem}<div><dt>Problem</dt><dd>{channel.problem}</dd></div>{/if}
                 <div><dt>Routes</dt><dd>{channel.route_count}</dd></div>
                 <div><dt>Deliveries</dt><dd>{channel.delivery_count}</dd></div>
                 <div><dt>Last delivery</dt><dd>{channel.last_delivery_at ? new Date(channel.last_delivery_at).toLocaleString() : "None"}</dd></div>

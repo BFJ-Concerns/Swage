@@ -1683,12 +1683,20 @@
               "null"
             ]
           },
+          "problem": {
+            "description": "Why messages are not being read from the service, while they are not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "route_count": {
             "format": "uint",
             "minimum": 0,
             "type": "integer"
           },
           "status": {
+            "description": "`polling` where messages are being read from the service, `degraded`\nwhere they cannot be, and otherwise `active` once the integration has\ncarried a message and `idle` before.",
             "type": "string"
           }
         },

@@ -40,6 +40,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::client::TlsStream;
 
 use crate::allowed;
+use crate::failure;
 use crate::old_ways::{OldStream, OldWays, OldWaysError, Session, Terms};
 use crate::{PeerTrust, PeerVerificationUnavailable, client_config};
 
@@ -123,7 +124,7 @@ impl Connector {
                     continue;
                 }
                 Err(OldWaysError::Certificate(wrong)) => {
-                    return Err(ConnectError::Certificate(wrong));
+                    return Err(ConnectError::Certificate(WrongCertificate(wrong)));
                 }
                 Err(OldWaysError::Unavailable(error)) => {
                     tracing::warn!(error, "an old server could not be asked for older TLS");
@@ -231,11 +232,30 @@ pub enum ConnectError<E> {
     Name(String),
     #[error("{0}")]
     Handshake(io::Error),
-    #[error("invalid peer certificate: {0}")]
-    Certificate(String),
+    #[error(transparent)]
+    Certificate(WrongCertificate),
     #[error(transparent)]
     TooOld(TooOld),
 }
+
+impl<E: std::error::Error + 'static> ConnectError<E> {
+    /// Why the connection was not made, in words for a person that follow a
+    /// sentence naming the server.
+    pub fn in_words(&self) -> String {
+        match self {
+            Self::Dial(error) => failure::in_words(error),
+            Self::Handshake(error) => failure::in_words(error),
+            Self::Certificate(error) => failure::in_words(error),
+            Self::Name(_) | Self::TooOld(_) => self.to_string(),
+        }
+    }
+}
+
+/// An old server's certificate that is not one Swage accepts for its host, in
+/// OpenSSL's words.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid peer certificate: {0}")]
+pub struct WrongCertificate(pub(crate) String);
 
 /// A server no current mainstream operating system connects to by default,
 /// which no one has allowed.

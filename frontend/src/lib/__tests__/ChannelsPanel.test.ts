@@ -25,12 +25,13 @@ const link = {
 function mockLists(
   codes: () => unknown = () => [{ integration: "telegram", link_code: code, expires_at: expiry }],
   links: () => unknown = () => [link],
+  status: object = { status: "connected" },
 ) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     switch (String(input)) {
       case "/api/channels": return Response.json({ channels: [{
-        integration: "telegram", status: "connected", route_count: 1, delivery_count: 7,
-        last_delivery_at: null,
+        integration: "telegram", route_count: 1, delivery_count: 7,
+        last_delivery_at: null, problem: null, ...status,
       }] });
       case "/api/onboarding/channels": return Response.json({ links: links() });
       case "/api/onboarding/channels/link-codes": return Response.json(codes());
@@ -105,6 +106,16 @@ describe("Channels settings", () => {
       ["/api/onboarding/channels", { method: "GET" }],
       ["/api/onboarding/channels/link-codes", { method: "GET" }],
     ]);
+  });
+
+  it("says why a channel's messages are not being read", async () => {
+    const problem = "Telegram at https://api.telegram.org refused the bot token (HTTP 401 Unauthorized).";
+    mockLists(undefined, undefined, { status: "degraded", problem });
+    openChannels();
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Channel statuses"] article')).not.toBeNull());
+    expect(Array.from(document.querySelectorAll('[aria-label="Channel statuses"] dt'), (label) => [
+      label.textContent, label.nextElementSibling?.textContent,
+    ]).slice(0, 2)).toEqual([["Status", "degraded"], ["Problem", problem]]);
   });
 
   it("re-reads after reopening and removes a previously displayed code on refresh", async () => {
