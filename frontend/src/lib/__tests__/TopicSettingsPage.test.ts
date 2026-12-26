@@ -717,7 +717,7 @@ describe("TopicSettingsPage", () => {
   it("retries only a failed surface-library load from the shared alert", async () => {
     const entry = {
       id: "entry-retry", name: "Recovered plan", description: "Planning notes",
-      tags: [], origin_topic_deleted: false, updated_at: "2026-10-19T10:00:00Z",
+      tags: [], origin_topic_deleted: false, created_at: "2026-10-19T10:00:00Z", updated_at: "2026-10-19T10:00:00Z",
     };
     vi.mocked(surfacesApi.listLibrary).mockRejectedValueOnce(new Error("Library unavailable"))
       .mockResolvedValueOnce({ entries: [entry] });
@@ -760,7 +760,7 @@ describe("TopicSettingsPage", () => {
       description: "Daily standup notes — use at the start of a working day.",
       tags: ["standup"],
       origin_topic_deleted: false,
-      updated_at: "2026-09-15T10:00:00Z",
+      created_at: "2026-09-15T10:00:00Z", updated_at: "2026-09-15T10:00:00Z",
     };
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
     vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
@@ -798,7 +798,7 @@ describe("TopicSettingsPage", () => {
 
   it("shows a default surface, and a library surface, that anyone else adds while the tab is open", async () => {
     const entry = (id: string, name: string) => ({
-      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, updated_at: "2026-09-15T10:00:00Z",
+      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, created_at: "2026-09-15T10:00:00Z", updated_at: "2026-09-15T10:00:00Z",
     });
     const [standup, retro] = [entry("entry-1", "Standup"), entry("entry-2", "Retro")];
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
@@ -834,7 +834,7 @@ describe("TopicSettingsPage", () => {
 
   it("shows on the way back a default surface, and a library surface, added while another tab was showing", async () => {
     const entry = (id: string, name: string) => ({
-      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, updated_at: "2026-09-15T10:00:00Z",
+      id, name, description: `${name} notes`, tags: [], origin_topic_deleted: false, created_at: "2026-09-15T10:00:00Z", updated_at: "2026-09-15T10:00:00Z",
     });
     const [standup, retro] = [entry("entry-1", "Standup"), entry("entry-2", "Retro")];
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
@@ -876,7 +876,7 @@ describe("TopicSettingsPage", () => {
   it("shows a default surface added while the tab's first read was on its way", async () => {
     const standup = {
       id: "entry-1", name: "Standup", description: "Standup notes", tags: [], origin_topic_deleted: false,
-      updated_at: "2026-09-15T10:00:00Z",
+      created_at: "2026-09-15T10:00:00Z", updated_at: "2026-09-15T10:00:00Z",
     };
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [standup] });
     let answer!: (value: Awaited<ReturnType<typeof surfacesApi.listTopicDefaultSurfaces>>) => void;
@@ -934,7 +934,7 @@ describe("TopicSettingsPage", () => {
   it("drops whole a first read of the tab that a later visit's read has overtaken", async () => {
     const standup = {
       id: "entry-1", name: "Standup", description: "Standup notes", tags: [], origin_topic_deleted: false,
-      updated_at: "2026-09-15T10:00:00Z",
+      created_at: "2026-09-15T10:00:00Z", updated_at: "2026-09-15T10:00:00Z",
     };
     // The first visit's read of the library is slow, and fails in the end.
     let fail!: (reason: Error) => void;
@@ -983,7 +983,8 @@ describe("TopicSettingsPage", () => {
 
   it("distinguishes same-name defaults and choices by save time and origin", async () => {
     const times = ["2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z"];
-    const entries = times.map((updated_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], updated_at, origin_topic_deleted: false }));
+    // Each was renamed later, on one day: only the day it was saved tells them apart.
+    const entries = times.map((created_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], created_at, updated_at: "2026-11-05T09:00:00Z", origin_topic_deleted: false }));
     vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries });
     vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [entries[0]] });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });

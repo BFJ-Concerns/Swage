@@ -646,7 +646,7 @@
               <div class="record-text">
                 <strong>{entry.name}</strong>
                 {#if entry.description}<span>{entry.description}</span>{/if}
-                <span class="record-meta">Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}</span>
+                <span class="record-meta">Saved <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time> from {savedFrom(entry)}</span>
               </div>
               <div class="row-actions">
                 <button type="button" class="btn small" disabled={isMutating} onclick={() => void withdrawDefault(entry.id)}>Take off</button>
@@ -679,7 +679,7 @@
                 <strong>{entry.name}</strong>
                 {#if entry.description}<span>{entry.description}</span>{/if}
                 <span class="record-meta">
-                  Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}{entry.tags.length > 0 ? ` · ${entry.tags.join(", ")}` : ""}
+                  Saved <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time> from {savedFrom(entry)}{entry.tags.length > 0 ? ` · ${entry.tags.join(", ")}` : ""}
                 </span>
               </div>
               <div class="row-actions">

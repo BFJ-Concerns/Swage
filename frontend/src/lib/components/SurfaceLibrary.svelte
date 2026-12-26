@@ -199,7 +199,7 @@
             {#if entry.description}<span class="entry-description">{entry.description}</span>{/if}
             <span class="entry-meta">
               <span class="entry-origin">Saved from {entry.origin_topic_deleted ? "a topic since deleted" : originName(entry.origin_topic_id ?? undefined)}</span>
-              <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time>
+              <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time>
               {#each entry.tags as tag (tag)}
                 <span class="tag">{tag}</span>
               {/each}

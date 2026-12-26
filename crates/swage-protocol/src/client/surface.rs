@@ -70,6 +70,12 @@ pub struct LibraryEntrySummary {
     pub origin_topic_id: Option<Uuid>,
     /// True when the entry's saved-from topic has been deleted.
     pub origin_topic_deleted: bool,
+    /// When the surface was saved as this entry: what tells two entries of
+    /// one name apart, and what a change to the entry's name, description
+    /// or tags leaves as it was.
+    pub created_at: DateTime<Utc>,
+    /// When the entry's name, description or tags last changed; the time
+    /// it was saved, where none has.
     pub updated_at: DateTime<Utc>,
 }
 

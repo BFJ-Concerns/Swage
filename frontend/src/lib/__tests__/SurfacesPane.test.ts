@@ -657,7 +657,7 @@ describe("surface workspace corrections", () => {
   });
   it("explains that a repeated name creates a separate library entry", async () => {
     const store = fakeStore(surface([]));
-    Object.assign(store, { library: [{ id: "saved", name: "Planning", description: "Plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    Object.assign(store, { library: [{ id: "saved", name: "Planning", description: "Plan", tags: [], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     show(store); button("Save to library").click(); await settled();
     const description = document.querySelector<HTMLTextAreaElement>('[aria-label="Library description"]')!;
     description.value = "A plan"; description.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1197,7 +1197,7 @@ describe("what the library page says of a catalogue it could not read", () => {
 
   it("keeps earlier entries visible with a retry and makes no claim about a filtered list", () => {
     const store = fakeStore(surface([]));
-    Object.assign(store, { libraryRead: "failed", library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    Object.assign(store, { libraryRead: "failed", library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
     flushSync();
     expect(document.querySelector(".entry-name")?.textContent).toBe("Plan");
@@ -1227,7 +1227,7 @@ describe("what the library page says of a catalogue it could not read", () => {
 
   it("opens nothing when an entry finishes being added after the person has left the library", async () => {
     const store = fakeStore(surface([]));
-    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     const pending = Promise.withResolvers<SurfaceResponse | null>();
     store.createSurface.mockReturnValueOnce(pending.promise);
     const onSurfaceAdded = vi.fn();
@@ -1251,7 +1251,7 @@ describe("changing a library entry from the library page", () => {
 
   function showEntry() {
     const store = fakeStore(surface([]));
-    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: ["ops"], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: ["ops"], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
     flushSync();
     button("Edit").click();
@@ -1328,7 +1328,8 @@ describe("changing a library entry from the library page", () => {
 it("distinguishes identical library cards by their recorded save times", () => {
   const store = fakeStore(surface([]));
   const times = ["2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z"];
-  Object.assign(store, { library: times.map((updated_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], updated_at, origin_topic_deleted: false })) });
+  // Each was renamed later, on one day: only the day it was saved tells them apart.
+  Object.assign(store, { library: times.map((created_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], created_at, updated_at: "2026-11-05T09:00:00Z", origin_topic_deleted: false })) });
   const component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null, generalName: "Everyday" } });
   flushSync();
   try {

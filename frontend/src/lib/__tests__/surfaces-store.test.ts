@@ -95,6 +95,7 @@ const libraryBody = {
       name: "Standup",
       description: "Daily standup notes — use at the start of a working day.",
       tags: ["standup"],
+      created_at: "2026-08-28T00:00:00Z",
       updated_at: "2026-08-28T00:00:00Z",
     },
   ],
@@ -931,13 +932,14 @@ describe("surfaces store", () => {
       name: "Planning",
       description: "A planning board — use when a piece of work needs sequencing.",
       tags: ["planning"],
+      created_at: "2026-08-28T00:00:00Z",
       updated_at: "2026-08-28T00:00:00Z",
     };
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse(listBody))
       .mockResolvedValueOnce(jsonResponse(libraryBody))
-      .mockResolvedValueOnce(jsonResponse({ ...saved, created_at: saved.updated_at, modules: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ...saved, modules: [] }))
       .mockResolvedValueOnce(jsonResponse({ entries: [saved, ...libraryBody.entries] }));
     vi.stubGlobal("fetch", fetchMock);
 

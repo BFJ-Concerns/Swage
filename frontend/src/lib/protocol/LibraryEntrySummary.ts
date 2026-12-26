@@ -15,4 +15,15 @@ origin_topic_id?: string | null,
 /**
  * True when the entry's saved-from topic has been deleted.
  */
-origin_topic_deleted: boolean, updated_at: string, };
+origin_topic_deleted: boolean,
+/**
+ * When the surface was saved as this entry: what tells two entries of
+ * one name apart, and what a change to the entry's name, description
+ * or tags leaves as it was.
+ */
+created_at: string,
+/**
+ * When the entry's name, description or tags last changed; the time
+ * it was saved, where none has.
+ */
+updated_at: string, };
