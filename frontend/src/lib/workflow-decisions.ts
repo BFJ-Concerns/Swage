@@ -61,10 +61,12 @@ function strings(value: unknown): string[] | null {
 /** An answer event a script took for the question with this nonce. */
 function answerTo(
   journal: WorkflowJournalEntry[],
+  questionIndex: number,
   nonce: string,
   verdicts: string[],
 ): { entry: WorkflowJournalEntry; verdict: string; note: string | null; source: WorkflowRunEventSource } | null {
-  for (const entry of journal) {
+  for (let index = questionIndex + 1; index < journal.length; index++) {
+    const entry = journal[index];
     const result = entry.result;
     if (!result || result.kind !== "await_event" || result.event_kind !== DECISION_ANSWER) continue;
     const payload = record(result.payload);
@@ -73,7 +75,7 @@ function answerTo(
     // that is not text, so neither is the answer it took.
     const verdict = payload.verdict;
     if (typeof verdict !== "string" || !verdicts.includes(verdict)) continue;
-    if (payload.note !== undefined && payload.note !== null && typeof payload.note !== "string") continue;
+    if (payload.note !== undefined && typeof payload.note !== "string") continue;
     const note = typeof payload.note === "string" && payload.note.trim() !== "" ? payload.note : null;
     return { entry, verdict, note, source: result.source };
   }
@@ -84,7 +86,7 @@ function answerTo(
 function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
   const live = runTakesAnswers(detail.run.state);
   const decisions: RunDecision[] = [];
-  for (const entry of detail.journal) {
+  for (const [index, entry] of detail.journal.entries()) {
     const result = entry.result;
     if (!result || result.kind !== "event" || result.event_kind !== DECISION_NEEDED) continue;
     // Only the script's own question counts: an outside poster cannot put
@@ -94,7 +96,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
     const nonce = payload?.nonce;
     const verdicts = strings(payload?.options);
     if (!payload || typeof nonce !== "string" || nonce === "" || !verdicts || verdicts.length === 0) continue;
-    const answer = answerTo(detail.journal, nonce, verdicts);
+    const answer = answerTo(detail.journal, index, nonce, verdicts);
     decisions.push({
       key: `event:${nonce}`,
       holdId: null,

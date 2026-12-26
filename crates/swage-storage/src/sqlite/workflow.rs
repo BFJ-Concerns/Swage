@@ -644,7 +644,8 @@ impl WorkflowStore for SqliteStorage {
                 "SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
                     (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
                     (SELECT COUNT(*) FROM workflow_run_events q
-                     WHERE q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
+                     JOIN workflow_journal asked ON asked.id = q.journal_entry_id
+                     WHERE asked.status = 'completed' AND q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
                        AND json_type(q.payload_json,'$.nonce') = 'text'
                        AND json_extract(q.payload_json,'$.nonce') <> ''
                        AND json_array_length(q.payload_json,'$.options') > 0
@@ -653,9 +654,11 @@ impl WorkflowStore for SqliteStorage {
                          SELECT 1 FROM workflow_run_events a
                          JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
                          WHERE a.run_id = q.run_id AND a.kind = 'decision.answer'
-                           AND j.kind = 'await_event' AND j.status = 'completed'
+                           AND j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq
+                           AND json_type(a.payload_json,'$.nonce') = 'text'
+                           AND json_type(a.payload_json,'$.verdict') = 'text'
                            AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
-                           AND coalesce(json_type(a.payload_json,'$.note'),'null') IN ('null','text')
+                           AND coalesce(json_type(a.payload_json,'$.note'),'text') = 'text'
                            AND json_extract(a.payload_json,'$.verdict') IN
                                (SELECT value FROM json_each(q.payload_json,'$.options'))))
                  END FROM workflow_runs WHERE id = ?1",

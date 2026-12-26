@@ -117,10 +117,23 @@ test("stopping a waiting reply leaves its run going and offers to cancel it", as
 test("the standing counts a scripted question until the script takes the answer", async ({ page, request }) => {
   const runId = await startWorkflow(request, "Release decision", `
     await postEvent("decision.needed", { nonce: "release", content: "Ship today?", options: ["ship", "hold"] });
-    await awaitEvent({ kinds: ["decision.answer"] });
+    for (;;) {
+      const { payload } = await awaitEvent({ kinds: ["decision.answer"] });
+      if (payload.nonce === "release" && ["ship", "hold"].includes(payload.verdict)
+          && (payload.note === undefined || typeof payload.note === "string")) break;
+    }
     return await wait({ timerMs: 600000 });
   `);
   const standing = async () => (await request.get(`/api/workflow-runs/${runId}/standing`)).json();
+  await expect.poll(standing).toEqual({ state: "parked", open_decisions: 1 });
+  const ignored = await request.post(`/api/workflow-runs/${runId}/events`, {
+    data: { kind: "decision.answer", payload: { nonce: "release", verdict: "ship", note: null } },
+  });
+  expect(ignored.ok()).toBe(true);
+  await expect.poll(async () => {
+    const { journal } = await (await request.get(`/api/workflow-runs/${runId}`)).json();
+    return journal.filter((entry: { kind: string }) => entry.kind === "await_event").length;
+  }).toBe(2);
   await expect.poll(standing).toEqual({ state: "parked", open_decisions: 1 });
   await page.goto(`/workflow-runs/${runId}`);
   const decisions = page.getByRole("region", { name: "Decisions" });

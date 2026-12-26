@@ -77,12 +77,21 @@ describe("runDecisions", () => {
 
   it("does not count an answer the script went on waiting past", () => {
     const journal = [
+      taken("verify-2", { verdict: "land" }), // consumed before this question
       asked("verify-2"),
       taken("verify-1", { verdict: "land" }),
       taken("verify-2", { verdict: "ship" }),
       taken("verify-2", { verdict: "land", note: 7 }),
+      taken("verify-2", { verdict: "land", note: null }),
+      taken("verify-2", { verdict: "land", note: false }),
+      taken("verify-2", { verdict: "land", note: [] }),
+      taken("verify-2", { verdict: "land", note: {} }),
     ];
     expect(runDecisions(detail("parked", journal))[0].state).toBe("open");
+    for (const payload of [{ verdict: "park" }, { verdict: "park", note: "" }]) {
+      expect(runDecisions(detail("parked", [...journal, taken("verify-2", payload)]))[0])
+        .toMatchObject({ state: "answered", verdict: "park", note: null });
+    }
   });
 
   it("leaves out a question that names no nonce or no answers, and one the script did not post", () => {
