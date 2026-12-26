@@ -488,7 +488,7 @@ impl Work<'_> {
             },
             (Some("write_file"), _) => ActionKind::Write {
                 paths: touched(call),
-                shown: json!({ "path": input["Path"], "content": input["Content"] }),
+                shown: json!({ "path": file_of(call), "content": input["Content"] }),
             },
             (_, Some("edit")) => ActionKind::Edit {
                 paths: touched(call),
@@ -503,7 +503,7 @@ impl Work<'_> {
 /// it amounts to.
 fn own_call(call: &Value) -> OwnCall {
     let input = &call["rawInput"];
-    let path = &input["Path"];
+    let path = &file_of(call);
     let (tool, arguments, summary) = match call["name"].as_str().unwrap_or("action") {
         "run_command" => (
             COMMAND_TOOL,
@@ -542,6 +542,12 @@ fn touched(call: &Value) -> Vec<PathBuf> {
         .chain(call["rawInput"]["Path"].as_str())
         .map(PathBuf::from)
         .collect()
+}
+
+/// The one file `call` reads or writes, which the program names in the call or
+/// beside it.
+fn file_of(call: &Value) -> Value {
+    touched(call).pop().map_or(Value::Null, |path| json!(path))
 }
 
 /// The models the program offers the person signed in to it, each with the

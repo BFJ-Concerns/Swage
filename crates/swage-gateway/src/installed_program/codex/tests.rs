@@ -3405,6 +3405,22 @@ async fn a_turn_s_tokens_are_those_of_all_its_model_calls_however_it_ends() {
     }
 }
 
+/// A total that leaves a call out would read as the whole of what the request
+/// took, so there is none.
+#[tokio::test]
+async fn a_request_with_a_call_that_left_its_tokens_out_shows_no_total() {
+    let left_out = json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{}});
+    for (then, total) in [(Vec::new(), true), (vec![left_out], false)] {
+        let mut events = vec![call_took(100, 10)];
+        events.extend(then);
+        events.extend(successful_turn_notifications());
+        let scenario = json!({"keepOpen":true,"steps":[opening(), turn_sending(events)]});
+        let ran = Scripted::new(scenario).run().await;
+        assert_eq!(ran.turn().await.input_tokens.is_some(), total);
+        assert_eq!(ran.attempts()[0].usage.is_some(), total);
+    }
+}
+
 /// Serves the person's message as `rewritten`, or takes it out.
 struct RewritesTheMessage {
     rewritten: Option<&'static str>,
@@ -3720,22 +3736,6 @@ async fn a_command_left_running_is_cancelled_with_a_completed_turn() {
     assert_eq!(item["output"], "still running");
 }
 
-/// However a turn ends short, the command it cut off is in its record.
-#[tokio::test]
-async fn a_command_cut_off_with_its_turn_is_in_the_turn_s_record() {
-    let failed = json!({"jsonrpc":"2.0","method":"turn/completed","params":{
-        "turn":{"id":"fake-turn","status":"failed","error":{"message":"overloaded"}}
-    }});
-    let ran = Scripted::new(json!({"steps":[
-        opening(),
-        turn_sending([started_command("make"), failed]),
-    ]}))
-    .run()
-    .await;
-    ran.result.as_ref().expect_err("the turn fails");
-    one_command(&ran).await;
-
-    let ran = Scripted {
 /// A command that Codex does not say it stopped may still be running, and is
 /// not shown as though it were not.
 #[tokio::test]
@@ -3825,6 +3825,22 @@ async fn a_patch_that_grew_is_recorded_as_it_ended() {
     );
 }
 
+/// However a turn ends short, the command it cut off is in its record.
+#[tokio::test]
+async fn a_command_cut_off_with_its_turn_is_in_the_turn_s_record() {
+    let failed = json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+        "turn":{"id":"fake-turn","status":"failed","error":{"message":"overloaded"}}
+    }});
+    let ran = Scripted::new(json!({"steps":[
+        opening(),
+        turn_sending([started_command("make"), failed]),
+    ]}))
+    .run()
+    .await;
+    ran.result.as_ref().expect_err("the turn fails");
+    one_command(&ran).await;
+
+    let ran = Scripted {
         dispatcher: attended_workspace(asked_about()),
         stops_at_an_open_question: true,
         ..Scripted::new(json!({"steps":[

@@ -768,9 +768,14 @@ struct Work<'a> {
 #[derive(Default)]
 struct Round {
     number: usize,
+    /// The model the program works on, by its last word.
     model: Option<TurnServingModel>,
+    /// The last model anything has come of, which has served the turn.
+    served: Option<TurnServingModel>,
+    /// Whether anything of a model's has reached the turn.
+    contributed: bool,
     reasoning: String,
-    /// Whether anything has come of it: the prompt taken up, words, an
+    /// Whether anything has come of the round: the prompt taken up, words, an
     /// action, a call of the model or of a tool.
     began: bool,
     /// What the model calls took together, by those that said.
@@ -837,11 +842,11 @@ impl<'a> Attempt<'a> {
 
     fn settle(mut self, now: &Round, outcome: &Result<(), Ended>) {
         self.record.ended_at_ms = Some(now_ms());
-        self.record.contributed_output = now.began;
-        if let Some(model) = &now.model {
+        self.record.contributed_output = now.contributed;
+        if let Some(model) = &now.served {
             self.record.model_id.clone_from(&model.model_id);
         }
-        self.record.usage = now.usage.map(CallUsage::reported);
+        self.record.usage = now.whole_usage().map(CallUsage::reported);
         (self.record.outcome, self.record.error) = match outcome {
             Ok(()) => (ProviderAttemptOutcome::Succeeded, None),
             Err(Ended::Program { failure, began }) => (
@@ -1004,6 +1009,10 @@ impl Work<'_> {
         closing.cancel();
         let rest = if served { Ok(()) } else { serving.await };
         let calls = taken_up.calls.load(Ordering::Relaxed);
+        // The program tells of no call of the session's tools.
+        if calls > 0 && !now.contributed {
+            now.credit(request);
+        }
         self.calls = self.calls.saturating_add(calls);
         let calls = calls.saturating_add(u32::try_from(now.own_calls.len()).unwrap_or(u32::MAX));
         self.own_calls.extend(std::mem::take(&mut now.own_calls));
@@ -1035,8 +1044,7 @@ impl Work<'_> {
                 Err(Ended::Turn(_)) => ProviderRoundOutcome::Interrupted,
             },
         });
-        // A total that leaves a call out would read as the whole of it.
-        let whole = now.usage.filter(|_| !now.unreported);
+        let whole = now.whole_usage();
         if outcome.is_ok() || now.usage.is_some() || now.unreported {
             self.usage = self.usage.zip(whole).map(|(turn, round)| {
                 (
@@ -1120,36 +1128,28 @@ impl Round {
         conversation: &mut Option<String>,
         reply: &mut ReplySoFar<'_>,
     ) -> Result<(), AgentError> {
-        let turn = &request.turn;
         match heard {
             Heard::WorksOn(what) => attempt.works_on(what),
             Heard::Conversation(id) => *conversation = Some(id),
             Heard::TookUp => self.began = true,
             Heard::Model { model, provider } => {
-                let model = TurnServingModel {
+                self.model = Some(TurnServingModel {
                     model_id: model,
                     provider: provider.unwrap_or_else(|| request.program.maker().to_owned()),
                     provider_id: Some(request.provider_id.clone()),
-                };
-                if self.model.as_ref() != Some(&model) {
-                    self.model = Some(model.clone());
-                    turn.send(AgentEvent::RuntimeModelServed {
-                        turn_id: request.turn_id(),
-                        model,
-                    });
-                }
+                });
             }
             Heard::Text { message, text } => {
-                self.began = true;
+                self.credit(request);
                 reply.push(message, &text);
             }
             Heard::Reasoning(text) => {
-                self.began = true;
+                self.credit(request);
                 self.reasoning.push_str(&text);
             }
             Heard::Counting(usage) => self.in_hand = Some(usage),
             Heard::ModelCall(usage) => {
-                self.began = true;
+                self.credit(request);
                 self.in_hand = None;
                 match usage {
                     Some(usage) => self.count(state, request, usage).await,
@@ -1161,13 +1161,37 @@ impl Round {
             }
             heard => {
                 if let Heard::Began(call) | Heard::Did { call, .. } = &heard {
-                    self.began = true;
+                    self.credit(request);
                     self.own_calls.insert(call.id.clone());
                 }
                 record_work(state, request, self.number, heard).await?;
             }
         }
         Ok(())
+    }
+
+    /// Something has come of the model at work, so it has served the turn.
+    /// One a program only names, or that was stopped before it answered, has
+    /// not.
+    fn credit(&mut self, request: &ProgramTurn) {
+        self.began = true;
+        self.contributed = true;
+        if self.model == self.served {
+            return;
+        }
+        self.served.clone_from(&self.model);
+        if let Some(model) = self.model.clone() {
+            request.turn.send(AgentEvent::RuntimeModelServed {
+                turn_id: request.turn_id(),
+                model,
+            });
+        }
+    }
+
+    /// What its model calls took together, where every one of them said: a
+    /// total that leaves a call out would read as the whole of it.
+    fn whole_usage(&self) -> Option<CallUsage> {
+        self.usage.filter(|_| !self.unreported)
     }
 
     /// Take in what one call of the model took.

@@ -1193,6 +1193,57 @@ async fn a_key_the_person_s_gateway_repeats_is_not_shown() {
     }
 }
 
+/// A program tells which model it is on before that model has answered, and
+/// tells it again in other words once it has.
+#[tokio::test]
+async fn a_model_is_named_once_and_only_once_it_answered() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let served = |ran: &Ran| -> Vec<String> {
+        ran.events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::RuntimeModelServed { model, .. } => Some(model.model_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("kept")).await;
+                stage
+                    .say(json!({ "type": "stream_event", "event": {
+                        "type": "message_start",
+                        "message": { "id": "m1", "model": "claude-a" },
+                    }}))
+                    .await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "overloaded",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    assert!(ran.result.is_err());
+    assert!(served(&ran).is_empty(), "{:?}", served(&ran));
+    assert!(!ran.attempt().contributed_output);
+
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [claude_replies("kept", "Hello.", |_, _| {})],
+        )
+        .await;
+    assert_eq!(served(&ran), ["claude-a"]);
+    assert!(ran.attempt().contributed_output);
+}
+
 /// The program's own conversation holds what was said as it was said, so
 /// where a step takes something out of it the program is handed the rest
 /// afresh, on that turn and the one after.
@@ -1600,6 +1651,46 @@ async fn what_antigravity_does_itself_is_shown_and_recorded_as_calls() {
         event,
         AgentEvent::ToolEnd { call_id, status, .. } if call_id == "c1" && status == "success"
     )));
+}
+
+/// A file the program read is in the record by its path, which the program
+/// says beside the call and not in it.
+#[tokio::test]
+async fn a_file_antigravity_read_is_recorded_by_its_path() {
+    let session = Session::new(Program::Antigravity).await;
+    let notes = session.workspace().join("notes.md");
+    let read = notes.clone();
+    let ran = session
+        .run(
+            vec![user("Go.")],
+            "Go.",
+            [part(|mut stage: Stage| async move {
+                let (prompt, _) = antigravity_opens(&mut stage).await;
+                assert!(leave_for(&mut stage, reading(&read)).await);
+                // What it says as it ends leaves the file out.
+                stage
+                    .say(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "update": {
+                            "sessionUpdate": "tool_call_update", "toolCallId": "c2",
+                            "name": "read_file", "kind": "read", "status": "completed",
+                            "rawOutput": "notes",
+                        }},
+                    }))
+                    .await;
+                antigravity_ends(&mut stage, &prompt, "Read.").await;
+            })],
+        )
+        .await;
+    ran.result.as_ref().unwrap();
+    let calls = session
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    let recorded: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(recorded, json!({ "path": notes }));
 }
 
 /// The program says nothing of a command until it is over, and one that ends

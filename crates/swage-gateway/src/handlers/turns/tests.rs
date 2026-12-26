@@ -1205,6 +1205,19 @@ fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_pro
         })
     );
 
+    // An installed program names its models itself, and by names of its own.
+    let mut handed_over = attempt("f", Some("program"), "succeeded", true);
+    handed_over["route_id"] = crate::installed_program::ATTEMPT_ROUTE.into();
+    let served = json!({
+        "model_id": "shared-in-full", "provider": "maker", "provider_id": "program",
+    });
+    let snapshot = json!({
+        "provider_attempts": [handed_over],
+        "provider_visible": { "runtime_serving_models": [served] },
+    });
+    let models = super::serving_models(&snapshot.to_string()).unwrap();
+    assert_eq!(json!(models), json!([served]));
+
     let mut legacy = attempt("legacy", None, "succeeded", false);
     legacy.as_object_mut().unwrap().remove("provider_id");
     legacy.as_object_mut().unwrap().remove("contributed_output");

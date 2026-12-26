@@ -476,10 +476,10 @@ impl Said {
             // Sent once, as the message ends.
             "message_delta" => {
                 self.count(&event["usage"]);
-                if !self.usage.is_empty() {
-                    let usage = std::mem::take(&mut self.usage);
-                    task.hear(Heard::ModelCall(Some(call_usage(&usage.into()))));
-                }
+                let usage = std::mem::take(&mut self.usage);
+                task.hear(Heard::ModelCall(
+                    (!usage.is_empty()).then(|| call_usage(&usage.into())),
+                ));
             }
             _ => {}
         }
