@@ -674,6 +674,9 @@ agent has it:
   stopped or failed before Swage had stored it, and Swage has no record of
   it. The text and pictures are all there: **Send again** sends them, and
   **Clear** removes them.
+- **delivery uncertain** means another tab did not answer. The browser may
+  have paused that tab. Check the conversation before sending the message
+  again, as it may already have arrived.
 - **held for the next turn** beside a message sent while a reply was running
   means Swage has it and will hand it over when that turn ends. A plugin may
   refuse it at that point. The message then comes back to the message box

@@ -2834,8 +2834,10 @@ closed.
   resends. `page` names the open page that sent it. Another page takes it up
   only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
   the browser's locks, or by asking over a `BroadcastChannel` where the page
-  is served over plain HTTP and has none. A message is not called missing
-  while the record names it in `arriving`, or while the record's `view` is
+  is served over plain HTTP and has none. Silence may mean the page is
+  frozen. Both waiting and written messages from a silent page are checked
+  against the record and shown as uncertain if absent. A message is not
+  called missing while the record names it in `arriving`, or its `view` is
   still the page that sent it; the record is then read again after two
   seconds. Notices are tracked per message and thread. On load, startup
   verifies kept sends per conversation in the background so one slow read

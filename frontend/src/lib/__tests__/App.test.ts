@@ -1395,6 +1395,24 @@ describe("ambient channel control path", () => {
       expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Waiting in the other tab");
     });
 
+    it("warns that a silent tab may still send and leaves its waiting message alone", async () => {
+      const shelf = await mountWith({
+        "sent:silent": {
+          ...sent, client_id: "silent", conversation_id: "conv-1", content: "In a frozen tab",
+          state: "waiting", page: "not-answering",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Your message may have arrived."), {
+        timeout: 4_000,
+      });
+      const waiting = document.querySelector('[aria-label="Waiting message"]')!;
+      expect(waiting.querySelector("header .margin-note")?.textContent).toBe("delivery uncertain");
+      expect(waiting.textContent).toContain("In a frozen tab");
+      expect(shelf.kept.get("sent:silent")).toEqual(expect.objectContaining({ state: "waiting" }));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(wsClient.send).not.toHaveBeenCalled();
+    });
+
     it("does not offer a message back while the gateway is still taking it in, and reads the record again", async () => {
       let arriving = ["slow"];
       vi.mocked(getConversation).mockImplementation(async (id: string) => ({ ...detail(id), arriving }));

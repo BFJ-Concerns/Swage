@@ -360,7 +360,7 @@ export function createStreamingStore(
    * the reason. One that had been written waits, and is returned: the next
    * read of its thread's record says whether it arrived.
    */
-  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number): WaitingSend[];
+  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, silent?: boolean): WaitingSend[];
   /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
   readonly keptSendChanges: number;
   /** Whether this page has the send `clientId` of `conversationId`. */
@@ -1593,9 +1593,9 @@ export function createStreamingStore(
       ledger.markWritten(conversationId, clientIds);
     },
 
-    takeUpKeptSends(kept, readAt): WaitingSend[] {
+    takeUpKeptSends(kept, readAt, silent): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
-      return ledger.takeUp(kept, NOT_SENT_PAGE_CLOSED, readAt);
+      return ledger.takeUp(kept, NOT_SENT_PAGE_CLOSED, readAt, silent);
     },
 
     get keptSendChanges(): number {

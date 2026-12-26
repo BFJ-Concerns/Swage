@@ -20,9 +20,10 @@ export interface OpenPage {
   readonly id: string;
   /**
    * Resolves once `page` is gone and this page answers for what it left. No
-   * other open page is told so while this one stays open.
+   * other open page is told so while this one stays open. Silence alone
+   * cannot distinguish a closed page from one the browser has frozen.
    */
-  succeed(page: string): Promise<void>;
+  succeed(page: string): Promise<"closed" | "silent">;
   /** Answer for nothing any longer, as when the page goes. */
   close(): void;
 }
@@ -43,13 +44,13 @@ export function openPage(
 function pageByLock(id: string, locks: LockManager): OpenPage {
   let release = (): void => {};
   const closed = new Promise<void>((resolve) => { release = resolve; });
-  const hold = (page: string): Promise<void> => new Promise((resolve) => {
+  const hold = (page: string): ReturnType<OpenPage["succeed"]> => new Promise((resolve) => {
     locks.request(`swage-page:${page}`, () => {
-      resolve();
+      resolve("closed");
       return closed;
       // A browser that refuses the lock can say nothing of the other page, and
       // a message nobody takes up would never come back.
-    }).catch(() => resolve());
+    }).catch(() => resolve("silent"));
   });
   void hold(id);
   return { id, succeed: hold, close: release };
@@ -98,6 +99,7 @@ function pageByAsking(id: string): OpenPage {
         }
         answersFor.add(page);
       }
+      return "silent";
     },
     close() {
       closed = true;

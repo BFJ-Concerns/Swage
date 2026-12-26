@@ -320,17 +320,17 @@
     const follow = (other: string): void => {
       if (following.has(other)) return;
       following.add(other);
-      void pages.succeed(other).then(() => takeUp(other)).catch((error: unknown) =>
+      void pages.succeed(other).then((status) => takeUp(other, status === "silent")).catch((error: unknown) =>
         console.warn("Could not bring back what was sent from another tab:", error));
     };
     const isAnotherPages = (send: KeptSend, gone?: string): boolean =>
       send.state !== "returned" && send.page !== undefined && send.page !== gone &&
       !streamingStore.hasKeptSend(send.conversation_id, send.client_id);
-    const takeUp = async (gone?: string): Promise<void> => {
+    const takeUp = async (gone?: string, silent = false): Promise<void> => {
       const readAt = streamingStore.keptSendChanges;
       const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
         key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
-      streamingStore.takeUpKeptSends(kept.filter((send) => !isAnotherPages(send, gone)), readAt);
+      streamingStore.takeUpKeptSends(kept.filter((send) => !isAnotherPages(send, gone)), readAt, silent);
       for (const send of kept) if (isAnotherPages(send, gone)) follow(send.page!);
       // Looked for as well whenever its thread's record is read in the page,
       // or a session signal announces that the conversation changed.
@@ -1272,7 +1272,9 @@
         currentRoute.workflowRunId === null && currentRoute.browser === null &&
         !currentRoute.library && currentRoute.place === null}
       <div class="toast float" role="alert">
-        <span>{sameConversation
+        <span>{place.mayHaveArrived
+          ? "A message from another tab may have arrived. Check the conversation before sending it again."
+          : sameConversation
           ? "A message you sent on another branch was not sent. It is saved there so you can send it again."
           : "A message you sent in another session was not sent. It is saved there so you can send it again."}</span>
         <button class="text-btn" onclick={() => navigate(

@@ -1048,7 +1048,7 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
+          <span class="margin-note">{send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent") : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
         </header>
         <div class="body">
           <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>

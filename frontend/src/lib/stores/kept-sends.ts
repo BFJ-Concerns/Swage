@@ -50,6 +50,8 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 /** A message sent while a turn runs (or waiting to be confirmed), kept in view
  *  until the gateway says it holds it for the next turn or runs it. */
 export interface WaitingSend {
+  /** The page that sent this may be frozen and still able to send. */
+  readonly mayHaveArrived?: boolean;
   readonly client_id: string;
   readonly content: string;
   readonly attachments?: MessageAttachment[];
@@ -145,6 +147,8 @@ export interface HeldMessage {
 
 /** One message that did not go, waiting for the person to act on it. */
 export interface GivenBack {
+  /** The page that sent this may be frozen and still able to send. */
+  readonly mayHaveArrived?: boolean;
   readonly clientId: string;
   readonly conversationId: string;
   /** The thread it was sent on; null is the root thread. */
@@ -152,6 +156,8 @@ export interface GivenBack {
 }
 
 export interface TrackedSend {
+  /** The page that sent this may be frozen and still able to send. */
+  readonly mayHaveArrived?: boolean;
   readonly client_id: string;
   readonly conversation_id: string;
   readonly thread_id: string | null;
@@ -249,7 +255,7 @@ export interface KeptSendsLedger {
    * changed on this page or in another tab since `kept` was read, when this
    * ledger had seen `readAt` changes, is left as that change made it.
    */
-  takeUp(kept: readonly KeptSend[], pageClosedReason: string, readAt?: number): WaitingSend[];
+  takeUp(kept: readonly KeptSend[], pageClosedReason: string, readAt?: number, silent?: boolean): WaitingSend[];
   /**
    * Synchronise one kept send after another tab changed or removed its
    * browser record. Returns true when this ledger removed `clientId`.
@@ -291,6 +297,7 @@ function toWaitingSend(send: TrackedSend): WaitingSend {
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
     thread_id: send.thread_id,
     timestamp: send.timestamp,
+    ...(send.mayHaveArrived ? { mayHaveArrived: true } : {}),
     ...(send.state === "unconfirmed" && send.reason ? { unconfirmed: givenBackBecause(send) } : {}),
     ...(send.state === "written" && send.endedBecause ? { turnEnded: true } : {}),
   };
@@ -353,7 +360,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
 
   function syncPut(send: TrackedSend): void {
     bumpRevision(send.client_id);
-    if (!storage) return;
+    if (!storage || send.mayHaveArrived) return;
     const record = toKeptSend(send);
     const sig = shelfSignature(record);
     if (persisted.get(send.client_id) === sig) return;
@@ -391,6 +398,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
             clientId: send.client_id,
             conversationId: send.conversation_id,
             threadId: send.thread_id,
+            ...(send.mayHaveArrived ? { mayHaveArrived: true } : {}),
           });
         }
       }
@@ -491,7 +499,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if (!turns.has(send.client_id) || send.state === "returned") return send;
         const turnId = turns.get(send.client_id);
         if (send.state === "held" && send.turn_id === turnId) return send;
-        const { reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, ...message } = send;
+        const { mayHaveArrived: _uncertain, reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, ...message } = send;
         return { ...message, state: "held", ...(turnId ? { turn_id: turnId } : {}) };
       });
     },
@@ -508,7 +516,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       updateConversation(conversationId, (current) => {
         const index = current.findIndex((send) => send.client_id === clientId);
         if (index < 0) return current;
-        const updated: TrackedSend = { ...current[index], state: "returned", reason };
+        const updated: TrackedSend = { ...current[index], state: "returned", reason, mayHaveArrived: false };
         refused = updated;
         return current.map((send, i) => (i === index ? updated : send));
       });
@@ -530,7 +538,10 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if (!clientIds.has(send.client_id) || (revisions.get(send.client_id) ?? 0) > asOf) return send;
         if (send.state === "held") return { ...send, state: "unconfirmed", was: "held", reason: heldReason };
         if (send.state === "written") {
-          return { ...send, state: "unconfirmed", was: "written", reason: send.endedBecause ?? reason };
+          const explanation = send.mayHaveArrived
+            ? "The other tab did not answer. Your message may have arrived. Check the conversation before sending it again."
+            : send.endedBecause ?? reason;
+          return { ...send, state: "unconfirmed", was: "written", reason: explanation };
         }
         return send;
       });
@@ -574,7 +585,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       for (const send of standing) syncRemove(send.client_id);
     },
 
-    takeUp(kept, pageClosedReason, readAt = 0) {
+    takeUp(kept, pageClosedReason, readAt = 0, silent = false) {
       const waiting: WaitingSend[] = [];
       for (const send of kept) {
         if (gone.has(send.conversation_id)) {
@@ -589,8 +600,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         // rewritten, while `"waiting"` -> `"returned"` updates storage.
         persisted.set(send.client_id, shelfSignature(send));
         const { state, reason, ...message } = send;
-        const taken: TrackedSend = state === "written"
-          ? { ...message, state, adrift: true }
+        // A silent tab might still flush a waiting send. Look for it in
+        // the record without overwriting the tab's copy or its draft.
+        const uncertain = silent && send.page !== undefined && (state === "waiting" || state === "written");
+        const taken: TrackedSend = state === "written" || uncertain
+          ? { ...message, state: "written", adrift: true, mayHaveArrived: uncertain }
           : state === "held"
             ? { ...message, state }
             : { ...message, state: "returned", reason: reason ?? pageClosedReason };
@@ -640,6 +654,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
             ...existing,
             state: "returned",
             reason: value.reason ?? existing.reason,
+            mayHaveArrived: false,
           };
           const updated = new Map(all);
           updated.set(value.conversation_id, current.map((send, i) => (i === index ? next : send)));
