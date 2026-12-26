@@ -25,11 +25,14 @@
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
   import { openShelf, type Shelf } from "./lib/kept-in-browser";
+  import { openPage, type OpenPage } from "./lib/open-pages";
+  import { randomUuid } from "./lib/random-uuid";
   import {
     appendToDraft,
     discardDraft,
     draftConversationIds,
     keepDrafts,
+    keepTogether,
     moveDraft,
     UNSTARTED_SESSION,
   } from "./lib/stores/drafts";
@@ -50,8 +53,9 @@
     isKeptSend,
     withConversationAutoCreate,
     type ConversationCreation,
+    type KeptSend,
     type GivenBack,
-    type WaitingSend,
+    type SendsLookedFor,
   } from "./lib/stores/streaming";
   import { PICTURES_LOST } from "./lib/stores/kept-sends";
   import { createTopicStore } from "./lib/stores/topics";
@@ -80,14 +84,17 @@
 
   const topicStore = createTopicStore();
   let streamingStore: ReturnType<typeof createStreamingStore>;
-  const waitingSendsBeforeReconnect = new Set<string>();
+  // This open page, by a name no other has: the messages sent from it, and
+  // its connections, are told by it from those of the person's other tabs.
+  const page = randomUuid();
   const conversationStore = createConversationStore(
     (record, threadId, checkMissing) => {
-      streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
+      const coming = streamingStore.reconcileWaitingSends(
+        record.id, threadId, record.messages, record.queued, checkMissing, record,
+      );
+      if (coming) lookAgainSoon(record.id);
     },
-    (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
-      .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send.client_id))
-      .map((send) => send.client_id)),
+    (conversationId, threadId) => streamingStore.sendsLookedFor(conversationId, threadId),
     (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
   );
 
@@ -130,9 +137,10 @@
       recoveringTurns.delete(conversationId);
     } else {
       streamingStore.reconcileAfterReconnect(
-        recovery.generation, conversationId, record.messages, record.queued, recovery.reportMissingRequest,
+        recovery.generation, conversationId, record.messages, record.queued, recovery.reportMissingRequest, record,
       );
-      recoveringTurn(conversationId);
+      if (recoveringTurn(conversationId) && recovery.reportMissingRequest &&
+          streamingStore.requestStillComing(conversationId, record)) lookAgainSoon(conversationId);
     }
   }
 
@@ -161,6 +169,7 @@
   }
 
   const connectionStore = createConnectionStore({
+    view: page,
     // The gateway offers every waiting question when a connection opens.
     onConnected: (conversationId) => streamingStore.awaitQuestionReplay(conversationId),
     onMessagesWritten: (conversationId, clientIds) => streamingStore.messagesWritten(conversationId, clientIds),
@@ -174,9 +183,7 @@
       // record says whether it arrived, at this read or a later one where
       // this fails or finds a turn running.
       const written = new Set(writtenMessages);
-      for (const send of stream.waitingSends) {
-        if (!send.unconfirmed && !written.has(send.client_id)) waitingSendsBeforeReconnect.add(send.client_id);
-      }
+      streamingStore.connectionReplaced(conversationId, written);
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
@@ -187,7 +194,12 @@
       const recovery = recoveringTurn(conversationId);
       if (recovery) void refreshRecoveringTurn(conversationId, recovery);
 
-      const threads = new Set(stream.waitingSends.map((send) => send.thread_id));
+      // One the gateway held may have been refused while there was no
+      // connection to say so on.
+      const threads = new Set([
+        ...stream.waitingSends.map((send) => send.thread_id),
+        ...streamingStore.adriftSends(conversationId).map((send) => send.threadId),
+      ]);
       if (conversationStore.activeConversation?.id === conversationId) {
         threads.add(conversationStore.activeThreadId ?? null);
       }
@@ -213,11 +225,14 @@
   // What this browser keeps for the person between visits to the page:
   // opened at startup, and null until then and where it keeps nothing.
   let shelf: Shelf | null = null;
+  let openPages: OpenPage | null = null;
+  onDestroy(() => openPages?.close());
   const KEPT_SEND = "sent:";
 
   streamingStore = createStreamingStore({
     conversationStore,
     connectionStore,
+    page,
     keptSends: {
       put: (send) => shelf?.put(KEPT_SEND + send.client_id, send, ["attachments"]),
       remove: (clientId) => shelf?.remove(KEPT_SEND + clientId),
@@ -257,14 +272,10 @@
     // record says that a message sent before a reconnect did not arrive.
     const turnEnded = event.type === "turn_complete" || event.type === "output_schema_failed" ||
       event.type === "cancelled" || event.type === "turn_failed" || event.type === "turn_interrupted";
-    if (turnEnded) {
-      for (const send of streamingStore.streamFor(conversationId).waitingSends) {
-        if (send.unconfirmed) continue;
-        // One whose own turn ended before the gateway said that it holds the
-        // message is looked for at once.
-        if (send.turnEnded) waitingSendsBeforeReconnect.add(send.client_id);
-        if (waitingSendsBeforeReconnect.has(send.client_id)) void lookForSend(conversationId, send);
-      }
+    // Nor does anything else say what became of one whose own turn ended
+    // before the gateway said that it holds the message.
+    if (turnEnded && streamingStore.adriftSends(conversationId).some((send) => !send.held)) {
+      lookForWhatIsKept(conversationId);
     }
     if (recordedEnding && endedUnheld(conversationId).some((id) => !endedBefore.has(id))) {
       // The gateway may never have stored the message this turn was for, so
@@ -301,6 +312,30 @@
     shelf = await openShelf(keptFor);
     if (!shelf) return;
     const activeShelf = shelf;
+    const pages = openPage(page);
+    openPages = pages;
+    // A message on its way is followed by the page that sent it. This one
+    // takes it up once that page is gone.
+    const following = new Set([page]);
+    const follow = (other: string): void => {
+      if (following.has(other)) return;
+      following.add(other);
+      void pages.succeed(other).then(() => takeUp(other)).catch((error: unknown) =>
+        console.warn("Could not bring back what was sent from another tab:", error));
+    };
+    const isAnotherPages = (send: KeptSend, gone?: string): boolean =>
+      send.state !== "returned" && send.page !== undefined && send.page !== gone &&
+      !streamingStore.hasKeptSend(send.conversation_id, send.client_id);
+    const takeUp = async (gone?: string): Promise<void> => {
+      const readAt = streamingStore.keptSendChanges;
+      const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
+        key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
+      streamingStore.takeUpKeptSends(kept.filter((send) => !isAnotherPages(send, gone)), readAt);
+      for (const send of kept) if (isAnotherPages(send, gone)) follow(send.page!);
+      // Looked for as well whenever its thread's record is read in the page,
+      // or a session signal announces that the conversation changed.
+      lookForWhatIsKept();
+    };
     // Keep the kept-sends ledger in sync with other tabs: when another tab
     // restores, clears, resends, confirms, or deletes a kept send, drop it
     // here too so notices disappear and switching to its session never brings
@@ -309,17 +344,35 @@
       if (!key.startsWith(KEPT_SEND)) return;
       const clientId = key.slice(KEPT_SEND.length);
       if (!clientId) return;
-      void streamingStore.syncKeptSendFromStorage(clientId, () => activeShelf.get(key)).then((removed) => {
-        if (removed) waitingSendsBeforeReconnect.delete(clientId);
+      const read = activeShelf.get(key);
+      void streamingStore.syncKeptSendFromStorage(clientId, () => read);
+      read.then((send) => {
+        if (isKeptSend(send) && isAnotherPages(send)) follow(send.page!);
+      }, () => {
+        // What cannot be read now is read when the page next opens.
       });
     });
     await keepDrafts(activeShelf);
-    const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
-      key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
-    // Looked for whenever its thread's record is read in the page, or when a
-    // session signal announces that the conversation changed.
-    for (const send of streamingStore.takeUpKeptSends(kept)) waitingSendsBeforeReconnect.add(send.client_id);
-    lookForWhatIsKept();
+    await takeUp();
+  }
+
+  // A conversation's record may be read while the gateway is still taking a
+  // message in: it is read again until the message is in it, or is known not
+  // to have come.
+  const LOOK_AGAIN_MS = 2_000;
+  const lookingAgain = new Map<string, ReturnType<typeof setTimeout>>();
+  onDestroy(() => {
+    for (const timer of lookingAgain.values()) clearTimeout(timer);
+  });
+
+  function lookAgainSoon(conversationId: string): void {
+    if (lookingAgain.has(conversationId)) return;
+    lookingAgain.set(conversationId, setTimeout(() => {
+      lookingAgain.delete(conversationId);
+      const recovery = recoveringTurn(conversationId);
+      if (recovery) void refreshRecoveringTurn(conversationId, recovery);
+      lookForWhatIsKept(conversationId);
+    }, LOOK_AGAIN_MS));
   }
 
   // Track in-flight lookups per conversation so a signal arriving while one
@@ -327,51 +380,25 @@
   const pendingSendLookups = new Set<string>();
   const pendingSendLookupStale = new Set<string>();
 
-  // Whether a message written to a connection now gone arrived is in its
-  // thread's record, read here whichever session the page shows.
-  async function lookForSend(conversationId: string, send: WaitingSend): Promise<void> {
-    let record: ConversationDetail;
-    try {
-      record = await getConversation(conversationId);
-    } catch (error) {
-      // Its conversation is gone: rescue any kept messages and draft through
-      // the single deletion path. Any other failure leaves it to be checked
-      // again when the conversation is opened or signalled.
-      if (error instanceof ApiError && error.status === 404) sessionDeleted(conversationId);
-      else console.warn("Could not look for a sent message in its conversation's record:", error);
-      return;
-    }
-    try {
-      const messages = send.thread_id === null ? record.messages : (await getThread(send.thread_id)).messages;
-      streamingStore.reconcileWaitingSends(
-        conversationId, send.thread_id, messages, record.queued, new Set([send.client_id]),
-      );
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        streamingStore.reconcileWaitingSends(
-          conversationId, send.thread_id, [], record.queued, new Set([send.client_id]),
-        );
-      } else {
-        console.warn("Could not look for a sent message in its thread's record:", error);
-      }
-    }
-  }
-
   // Ask the gateway again about what is kept here for `conversationId`, or
-  // for every conversation: whether a written send arrived (one sent to a
+  // for every conversation, whichever session the page shows: what became of
+  // each send that only its thread's record can say (one sent to a
   // conversation still working when the page reloaded, say, once its turn
   // ends), and whether a conversation out of view that holds a message given
   // back, or words in its message box, still exists.
   function lookForWhatIsKept(conversationId?: string): void {
-    const written = streamingStore.unansweredWrittenSends(conversationId)
-      .filter(({ send }) => waitingSendsBeforeReconnect.has(send.client_id))
-      .map((entry) => entry.conversationId);
+    // The gateway says here what becomes of a message it holds for a
+    // conversation this page is connected to and shows.
+    const told = (id: string) => id === conversationStore.activeConversation?.id && connectionStore.status === "connected";
+    const adrift = streamingStore.adriftSends(conversationId)
+      .filter((send) => !(send.held && told(send.conversationId)))
+      .map((send) => send.conversationId);
     const heldOffScreen = [
       ...streamingStore.givenBackIn.map((place) => place.conversationId),
       ...draftConversationIds(),
     ].filter((id) => (conversationId === undefined || id === conversationId) &&
       id !== conversationStore.activeConversation?.id);
-    for (const id of new Set([...written, ...heldOffScreen])) {
+    for (const id of new Set([...adrift, ...heldOffScreen])) {
       if (pendingSendLookups.has(id)) {
         pendingSendLookupStale.add(id);
         continue;
@@ -379,8 +406,10 @@
       pendingSendLookups.add(id);
       void (async () => {
         try {
-          const toCheck = streamingStore.unansweredWrittenSends(id)
-            .filter(({ send }) => waitingSendsBeforeReconnect.has(send.client_id));
+          const threads = new Map<string | null, SendsLookedFor>();
+          for (const { threadId } of streamingStore.adriftSends(id)) {
+            threads.set(threadId, streamingStore.sendsLookedFor(id, threadId));
+          }
           let record: ConversationDetail;
           try {
             record = await getConversation(id);
@@ -388,12 +417,6 @@
             if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
             else console.warn("Could not check kept messages in conversation record:", error);
             return;
-          }
-          const threads = new Map<string | null, WaitingSend[]>();
-          for (const { send } of toCheck) {
-            const list = threads.get(send.thread_id) ?? [];
-            list.push(send);
-            threads.set(send.thread_id, list);
           }
           for (const [threadId, sends] of threads) {
             let messages: MessageView[];
@@ -406,9 +429,9 @@
                 continue;
               }
             }
-            streamingStore.reconcileWaitingSends(
-              id, threadId, messages, record.queued, new Set(sends.map((send) => send.client_id)),
-            );
+            if (streamingStore.reconcileWaitingSends(id, threadId, messages, record.queued, sends, record)) {
+              lookAgainSoon(id);
+            }
           }
         } finally {
           pendingSendLookups.delete(id);
@@ -648,17 +671,20 @@
     // deletion clears what is kept for every session it finds gone.
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
-    let rescuedCount = moveDraft(id, UNSTARTED_SESSION) ? 1 : 0;
+    let rescuedCount = 0;
     let picturesLost = false;
-    forgetSession(id, (sends) => {
-      rescuedCount += sends.length;
-      picturesLost = sends.some((send) => send.left_out?.includes("attachments"));
-      for (const send of sends) {
-        const pictures = (send.attachments ?? []).map(({ url }, index) => ({
-          name: `Attachment ${index + 1}`, url,
-        }));
-        appendToDraft(UNSTARTED_SESSION, send.content, pictures);
-      }
+    keepTogether(() => {
+      if (moveDraft(id, UNSTARTED_SESSION)) rescuedCount += 1;
+      forgetSession(id, (sends) => {
+        rescuedCount += sends.length;
+        picturesLost = sends.some((send) => send.left_out?.includes("attachments"));
+        for (const send of sends) {
+          const pictures = (send.attachments ?? []).map(({ url }, index) => ({
+            name: `Attachment ${index + 1}`, url,
+          }));
+          appendToDraft(UNSTARTED_SESSION, send.content, pictures);
+        }
+      });
     });
     if (!inViewHere && rescuedCount > 0) {
       rescuedNotices = [...rescuedNotices, { id: ++rescuedNoticeCount, count: rescuedCount, picturesLost }];

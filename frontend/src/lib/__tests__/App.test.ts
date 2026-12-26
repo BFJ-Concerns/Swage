@@ -28,7 +28,9 @@ import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
 import { openShelf, type Shelf } from "../kept-in-browser";
+import { openPage } from "../open-pages";
 import { accessStatus } from "../protocol/client";
+import { lockManager } from "./fixtures/locks";
 import { emptySettings } from "./fixtures/settings";
 import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
@@ -1365,6 +1367,98 @@ describe("ambient channel control path", () => {
       const unsent = () => document.querySelector('[aria-label="Waiting message"]');
       await vi.waitFor(() => expect(unsent()?.textContent).toContain("Lost in the other session"));
       expect(unsent()!.querySelector("header .margin-note")?.textContent).toBe("not sent");
+    });
+
+    it("leaves a message on its way from another open tab to that tab, and looks for it once that tab is closed", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const otherTab = openPage("the-other-tab");
+      const shelf = await mountWith({
+        "sent:on-its-way": {
+          ...sent, client_id: "on-its-way", conversation_id: "conv-1", content: "Sent from the other tab",
+          state: "written", page: "the-other-tab",
+        },
+        "sent:not-gone": {
+          ...sent, client_id: "not-gone", conversation_id: "conv-1", content: "Waiting in the other tab",
+          state: "waiting", page: "the-other-tab",
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.body.textContent).not.toContain("Sent from the other tab");
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(shelf.kept.get("sent:not-gone")).toEqual(expect.objectContaining({ state: "waiting" }));
+
+      otherTab.close();
+      const unsent = () => document.querySelector('[aria-label="Waiting message"]');
+      await vi.waitFor(() => expect(unsent()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
+      expect(unsent()!.textContent).toContain("Sent from the other tab");
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Waiting in the other tab");
+    });
+
+    it("does not offer a message back while the gateway is still taking it in, and reads the record again", async () => {
+      let arriving = ["slow"];
+      vi.mocked(getConversation).mockImplementation(async (id: string) => ({ ...detail(id), arriving }));
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      await mountWith({
+        "sent:slow": {
+          ...sent, client_id: "slow", conversation_id: "conv-1", content: "Sent just before the reload", state: "written",
+        },
+      });
+      const unsent = () => document.querySelector('[aria-label="Waiting message"]');
+      await vi.waitFor(() => expect(unsent()?.textContent).toContain("Sent just before the reload"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unsent()!.querySelector("header .margin-note")?.textContent).not.toBe("not sent");
+      expect(button("Send again")).toBeUndefined();
+
+      // The gateway stopped before it had taken the message in.
+      arriving = [];
+      await vi.waitFor(() => expect(unsent()!.querySelector("header .margin-note")?.textContent).toBe("not sent"), {
+        timeout: 4_000,
+      });
+    });
+
+    it("puts a queued message back in the message box, with its picture, where a plugin refuses it", async () => {
+      const shelf = await mountWith({});
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      await sendDraft();
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      const first = wsClient.send.mock.lastCall![0];
+      receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first.client_id });
+      receive({ type: "token", content: "Working on it" });
+      await tick();
+
+      const url = "data:image/png;base64,aGVsbG8=";
+      shelf.changeElsewhere("draft-pictures:conv-1", [{ id: "p-1", name: "plan.png", url }]);
+      await vi.waitFor(() => expect(document.querySelector(`${sessionRegion} img[src="${url}"]`)).not.toBeNull());
+      fillDraft("And this plan");
+      flushSync(() => button("Queue", sessionRegion)!.click());
+      const { client_id: clientId } = wsClient.send.mock.lastCall![0];
+      expect(clientId).not.toBe(first.client_id);
+      const attachments = [{ kind: "image_url" as const, url }];
+      const whole = { origin: "user" as const, client_id: clientId, thread_id: "root-1", content: "And this plan", attachments };
+      receive({ type: "message_queued", session_id: "conv-1", queued: {
+        ...whole, id: "queued-1", queued_at: "2026-08-29T10:00:02Z",
+      } });
+      await tick();
+      expect(shelf.kept.get(`sent:${clientId}`)).toEqual(expect.objectContaining({ state: "held", attachments }));
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      receive({ type: "turn_complete", turn_id: "turn-1" });
+      receive({ type: "queued_message_sent", session_id: "conv-1", queued_id: "queued-1", message: {
+        ...whole, id: "msg-2", position: 2, turn_id: "turn-2", role: "user", parts: [],
+        timestamp: "2026-08-29T10:00:02Z", turn_state: "pending",
+      } });
+      receive({
+        type: "queue_drained", session_id: "conv-1", turn_id: "turn-2", thread_id: "root-1", queued_ids: ["queued-1"],
+      });
+      receive({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] });
+      receive({ type: "message_refused", client_id: clientId, code: "request_failed", message: reason });
+
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("And this plan"));
+      expect(document.body.textContent).toContain(reason);
+      expect(shelf.kept.get("draft-pictures:conv-1")).toEqual([expect.objectContaining({ url })]);
+      expect(shelf.kept.has(`sent:${clientId}`)).toBe(false);
     });
 
     it("says of a message that did not go in another session, and opens that session", async () => {

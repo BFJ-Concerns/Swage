@@ -86,6 +86,10 @@ export interface WebSocketClientOptions {
   // converting http → ws and https → wss from window.location. Pass an
   // explicit value in tests or non-standard deployments.
   wsBaseUrl?: string;
+  // The open page this client connects from. The gateway names it as the
+  // holder of the conversation, so that another of the person's tabs can tell
+  // whether what this one sent may still be on its way.
+  view?: string;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -161,6 +165,9 @@ const VIEW_CHANNELS = { channels: "tools,retry" } satisfies ConversationSocketQu
 export function createWebSocketClient(
   options?: WebSocketClientOptions,
 ): WebSocketClient {
+  const query: Record<string, string> = options?.view
+    ? { ...VIEW_CHANNELS, view: options.view } satisfies ConversationSocketQuery
+    : VIEW_CHANNELS;
   let ws: WebSocket | null = null;
   let conversationId: string | null = null;
 
@@ -336,7 +343,7 @@ export function createWebSocketClient(
     ownershipConfirmed = false;
     const thisAttempt = ++attempt;
     const openingConversationId = conversationId;
-    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl, VIEW_CHANNELS).then(
+    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl, query).then(
       (url) => {
         if (thisAttempt !== attempt) return;
         openSocket(url, openingConversationId);

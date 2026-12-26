@@ -20,6 +20,7 @@ import * as api from "../api/conversations";
 import { askSessionEffort, forgetSessionEffort } from "./session-effort";
 import { isPersonsMessage } from "../message-authorship";
 import { textThenCalls, type MessagePart, type RunEntry } from "../message-parts";
+import type { SendsLookedFor } from "./kept-sends";
 
 type RecordRefresh = {
   /** A newer event can retire the read while it is in flight. */
@@ -193,8 +194,8 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
 const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
 
 export function createConversationStore(
-  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
-  waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
+  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: SendsLookedFor) => void,
+  waitingSendsToCheck?: (id: string, threadId: string | null) => SendsLookedFor,
   onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
 ): Omit<ConversationStore, "deleteConversation"> & {
   /** Deletes the conversation and gives the gateway's account of what went with it. */

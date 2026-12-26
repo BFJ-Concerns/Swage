@@ -631,12 +631,20 @@ one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
 its store under that name, clears a store kept under another before
 reading it, and re-checks ownership inside every read and write transaction
 so a tab left open on an earlier install never writes into another's storage.
-A small synchronous `localStorage` write-ahead journal (`swage-kept-pending`)
-records pending puts and deletes until their IndexedDB transactions commit
-and replays them on open, so a cleared draft does not reappear after an
-immediate reload. Redeeming a pairing code in the page deletes the store
-and journal. Absent `kept_for`, or where the browser refuses storage, the
-page keeps the same things in memory until it is closed.
+A small synchronous `localStorage` write-ahead journal holds one entry for
+each record with a change pending (`swage-kept-pending:<key>`), from the
+change until its IndexedDB transaction commits. Reads lay the pending
+changes over what the database holds, so a cleared draft does not reappear
+after an immediate reload, and a store that cannot be written, as where the
+browser has no room left, can still be read. Opening the store tries each
+pending change again in a transaction of its own; one that fails stays
+pending. Each entry carries a token, and only the change that wrote it
+clears it, so one tab never clears what another has just written.
+`Shelf.together` commits several changes as one, which is how a message
+moves between a draft and the kept sends. Redeeming a pairing code in the
+page deletes the store and journal. Absent `kept_for`, or where the browser
+refuses storage, the page keeps the same things in memory until it is
+closed.
 
 - **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
   conversation, shared by its threads, and one for the session not yet
@@ -645,19 +653,31 @@ page keeps the same things in memory until it is closed.
   never resurrects a deleted draft. A component that takes a secret does
   not use this store.
 - **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
-  `sent:<client_id>`): one ledger decides when a kept message may be
-  forgotten — only when the gateway accounts for its `client_id`, when the
-  person takes it back into their draft, clears it, or sends it again, or
-  when its conversation is confirmed deleted. The gateway accounts for it
-  with a `request_recorded` frame, sent as soon as storage holds the message
-  and its attachments, or by replying to it. A turn that ends in any way
+  `sent:<client_id>`): one ledger decides who owns a kept message and when
+  it may be forgotten: only when the agent has it, when the person takes it
+  back into their draft, clears it, or sends it again, or when its
+  conversation is confirmed deleted. The agent has it once a
+  `request_recorded` frame names its `client_id`, sent as soon as storage
+  holds the message and its attachments on an admitted turn, once the turn
+  that began with it replies, or once the record shows it on a turn that has
+  ended. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
   Its `state` is `waiting` before it is written to a socket, `written`
-  after, `unconfirmed` once an idle record lacks it, and `returned` once
-  given back with a reason; `retry_of` is preserved across refusals and
-  resends. Notices are tracked per message and thread. On load, startup
+  after, `held` while the gateway has it in the queue or on a turn that has
+  yet to admit it, `unconfirmed` once an idle record lacks it, and
+  `returned` once given back with a reason. A `held` message is kept with
+  its attachments because a plugin may still refuse it: `message_refused`
+  gives it back, and so does an idle record that lacks it where nobody was
+  connected to be told. `retry_of` is preserved across refusals and
+  resends. `page` names the open page that sent it. Another page takes it up
+  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  the browser's locks, or by asking over a `BroadcastChannel` where the page
+  is served over plain HTTP and has none. A message is not called missing
+  while the record names it in `arriving`, or while the record's `view` is
+  still the page that sent it; the record is then read again after two
+  seconds. Notices are tracked per message and thread. On load, startup
   verifies kept sends per conversation in the background so one slow read
   never blocks the page; `waiting` becomes a returned message and is not
   sent, and `written` is looked for by `client_id` in its thread's record
@@ -2371,7 +2391,16 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
-A name the gateway does not recognise is ignored. A `subscribe` frame
+`view=<uuid>` in the same query names the view the socket belongs to, the
+same on each socket that view opens. `GET /api/conversations/<id>` answers
+with the name of the view holding the conversation's socket (`view`) and
+with the `client_id` of each `send_message` the gateway has read and not yet
+recorded, queued or refused (`arriving`). Both are read before the messages
+and the queue. So a message did not arrive where an idle record has it in
+none of `arriving`, `queued` and `messages`, and the view that sent it is
+not the one in `view`.
+
+A channel name the gateway does not recognise is ignored. A `subscribe` frame
 (`{"type":"subscribe","channels":["tools"]}`) adds channels to an open
 socket and is acknowledged with `subscribed`, whose `channels` array lists
 the recognised names from the request. It carries only what is sent after
@@ -2468,7 +2497,10 @@ conversation's model is switched off — neither starts a turn nor joins the
 queue, and nothing of it is recorded. The gateway answers that socket with
 `message_refused` (`client_id` as the frame carried it, `code`
 `request_failed`, `message` saying why); a running turn carries on. Give
-the message's text and attachments back to the composer. A send that has
+the message's text and attachments back to the composer. The same frame
+follows for a message that was queued and that a plugin then vetoed as its
+turn began, so keep a queued message's text and attachments until its turn
+answers. A send that has
 its turn and then fails ends that turn's frames with `turn_failed` or a
 turn-ending `error`, on the turn's own stream.
 
@@ -2520,7 +2552,9 @@ message ID. A request that turn refuses ends it `failed`, with
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept stands for it on the failed turn.
+  the request was refused and not kept stands for it on the failed turn. For
+  each one sent with a `client_id`, `message_refused` follows on the
+  conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
 deleted, polls as `state: "discarded"` with `failure_message` saying how.

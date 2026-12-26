@@ -2730,4 +2730,204 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(store.streamFor("conv-1").waitingSends[0]!.unconfirmed)
       .toBe(`This message did not arrive: Swage has no record of it. ${lost}`);
   });
+
+  // ---- While the gateway holds it for a later turn ------------------------
+
+  const image = { kind: "image_url" as const, url: "data:image/png;base64,aGVsbG8=" };
+  const queuedView = (clientId: string) => ({
+    id: "queued-1", client_id: clientId, thread_id: "root-1", origin: "user" as const,
+    content: "Follow-up", attachments: [image], queued_at: "2026-12-26T00:00:01Z",
+  });
+  const recordedRow = (clientId: string, turnState: "pending" | "completed" | "failed" = "pending") => ({
+    id: "msg-2", position: 2, client_id: clientId, thread_id: "root-1", turn_id: "turn-2",
+    role: "user" as const, origin: "user" as const, content: "Follow-up", attachments: [image],
+    timestamp: "2026-12-26T00:00:01Z", turn_state: turnState, parts: [],
+    failure_message: null, step_failure_notices: [],
+  });
+
+  // A follow-up, with a picture, that the gateway has put in its queue.
+  function heldFollowUp() {
+    const made = conversation(true);
+    made.store.startTurn("First request");
+    made.store.handleServerEvent({
+      type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: made.lastSent(),
+    }, "conv-1");
+    made.store.handleServerEvent({ type: "token", content: "Working" }, "conv-1");
+    made.store.startTurn("Follow-up", null, null, null, [image]);
+    const clientId = made.lastSent();
+    made.store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: queuedView(clientId) }, "conv-1");
+    const drain = () => {
+      made.store.handleServerEvent({ type: "turn_complete", turn_id: "turn-1" }, "conv-1");
+      made.store.handleServerEvent({
+        type: "queued_message_sent", session_id: "conv-1", queued_id: "queued-1", message: recordedRow(clientId),
+      }, "conv-1");
+      made.store.handleServerEvent({
+        type: "queue_drained", session_id: "conv-1", turn_id: "turn-2", thread_id: "root-1", queued_ids: ["queued-1"],
+      }, "conv-1");
+    };
+    return { ...made, clientId, drain };
+  }
+
+  it("stays kept with its picture while the gateway holds it, and is shown as held and not as on its way", () => {
+    const { store, kept, connection, clientId, drain } = heldFollowUp();
+    const whole = expect.objectContaining({ content: "Follow-up", attachments: [image], state: "held" });
+    expect(kept.get(clientId)).toEqual(whole);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+    // The connection is for word of a message on its way, and this one has come.
+    expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
+
+    // Its turn has begun, and has still to admit it.
+    drain();
+    expect(kept.get(clientId)).toEqual(whole);
+  });
+
+  it("comes back with its picture where a plugin refuses it as its turn begins", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    store.handleServerEvent({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] }, "conv-1");
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "A plugin refused your message.",
+    }, "conv-1");
+
+    expect(store.streamFor("conv-1").refusedSends).toEqual([expect.objectContaining({
+      client_id: clientId, content: "Follow-up", attachments: [image], reason: "A plugin refused your message.",
+    })]);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({ state: "returned", attachments: [image] }));
+
+    // A read of the record begun before the refusal does not take it away again.
+    store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], []);
+    expect(store.streamFor("conv-1").refusedSends).toHaveLength(1);
+  });
+
+  it("is let go of once the turn that began with it answers", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    expect(kept.has(clientId)).toBe(true);
+    store.handleServerEvent({ type: "token", content: "Now for that." }, "conv-1");
+    expect(kept.has(clientId)).toBe(false);
+    expect(store.streamFor("conv-1").refusedSends).toEqual([]);
+  });
+
+  it("is held again, and not given back, where a stop returns it to the queue", () => {
+    const { store, kept, clientId, drain } = heldFollowUp();
+    drain();
+    store.handleServerEvent({ type: "messages_removed", session_id: "conv-1", message_ids: ["msg-2"] }, "conv-1");
+    store.handleServerEvent({ type: "queue_restored", session_id: "conv-1", inputs: [queuedView(clientId)] }, "conv-1");
+    store.handleServerEvent({ type: "cancelled", turn_id: "turn-2" }, "conv-1");
+
+    expect(kept.get(clientId)?.state).toBe("held");
+    expect(store.givenBackIn).toEqual([]);
+    // The turn it was drained for says nothing more of it.
+    store.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "conv-1");
+    expect(kept.has(clientId)).toBe(true);
+  });
+
+  it("is given back by the record where it was refused with nobody connected to be told", () => {
+    const { store, kept, clientId } = heldFollowUp();
+    const looking = store.sendsLookedFor("conv-1", null);
+    expect(looking.has(clientId)).toBe(true);
+    // Still in the queue, then in a turn that has not ended, then in neither.
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView(clientId)], looking);
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", null, [recordedRow(clientId)], [], looking);
+    expect(store.givenBackIn).toEqual([]);
+
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      client_id: clientId, attachments: [image],
+      unconfirmed: "Swage held this message for the next turn, and then a plugin refused it, so it did not reach the agent. The conversation says why.",
+    })]);
+    // Opening the page again looks for it again, as one that was held.
+    expect(kept.get(clientId)?.state).toBe("held");
+  });
+
+  it("is not called lost by a record read before the gateway said that it holds it", () => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "slow", conversation_id: "conv-1", thread_id: null, content: "Taken in slowly",
+      timestamp: "2026-12-26T00:00:00Z", state: "written",
+    }]);
+    const looking = store.sendsLookedFor("conv-1", null);
+    store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: queuedView("slow") }, "conv-1");
+
+    store.reconcileWaitingSends("conv-1", null, [], [], looking);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  // ---- While it is on its way ---------------------------------------------
+
+  it.each([
+    ["the gateway is still taking it in", { arriving: ["on-its-way"] }],
+    ["the gateway has not noticed that its page has gone", { view: "page-before" }],
+  ])("is not offered back while %s", (_why, onTheWay) => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "on-its-way", conversation_id: "conv-1", thread_id: null, content: "Sent as the page closed",
+      timestamp: "2026-12-26T00:00:00Z", state: "written", page: "page-before",
+    }]);
+    const read = (record: Parameters<typeof store.reconcileWaitingSends>[5]) =>
+      store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null), record);
+
+    expect(read(onTheWay), "the record is to be read again").toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.not.objectContaining({ unconfirmed: expect.anything() }),
+    ]);
+
+    // Once nothing is on its way, the record's word is final.
+    expect(read({ view: "another-page" })).toBe(false);
+    expect(store.givenBackIn).toEqual([{ clientId: "on-its-way", conversationId: "conv-1", threadId: null }]);
+  });
+
+  it("goes on waiting in its place where it began the turn and is still being taken in after a reconnect", () => {
+    const { store, conversationStore, lastSent } = conversation(true);
+    store.startTurn("Sent as the connection dropped");
+    const clientId = lastSent();
+    const arriving = { arriving: [clientId] };
+    expect(store.requestStillComing("conv-1", arriving)).toBe(true);
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true, arriving);
+
+    expect(store.streamFor("conv-1").isStreaming).toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+    expect(conversationStore.discardOptimisticRequest).not.toHaveBeenCalled();
+
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true, {});
+    expect(store.givenBackIn).toEqual([{ clientId, conversationId: "conv-1", threadId: null }]);
+  });
+
+  it("is looked for once its connection has gone, and not where it went out on the next", () => {
+    const { store, lastSent } = conversation(true);
+    store.startTurn("First request");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    store.handleServerEvent({ type: "token", content: "Working" }, "conv-1");
+    store.startTurn("Lost with the connection");
+    const lost = lastSent();
+    store.startTurn("Written to the next one");
+    const written = lastSent();
+    expect(store.adriftSends("conv-1")).toEqual([]);
+
+    store.connectionReplaced("conv-1", new Set([written]));
+    expect(store.adriftSends("conv-1")).toEqual([
+      { conversationId: "conv-1", clientId: lost, threadId: null, held: false },
+    ]);
+  });
+
+  it("names the page that sent it for as long as it is kept, whichever page has it", () => {
+    const kept = new Map<string, KeptSend>();
+    const conv = createMockConversationStore();
+    const store = createStreamingStore({
+      conversationStore: { ...conv, activeConversation: { ...conv.activeConversation, id: "conv-1" } },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+      page: "this-page",
+    });
+    store.startTurn("Sent from here");
+    expect([...kept.values()]).toEqual([expect.objectContaining({ page: "this-page" })]);
+
+    store.takeUpKeptSends([{
+      client_id: "waited", conversation_id: "conv-1", thread_id: null, content: "Never left the other page",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting", page: "page-before",
+    }]);
+    expect(kept.get("waited")).toEqual(expect.objectContaining({ page: "page-before", state: "returned" }));
+  });
 });

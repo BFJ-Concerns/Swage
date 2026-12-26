@@ -92,6 +92,17 @@ describe("connect", () => {
     );
   });
 
+  it("names the page it connects from, the same on every socket", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000", view: "page-1" });
+    client.connect("conv-abc");
+    client.connect("conv-def");
+
+    expect(MockWebSocket.instances.map(({ url }) => url)).toEqual([
+      "ws://localhost:3000/api/conversations/conv-abc/ws?channels=tools%2Cretry&view=page-1",
+      "ws://localhost:3000/api/conversations/conv-def/ws?channels=tools%2Cretry&view=page-1",
+    ]);
+  });
+
   it("is connected once the gateway says the view holds the conversation, not when the socket opens", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const statuses: string[] = [];

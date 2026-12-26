@@ -57,6 +57,9 @@ export interface ConnectionStore {
 export interface ConnectionStoreOptions {
   // Injectable factory for testing — defaults to createWebSocketClient().
   wsClientFactory?: () => WebSocketClient;
+  // The open page, which the gateway names as the holder of each
+  // conversation connected to from here.
+  view?: string;
   // Called when a dropped or refused connection successfully reconnects. The owner is
   // carried through so an off-screen conversation is reconciled rather than
   // whichever conversation happens to be selected at that moment.
@@ -126,7 +129,7 @@ export function createConnectionStore(
   function clientFor(conversationId: string): WebSocketClient {
     const existing = clients.get(conversationId);
     if (existing) return existing;
-    const client = (options?.wsClientFactory ?? createWebSocketClient)();
+    const client = options?.wsClientFactory?.() ?? createWebSocketClient({ view: options?.view });
     clients.set(conversationId, client);
     client.onEvent((event) => {
       for (const handler of serverEventHandlers) handler(event, conversationId);

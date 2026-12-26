@@ -1,12 +1,25 @@
-// Kept sends — the one place that decides when a message the person sent may
-// be forgotten.
+// Kept sends — the one place that decides whose a message the person sent is:
+// the page's, the gateway's, or the person's again.
 //
-// Every message sent from the page enters this ledger on Send and stays here,
-// and in the browser's shelf, until one of three explicit endings happens:
+// Every message sent from the page enters this ledger on Send. It has one
+// owner at a time, and `state` says which:
 //
-//   1. `accountedFor`: the gateway confirmed the message is durably stored by
-//      `client_id` (request_recorded, message_queued, queued_message_sent,
-//      message_appended, live turn output, or a read conversation/thread record).
+//   `waiting`      the page's: not yet written to a connection.
+//   `written`      on its way: written to a connection, with no word from the
+//                  gateway since.
+//   `held`         the gateway's, for a later turn. It stays kept here all the
+//                  same, pictures included, since a plugin may still refuse it
+//                  when that turn begins.
+//   `returned`     the person's: refused, or never sent, for `reason`.
+//   `unconfirmed`  the person's: the gateway was asked, and has no record
+//                  of it.
+//
+// It stays in the ledger, and in the browser's shelf, until one of three
+// explicit endings happens:
+//
+//   1. `accountedFor` or `turnAnswered`: the agent has the message, pictures
+//      included. The conversation's record shows it on a turn that began with
+//      it, or that turn has answered.
 //   2. `takenByPerson`: the person took a given-back message into their
 //      draft, cleared it, or explicitly sent it again (here or in another tab).
 //   3. `conversationDeleted`: the conversation itself is confirmed gone
@@ -14,8 +27,19 @@
 //      elsewhere).
 //
 // Nothing else — not the end of its turn, not a shutdown frame, not another
-// turn replaying, not a stream resetting — can ever drop a kept send from
-// memory or from storage.
+// turn replaying, not a stream resetting, not the gateway taking it into its
+// queue — can ever drop a kept send from memory or from storage.
+//
+// Nor is one ever called lost while it may still arrive. While it is on a
+// connection that stands, the gateway answers for it there. Once it is
+// `adrift` (that connection has gone, or its turn ended without a word of it)
+// only the conversation's record can say, and `stillComing` is what the
+// record says of a message that the gateway has yet to finish taking in.
+//
+// Among a person's tabs, a send on its way belongs to the page that sent it,
+// which `page` names: another page takes it up only once that one is gone
+// (`open-pages.ts`).
+//
 // Notices are tracked per message (`clientId`) and per thread (`threadId`),
 // never collapsed to one per conversation.
 
@@ -62,11 +86,14 @@ export interface KeptSend {
   readonly timestamp: string;
   /**
    * `waiting`: not yet written to a connection. `written`: written to
-   * one, with no word from the gateway since. `returned`: given back to
+   * one, with no word from the gateway since. `held`: the gateway holds it
+   * for a later turn, which may yet refuse it. `returned`: given back to
    * the person, for `reason`.
    */
-  readonly state: "waiting" | "written" | "returned";
+  readonly state: "waiting" | "written" | "held" | "returned";
   readonly reason?: string;
+  /** The open page that sent it, which answers for it while it is on its way. */
+  readonly page?: string;
   /** What the browser had no room to keep of it before the page was reloaded. */
   readonly left_out?: readonly string[];
 }
@@ -80,9 +107,40 @@ export function isKeptSend(value: unknown): value is KeptSend {
     typeof send.content === "string" && typeof send.timestamp === "string" &&
     (send.attachments === undefined || Array.isArray(send.attachments)) &&
     (send.retry_of === undefined || typeof send.retry_of === "string") &&
-    (send.state === "waiting" || send.state === "written" || send.state === "returned") &&
+    (send.state === "waiting" || send.state === "written" || send.state === "held" || send.state === "returned") &&
     (send.reason === undefined || typeof send.reason === "string") &&
+    (send.page === undefined || typeof send.page === "string") &&
     (send.left_out === undefined || Array.isArray(send.left_out));
+}
+
+/** What a conversation's record says of messages it does not show yet. */
+export interface OnTheWay {
+  /** The client ids of the messages the gateway is taking in. */
+  readonly arriving?: readonly string[];
+  /** The page whose connection the gateway holds for the conversation. */
+  readonly view?: string | null;
+}
+
+/** The client ids of the sends a read of the record is to settle. */
+export interface SendsLookedFor extends ReadonlySet<string> {
+  /** How many changes the ledger had seen when the read began: one changed
+   *  since is no longer what the read was made for. */
+  readonly asOf?: number;
+}
+
+/** Where a send is that only the conversation's record can settle. */
+export interface AdriftSend {
+  readonly conversationId: string;
+  readonly clientId: string;
+  readonly threadId: string | null;
+  /** Whether the gateway holds it, as against it being on its way there. */
+  readonly held: boolean;
+}
+
+/** A message the gateway says it holds, and the turn it holds it on, if any. */
+export interface HeldMessage {
+  readonly clientId: string;
+  readonly turnId?: string;
 }
 
 /** One message that did not go, waiting for the person to act on it. */
@@ -101,8 +159,16 @@ export interface TrackedSend {
   readonly attachments?: MessageAttachment[];
   readonly retry_of?: string;
   readonly timestamp: string;
-  readonly state: "waiting" | "written" | "unconfirmed" | "returned";
+  readonly state: "waiting" | "written" | "held" | "unconfirmed" | "returned";
   readonly reason?: string;
+  readonly page?: string;
+  /** Written to a connection now gone, or left without a word when its turn
+   *  ended: only the conversation's record can say whether it arrived. */
+  readonly adrift?: boolean;
+  /** The turn the gateway began with it, while it may still be refused. */
+  readonly turn_id?: string;
+  /** What was last known of it before the record proved to lack it. */
+  readonly was?: "written" | "held";
   /** Why it did not arrive if the gateway proves not to hold it, once its
    *  turn has ended with no word that it does. */
   readonly endedBecause?: string;
@@ -127,22 +193,46 @@ export interface KeptSendsLedger {
   hasUnanswered(conversationId: string): boolean;
   /** Every conversation currently holding at least one tracked send. */
   conversationIds(): string[];
-  /** Every `"written"` send awaiting confirmation from its thread's record. */
-  unansweredWritten(conversationId?: string): { conversationId: string; send: WaitingSend }[];
+  /** Every send that only its conversation's record can settle: one adrift,
+   *  or held by the gateway. */
+  adrift(conversationId?: string): AdriftSend[];
+  /** The adrift sends of one thread, for a read of its record that begins now. */
+  lookedFor(conversationId: string, threadId: string | null): SendsLookedFor;
+  /** Whether the gateway may still be taking `send` in, by a record without it. */
+  stillComing(send: TrackedSend, record: OnTheWay | undefined): boolean;
+  /** How many changes this ledger has seen, for `takeUp`. */
+  readonly changes: number;
   /** Record a newly sent message (`waiting` or `written`). */
-  record(send: Omit<TrackedSend, "reason"> & { state: "waiting" | "written" }): boolean;
+  record(send: Omit<TrackedSend, "reason" | "page"> & { state: "waiting" | "written" }): boolean;
   /** Transition `waiting` sends to `written` once flushed onto an admitted socket. */
   markWritten(conversationId: string, clientIds: readonly string[]): void;
   /** Transition a tracked send to `returned` with `reason`. */
   refuse(conversationId: string, clientId: string, reason: string): RefusedSend | undefined;
+  /**
+   * The connection `conversationId`'s messages were written to has gone, and
+   * only those named in `stillWritten` are on the one that took its place.
+   */
+  connectionLost(conversationId: string, stillWritten: ReadonlySet<string>): void;
+  /**
+   * The gateway holds these messages, in its queue or on a turn that has not
+   * answered. Each stays kept, for the gateway may still refuse it. One the
+   * record was thought to lack is no longer offered back.
+   */
+  heldByGateway(conversationId: string, held: Iterable<HeldMessage>): void;
+  /** `turnId` has answered, so the agent has every message it began with. */
+  turnAnswered(conversationId: string, turnId: string): void;
   /**
    * The turn a send started has ended with no word that the gateway holds
    * the message. It stays kept, and is given back for `reason` where its
    * thread's record lacks it.
    */
   turnEnded(conversationId: string, clientId: string, reason: string): void;
-  /** Transition `written` sends missing from an idle record to `unconfirmed`. */
-  markUnconfirmed(conversationId: string, clientIds: ReadonlySet<string>, reason: string): void;
+  /**
+   * An idle record lacks these sends: transition those `written` or `held` to
+   * `unconfirmed`, a held one for `heldReason`. One that changed after the
+   * read began, by `asOf`, is left as it is.
+   */
+  markUnconfirmed(conversationId: string, clientIds: SendsLookedFor, reason: string, heldReason?: string): void;
   /** Forget sends the gateway has confirmed by `client_id`. */
   accountedFor(conversationId: string, clientIds: Iterable<string>): TrackedSend[];
   /** Forget one send that the person took back into their draft, cleared, or resent. */
@@ -155,11 +245,11 @@ export interface KeptSendsLedger {
    */
   conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
   /**
-   * Take up sends kept by this browser from before a reload. One that has
-   * changed on this page or in another tab since `kept` was read is left as
-   * that change made it.
+   * Take up sends kept by this browser that a page now gone left. One that has
+   * changed on this page or in another tab since `kept` was read, when this
+   * ledger had seen `readAt` changes, is left as that change made it.
    */
-  takeUp(kept: readonly KeptSend[], pageClosedReason: string): WaitingSend[];
+  takeUp(kept: readonly KeptSend[], pageClosedReason: string, readAt?: number): WaitingSend[];
   /**
    * Synchronise one kept send after another tab changed or removed its
    * browser record. Returns true when this ledger removed `clientId`.
@@ -176,8 +266,10 @@ function toKeptSend(send: TrackedSend): KeptSend {
     ...(send.attachments?.length ? { attachments: send.attachments } : {}),
     ...(send.retry_of ? { retry_of: send.retry_of } : {}),
     timestamp: send.timestamp,
-    state: send.state === "returned" ? "returned" : send.state === "waiting" ? "waiting" : "written",
+    // What the record lacked is looked for again when the page next opens.
+    state: send.state === "unconfirmed" ? send.was ?? "written" : send.state,
     ...(send.state === "returned" && send.reason !== undefined ? { reason: send.reason } : {}),
+    ...(send.page ? { page: send.page } : {}),
     ...(send.left_out ? { left_out: send.left_out } : {}),
   };
 }
@@ -220,21 +312,43 @@ function shelfSignature(send: KeptSend): string {
   return `${send.state}\n${send.reason ?? ""}\n${send.retry_of ?? ""}`;
 }
 
-export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
+/** `page` names this open page, which owns what is sent from it until it goes. */
+export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptSendsLedger {
   const byConversation = writable<ReadonlyMap<string, readonly TrackedSend[]>>(new Map());
   // What was last persisted to `storage` by client id, so unchanged records
   // are not rewritten and forgotten records are always removed.
   const persisted = new Map<string, string>();
   // Conversations confirmed deleted: nothing further is kept for them.
   const gone = new Set<string>();
-  // Monotonic per-clientId revision so an older async cross-tab storage read
-  // can never overwrite a newer local change.
+  // The change at which each send was last changed or heard of, counted over
+  // the whole ledger, so that an older read of the browser's storage or of a
+  // conversation's record can never overwrite a newer change.
+  let changes = 0;
   const revisions = new Map<string, number>();
 
   function bumpRevision(clientId: string): number {
-    const next = (revisions.get(clientId) ?? 0) + 1;
-    revisions.set(clientId, next);
-    return next;
+    changes += 1;
+    revisions.set(clientId, changes);
+    return changes;
+  }
+
+  /** Make `change` to each of a conversation's sends, and keep what changed. */
+  function changeSends(conversationId: string, change: (send: TrackedSend) => TrackedSend): void {
+    if (gone.has(conversationId)) return;
+    const changed: TrackedSend[] = [];
+    updateConversation(conversationId, (current) => {
+      const next = current.map((send) => {
+        const updated = change(send);
+        if (updated !== send) changed.push(updated);
+        return updated;
+      });
+      return changed.length > 0 ? next : current;
+    });
+    for (const send of changed) syncPut(send);
+  }
+
+  function isAdrift(send: TrackedSend): boolean {
+    return send.state === "held" || (send.state === "written" && send.adrift === true);
   }
 
   function syncPut(send: TrackedSend): void {
@@ -316,23 +430,38 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
       return [...get(byConversation).keys()];
     },
 
-    unansweredWritten(conversationId) {
+    adrift(conversationId) {
       const all = get(byConversation);
-      const result: { conversationId: string; send: WaitingSend }[] = [];
-      const entries = conversationId !== undefined
-        ? [[conversationId, all.get(conversationId) ?? []] as const]
-        : [...all.entries()];
-      for (const [id, sends] of entries) {
-        for (const send of sends) {
-          if (send.state === "written") result.push({ conversationId: id, send: toWaitingSend(send) });
-        }
-      }
-      return result;
+      const sends = conversationId !== undefined ? all.get(conversationId) ?? [] : [...all.values()].flat();
+      return sends.filter(isAdrift).map((send) => ({
+        conversationId: send.conversation_id,
+        clientId: send.client_id,
+        threadId: send.thread_id,
+        held: send.state === "held",
+      }));
+    },
+
+    lookedFor(conversationId, threadId) {
+      const sends = (get(byConversation).get(conversationId) ?? [])
+        .filter((send) => isAdrift(send) && send.thread_id === threadId);
+      return Object.assign(new Set(sends.map((send) => send.client_id)), { asOf: changes });
+    },
+
+    stillComing(send, record) {
+      if (!record) return false;
+      if (record.arriving?.includes(send.client_id)) return true;
+      // The page that sent it has gone, and the gateway has yet to notice: it
+      // may not have read all that the page wrote to it.
+      return send.page !== undefined && send.page !== page && record.view === send.page;
+    },
+
+    get changes() {
+      return changes;
     },
 
     record(send) {
       if (gone.has(send.conversation_id)) return false;
-      const tracked: TrackedSend = { ...send };
+      const tracked: TrackedSend = { ...send, ...(page ? { page } : {}) };
       updateConversation(send.conversation_id, (current) => {
         if (current.some((existing) => existing.client_id === send.client_id)) return current;
         return [...current, tracked];
@@ -342,23 +471,35 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
     },
 
     markWritten(conversationId, clientIds) {
-      if (gone.has(conversationId) || clientIds.length === 0) return;
       const ids = new Set(clientIds);
-      const changed: TrackedSend[] = [];
-      updateConversation(conversationId, (current) => {
-        let modified = false;
-        const next = current.map((send) => {
-          if (send.state === "waiting" && ids.has(send.client_id)) {
-            modified = true;
-            const updated: TrackedSend = { ...send, state: "written" };
-            changed.push(updated);
-            return updated;
-          }
-          return send;
-        });
-        return modified ? next : current;
+      changeSends(conversationId, (send) =>
+        send.state === "waiting" && ids.has(send.client_id) ? { ...send, state: "written" } : send);
+    },
+
+    connectionLost(conversationId, stillWritten) {
+      // Nothing of this is kept in the browser: whoever opens it there next
+      // finds the connection gone in any case.
+      updateConversation(conversationId, (current) => current.map((send) =>
+        send.state === "written" && !stillWritten.has(send.client_id) ? { ...send, adrift: true } : send));
+    },
+
+    heldByGateway(conversationId, held) {
+      const turns = new Map(Array.from(held, ({ clientId, turnId }) => [clientId, turnId]));
+      if (turns.size === 0) return;
+      changeSends(conversationId, (send) => {
+        // One given back is the person's, whatever an older read says.
+        if (!turns.has(send.client_id) || send.state === "returned") return send;
+        const turnId = turns.get(send.client_id);
+        if (send.state === "held" && send.turn_id === turnId) return send;
+        const { reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, ...message } = send;
+        return { ...message, state: "held", ...(turnId ? { turn_id: turnId } : {}) };
       });
-      for (const send of changed) syncPut(send);
+    },
+
+    turnAnswered(conversationId, turnId) {
+      const begunWith = (get(byConversation).get(conversationId) ?? [])
+        .filter((send) => send.state === "held" && send.turn_id === turnId);
+      if (begunWith.length > 0) this.accountedFor(conversationId, begunWith.map((send) => send.client_id));
     },
 
     refuse(conversationId, clientId, reason) {
@@ -380,26 +521,19 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
 
     turnEnded(conversationId, clientId, reason) {
       updateConversation(conversationId, (current) => current.map((send) =>
-        send.client_id === clientId ? { ...send, endedBecause: reason } : send));
+        send.client_id === clientId ? { ...send, endedBecause: reason, adrift: true } : send));
     },
 
-    markUnconfirmed(conversationId, clientIds, reason) {
-      if (gone.has(conversationId) || clientIds.size === 0) return;
-      const changed: TrackedSend[] = [];
-      updateConversation(conversationId, (current) => {
-        let modified = false;
-        const next = current.map((send) => {
-          if (send.state === "written" && clientIds.has(send.client_id)) {
-            modified = true;
-            const updated: TrackedSend = { ...send, state: "unconfirmed", reason: send.endedBecause ?? reason };
-            changed.push(updated);
-            return updated;
-          }
-          return send;
-        });
-        return modified ? next : current;
+    markUnconfirmed(conversationId, clientIds, reason, heldReason = reason) {
+      const asOf = clientIds.asOf ?? Infinity;
+      changeSends(conversationId, (send) => {
+        if (!clientIds.has(send.client_id) || (revisions.get(send.client_id) ?? 0) > asOf) return send;
+        if (send.state === "held") return { ...send, state: "unconfirmed", was: "held", reason: heldReason };
+        if (send.state === "written") {
+          return { ...send, state: "unconfirmed", was: "written", reason: send.endedBecause ?? reason };
+        }
+        return send;
       });
-      for (const send of changed) syncPut(send);
     },
 
     accountedFor(conversationId, clientIds) {
@@ -440,7 +574,7 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
       for (const send of standing) syncRemove(send.client_id);
     },
 
-    takeUp(kept, pageClosedReason) {
+    takeUp(kept, pageClosedReason, readAt = 0) {
       const waiting: WaitingSend[] = [];
       for (const send of kept) {
         if (gone.has(send.conversation_id)) {
@@ -448,27 +582,22 @@ export function createKeptSends(storage?: KeptSendStorage): KeptSendsLedger {
           continue;
         }
         // `kept` was read before this change to the message was heard of.
-        if (revisions.has(send.client_id)) continue;
+        if ((revisions.get(send.client_id) ?? 0) > readAt) continue;
+        const tracked = get(byConversation).get(send.conversation_id) ?? [];
+        if (tracked.some((existing) => existing.client_id === send.client_id)) continue;
         // Record what was already on disk so unchanged entries are not
         // rewritten, while `"waiting"` -> `"returned"` updates storage.
         persisted.set(send.client_id, shelfSignature(send));
         const { state, reason, ...message } = send;
-        const tracked: TrackedSend = state === "written"
-          ? { ...message, state }
-          : { ...message, state: "returned", reason: reason ?? pageClosedReason };
-        let added = false;
-        updateConversation(send.conversation_id, (current) => {
-          if (current.some((existing) => existing.client_id === send.client_id)) return current;
-          added = true;
-          return [...current, tracked];
-        });
-        if (!added) continue;
-        bumpRevision(tracked.client_id);
-        if (tracked.state === "written") {
-          waiting.push(toWaitingSend(tracked));
-        } else {
-          syncPut(tracked);
-        }
+        const taken: TrackedSend = state === "written"
+          ? { ...message, state, adrift: true }
+          : state === "held"
+            ? { ...message, state }
+            : { ...message, state: "returned", reason: reason ?? pageClosedReason };
+        updateConversation(send.conversation_id, (current) => [...current, taken]);
+        bumpRevision(taken.client_id);
+        if (taken.state === "written") waiting.push(toWaitingSend(taken));
+        else if (taken.state === "returned") syncPut(taken);
       }
       return waiting;
     },
