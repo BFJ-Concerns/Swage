@@ -52,6 +52,14 @@ pub(crate) async fn delete_conversation(
         .await?
         .ok_or(GatewayError::ConversationNotFound { id })?;
 
+    let scope = state
+        .topic_store
+        .get(session.topic_id)
+        .await?
+        .ok_or(GatewayError::TopicNotFound {
+            id: session.topic_id,
+        })?
+        .location();
     let attached = folders::attached_folders(state).await?;
     let schedules_deleted = schedules_running_in(
         state,
@@ -59,7 +67,7 @@ pub(crate) async fn delete_conversation(
     )
     .await?;
     let mut stopped_work = stop_work(state, id, "conversation").await?;
-    let own_folders = folders::of_session(state, &session).await;
+    let own_folders = folders::of_session(&state.config_root, &scope, &session);
     ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_broadcast(state.broadcast.clone())
         .delete_conversation(id)
@@ -203,7 +211,10 @@ pub(crate) async fn remove_topic(
             if stop_work(state, session.id, "topic").await? {
                 conversations_stopped.insert(session.id);
             }
-            own_folders.insert(session.id, folders::of_session(state, session).await);
+            own_folders.insert(
+                session.id,
+                folders::of_session(&state.config_root, &scope, session),
+            );
         }
         let in_topic: HashSet<Uuid> = in_topic.iter().map(|session| session.id).collect();
         let schedules = schedules_running_in(state, |policy| match policy {

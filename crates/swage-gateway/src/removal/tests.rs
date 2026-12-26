@@ -807,3 +807,62 @@ async fn a_helper_works_in_one_folder_until_its_own_session_is_deleted() {
     assert_eq!(deletion.folders_removed, [path_text(&first)]);
     assert!(!first.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_parent_does_not_hide_a_sessions_folders_from_either_deletion() {
+    for delete_topic in [false, true] {
+        let (state, storage, topic_id) = quiet().await;
+        let metadata = json!({
+            (crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY): crate::turn::delegated_tool_output_name(Uuid::new_v4())
+        });
+        let session = storage
+            .create_session(swage_storage::NewSession {
+                metadata: Some(metadata),
+                ..swage_storage::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        let topic = state.topic_store.get(topic_id).await.unwrap().unwrap();
+        let paths = folders::of_session(&state.config_root, &topic.location(), &session);
+        assert_eq!(paths.len(), 2);
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("report"), "pear").unwrap();
+        }
+        // A link loop makes inspecting the children fail even on a runner
+        // with permission to search every directory.
+        let parent = paths[0].parent().unwrap();
+        let saved = parent.with_file_name("saved");
+        std::fs::rename(parent, &saved).unwrap();
+        std::os::unix::fs::symlink(parent, parent).unwrap();
+        let error = paths[0].symlink_metadata().unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let (removed, kept) = if delete_topic {
+            let answer = remove_topic(&state, topic_id, &RouteCaller::PERSON)
+                .await
+                .unwrap();
+            (answer.folders_removed, answer.folders_kept)
+        } else {
+            let answer = delete_conversation(&state, session.id, &RouteCaller::PERSON)
+                .await
+                .unwrap();
+            (answer.folders_removed, answer.folders_kept)
+        };
+        std::fs::remove_file(parent).unwrap();
+        std::fs::rename(saved, parent).unwrap();
+        assert!(removed.is_empty());
+        for path in &paths {
+            let reports: Vec<_> = kept
+                .iter()
+                .filter(|folder| folder.path == path_text(path))
+                .collect();
+            assert_eq!(reports.len(), 1, "{kept:?}");
+            assert!(reports[0].because.contains(&error.to_string()));
+            assert_eq!(
+                std::fs::read_to_string(path.join("report")).unwrap(),
+                "pear"
+            );
+        }
+    }
+}
