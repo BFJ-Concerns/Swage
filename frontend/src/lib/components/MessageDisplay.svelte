@@ -434,7 +434,7 @@
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const NOT_SENT_YET =
-    "Not sent yet. It will send when connected, or return to your draft if it cannot.";
+    "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot.";
   // The messages sent here that have not gone yet: each waits for the
   // conversation's connection, and no reply is being prepared for it.
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());

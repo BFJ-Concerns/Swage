@@ -893,7 +893,7 @@ describe("SchedulesPage", () => {
 
     expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id);
     expect(controls()).toEqual([]);
-    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule remains active.");
+    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule is unchanged.");
     const run = item.querySelector("ol li")!;
     expect(run.textContent).toContain("Stopped");
     expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);

@@ -188,7 +188,7 @@
   function stopScript(schedule: Schedule): Promise<void> {
     return act(schedule, async () => {
       await stopScheduleScript(schedule.id);
-      return "Script stopped. The schedule remains active.";
+      return "Script stopped. The schedule is unchanged.";
     });
   }
 
@@ -904,7 +904,7 @@
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
                   {#if run.script?.result === "wake_agent"}
-                    <p class="run-check">Script ran first and woke the agent.</p>
+                    <p class="run-check">Script ran first and found work to do.</p>
                   {/if}
                   {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== outcome.trim()}
                     <details>

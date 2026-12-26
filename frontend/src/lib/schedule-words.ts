@@ -53,7 +53,7 @@ export function scriptWords(script: ScheduleScript): string {
 
 const SCRIPT_RESULT_WORDS: Record<ScriptResult, string> = {
   nothing_to_do: "found nothing to do",
-  wake_agent: "woke agent",
+  wake_agent: "found work to do",
   done: "completed",
   failed: "failed",
   stopped: "stopped before finishing",
