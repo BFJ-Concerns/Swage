@@ -4,9 +4,9 @@
 // A running turn's parts are built from its frames as they arrive, and a
 // recorded message carries the same parts from the gateway, so one drawing
 // serves both and a reply looks the same while it runs and once it is read
-// back. A call another call made is held by the call that made it: nested
-// under it (`sub_calls`) in a running turn, and listed after it, naming it
-// (`parent_call_id`), in a recorded message.
+// back. A call another call made is held by the call that made it, however
+// deep: nested under it (`sub_calls`) in a running turn, and listed after
+// it, naming it (`parent_call_id`), in a recorded message.
 
 import type { ServerEvent, ToolCallView } from "./types";
 
@@ -69,7 +69,8 @@ export function appendText(
 
 /**
  * A call has begun. A call another call made joins the latest call of its
- * parent's id; one whose parent is not among the parts is not drawn.
+ * parent's id, at whatever depth that call is held; one whose parent is not
+ * among the parts is not drawn.
  */
 export function startCall(parts: readonly MessagePart[], start: ToolStart): MessagePart[] {
   const call: ToolCallView = {
@@ -104,14 +105,37 @@ export function endCall(parts: readonly MessagePart[], end: ToolEnd): MessagePar
   return [...changed, ...after.slice(calls.length).map((call) => ({ type: "tool_call" as const, call }))];
 }
 
+/**
+ * The parts with the latest call of `callId` changed, wherever it is held:
+ * among the parts, or under a call among them at any depth. The latest is
+ * the last begun, so a call held by a later call is later than that call.
+ */
 function inLatestCall(
   parts: readonly MessagePart[],
   callId: string,
   change: (call: ToolCallView) => ToolCallView,
 ): MessagePart[] {
-  const latest = parts.findLastIndex((part) => part.type === "tool_call" && part.call.call_id === callId);
-  return parts.map((part, index) =>
-    index === latest && part.type === "tool_call" ? { type: "tool_call", call: change(part.call) } : part);
+  for (let index = parts.length - 1; index >= 0; index--) {
+    const part = parts[index];
+    if (part.type !== "tool_call") continue;
+    const changed = withLatestCall(part.call, callId, change);
+    if (changed) return parts.map((other, at) => at === index ? { type: "tool_call", call: changed } : other);
+  }
+  return [...parts];
+}
+
+/** `call` with the latest call of `callId` it holds, or is, changed; null where it holds none. */
+function withLatestCall(
+  call: ToolCallView,
+  callId: string,
+  change: (call: ToolCallView) => ToolCallView,
+): ToolCallView | null {
+  const held = call.sub_calls ?? [];
+  for (let index = held.length - 1; index >= 0; index--) {
+    const changed = withLatestCall(held[index], callId, change);
+    if (changed) return { ...call, sub_calls: held.map((other, at) => at === index ? changed : other) };
+  }
+  return call.call_id === callId ? change(call) : null;
 }
 
 function settled(calls: ToolCallView[], end: ToolEnd): ToolCallView[] {
@@ -192,29 +216,43 @@ export function endingOnPassage(drawn: DrawnPart[]): DrawnPart[] {
 }
 
 /**
- * Hang each call that names a parent under that parent. A call id can recur
- * within a turn, so a call joins the latest call of its parent's id listed
- * before it, else the first listed after it.
+ * Hang each call that names a parent under that parent, to any depth: a call
+ * made by a call that was itself made by another hangs under its own parent,
+ * which hangs under its own. A call id can recur within a turn, so a call
+ * joins the latest call of its parent's id listed before it, else the first
+ * listed after it. A call whose parent is not listed, or that could only
+ * hang under a call it holds itself, is not drawn.
  */
 export function nestCalls(calls: readonly ToolCallView[]): ToolCallView[] {
   const enclosing = (index: number): number => {
     const parent = calls[index].parent_call_id;
-    let before = -1;
     for (let other = index - 1; other >= 0; other--) {
-      if (!calls[other].parent_call_id && calls[other].call_id === parent) { before = other; break; }
+      if (calls[other].call_id === parent) return other;
     }
-    return before >= 0 ? before : calls.findIndex((call, other) =>
-      other > index && !call.parent_call_id && call.call_id === parent);
+    return calls.findIndex((call, other) => other > index && call.call_id === parent);
   };
-  const made = new Map<number, ToolCallView[]>();
+  const owners = calls.map((call, index) => call.parent_call_id ? enclosing(index) : -1);
+  // Whether following the owners from `index` ends at a call that names no
+  // parent. The walk is bounded, so calls that name each other end it.
+  const reachesTop = (index: number): boolean => {
+    let at = index;
+    for (let steps = 0; steps <= calls.length; steps++) {
+      if (!calls[at].parent_call_id) return true;
+      at = owners[at];
+      if (at < 0) return false;
+    }
+    return false;
+  };
+  const made = new Map<number, number[]>();
   calls.forEach((call, index) => {
-    if (!call.parent_call_id) return;
-    const owner = enclosing(index);
-    if (owner >= 0) made.set(owner, [...(made.get(owner) ?? []), call]);
+    if (!call.parent_call_id || !reachesTop(index)) return;
+    made.set(owners[index], [...(made.get(owners[index]) ?? []), index]);
   });
-  return calls.flatMap((call, index) => {
-    if (call.parent_call_id) return [];
+  const hung = (index: number): ToolCallView => {
     const nested = made.get(index);
-    return [nested ? { ...call, sub_calls: [...(call.sub_calls ?? []), ...nested] } : call];
-  });
+    return nested
+      ? { ...calls[index], sub_calls: [...(calls[index].sub_calls ?? []), ...nested.map(hung)] }
+      : calls[index];
+  };
+  return calls.flatMap((call, index) => call.parent_call_id ? [] : [hung(index)]);
 }

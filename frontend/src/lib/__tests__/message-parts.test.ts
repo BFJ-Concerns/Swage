@@ -104,6 +104,42 @@ describe("a turn's parts, built from its frames", () => {
     expect(startCall([], start("orphan", "nowhere"))).toEqual([]);
   });
 
+  it("holds a call made two levels down under the call that made it", () => {
+    let parts: MessagePart[] = [];
+    parts = startCall(parts, start("outer"));
+    parts = startCall(parts, start("middle", "outer"));
+    parts = startCall(parts, start("inner", "middle"));
+    parts = endCall(parts, end("inner", "middle"));
+
+    const middle = callsOf(parts)[0].sub_calls![0];
+    expect(middle.status).toBeNull();
+    expect(middle.sub_calls?.map((made) => [made.call_id, made.status])).toEqual([["inner", "success"]]);
+
+    parts = endCall(parts, end("middle", "outer"));
+
+    const [outer] = callsOf(parts);
+    expect(listed(parts)).toEqual(["outer:running"]);
+    expect(outer.sub_calls?.map((made) => [made.call_id, made.status])).toEqual([["middle", "success"]]);
+    expect(outer.sub_calls![0].sub_calls?.map((made) => made.call_id)).toEqual(["inner"]);
+  });
+
+  it("joins a call made two levels down to the latest call of its parent's id", () => {
+    let parts: MessagePart[] = [];
+    for (const round of [1, 2]) {
+      parts = startCall(parts, start("script"));
+      parts = startCall(parts, start("step", "script"));
+      if (round === 1) {
+        parts = endCall(parts, end("step", "script"));
+        parts = endCall(parts, end("script"));
+      }
+    }
+    parts = startCall(parts, start("deep", "step"));
+
+    const [first, second] = callsOf(parts);
+    expect(first.sub_calls![0].sub_calls).toBeUndefined();
+    expect(second.sub_calls![0].sub_calls?.map((made) => made.call_id)).toEqual(["deep"]);
+  });
+
   it("changes each call and leaves the passages", () => {
     const parts = startCall(appendText([], "Text."), start("a"));
 
@@ -167,6 +203,34 @@ describe("what a view draws for the parts", () => {
     ]);
 
     expect(nested.map((drawn) => drawn.sub_calls?.map((sub) => sub.call_id))).toEqual([["early"], ["late"]]);
+  });
+
+  it("nests a recorded call made two levels down under its own parent", () => {
+    const [outer, after] = nestCalls([
+      call("outer"), call("middle", "outer"), call("inner", "middle"), call("after"),
+    ]);
+
+    expect(outer.sub_calls?.map((sub) => sub.call_id)).toEqual(["middle"]);
+    expect(outer.sub_calls![0].sub_calls?.map((sub) => sub.call_id)).toEqual(["inner"]);
+    expect(after.sub_calls).toBeUndefined();
+  });
+
+  it("draws every call under a call that others were made under, at each depth", () => {
+    const [run] = drawingOf([
+      made("outer"), made("first", "outer"), made("deep", "first"), made("second", "outer"),
+    ]);
+
+    const [outer] = run.type === "tool_calls" ? callsOf(run.entries) : [];
+    expect(outer.sub_calls?.map((sub) => [sub.call_id, sub.sub_calls?.map((deep) => deep.call_id)])).toEqual([
+      ["first", ["deep"]],
+      ["second", undefined],
+    ]);
+  });
+
+  it("leaves out a call whose parent is not listed, and calls that only name each other", () => {
+    const nested = nestCalls([call("top"), call("lost", "nowhere"), call("a", "b"), call("b", "a")]);
+
+    expect(nested.map((drawn) => [drawn.call_id, drawn.sub_calls])).toEqual([["top", undefined]]);
   });
 
   it("keeps the calls a running call already holds", () => {
