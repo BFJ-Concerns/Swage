@@ -16328,11 +16328,14 @@
       "x-settings-save-route": "general"
     },
     "WebActionModules": {
-      "description": "Replacements selected for this conversation, by web action name.\nEach value is a base64 WebAssembly module. An absent name uses the\nbuilt-in action. Action inputs and results stay in the browser.",
+      "description": "Replacements selected for this conversation, by web action name.\nAn absent name uses the built-in. A string is the selected base64\nWebAssembly module. A null entry means the action is unavailable.\nAction inputs and results stay in the browser.",
       "properties": {
         "modules": {
           "additionalProperties": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "type": "object"
         }
