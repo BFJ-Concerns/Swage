@@ -149,6 +149,8 @@ function mockSurfacesStore(): SurfacesStore {
       return [];
     },
     listRead: "read",
+    selectedSurfaceId: surface.id,
+    activeRead: "read",
     libraryRead: "read",
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},

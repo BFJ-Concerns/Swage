@@ -63,6 +63,8 @@ function fakeStore(initial: SurfaceResponse) {
   const store = {
     surfaces: [{ id: initial.id, title: initial.title, updated_at: initial.updated_at }],
     listRead: "read" as ReadState,
+    selectedSurfaceId: initial.id,
+    activeRead: "read" as ReadState,
     libraryRead: "read" as ReadState,
     get activeSurface() {
       return activeState.current;
@@ -612,6 +614,20 @@ describe("surface workspace corrections", () => {
     component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
     flushSync();
   }
+  it.each([true, false])("offers to retry the selected surface (previous version available: %s)", (hasVersion) => {
+    const store = fakeStore(surface([]));
+    store.activeRead = "failed";
+    if (!hasVersion) store.setActive(null);
+    show(store);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      hasVersion ? "Showing the last version." : "Could not load this surface.",
+    );
+    expect(document.body.textContent).not.toContain("Choose a surface above");
+    expect(document.querySelector(".surface-head h3")?.textContent).toBe(hasVersion ? "Planning" : undefined);
+    button("Try again").click();
+    expect(store.openSurface).toHaveBeenCalledExactlyOnceWith(SURFACE_ID);
+  });
+
   it("keeps visible save labels and reviewable values with a preservation statement", async () => {
     show(fakeStore(surface([])));
     button("Save to library").click(); await settled();

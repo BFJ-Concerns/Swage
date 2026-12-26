@@ -12,12 +12,12 @@
 // refetches the shared catalogue the same way, so an entry saved by an agent
 // or from another session is offered here without a reload.
 //
-// The session's list and the catalogue are each kept as they were last read
+// The open surface, session list and catalogue are kept as last read
 // (`keptRead`, in `kept-read.ts`): a read that settles late never replaces a
 // newer one, a view can tell a list that is empty from one that could not be
 // read, and a read that failed is made again without anyone asking.
 
-import { fromStore, writable } from "svelte/store";
+import { fromStore, get, writable } from "svelte/store";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 import type { SurfaceSummary } from "../protocol/SurfaceSummary";
@@ -33,7 +33,10 @@ export interface SurfacesStore {
   readonly surfaces: SurfaceSummary[];
   /** Whether the session's surfaces are known, so an empty list can be told from an unread one. */
   readonly listRead: ReadState;
+  /** The choice survives a failed first read, so the person can retry it. */
+  readonly selectedSurfaceId: string | null;
   readonly activeSurface: SurfaceResponse | null;
+  readonly activeRead: ReadState;
   /** The library's catalogue: names, descriptions and tags, never content. */
   readonly library: LibraryEntrySummary[];
   /** Whether the catalogue is known. */
@@ -109,13 +112,20 @@ export interface SurfacesStoreOptions {
 }
 
 export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesStore {
-  const activeSurfaceStore = writable<SurfaceResponse | null>(null);
-  const activeSurfaceState = fromStore(activeSurfaceStore);
+  const selection = writable<string | null>(null);
+  const selected = fromStore(selection);
+  const active = keptRead<SurfaceResponse | null>(null);
   const list = keptRead<SurfaceSummary[]>([]);
   const catalogue = keptRead<LibraryEntrySummary[]>([]);
 
   let currentSessionId: string | null = null;
-  let selectedId: string | null = null;
+
+  // A retry and every outstanding answer belong to just one selection.
+  function select(id: string | null): void {
+    if (id === get(selection)) return;
+    active.reset();
+    selection.set(id);
+  }
 
   // Make `sessionId` the session whose surfaces are on show. A switch
   // closes the previous session's surface — the pane must never leave
@@ -123,23 +133,22 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   // until the new session's has been read.
   function turnTo(sessionId: string): void {
     if (currentSessionId === sessionId) return;
-    if (currentSessionId !== null) {
-      selectedId = null;
-      activeSurfaceStore.set(null);
-    }
+    select(null);
     currentSessionId = sessionId;
     list.reset();
   }
 
-  // A delayed open or a refresh after a write must not undo a later choice.
-  function showSelected(surface: SurfaceResponse): void {
-    if (surface.id !== selectedId) return;
-    if (currentSessionId !== null && surface.session_id !== currentSessionId) return;
-    activeSurfaceStore.set(surface);
-  }
-
+  // A write can finish after the person has moved on. Never let its
+  // reread replace the new selection or cancel that selection's retry.
   async function refreshActive(surfaceId: string): Promise<void> {
-    showSelected(await surfacesApi.getSurface(surfaceId));
+    if (surfaceId !== get(selection)) return;
+    await active.read(async () => {
+      const surface = await surfacesApi.getSurface(surfaceId);
+      if (surface.id !== surfaceId || (currentSessionId !== null && surface.session_id !== currentSessionId)) {
+        throw new Error("The reply did not contain the selected surface.");
+      }
+      return surface;
+    });
   }
 
   // Read the list of the session on show; a session that is not on show has
@@ -160,8 +169,8 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   // Signals were missed, and one of them may have been the only word of a
   // change to the open surface, its session's list or the shared catalogue.
   function rereadAll(): void {
-    const active = activeSurfaceState.current;
-    if (active) void refreshActive(active.id).catch(() => {});
+    const id = get(selection);
+    if (id) void refreshActive(id);
     if (currentSessionId) void refreshList(currentSessionId);
     void refreshLibrary();
   }
@@ -181,13 +190,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     }
     if (event.type !== "surface_updated") return;
     // Refetch rather than patch: the event carries identity, not content.
-    const active = activeSurfaceState.current;
-    if (active && active.id === event.surface_id) {
-      void refreshActive(active.id).catch(() => {
-        // A failed refresh leaves the last-known surface; the next signal or
-        // manual open retries.
-      });
-    }
+    void refreshActive(event.surface_id);
     if (currentSessionId) void refreshList(currentSessionId);
   }
 
@@ -205,8 +208,14 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     get listRead() {
       return list.state;
     },
+    get selectedSurfaceId() {
+      return selected.current;
+    },
+    get activeRead() {
+      return active.state;
+    },
     get activeSurface() {
-      return activeSurfaceState.current;
+      return active.current;
     },
     get library() {
       return catalogue.current;
@@ -226,14 +235,18 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     },
 
     async openSurface(surface): Promise<void> {
-      selectedId = typeof surface === "string" ? surface : surface.id;
-      if (typeof surface === "string") await refreshActive(surface);
-      else showSelected(surface);
+      if (typeof surface === "string") {
+        select(surface);
+        await refreshActive(surface);
+      } else {
+        if (currentSessionId !== null && surface.session_id !== currentSessionId) return;
+        select(surface.id);
+        await active.read(async () => surface);
+      }
     },
 
     closeSurface(): void {
-      selectedId = null;
-      activeSurfaceStore.set(null);
+      select(null);
     },
 
     async createSurface(
@@ -339,6 +352,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
 
     stopListening(): void {
       channel.close();
+      active.release();
       list.release();
       catalogue.release();
     },

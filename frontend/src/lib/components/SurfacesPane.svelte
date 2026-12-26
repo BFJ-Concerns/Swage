@@ -10,7 +10,7 @@
   the pane opens the one the URL names and reports the one the person opens.
 -->
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
@@ -90,11 +90,7 @@
   async function reportAndRefreshFailure(error: unknown, surfaceId: string): Promise<void> {
     if (store.activeSurface?.id !== surfaceId) return;
     moduleError = error instanceof Error ? error.message : "The change was not applied.";
-    try {
-      await store.openSurface(surfaceId);
-    } catch {
-      // The failure message already shows; the next signal or open retries.
-    }
+    await store.openSurface(surfaceId);
   }
   // The module whose note the user is currently composing, if any.
   let annotatingModuleId = $state<string | null>(null);
@@ -136,7 +132,7 @@
   // what there is, and the address is corrected when the user opens one.
   $effect(() => {
     const wanted = routedSurfaceId;
-    if (!wanted || store.activeSurface?.id === wanted) return;
+    if (!wanted || untrack(() => store.selectedSurfaceId) === wanted) return;
     if (!store.surfaces.some((surface) => surface.id === wanted)) return;
     void store.openSurface(wanted);
   });
@@ -264,7 +260,7 @@
     if (!title || creating) return;
     const revision = sessionRevision;
     const previousRoute = routedSurfaceId;
-    const previousSurface = store.activeSurface?.id;
+    const previousSurface = store.selectedSurfaceId;
     creating = true;
     adding = true;
     createError = null;
@@ -283,7 +279,7 @@
     newTitle = "";
     newEntryId = "";
     adding = false;
-    if (previousRoute !== routedSurfaceId || previousSurface !== store.activeSurface?.id) return;
+    if (previousRoute !== routedSurfaceId || previousSurface !== store.selectedSurfaceId) return;
     void store.openSurface(created);
     onOpenSurface?.(created.id);
   }
@@ -450,7 +446,7 @@
           <button
             type="button"
             class="surface-tab reactive"
-            aria-current={store.activeSurface?.id === surface.id ? "page" : undefined}
+            aria-current={store.selectedSurfaceId === surface.id ? "page" : undefined}
             onclick={() => open(surface.id)}
           >{surface.title}</button>
         </li>
@@ -473,6 +469,16 @@
   {:else if store.surfaces.length === 0 && store.listRead === "pending"}
     <div class="list-state">
       <p class="create-lead" role="status">Loading surfaces…</p>
+    </div>
+  {/if}
+
+  {#if store.selectedSurfaceId && store.activeRead === "failed"}
+    {@const selected = store.selectedSurfaceId}
+    <div class="list-state">
+      <p class="notice error" role="alert">
+        <span>{store.activeSurface ? "Could not refresh this surface. Showing the last version." : "Could not load this surface."}</span>
+        <button type="button" class="text-btn" onclick={() => void store.openSurface(selected)}>Try again</button>
+      </p>
     </div>
   {/if}
 
@@ -716,7 +722,9 @@
         </article>
       {/each}
       <button type="button" class="btn small quiet append" onclick={() => void appendModule()}><Icon name="plus" size={0.75} /><span>Add module</span></button>
-    {:else if store.surfaces.length > 0}
+    {:else if store.selectedSurfaceId && store.activeRead === "pending"}
+      <p class="empty" role="status">Loading surface…</p>
+    {:else if !store.selectedSurfaceId && store.surfaces.length > 0}
       <p class="empty">Choose a surface above to open it.</p>
     {/if}
   </section>
