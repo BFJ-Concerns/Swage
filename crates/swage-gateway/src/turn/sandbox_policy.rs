@@ -6,7 +6,8 @@
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
 //! given. It derives again as well where a path the policy opens has come to
-//! lead somewhere else, which no change to the record tells of. Where the
+//! lead somewhere else, or a folder it had to leave out has been made, which no
+//! change to the record tells of. Where the
 //! derivation comes out different, [`TurnSandbox`] starts a sandbox under the
 //! new policy, records the change as a `sandbox_policy_changed` audit event
 //! on the turn, puts the new sandbox in the old one's place and shuts the old
@@ -97,6 +98,9 @@ impl PolicySource {
         let roots = PolicyRoots::from_environment(&state.config_root)?;
         let placement = state.provider_call_placement_file.as_deref();
         let (folders, access) = self.access.folders().await;
+        // Before the policy looks, so that one made meanwhile is derived for
+        // again.
+        let absent = absent_from(&folders);
         let mut policy = build_sandbox_config_with_placement(
             agent_config,
             Some(&folders),
@@ -119,6 +123,7 @@ impl PolicySource {
         policy.refused_ports.extend(state.gateway_port);
         Ok(Derived {
             places: places_told_by(&policy, &folders.read_only_limits),
+            absent,
             reach: policy,
         })
     }
@@ -206,6 +211,7 @@ fn shut_what_waits(
 struct Derived {
     reach: swage_sandbox::SandboxConfig,
     places: Vec<Place>,
+    absent: Vec<std::path::PathBuf>,
 }
 
 /// A path the record names, and where it led when the policy was derived.
@@ -295,11 +301,30 @@ fn places_told_by(
         .collect()
 }
 
+/// The folders the record names that are not there. No policy can open one, or
+/// hold it read-only, until something makes it.
+fn absent_from(folders: &super::TrustedWorkspacePolicy) -> Vec<std::path::PathBuf> {
+    folders
+        .active_workspace
+        .iter()
+        .chain(&folders.attachments)
+        .map(|workspace| &workspace.path)
+        .chain(folders.missing.iter().map(|missing| &missing.path))
+        .chain(&folders.read_only_limits)
+        .chain(folders.remembered_locations.iter().map(|(path, _)| path))
+        .filter(|path| !path.exists())
+        .cloned()
+        .collect()
+}
+
 /// The policy and the sandbox a turn's calls run in, as last derived.
 struct Live {
     /// The paths the policy rests on, as they led when it was derived
     /// ([`places_told_by`]).
     places: Vec<Place>,
+    /// The folders the policy leaves out until they are there
+    /// ([`absent_from`]).
+    absent: Vec<std::path::PathBuf>,
     /// The sockets of hidden places the sandbox was started with
     /// ([`swage_sandbox::reopened_sockets`]).
     shown_sockets: Vec<swage_sandbox::ShownSocket>,
@@ -312,16 +337,18 @@ struct Live {
 }
 
 impl Live {
-    /// Whether every path the policy rests on still leads where it did, and
-    /// the listed folders hold the sockets they held. Nothing tells of a
-    /// folder replaced by a link, and a process started under the policy
-    /// would be given wherever the link leads; nor of a service that starts
-    /// to listen, or starts again, in a folder a command sees nothing but
-    /// the sockets of.
+    /// Whether every path the policy rests on still leads where it did, the
+    /// folders it left out are still not there, and the listed folders hold
+    /// the sockets they held. Nothing tells of a folder replaced by a link,
+    /// and a process started under the policy would be given wherever the
+    /// link leads; nor of a folder that is made, as a file tool makes the one
+    /// it was given to write in; nor of a service that starts to listen, or
+    /// starts again, in a folder a command sees nothing but the sockets of.
     fn is_where_it_was(&self) -> bool {
         self.places
             .iter()
             .all(|place| led_elsewhere(&place.path) == place.led_to)
+            && !self.absent.iter().any(|path| path.exists())
             && self.shown_sockets == swage_sandbox::reopened_sockets(self.policy.sandbox())
     }
 }
@@ -384,7 +411,11 @@ impl TurnSandbox {
         // Read before the record is, so a change made while this derivation
         // reads leaves the turn behind the count and it derives again.
         let revision = grants.revision();
-        let Derived { reach, places } = source.derive().await?;
+        let Derived {
+            reach,
+            places,
+            absent,
+        } = source.derive().await?;
         let policy = Arc::new(source.policy(reach).await?);
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         let build = build_turn_sandbox(
@@ -403,6 +434,7 @@ impl TurnSandbox {
             runs_tools: build.sandbox.is_some(),
             live: Some(RwLock::new(Live {
                 places,
+                absent,
                 shown_sockets,
                 revision,
                 policy,
@@ -526,7 +558,11 @@ impl TurnSandbox {
                 message: "the turn's sandbox has shut down".into(),
             });
         }
-        let Derived { reach, places } = self.source.derive().await?;
+        let Derived {
+            reach,
+            places,
+            absent,
+        } = self.source.derive().await?;
         let same_reach = same_reach(&reach, current.policy.reach());
         let policy = if same_reach {
             Arc::clone(&current.policy)
@@ -536,6 +572,7 @@ impl TurnSandbox {
         let shown_sockets = swage_sandbox::reopened_sockets(policy.sandbox());
         if same_reach && shown_sockets == current.shown_sockets {
             current.places = places;
+            current.absent = absent;
             current.revision = revision;
             return Ok(());
         }
@@ -575,6 +612,7 @@ impl TurnSandbox {
         }
         let replaced = std::mem::replace(&mut current.sandbox, build.sandbox);
         current.places = places;
+        current.absent = absent;
         current.shown_sockets = shown_sockets;
         current.policy = policy;
         current.revision = revision;
@@ -945,28 +983,33 @@ mod tests {
         let (project, reference) = (root.join("project"), root.join("reference"));
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&reference).unwrap();
+        let kept = project.join("kept");
+        std::fs::create_dir(&kept).unwrap();
         let config = sandboxed_turn_config();
         let (state, topic_id) = sandboxed_gateway(&root, config.clone(), vec![]).await;
         attach_working_folder(&state, topic_id, &project, &["read", "write"]).await;
         let attachments = WorkspaceAttachmentService::from_state(state.clone());
-        let attached = attachments
-            .attach_workspace(
-                topic_id,
-                CreateWorkspaceAttachmentRequest {
-                    path: reference.to_string_lossy().into_owned(),
-                    label: None,
-                    set_as_default: false,
-                    active_session_id: None,
-                    permissions: vec!["read".into()],
-                },
-            )
-            .await
-            .unwrap();
-        state
-            .storage
-            .set_workspace_trust(attached.id, false)
-            .await
-            .unwrap();
+        for folder in [&reference, &kept] {
+            let attached = attachments
+                .attach_workspace(
+                    topic_id,
+                    CreateWorkspaceAttachmentRequest {
+                        path: folder.to_string_lossy().into_owned(),
+                        label: None,
+                        set_as_default: false,
+                        active_session_id: None,
+                        permissions: vec!["read".into()],
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .storage
+                .set_workspace_trust(attached.id, false)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_dir(&kept).unwrap();
         let source = PolicySource {
             credentials: crate::git_credential::CredentialServer::start(
                 state.storage.clone(),
@@ -1005,6 +1048,12 @@ mod tests {
         std::os::unix::fs::symlink(&again, &reference).unwrap();
         let policy = sandbox.policy().await.unwrap().unwrap();
         assert!(policy.reach().read_only_paths.contains(&again));
+
+        // One that was not there is held read-only once something makes it.
+        assert!(!policy.reach().read_only_paths.contains(&kept));
+        std::fs::create_dir(&kept).unwrap();
+        let policy = sandbox.policy().await.unwrap().unwrap();
+        assert!(policy.reach().read_only_paths.contains(&kept));
     }
 
     /// A worker's worktree hangs off the data root as that is configured,

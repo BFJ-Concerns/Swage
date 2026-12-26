@@ -699,6 +699,35 @@ async fn a_file_tool_names_a_folder_to_write_in_and_reads_without_naming() {
     turn.end().await;
 }
 
+/// The sandbox can open only what is there, so it opens a folder a file tool
+/// makes once the tool has made it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_a_file_tool_made_is_open_to_the_commands_after_it() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let outside = tempfile::tempdir_in(turn.notes.parent().unwrap()).unwrap();
+    let made = outside.path().canonicalize().unwrap().join("made");
+    let write = json!({
+        "path": made.join("a"),
+        "content": "written",
+        "needs": [format!("folder:{}", made.display())],
+    });
+    turn.call("file_write", write).await.unwrap();
+
+    let after = |folder: &std::path::Path| {
+        let file = folder.join("b");
+        json!({ "command": format!("echo written > '{}'", file.display()) })
+    };
+    let ran = turn.call("shell", after(&made)).await.unwrap();
+    assert_eq!(ran["success"], true, "{ran}");
+    assert!(made.join("b").exists());
+    // The folder it is in was not given.
+    let ran = turn.call("shell", after(outside.path())).await.unwrap();
+    assert_eq!(ran["success"], false, "{ran}");
+    turn.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_strict_run_s_file_tools_ask_in_the_call() {
     let once: fn() -> _ = || Ok(AnswerScope::Once);
