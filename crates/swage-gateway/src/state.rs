@@ -34,6 +34,17 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// The conversation turn that asked the gateway to restart, recorded so
+/// shutdown completes that turn cleanly and startup announces that Swage is
+/// back on its thread.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RestartRequester {
+    pub(crate) session_id: Uuid,
+    pub(crate) thread_id: Uuid,
+    pub(crate) turn_id: Uuid,
+    pub(crate) agent_id: String,
+}
+
 /// Endpoint limits shared by turn-specific adapters until the live provider
 /// is replaced. In-flight adapters retain the old connection's generation.
 #[derive(Default)]
@@ -455,6 +466,9 @@ pub struct GatewayState {
     /// wakes their tokens: each turn it cuts off then records itself
     /// interrupted, with this reason, in the same write as its partial reply.
     pub(crate) turn_interruption: Arc<std::sync::OnceLock<String>>,
+    /// The turn that asked for a gateway restart, set before shutdown stops
+    /// turns so that turn completes cleanly rather than ending interrupted.
+    pub(crate) restart_completing_turn: Arc<std::sync::OnceLock<Uuid>>,
 
     /// Record writes a stopped turn leaves running on their own once the
     /// work that started them was dropped; shutdown waits for them, so the
@@ -517,6 +531,8 @@ pub struct GatewayState {
     pub(crate) fresh_start: Option<Arc<crate::startup::FreshStart>>,
     /// Whether the stop under way is to be followed by a fresh start.
     restart_asked: Arc<AtomicBool>,
+    /// The agent turn that requested a restart, where one did.
+    restart_requester: Arc<Mutex<Option<RestartRequester>>>,
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
@@ -745,6 +761,7 @@ impl AppState {
             queue_takes_stopped: CancellationToken::new(),
             turn_endings_sealed: CancellationToken::new(),
             turn_interruption: Default::default(),
+            restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
@@ -767,6 +784,7 @@ impl AppState {
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             fresh_start: None,
             restart_asked: Arc::new(AtomicBool::new(false)),
+            restart_requester: Arc::new(Mutex::new(None)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
@@ -844,6 +862,36 @@ impl AppState {
         // Failing to send means no page is connected to be told.
         let _ = self.broadcast.send(ServerEvent::Shutdown { reason });
         self.shutdown_signal.cancel();
+    }
+
+    /// Begin a graceful restart. Connected views receive `ServerEvent::Shutdown`
+    /// once `shutdown_active_turns` finishes settling running turns, so a turn
+    /// that asked for the restart can deliver its clean completion first.
+    pub(crate) fn begin_restart(&self) {
+        self.restart_asked.store(true, Ordering::SeqCst);
+        self.shutdown_signal.cancel();
+    }
+
+    /// Record the agent turn that requested a gateway restart.
+    pub(crate) fn set_restart_requester(&self, requester: RestartRequester) {
+        let _ = self.restart_completing_turn.set(requester.turn_id);
+        *self
+            .restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(requester);
+    }
+
+    /// The agent turn that requested a gateway restart, if any.
+    pub(crate) fn restart_requester(&self) -> Option<RestartRequester> {
+        self.restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Whether `turn_id` is the turn that requested the restart under way.
+    pub(crate) fn is_restart_completing_turn(&self, turn_id: Uuid) -> bool {
+        self.restart_completing_turn.get() == Some(&turn_id)
     }
 
     /// Whether the stop under way is to be followed by a fresh start.

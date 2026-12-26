@@ -1847,13 +1847,43 @@ describe("a message the page could not send", () => {
 });
 
 describe("gateway shutdown", () => {
-  it("settles an unanswered request as interrupted, as the gateway records it", () => {
+  it("settles an accepted unanswered request as interrupted, as the gateway records it", () => {
     const conv = createMockConversationStore();
     const settleUnansweredRequest = vi.fn();
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("question");
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
     store.handleServerEvent({ type: "shutdown", reason: "admin shutdown request" });
-    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
+    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: "root-1" }, "test-conversation");
+  });
+
+  it("keeps an unacknowledged first message instead of marking it interrupted when shutdown arrives first", () => {
+    const conv = createMockConversationStore();
+    const settleUnansweredRequest = vi.fn();
+    const discardOptimisticRequest = vi.fn();
+    const kept = new Map<string, KeptSend>();
+    const store = createStreamingStore({
+      conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    store.startTurn("sent while shutting down");
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+
+    store.handleServerEvent({ type: "shutdown", reason: "gateway shutdown signal" });
+
+    expect(settleUnansweredRequest).not.toHaveBeenCalled();
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.turnError).toBeNull();
+    expect(store.isStreaming).toBe(false);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({
+      client_id: clientId,
+      content: "sent while shutting down",
+      state: "written",
+    }));
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "sent while shutting down" }),
+    ]);
   });
 
   it("keeps a partial reply as interrupted", () => {
@@ -2198,7 +2228,7 @@ describe("a sent message, until the gateway answers for it", () => {
       type: "message_refused", client_id: lastSent(), code: "request_failed", message: "The chosen model is switched off.",
     }, "conv-1");
     expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId: lastSent(), conversationId: "conv-1", threadId: null }]);
   });
 
   it("holds the connection for the turn a follow-up starts before letting go of it for the follow-up", () => {
@@ -2237,7 +2267,7 @@ describe("a sent message, until the gateway answers for it", () => {
       client_id: clientId, content: "Lost on the way", thread_id: null,
       unconfirmed: "This message did not arrive: Swage has no record of it.",
     })]);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId, conversationId: "conv-1", threadId: null }]);
 
     expect(store.clearUnconfirmedSend!(clientId)).toBe(true);
     expect(store.givenBackIn).toEqual([]);
@@ -2335,7 +2365,7 @@ describe("a sent message, until the gateway answers for it", () => {
     kept.set("returned", { ...send, client_id: "returned", content: "Refused before the reload", state: "returned" });
     store.startTurn("Waiting for a connection");
     expect(kept.has(lastSent())).toBe(true);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
     store.forgetSends("conv-1");
 
@@ -2351,5 +2381,100 @@ describe("a sent message, until the gateway answers for it", () => {
     }, "conv-1");
     expect(store.givenBackIn).toEqual([]);
     expect(kept.size).toBe(0);
+  });
+
+  it("keeps an unacknowledged first message when another turn is replayed so a following refusal is still shown", () => {
+    const { store, conversationStore, kept, lastSent } = conversation(true);
+    store.startTurn("First message racing a replay");
+    const clientId = lastSent();
+    expect(kept.has(clientId)).toBe(true);
+
+    // Another turn is replayed before the gateway answers for this send.
+    store.handleServerEvent({ type: "turn_replay_started", turn_id: "other-turn" }, "conv-1");
+    store.handleServerEvent({
+      type: "turn_started", turn_id: "other-turn", thread_id: "root-1", client_id: "other-client",
+    }, "conv-1");
+    store.handleServerEvent({ type: "turn_replay_ended", turn_id: "other-turn" }, "conv-1");
+
+    expect(conversationStore.discardOptimisticRequest).toHaveBeenCalledWith(clientId, "conv-1");
+    expect(kept.has(clientId)).toBe(true);
+
+    // The gateway then refuses the first message: it must still be given back.
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "Model switched off.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").refusedSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "First message racing a replay", reason: "Model switched off." }),
+    ]);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({ state: "returned", reason: "Model switched off." }));
+  });
+
+  it("preserves retry_of across kept sends, refusals, and unconfirmed sends", () => {
+    const { store, kept, lastSent } = conversation(true);
+    store.startTurn({ content: "Try this again", retry_of: "failed-turn-7" });
+    const clientId = lastSent();
+    expect(kept.get(clientId)?.retry_of).toBe("failed-turn-7");
+
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, retry_of: "failed-turn-7" }),
+    ]);
+
+    const taken = store.takeUpKeptSends([{
+      client_id: "refused-retry",
+      conversation_id: "conv-1",
+      thread_id: null,
+      content: "Retry refused",
+      retry_of: "failed-turn-8",
+      timestamp: "2026-12-26T00:00:00Z",
+      state: "returned",
+      reason: "Model switched off.",
+    }]);
+    expect(taken).toEqual([]);
+    expect(store.streamFor("conv-1").refusedSends).toEqual([
+      expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" }),
+    ]);
+  });
+
+  it("places a message sent while a follow-up is already queued after the queue rather than ahead of it", () => {
+    const conversationStore = {
+      activeConversation: {
+        id: "conv-1",
+        root_thread_id: "root-1",
+        messages: [],
+        queued: [{
+          id: "queued-1",
+          client_id: "client-q1",
+          thread_id: "root-1",
+          origin: "user" as const,
+          content: "Queued before restart",
+          queued_at: "2026-12-26T00:00:01Z",
+        }],
+      },
+      activeThreadId: null as string | null,
+      appendOptimisticUserMessage: vi.fn(),
+      appendAssistantMessage: vi.fn(),
+      discardOptimisticRequest: vi.fn(),
+    };
+    const connection = { sendMessage: vi.fn(() => false), setStreamActive: vi.fn(), setAwaitingAnswer: vi.fn() };
+    const store = createStreamingStore({ conversationStore, connectionStore: connection });
+
+    store.startTurn("Sent while restarting");
+
+    expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ content: "Sent while restarting" }),
+    ]);
+  });
+
+  it("clears a live gateway_shutdown error when the conversation reconnects", () => {
+    const { store, lastSent } = conversation(true);
+    store.startTurn("Running when gateway restarted");
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    store.handleServerEvent({ type: "shutdown", reason: "the gateway is restarting" }, "conv-1");
+    expect(store.streamFor("conv-1").turnError).toEqual({ code: "gateway_shutdown", message: "the gateway is restarting" });
+
+    store.clearShutdownError("conv-1");
+    expect(store.streamFor("conv-1").turnError).toBeNull();
   });
 });

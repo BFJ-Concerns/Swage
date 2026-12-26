@@ -620,23 +620,36 @@ stores none of it.
 `GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
 admitted request: a name for the install and its token together, derived
 one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
-its store under that name and clears a store kept under another before
-reading it, so a browser shows what it kept only to the install and pairing
-it was written under. Redeeming a pairing code in the page deletes the
-store. Absent `kept_for`, or where the browser refuses storage, the page
-keeps the same things in memory until it is closed.
+its store under that name, clears a store kept under another before
+reading it, and re-checks ownership inside every read and write transaction
+so a tab left open on an earlier install never writes into another's storage.
+A small synchronous `localStorage` write-ahead journal (`swage-kept-pending`)
+records pending puts and deletes until their IndexedDB transactions commit
+and replays them on open, so a cleared draft does not reappear after an
+immediate reload. Redeeming a pairing code in the page deletes the store
+and journal. Absent `kept_for`, or where the browser refuses storage, the
+page keeps the same things in memory until it is closed.
 
 - **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
   conversation, shared by its threads, and one for the session not yet
   started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
-  A component that takes a secret does not use this store.
-- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
-  from the send until a frame naming its `client_id` accounts for it. Its
-  `state` is `waiting` before it is written to a socket, `written` after,
-  and `returned` once it is given back with a reason. On load, `waiting`
-  becomes a returned message and is not sent; `written` is looked for by
-  `client_id` in its thread's record, and shown as not sent where an idle
-  record lacks it.
+  Each conversation carries a local revision so a stale cross-tab read
+  never resurrects a deleted draft. A component that takes a secret does
+  not use this store.
+- **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
+  `sent:<client_id>`): one ledger decides when a kept message may be
+  forgotten — only when the gateway accounts for its `client_id`, when the
+  person takes it back into their draft, clears it, or sends it again, or
+  when its conversation is confirmed deleted. Neither a `shutdown` frame
+  before acknowledgement nor another turn replaying drops a kept send.
+  Its `state` is `waiting` before it is written to a socket, `written`
+  after, `unconfirmed` once an idle record lacks it, and `returned` once
+  given back with a reason; `retry_of` is preserved across refusals and
+  resends. Notices are tracked per message and thread. On load, startup
+  verifies kept sends per conversation in the background so one slow read
+  never blocks the page; `waiting` becomes a returned message and is not
+  sent, and `written` is looked for by `client_id` in its thread's record
+  and re-checked on `session_updated` once a working conversation finishes.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
@@ -2193,7 +2206,11 @@ A `--host` or `--port` given then still applies; one left out is read again from
 `service.json` (`swage gateway set-defaults`), so a value saved since applies.
 A gateway set to port `0` listens again on the port it had, unless something
 else has taken it.
-A stop asked for meanwhile is a stop.
+A stop asked for meanwhile is a stop. When an agent called `restart_gateway`,
+that turn completes cleanly without a fault during shutdown (other running
+turns are interrupted as usual), and once the fresh gateway starts it posts
+one confirmation line ("Swage restarted and is running.") to that
+conversation's thread from `restart-notice.json` and removes the file.
 
 ## Recovery exports
 

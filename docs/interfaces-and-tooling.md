@@ -662,10 +662,12 @@ it:
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
 - **not sent** beside a message means it was written to a connection that
-  was lost, and Swage has no record of it. **Send again** sends it, and
-  **Clear** removes it.
-- Where this happens in a session you have since left, a notice says that
-  a message there did not go, and **Open the session** takes you to it.
+  was lost (including during a gateway shutdown), and Swage has no record of
+  it. **Send again** sends it, and **Clear** removes it.
+- Where this happens in a session or branch you have since left, a notice
+  says that a message there did not go, and **Open the session** or **Open
+  the branch** takes you to it. Each given-back message has its own notice,
+  so dismissing one does not hide another.
 
 After a reload, a message that had not gone is back in the message box
 with the reason, and is not sent for you. One that may have gone is looked

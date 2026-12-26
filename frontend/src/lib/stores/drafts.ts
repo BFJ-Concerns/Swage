@@ -39,6 +39,19 @@ const PICTURES = "draft-pictures:";
 
 const all = writable<ReadonlyMap<string, Draft>>(new Map());
 let shelf: Shelf | null = null;
+// Conversations changed (written or discarded) on this page before
+// `keepDrafts` finished reading storage: their local state wins over
+// whatever was on disk before.
+const touchedLocally = new Set<string>();
+// Monotonic per-conversation revision: prevents an older async cross-tab
+// read from overwriting a newer local or remote change (such as a delete).
+const revisions = new Map<string, number>();
+
+function bumpRevision(conversation: string): number {
+  const next = (revisions.get(conversation) ?? 0) + 1;
+  revisions.set(conversation, next);
+  return next;
+}
 
 /** Every draft in hand, by the conversation it belongs to. */
 export const drafts: Readable<ReadonlyMap<string, Draft>> = { subscribe: all.subscribe };
@@ -48,25 +61,39 @@ export function draftOf(held: ReadonlyMap<string, Draft>, conversation: string):
   return held.get(conversation) ?? NOTHING;
 }
 
+/** Conversation IDs currently holding a draft (excluding the unstarted session). */
+export function draftConversationIds(): string[] {
+  return [...get(all).keys()].filter((id) => id !== UNSTARTED_SESSION);
+}
+
 function hasNothing(draft: Draft): boolean {
   return draft.text === "" && draft.pictures.length === 0;
 }
 
 // The text and the pictures are kept apart, so that a keystroke does not
-// write the pictures again.
+// write the pictures again. Clearing both removes both in one transaction
+// where the shelf supports it, so another tab never sees a half-deleted draft.
 function change(conversation: string, next: Draft): void {
   const before = draftOf(get(all), conversation);
+  touchedLocally.add(conversation);
+  bumpRevision(conversation);
   all.update((held) => {
     const updated = new Map(held);
     if (hasNothing(next)) updated.delete(conversation);
     else updated.set(conversation, next);
     return updated;
   });
-  if (next.text !== before.text) {
+  const textChanged = next.text !== before.text;
+  const picturesChanged = next.pictures !== before.pictures;
+  if (textChanged && picturesChanged && !next.text && !next.pictures.length && shelf?.removeMany) {
+    shelf.removeMany([TEXT + conversation, PICTURES + conversation]);
+    return;
+  }
+  if (textChanged) {
     if (next.text) shelf?.put(TEXT + conversation, next.text);
     else shelf?.remove(TEXT + conversation);
   }
-  if (next.pictures !== before.pictures) {
+  if (picturesChanged) {
     if (next.pictures.length) shelf?.put(PICTURES + conversation, next.pictures);
     else shelf?.remove(PICTURES + conversation);
   }
@@ -94,6 +121,24 @@ export function removeDraftPictures(conversation: string, ids: readonly string[]
 }
 
 /**
+ * Append text and pictures to `conversation`'s draft, after what is already
+ * written there.
+ */
+export function appendToDraft(
+  conversation: string,
+  text: string,
+  pictures: readonly { name: string; url: string }[] = [],
+): void {
+  if (!text && pictures.length === 0) return;
+  const standing = draftOf(get(all), conversation);
+  const nextText = [standing.text, text].filter(Boolean).join("\n\n");
+  const nextPictures = pictures.length
+    ? [...standing.pictures, ...pictures.map((picture) => ({ id: randomUuid(), ...picture }))]
+    : standing.pictures;
+  change(conversation, { text: nextText, pictures: nextPictures });
+}
+
+/**
  * Put what `from` holds after what `to` holds, and leave `from` empty: the
  * person's words go where the person now is.
  */
@@ -111,6 +156,19 @@ export function moveDraft(from: string, to: string): void {
 }
 
 export function discardDraft(conversation: string): void {
+  const before = draftOf(get(all), conversation);
+  if (hasNothing(before)) {
+    // Still record local touch & bump revision so a pending storage load or
+    // stale cross-tab read cannot resurrect what was just discarded.
+    touchedLocally.add(conversation);
+    bumpRevision(conversation);
+    if (shelf?.removeMany) shelf.removeMany([TEXT + conversation, PICTURES + conversation]);
+    else {
+      shelf?.remove(TEXT + conversation);
+      shelf?.remove(PICTURES + conversation);
+    }
+    return;
+  }
   change(conversation, NOTHING);
 }
 
@@ -135,9 +193,10 @@ function conversationOf(key: string): string | null {
 
 /**
  * Take up the drafts this browser kept, and keep every change from now on.
- * A draft begun on the page before they were read stays as it is. One that
- * another tab changes afterwards is read again, so that a tab opened
- * beside this one has what was written here.
+ * A draft begun or discarded on the page before they were read stays as it is.
+ * One that another tab changes afterwards is read again, so that a tab opened
+ * beside this one has what was written here, without an older read ever
+ * overwriting a newer change or deletion.
  */
 export async function keepDrafts(on: Shelf): Promise<void> {
   const kept = await on.entries();
@@ -153,15 +212,34 @@ export async function keepDrafts(on: Shelf): Promise<void> {
   all.update((held) => {
     const merged = new Map(held);
     for (const [conversation, draft] of read) {
-      if (!merged.has(conversation) && !hasNothing(draft)) merged.set(conversation, draft);
+      if (!touchedLocally.has(conversation) && !merged.has(conversation) && !hasNothing(draft)) {
+        merged.set(conversation, draft);
+      }
     }
     return merged;
   });
   shelf = on;
+  // Flush any drafts discarded before `shelf` was attached so they do not
+  // survive on disk.
+  for (const conversation of touchedLocally) {
+    const current = draftOf(get(all), conversation);
+    if (hasNothing(current)) {
+      if (on.removeMany) on.removeMany([TEXT + conversation, PICTURES + conversation]);
+      else {
+        on.remove(TEXT + conversation);
+        on.remove(PICTURES + conversation);
+      }
+    } else {
+      if (current.text) on.put(TEXT + conversation, current.text);
+      if (current.pictures.length) on.put(PICTURES + conversation, current.pictures);
+    }
+  }
   on.onChangedElsewhere((key) => {
     const conversation = conversationOf(key);
     if (conversation === null) return;
+    const revision = bumpRevision(conversation);
     void Promise.all([on.get(TEXT + conversation), on.get(PICTURES + conversation)]).then(([text, pictures]) => {
+      if (revisions.get(conversation) !== revision) return;
       const draft = { text: keptText(text), pictures: keptPictures(pictures) };
       all.update((held) => {
         const updated = new Map(held);
@@ -178,5 +256,7 @@ export async function keepDrafts(on: Shelf): Promise<void> {
 /** Forget every draft and stop keeping them: for a test's clean start. */
 export function forgetDraftsForTest(): void {
   all.set(new Map());
+  touchedLocally.clear();
+  revisions.clear();
   shelf = null;
 }

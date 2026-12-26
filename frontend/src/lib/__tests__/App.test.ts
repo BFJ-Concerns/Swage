@@ -1415,6 +1415,136 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
       expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
     });
+
+    it("does not block startup on a slow check for a kept message in another conversation", async () => {
+      const slow = Promise.withResolvers<ReturnType<typeof detail>>();
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-slow") return slow.promise;
+        return detail(id);
+      });
+      onTestFinished(() => {
+        slow.resolve(detail("conv-slow"));
+        vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id));
+      });
+
+      await mountWith({
+        "sent:slow": {
+          ...sent,
+          client_id: "slow",
+          conversation_id: "conv-slow",
+          content: "Kept in a slow session",
+          state: "written",
+        },
+      });
+
+      // The page has left the loading splash and opened conv-1 while conv-slow is still pending.
+      expect(document.querySelector(".splash")).toBeNull();
+      expect(document.querySelector<HTMLTextAreaElement>(composer)).not.toBeNull();
+
+      slow.resolve(detail("conv-slow"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session did not go."));
+    });
+
+    it("shows a notice for a message given back on another branch of the conversation in view", async () => {
+      await mountWith({
+        "sent:on-branch": {
+          client_id: "on-branch",
+          conversation_id: "conv-1",
+          thread_id: "branch-1",
+          content: "Refused on branch 1",
+          timestamp: "2026-08-29T10:00:05Z",
+          state: "returned",
+          reason: "Model switched off.",
+        },
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message you sent on another branch did not go. It is kept there for you to send again.",
+      ));
+      expect(button("Open the branch")).toBeDefined();
+
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Dismiss notice"]')!.click());
+      expect(document.body.textContent).not.toContain("A message you sent on another branch did not go.");
+    });
+
+    it("shows a second notice in the same conversation after the first message's notice is dismissed", async () => {
+      await mountWith({
+        "sent:first": {
+          ...sent, client_id: "first", conversation_id: "conv-2", content: "First refused",
+          state: "returned", reason: "First refusal.",
+        },
+        "sent:second": {
+          ...sent, client_id: "second", conversation_id: "conv-2", content: "Second refused",
+          state: "returned", reason: "Second refusal.",
+        },
+      });
+
+      await vi.waitFor(() => expect(
+        document.querySelectorAll('[aria-label="Dismiss notice"]').length,
+      ).toBe(2));
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Dismiss notice"]')!.click());
+      expect(document.querySelectorAll('[aria-label="Dismiss notice"]').length).toBe(1);
+    });
+
+    it("looks again for a written message in a conversation that was still working on reload once its turn finishes", async () => {
+      const signal = mockSessionSignal();
+      let working = true;
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id !== "conv-2") return detail(id);
+        return {
+          ...detail(id),
+          root_thread_id: "root-2",
+          messages: [{
+            id: "req-1", role: "user" as const, content: "Still running", thread_id: "root-2",
+            timestamp: "2026-08-29T10:00:00Z", turn_state: working ? "processing" as const : "completed" as const,
+          }],
+        };
+      });
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+
+      await mountWith({
+        "sent:during-turn": {
+          ...sent, client_id: "during-turn", conversation_id: "conv-2", content: "Sent while conv-2 was busy",
+          state: "written",
+        },
+      });
+
+      // While conv-2 is still processing, the message cannot yet be called missing.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.body.textContent).not.toContain("A message you sent in another session did not go.");
+
+      // Turn finishes on the gateway -> session_updated arrives -> App re-checks conv-2 without opening it.
+      working = false;
+      signal({ type: "session_updated", session_id: "conv-2" });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session did not go."));
+    });
+
+    it("rescues a message just given back when the open session is deleted in another window", async () => {
+      const signal = mockSessionSignal();
+      await mountWith({
+        "sent:just-given-back": {
+          ...sent,
+          client_id: "just-given-back",
+          conversation_id: "conv-1",
+          content: "Written carefully before delete",
+          state: "written",
+        },
+      });
+      const unsent = () => document.querySelector('[aria-label="Waiting message"]');
+      await vi.waitFor(() => expect(unsent()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
+
+      // Another window deletes conv-1: gateway now answers 404.
+      vi.mocked(getConversation).mockImplementation(async (id: string) => {
+        if (id === "conv-1") throw new ApiError(404, "not_found", "Conversation missing");
+        return detail(id);
+      });
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      signal({ type: "session_updated", session_id: "conv-1" });
+
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toContain(
+        "Written carefully before delete",
+      ));
+    });
   });
 
   function mockSessionSignal() {

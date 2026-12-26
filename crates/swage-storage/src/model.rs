@@ -2026,6 +2026,7 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
 /// fails it, saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnding {
+    Completed,
     Cancelled,
     Interrupted(String),
     ShutDown(String),
@@ -2036,6 +2037,7 @@ impl TurnEnding {
     /// The state the turn ends in.
     pub fn state(&self) -> TurnState {
         match self {
+            Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
             Self::Failed(_) => TurnState::Failed,
@@ -2045,7 +2047,7 @@ impl TurnEnding {
     /// Why the turn ended, where its ending says.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Cancelled => None,
+            Self::Completed | Self::Cancelled => None,
             Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
                 Some(reason)
             }

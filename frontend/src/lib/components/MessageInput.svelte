@@ -104,6 +104,9 @@
   const modelLabels = $derived(labelModels(modelOptions, modelNames));
   const stream = $derived(store?.streamFor?.(sessionId));
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
+  const awaitingFirstSend = $derived(Boolean(
+    stream?.unansweredRequest && stream.awaitingConnection.has(stream.unansweredRequest),
+  ));
   const stopping = $derived(stream?.stopRequested ?? false);
 
   // A session this composer is creating: until the creation settles, what
@@ -156,17 +159,31 @@
   let pendingReads = $state(0);
   let sending = $state(false);
   let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
+  // Preserves `retry_of` when a refused retry is restored into the draft and
+  // sent again on the same session and thread.
+  let pendingRetry = $state<{ sessionId: string; threadId: string | null; retryOf: string } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
   function restoreSend(send: RefusedSend): void {
     if (!sessionId) return;
     refusal = { sessionId, threadId, reason: send.reason };
+    if (send.retry_of) pendingRetry = { sessionId, threadId, retryOf: send.retry_of };
     writeDraftText(draftKey, [content, send.content].filter(Boolean).join("\n\n"));
     addDraftPictures(draftKey, (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
     })));
     store?.takeRefusedSend?.(sessionId, send.client_id);
   }
+
+  $effect(() => {
+    if (pendingRetry && (
+      pendingRetry.sessionId !== sessionId ||
+      pendingRetry.threadId !== threadId ||
+      (!content && images.length === 0)
+    )) {
+      pendingRetry = null;
+    }
+  });
 
   $effect(() => {
     const send = refusedHere[0];
@@ -712,21 +729,28 @@
     const sentFrom = draftKey;
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
+    const retryOf = pendingRetry && pendingRetry.sessionId === sessionId && pendingRetry.threadId === threadId
+      ? pendingRetry.retryOf
+      : undefined;
     const clearSentDraft = () => {
       removeDraftPictures(sentFrom, sentImages);
       if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
       refusal = null;
+      pendingRetry = null;
       textarea?.focus();
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
+    const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
     if (!sessionId) creatingSession = true;
-    const result = sendRequest(text, attachments);
+    const result = sendRequest(prompt, attachments);
     stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
-        await tick();
+        // Clear the sent draft immediately before yielding to a tick so an
+        // immediate reload cannot find the sent text still in the box.
         if (sentTo) clearSentDraft();
+        await tick();
         settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
@@ -813,7 +837,11 @@
       onfocus={() => { dismissed = false; trackCaret(); }}
       bind:this={textarea}
       bind:value={() => content, (value) => writeDraftText(draftKey, value)}
-      placeholder={isStreamingHere ? "Write the next message. It is sent when this turn ends." : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
+      placeholder={awaitingFirstSend
+        ? "Write another message. It waits until the connection returns."
+        : isStreamingHere
+          ? "Write the next message. It is sent when this turn ends."
+          : "Write a message. Type / for commands and skills. Shift+Enter starts a new line."}
       rows="2"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
@@ -984,7 +1012,9 @@
               class="btn small primary reactive action queue"
               onclick={send}
               disabled={!store || Boolean(closed) || modelUnavailable || pendingReads > 0 || effortChanging || sending}
-              title="Hold this message and send it when the turn ends"
+              title={awaitingFirstSend
+                ? "Wait and send this message once the connection returns"
+                : "Hold this message and send it when the turn ends"}
             ><span>Queue</span><Icon name="send" /></button>
           {/if}
         {:else}

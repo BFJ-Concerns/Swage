@@ -2163,38 +2163,49 @@ async fn coordinate_turn(
         }
         Ok(Err(AgentError::Cancelled)) => {
             let ending_turn_id = turn_id.unwrap_or(prepared_turn_id);
-            // A shutdown records interruption before waking the same token
-            // used by Stop. The turn's recorded outcome decides what to send.
-            let interrupted_by_shutdown = state
-                .turn_shutdown_started
-                .load(std::sync::atomic::Ordering::Acquire)
-                && state
-                    .storage
-                    .get_turn(ending_turn_id)
-                    .await
-                    .is_ok_and(|turn| {
-                        turn.is_some_and(|turn| turn.state == TurnState::Interrupted)
-                    });
-            if interrupted_by_shutdown {
-                let message = crate::shutdown::TURN_SHUTDOWN_REASON;
-                if let Some(reason) = projection::record_failure_explanation(
-                    state,
-                    session_id,
-                    ending_turn_id,
-                    message,
-                )
-                .await
-                {
-                    record_integrity_lost.get_or_insert(reason);
-                }
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "gateway_shutdown".to_owned(),
-                    message: message.to_owned(),
+            if state.is_restart_completing_turn(ending_turn_id) {
+                let _ = ws_tx.send(ServerEvent::TurnComplete {
+                    turn_id: ending_turn_id,
+                    incomplete_reason: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_microcents: None,
+                    structured_output: None,
                 });
             } else {
-                let _ = ws_tx.send(ServerEvent::Cancelled {
-                    turn_id: ending_turn_id,
-                });
+                // A shutdown records interruption before waking the same token
+                // used by Stop. The turn's recorded outcome decides what to send.
+                let interrupted_by_shutdown = state
+                    .turn_shutdown_started
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && state
+                        .storage
+                        .get_turn(ending_turn_id)
+                        .await
+                        .is_ok_and(|turn| {
+                            turn.is_some_and(|turn| turn.state == TurnState::Interrupted)
+                        });
+                if interrupted_by_shutdown {
+                    let message = crate::shutdown::TURN_SHUTDOWN_REASON;
+                    if let Some(reason) = projection::record_failure_explanation(
+                        state,
+                        session_id,
+                        ending_turn_id,
+                        message,
+                    )
+                    .await
+                    {
+                        record_integrity_lost.get_or_insert(reason);
+                    }
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "gateway_shutdown".to_owned(),
+                        message: message.to_owned(),
+                    });
+                } else {
+                    let _ = ws_tx.send(ServerEvent::Cancelled {
+                        turn_id: ending_turn_id,
+                    });
+                }
             }
         }
         Ok(Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut))) => {

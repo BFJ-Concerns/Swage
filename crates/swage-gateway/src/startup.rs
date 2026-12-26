@@ -205,6 +205,7 @@ pub async fn run_gateway(
     .await;
     let result = match result {
         Ok(RunEnd::ToRestart { .. }) if crate::shutdown::stop_signalled_by_now(&stop).await => {
+            crate::shutdown::clear_pending_restart_notice(&io_root);
             Ok(RunEnd::Stopped)
         }
         result => result,
@@ -541,6 +542,15 @@ async fn run_admitted(
         }
     }
 
+    // Step 8d: If the previous run restarted because an agent was asked for it,
+    // record the one confirmation line on that conversation's thread now that
+    // the fresh gateway is up.
+    match crate::shutdown::announce_completed_restart(&state, &state.config_root).await {
+        Ok(true) => info!("Recorded restart confirmation in the conversation that requested it"),
+        Ok(false) => {}
+        Err(error) => warn!(%error, "Failed to record restart confirmation"),
+    }
+
     // The Codex CLI's auth store lives under a Swage-owned state directory;
     // registering it as file-backed secrets brings the harness's own tokens
     // under governance — audited resolution and redaction — without moving
@@ -782,6 +792,12 @@ async fn run_admitted(
                 .send(crate::websocket::ServerEvent::Shutdown {
                     reason: "gateway shutdown signal".into(),
                 });
+        } else if state_for_shutdown.restart_asked() {
+            let _ = state_for_shutdown
+                .broadcast
+                .send(crate::websocket::ServerEvent::Shutdown {
+                    reason: "the gateway is restarting".into(),
+                });
         }
     })
     .await;
@@ -835,6 +851,9 @@ async fn run_admitted(
     }
     served.map_err(|error| format!("Gateway server failed: {error}"))?;
     Ok(if state.restart_asked() {
+        if let Some(requester) = state.restart_requester() {
+            crate::shutdown::save_pending_restart_notice(&state.config_root, &requester);
+        }
         RunEnd::ToRestart { port: gateway_port }
     } else {
         RunEnd::Stopped

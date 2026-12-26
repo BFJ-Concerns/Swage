@@ -141,4 +141,42 @@ describe("drafts kept in the browser", () => {
       pictures: [{ id: "one", name: "kept.png", url: "data:image/png;base64,a2VwdA==" }],
     });
   });
+
+  it("do not let a deleted draft come back from a stale cross-tab read", async () => {
+    const pendingReads: Array<() => void> = [];
+    const { shelf, kept, changeElsewhere } = shelfHolding({ "draft-text:first": "old text" });
+    const delayedShelf: Shelf = {
+      ...shelf,
+      get: (key) => new Promise((resolve) => {
+        const snapshot = kept.get(key);
+        pendingReads.push(() => resolve(snapshot));
+      }),
+    };
+    forgetDraftsForTest();
+    await keepDrafts(delayedShelf);
+
+    // Another tab changes the draft; its async read begins while text is present.
+    changeElsewhere("draft-text:first", "from other tab");
+    const staleResolvers = pendingReads.splice(0);
+    // This tab deletes the draft before that read finishes.
+    discardDraft("first");
+    expect(get(drafts).has("first")).toBe(false);
+
+    // The older cross-tab read resolves later and must not resurrect the draft.
+    for (const resolve of staleResolvers) resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(get(drafts).has("first")).toBe(false);
+  });
+
+  it("do not resurrect a draft discarded before browser storage finished opening", async () => {
+    forgetDraftsForTest();
+    discardDraft("first");
+    const { shelf, kept } = shelfHolding({ "draft-text:first": "kept from before" });
+
+    await keepDrafts(shelf);
+
+    expect(get(drafts).has("first")).toBe(false);
+    expect(kept.has("draft-text:first")).toBe(false);
+  });
 });

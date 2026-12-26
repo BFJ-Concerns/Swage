@@ -1308,6 +1308,82 @@ describe("MessageInput", () => {
     expect(button("Stop")).toBeDefined();
   });
 
+  it("does not say a turn is running while the first message is still waiting for its connection", () => {
+    const base = makeStreamingStore(true);
+    const store = {
+      ...base,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: true,
+        stopRequested: false,
+        activeTurnGeneration: 1,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [],
+        awaitingConnection: new Set(["first-msg"]),
+        unansweredRequest: "first-msg",
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+    expect(textarea().placeholder).not.toContain("when this turn ends");
+    expect(textarea().placeholder).toContain("connection returns");
+  });
+
+  it("preserves retry_of when a refused retry is restored into the draft and sent again", () => {
+    const base = makeStreamingStore(false);
+    const takeRefusedSend = vi.fn();
+    const store = {
+      ...base,
+      takeRefusedSend,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [{
+          client_id: "retry-send-1",
+          content: "Try that again",
+          retry_of: "failed-turn-9",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          reason: "The gateway was restarting.",
+        }],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+
+    expect(textarea().value).toBe("Try that again");
+    expect(takeRefusedSend).toHaveBeenCalledWith("conv-1", "retry-send-1");
+
+    flushSync(() => button("Send")!.click());
+    expect(base.startTurn).toHaveBeenCalledWith(
+      { content: "Try that again", retry_of: "failed-turn-9" },
+      null,
+      null,
+      null,
+    );
+  });
+
   it("says why a refused Stop did not reach the turn and keeps Stop offered", async () => {
     const streaming = makeStreamingStore(true);
     vi.mocked(streaming.cancelTurn).mockRejectedValue(new Error("the gateway could not be reached"));

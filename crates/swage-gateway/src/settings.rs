@@ -2653,7 +2653,10 @@ pub async fn restart_status(state: &AppState) -> Result<RestartStatusResponse, A
 /// Stop the gateway and start it again. What a start reads is checked
 /// first, so that a restart is refused, and the gateway goes on, where the
 /// fresh start would fail on it.
-pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
+pub async fn restart_gateway(
+    state: &AppState,
+    caller: Option<&crate::config_change::AgentCaller>,
+) -> Result<RestartStatusResponse, ApiError> {
     let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
             "this gateway cannot start itself again; stop it and start it where it was started"
@@ -2679,7 +2682,18 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             "the gateway is already stopping".to_owned(),
         ));
     }
-    state.end_run("the gateway is restarting".to_owned(), true);
+    if let Some(agent) = caller
+        && let Some(turn_id) = agent.turn_id
+        && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
+    {
+        state.set_restart_requester(crate::state::RestartRequester {
+            session_id: agent.session_id,
+            thread_id: turn.thread_id,
+            turn_id,
+            agent_id: turn.agent_id,
+        });
+    }
+    state.begin_restart();
     Ok(answer)
 }
 
