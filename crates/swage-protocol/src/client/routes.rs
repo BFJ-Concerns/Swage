@@ -1645,7 +1645,7 @@ pub fn routes() -> Vec<Route> {
                 required: false,
                 nullable: false,
             }],
-            summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
+            summary: "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`.",
             request_optional: false,
 
             request: None,
