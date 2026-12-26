@@ -1850,6 +1850,12 @@ in each of the topic's new person-opened sessions (sessions with origin
 surfaces. General has its own defaults. Any other entry is
 added on demand.
 
+A topic's tags, set on its settings page, order the catalogue for agents in
+the topic's sessions: an agent is shown the whole library, with the entries
+carrying one of the topic's tags first. When it asks for the entries
+carrying one tag, it is told how many others the library holds. A tag gives
+access to nothing.
+
 When a topic is deleted, the entries saved from it remain in the catalogue —
 marked with `origin_topic_deleted` — and other topics' default designations
 of those entries stay intact. A surface seeded from an entry whose origin

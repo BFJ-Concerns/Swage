@@ -240,9 +240,9 @@ pub struct Topic {
     /// Filesystem-safe identifier used for a topic's directory under
     /// `~/.swage/topics/{slug}/`; the general scope's slug is `general`.
     pub slug: TopicSlug,
-    /// Operator-chosen labels. They narrow the surface library's catalogue
-    /// for the topic's sessions by default; they grant nothing and add
-    /// nothing on their own.
+    /// Operator-chosen labels. The surface library's entries carrying one
+    /// of them are listed first for the topic's sessions; they grant nothing
+    /// and add nothing on their own.
     pub tags: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1758,8 +1758,8 @@ pub struct LibraryEntry {
     /// What the surface does and when to use it — written when it was saved,
     /// and what an agent chooses by.
     pub description: String,
-    /// Catalogue labels; a topic's tags narrow the catalogue to entries
-    /// sharing one.
+    /// Catalogue labels; an agent in a topic is shown the entries sharing
+    /// one of the topic's tags first.
     pub tags: Vec<String>,
     /// The scope (topic or the general scope) the surface was saved from.
     /// Seeding into a session of this scope keeps the saved content; seeding

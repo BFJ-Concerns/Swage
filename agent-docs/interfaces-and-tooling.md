@@ -1650,8 +1650,11 @@ default entries; the gateway opens them in every person-opened session of
 the topic (sessions with origin `direct`). Schedule runs and other
 automated sessions do not open default surfaces. General uses its own
 defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
-labels the `surface_library` tool narrows the catalogue by for a topic's
-sessions.
+labels the `surface_library` tool orders the catalogue by for a topic's
+sessions: it lists the whole library, the entries carrying one of the tags
+first and each marked `carries_topic_tag`. Its `tag` argument lists one
+tag's entries alone, and `entries_not_shown` in the result is the number of
+entries that left out.
 
 Library entries carry an `origin_topic_deleted` boolean, set when the entry's
 origin topic is deleted. Deleting a topic keeps the entries saved from it
@@ -3081,7 +3084,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
+| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
 | `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling

@@ -976,12 +976,14 @@ async fn deleting_an_origin_topic_preserves_the_library_and_other_topics_default
     );
 }
 
-/// The agent's discovery path through the tool itself: the catalogue is
-/// narrowed by the session's topic tags, widened on request, carries no
-/// module content, and `add` seeds the chosen entry into the calling
-/// session through the same content rule as the HTTP path.
+/// The agent's discovery path through the tool itself: the catalogue is the
+/// whole library with the entries carrying one of the session's topic tags
+/// first, as the topic's Tags setting says; a list narrowed to one tag says
+/// how many entries it left out; no listing carries module content; and
+/// `add` seeds the chosen entry into the calling session through the same
+/// content rule as the HTTP path.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_library_tool_narrows_by_topic_tags_widens_on_request_and_adds_by_choice() {
+async fn the_library_tool_lists_topic_tagged_entries_first_and_adds_by_choice() {
     use serde_json::json;
     use swage_gateway::tool::Tool;
     use swage_gateway::tool_executor::GatewayToolContext;
@@ -1035,48 +1037,69 @@ async fn the_library_tool_narrows_by_topic_tags_widens_on_request_and_adds_by_ch
         (base, ws_tx)
     };
 
-    // The ops session sees the ops-tagged catalogue first.
+    let names = |listing: &serde_json::Value| -> Vec<String> {
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // The ops session is shown every entry, the one carrying its topic's tag
+    // first though it was saved before the other.
     let (base, ws_tx) = ctx_for(&ops_session);
     let ctx = GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
         .with_app_state(Some(state.clone()));
-    let narrowed = tool.execute(json!({}), &ctx).await.expect("catalogue");
-    assert_eq!(narrowed["narrowed_by_tags"], json!(["ops"]));
-    let names: Vec<&str> = narrowed["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names, vec!["Standup"]);
+    let listing = tool.execute(json!({}), &ctx).await.expect("catalogue");
+    assert_eq!(listing["topic_tags"], json!(["ops"]));
+    assert_eq!(names(&listing), vec!["Standup", "Retro"]);
+    assert_eq!(listing["entries"][0]["carries_topic_tag"], true);
+    assert_eq!(listing["entries"][1]["carries_topic_tag"], false);
+    assert_eq!(
+        listing["entries_not_shown"], 0,
+        "the whole library is listed"
+    );
     assert!(
-        !narrowed.to_string().contains("shipped the gateway"),
+        !listing.to_string().contains("shipped the gateway"),
         "the catalogue carries no content"
     );
-    // Widened on request.
-    let whole = tool
-        .execute(json!({ "all": true }), &ctx)
-        .await
-        .expect("whole library");
-    assert_eq!(whole["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(whole["narrowed_by_tags"], json!([]));
-    // An explicit tag narrows instead.
+    // One tag's entries alone, with the number left out beside them.
     let by_tag = tool
-        .execute(json!({ "tag": "sprint" }), &ctx)
+        .execute(json!({ "tag": " Sprint " }), &ctx)
         .await
         .expect("by tag");
-    assert_eq!(by_tag["entries"][0]["name"], "Retro");
-
-    // A topicless session inherits no filter.
-    let (base, ws_tx) = ctx_for(&general_session);
-    let ctx_general =
-        GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
-            .with_app_state(Some(state.clone()));
-    let unfiltered = tool
-        .execute(json!({}), &ctx_general)
+    assert_eq!(names(&by_tag), vec!["Retro"]);
+    assert_eq!(by_tag["entries"][0]["carries_topic_tag"], false);
+    assert_eq!(
+        by_tag["entries_not_shown"], 1,
+        "the agent is told the list is not the library"
+    );
+    let no_such_tag = tool
+        .execute(json!({ "tag": "finance" }), &ctx)
         .await
-        .expect("unfiltered");
-    assert_eq!(unfiltered["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(unfiltered["narrowed_by_tags"], json!([]));
+        .expect("a tag no entry carries");
+    assert!(names(&no_such_tag).is_empty());
+    assert_eq!(no_such_tag["entries_not_shown"], 2);
+
+    // A session in a topic with no tags, and one in no topic, are shown the
+    // library with nothing put first.
+    for session in [&research_session, &general_session] {
+        let (base, ws_tx) = ctx_for(session);
+        let ctx = GatewayToolContext::new(&base, ws_tx, Arc::clone(&storage) as Arc<dyn Storage>)
+            .with_app_state(Some(state.clone()));
+        let listing = tool.execute(json!({}), &ctx).await.expect("catalogue");
+        assert_eq!(listing["topic_tags"], json!([]));
+        assert_eq!(listing["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(listing["entries_not_shown"], 0);
+        assert!(
+            listing["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["carries_topic_tag"] == false)
+        );
+    }
 
     // Adding by choice: the research session adds the ops entry and receives
     // the shape only; the ops session adds it and receives the content.
