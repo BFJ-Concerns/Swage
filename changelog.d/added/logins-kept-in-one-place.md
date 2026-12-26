@@ -4,4 +4,4 @@
   password, a token, an SSH key or an app's one-time codes, can be kept for
   one website alone, and can last until you remove it, until a date, or until
   a conversation or a schedule ends. You can also have an agent ask you before
-  it uses one.
+  it uses one, which ends whatever you had allowed about it before.

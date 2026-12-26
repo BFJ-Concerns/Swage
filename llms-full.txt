@@ -907,8 +907,8 @@ re-exported by `swage-config/src/model.rs`) is:
   session's preset decide what runs inside the workspace. A
   `require_approval` list at any configuration level replaces this list
   (`merge.rs`).
-- Default bundles: `browsing`, `browser_actions`, `scheduling`,
-  `session-authoring`, `definition-authoring`, `configuration` (see
+- Default bundles: `browsing`, `browser_actions`, `logins` (`login`),
+  `scheduling`, `session-authoring`, `definition-authoring`, `configuration` (see
   [Configuration in conversation](#configuration-in-conversation)),
   `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
@@ -3785,6 +3785,8 @@ records anything. A secret that cannot be read keeps the last value read for
 it and leaves the others alone. `store_value` holds a new value in the set
 from before the store is written. Readings are ordered by when they began,
 so one that a change or a newer reading overtook never drops a stored value.
+A value handed to a program or a tool (`keep_given`) stays in the set until the
+process ends, whatever becomes of its secret.
 A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
 because it occurs by chance in ordinary text.
 
@@ -3881,7 +3883,7 @@ replaces the name and every detail, recorded as `changed` with both states.
 `DELETE /api/secrets/{id}` removes the row and its value, recorded as
 `removed`, and answers a `SecretRemovalResponse`, whose `value_left_in` says
 where the value still is for a secret read from the environment, from a file
-or with a command that is not the `[logins]` store's in force.
+or with a command where any of the three `[logins]` commands has changed since.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
@@ -3935,7 +3937,7 @@ value is `LoginDetails`:
 |---|---|
 | `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
 | `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
-| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` removes it within a minute |
+| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` removes it within a minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
 
 `last_used_at` is written where a value is read to be used. A login's name is
 unique among logins without regard to case. An agent changes neither `agents`,
@@ -3944,7 +3946,14 @@ owned by `agent`.
 
 Whether a run may use a login is `RunAccess::standing` on `login:<name>`
 ([what a run may use](agents-and-permissions.md#what-a-run-may-use)):
-`login::add_to` puts each login's details into the account the rule reads.
+`login::add_to` puts each login's details into the account the rule reads. The
+rule goes by the login's id: one stored later under the same name takes nothing
+over, and a new name keeps what was allowed. Where the list of logins cannot be
+read, the run has none, under every preset.
+
+Marking a login with `waits_for_yes` counts in `times_marked`. It forgets every
+remembered answer about the login and ends a running turn's hold on it. A yes
+given after the mark counts.
 
 #### Fetching one from a program
 
@@ -3964,9 +3973,11 @@ program named it in `needs`. A login at the `site` scope, or any scope but
 `global`, is refused. Each fetch is an `accessed` event whose
 `metadata.detail` has `by` `swage-login`, `part`, `agent_id` and `turn_id`; a
 refusal is a `resource_decided` event and is told in the `refused` field of
-the result of the command whose output names the login. The value is
-registered for masking when it is stored, so a printed one is blanked. A
-one-time code is registered for ten minutes from when it is given.
+the result of the command whose output names the login. The refusal of a login
+the agent may not use says that it exists. The value is registered for masking
+when it is stored, so a printed one is blanked, one under four characters
+excepted. A one-time code is registered while the turn goes on and for ten
+minutes from when it is given.
 
 #### Asking the person for one
 
@@ -3983,17 +3994,19 @@ scope, that the asking agent may use. `request::settle_met` settles every
 request so met whenever a login is created, generated, changed or restored,
 through whatever route. A login of the name that leaves the agent out meets
 nothing: the list gives it to the person as `already_stored`,
-`POST /api/login-requests/{id}/allow` adds the agent to it, and no answer to the
-agent mentions it. The same agent asking again in the same conversation makes
-the same request.
+`POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
+`ask` does not mention it. The same agent asking again in the same conversation
+makes the same request.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
 carries the destinations of the turn that asked, so the reply goes to the
 chats that turn answered, while they are still linked to the conversation, and
-to where its schedule sends output. A request made by a delegated agent or a
-workflow's worker belongs to the conversation that handed the work on
-(`resumption::conversation_of`). A settled request
+to where its schedule sends output, though its history has been cleared since. A
+request made by a delegated agent or a workflow's worker belongs to the
+conversation that handed the work on (`resumption::conversation_of`). The
+message is attended where the turn that asked was. Nothing is queued where that
+turn, or the work it handed on, was stopped. A settled request
 answers `validation_error`. Audit events: `login_request_asked`,
 `login_request_stored`, `login_request_declined`.
 
@@ -4009,9 +4022,11 @@ a managed login that is created is saved with the first and listed with
 `backend_kind` `command` and `read_command` as its `external_reference`. Its
 value is read at each use, once as the gateway starts and as it is restored
 (`SecretManager::read_other_stores`), and the last value read stays in memory
-for masking. Listing the secrets reads none. Logins stored earlier stay where
-they are. One saved with commands that are no longer set is not removed at its
-end: `SecretListResponse.problems` names it as `left_in_own_store`.
+for masking. Listing the secrets reads none, and `problems` names one by what
+came of its last reading. Logins stored earlier stay where they are. One saved
+before any of the three commands changed is not removed at its end:
+`SecretListResponse.problems` names it as `left_in_own_store`. A command that
+runs past its minute is killed with its process group.
 
 ### Codex auth store registration
 

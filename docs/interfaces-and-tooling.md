@@ -1700,9 +1700,11 @@ The secret manager resolves `secret://` references and audits successful
 access. Provider request captures and provider-attempt errors use active
 secret values for redaction; this does not promise general log redaction.
 Each active secret's value is hidden this way from the moment it is stored,
-in what Swage records and in what its pages and API answer. The exception is
-a value shorter than four characters. Such a value turns up by chance all
-through ordinary text, so Swage leaves it as it is.
+in what Swage records and in what its pages and API answer. One that a program
+or a tool has been given goes on being hidden after you revoke, replace or
+remove it, until the gateway restarts, since what had it can still print it.
+The exception is a value shorter than four characters. Such a value turns up
+by chance all through ordinary text, so Swage leaves it as it is.
 
 A secret Swage cannot read does not affect the others. **Settings →
 Logins** names each such secret under **Stored secrets that need
@@ -1815,18 +1817,21 @@ conversation. For each you can say:
   With none, any site or program an agent signs in to can have it.
 - **Who may use it**: any agent as far as its own permissions let it, or only
   the agents you choose. You can also have an agent ask you before it uses
-  the login. A conversation you switched to unrestricted asks nothing, this
-  included.
+  the login. That ends whatever you had allowed about it before, for good or
+  in a turn already under way, and what you allow from then on counts. A
+  conversation you switched to unrestricted asks nothing, this included.
 - **How long it is kept**: until you remove it, to the end of a day, until
   the conversation is archived or deleted, or until a schedule has made its
   last run. A login that has reached its end cannot be used from that moment,
-  and is removed within a minute.
+  and is removed within a minute. It does not come back if you open the
+  conversation again or run the schedule again by hand.
 
 Two logins cannot have the same name. Removing a login deletes its value,
 unless the value is somewhere Swage does not reach: Swage then says where it
 still is.
-Revoking one keeps the value and stops everything from using it until you
-restore it.
+Revoking one keeps the value and stops everything from using it until it is
+restored. You can restore it, and so can an agent you have let use the
+`secret` tool.
 
 #### When an agent asks for a login
 
@@ -1836,14 +1841,18 @@ key or code you type there goes to your logins and is not part of the
 conversation: no model sees it, and it is not sent to a linked chat app. The
 agent is then told that the login is there, by its name, and goes on. It can
 also see the user name, the website and what the login is for. Its next reply
-goes where the last one went, a linked chat app included. **Don't store it**
+goes where the last one went, a linked chat app included. If you had stopped
+the reply that asked, your answer does not start it again. **Don't store it**
 tells the agent no. **Later** puts the box away, and the request waits under
 Settings → Logins too.
+
+Asking takes the `login` tool. An agent you allow only some tools has it where
+its list holds that name or the `logins` bundle.
 
 You may already have a login of the name the agent asked for that it may not
 use. The box then shows you that login. **Let … use it** opens it to the agent
 that asked. **Enter a different login** stores another under a name of its
-own. The agent is not told that you have one it may not use.
+own.
 
 If you talk to the agent by voice or from a linked chat app such as Telegram,
 open Swage to enter the login. A password you say or send as a message reaches
@@ -1866,7 +1875,8 @@ swage-login --username "work mail"  # the user name kept with it
 Most programs take a command to fetch a password with. In an `msmtp`
 configuration, for instance, that is `passwordeval swage-login "work mail"`.
 A name is matched whatever its capitals, and `login:work mail`, the form an
-agent sees, finds the same login.
+agent sees, finds the same login. Put `--` before a name that begins with a
+hyphen: `swage-login -- "-old mail"`.
 
 `swage-login` works only for a program that belongs to an agent's run on the
 machine Swage runs on, in the sandbox or out of it, whether you are in the
@@ -1877,8 +1887,10 @@ covers that command alone: a program an earlier command left running is not
 given the login, and the next command that uses it asks again. A login kept
 for one website is typed there and given to no program. Each fetch is in the
 audit trail and counts as the login's last use. What a program prints has the
-login blanked before the model reads it. A one-time code is blanked until ten
-minutes after the next has taken its place, by when it is of no use.
+login blanked before the model reads it, unless it has fewer than four
+characters. A one-time code is blanked while the agent's turn goes on, and for
+ten minutes after the next code has taken its place. A program that asks for a
+login its agent may not use is told so, and so is the agent.
 
 A command that a Codex, Claude Code or Antigravity model runs in that
 provider's own sandbox cannot fetch a login, nor can a command on another
@@ -1902,13 +1914,14 @@ is given the login on its standard input, and each finds the login's id in
 `SWAGE_LOGIN_ID` and its name in `SWAGE_LOGIN_NAME`. File a login under its id,
 since you can rename it later. All three are needed, and an agent cannot change
 them. Each has a minute to finish, so a store that asks to be unlocked has time
-to be answered. Swage reads a login when something uses it. It also reads them
+to be answered. One that takes longer is stopped, with everything it started.
+Swage reads a login when something uses it. It also reads them
 once as it starts, so that it can blank them in what it records. If your store
 is locked then, it asks you once, and a login Swage could not read is blanked
 from its first use. Logins stored before you set the commands stay in Swage.
 
-If you change the commands later, the logins you saved with the old ones are
-still read as they were. The new commands cannot remove them, so when you
+If you change any of the commands later, the logins you saved with the old ones
+are still read as they were. The new commands may not reach them, so when you
 remove one Swage tells you which command still reads its value. One that
 reaches its end is no longer used, and is listed under **Stored secrets that
 need attention** until you remove it.

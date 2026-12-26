@@ -906,8 +906,8 @@ re-exported by `swage-config/src/model.rs`) is:
   session's preset decide what runs inside the workspace. A
   `require_approval` list at any configuration level replaces this list
   (`merge.rs`).
-- Default bundles: `browsing`, `browser_actions`, `scheduling`,
-  `session-authoring`, `definition-authoring`, `configuration` (see
+- Default bundles: `browsing`, `browser_actions`, `logins` (`login`),
+  `scheduling`, `session-authoring`, `definition-authoring`, `configuration` (see
   [Configuration in conversation](#configuration-in-conversation)),
   `surfaces-read`, `surfaces-write`,
   `knowledge-read`, `knowledge-write`, `knowledge-curation`,
