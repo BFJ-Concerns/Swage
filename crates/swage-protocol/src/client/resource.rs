@@ -244,9 +244,12 @@ impl FromStr for Resource {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let unreadable = || UnreadableName(text.to_owned());
-        // A path may hold `::` itself, but only after the colon of its kind.
+        // A login name may start with a colon. The listed local reference
+        // takes precedence even when the rest looks like another resource.
         let (machine, name) = match text.split_once("::") {
-            Some((machine, name)) if !machine.is_empty() && !machine.contains(':') => {
+            Some((machine, name))
+                if !machine.is_empty() && machine != "login" && !machine.contains(':') =>
+            {
                 (Some(machine.to_owned()), name)
             }
             _ => (None, text),
@@ -319,6 +322,21 @@ mod tests {
         ] {
             assert!(text.parse::<Resource>().is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_leading_colon_belongs_to_the_login_name() {
+        for name in [":mail", ":login:mail", "::mail"] {
+            let login = Resource::here(ResourceItem::Login {
+                name: name.into(),
+                id: None,
+            });
+            assert_eq!(named(&login.to_string()), login);
+        }
+        assert_eq!(
+            named("desktop::login::mail").machine.as_deref(),
+            Some("desktop")
+        );
     }
 
     #[test]

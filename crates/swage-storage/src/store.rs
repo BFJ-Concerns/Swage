@@ -1934,6 +1934,18 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
+    ) -> Result<StoredRememberedAnswer, StorageError> {
+        self.remember_answer_if_current(answer, approval_id, None)
+            .await
+    }
+
+    /// A mark made since a login question was answered ends that answer
+    /// even if it was still being written. Check in the same transaction.
+    async fn remember_answer_if_current(
+        &self,
+        answer: RememberedAnswer,
+        approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError>;
 
     /// Every answer remembered for a question asked at `place`: those
@@ -4451,10 +4463,11 @@ mod tests {
         async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
             unimplemented!()
         }
-        async fn remember_answer(
+        async fn remember_answer_if_current(
             &self,
             _: RememberedAnswer,
             _: Option<Uuid>,
+            _: Option<(Uuid, u32)>,
         ) -> Result<StoredRememberedAnswer, StorageError> {
             unimplemented!()
         }

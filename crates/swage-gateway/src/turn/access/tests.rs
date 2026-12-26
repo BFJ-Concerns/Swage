@@ -21,13 +21,33 @@ use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatch
 struct Person {
     answer: fn() -> Result<AnswerScope, QuestionError>,
     asked: Mutex<Vec<String>>,
+    state: AppState,
+    session_id: Uuid,
 }
 
 #[async_trait::async_trait]
 impl AskQuestion for Person {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
         self.asked.lock().unwrap().push(question.prompt);
-        (self.answer)()
+        let scope = (self.answer)()?;
+        if !scope.is_once() {
+            let place = crate::question::question_place(&self.state, self.session_id)
+                .await
+                .unwrap();
+            let answer = swage_protocol::client::question::RememberedAnswer::given(
+                question.subject,
+                scope,
+                &place,
+            )
+            .unwrap();
+            self.state
+                .storage
+                .remember_answer(answer, None)
+                .await
+                .unwrap();
+            self.state.sandbox_grants.changed();
+        }
+        Ok(scope)
     }
 }
 
@@ -117,7 +137,10 @@ async fn turn(
         storage as Arc<dyn TopicStore>,
         Arc::new(MockProvider::new(Vec::new())),
         config.clone(),
-        ToolDispatcher::allow_all([Arc::new(shell) as Arc<dyn Tool>]),
+        ToolDispatcher::allow_all([
+            Arc::new(shell) as Arc<dyn Tool>,
+            Arc::new(crate::turn::test_support::SecretEchoTool),
+        ]),
         None,
         data_root,
     )
@@ -153,7 +176,7 @@ async fn turn(
     base.allowed_paths = vec![own.clone()];
     base.turn_id = Some(turn_id);
     Some(Turn {
-        state,
+        state: state.clone(),
         dispatcher: build.dispatcher,
         ctx: CallContext {
             base,
@@ -161,6 +184,8 @@ async fn turn(
                 Arc::new(Person {
                     answer,
                     asked: Mutex::default(),
+                    state: state.clone(),
+                    session_id: session.id,
                 })
             }),
         },
@@ -330,6 +355,57 @@ async fn a_strict_run_has_a_folder_it_names_only_on_the_persons_yes() {
     );
     assert_eq!(alone.decided().await[0]["decision"], "refused");
     alone.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgetting_a_folder_closes_it_to_the_next_command_in_the_same_turn() {
+    let Some(turn) = turn(
+        PermissionPreset::Workspace,
+        Some(|| Ok(AnswerScope::Session)),
+    )
+    .await
+    else {
+        return;
+    };
+    let first = turn
+        .write("first", Some(&[turn.notes_name()]))
+        .await
+        .unwrap();
+    assert_eq!(first["success"], true, "{first}");
+    let answers = turn.state.storage.every_remembered_answer().await.unwrap();
+    assert_eq!(answers.len(), 1);
+    crate::question::forget_remembered_answer(
+        axum::extract::State(turn.state.clone()),
+        crate::config_change::RouteCaller::default(),
+        axum::extract::Path(answers[0].id),
+    )
+    .await
+    .unwrap();
+    let next = turn.write("next", None).await.unwrap();
+    assert_eq!(next["success"], false, "{next}");
+    assert!(!turn.notes.join("next").exists());
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_a_taken_folder_with_a_link_never_opens_its_destination() {
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let taken = turn.notes.join("taken");
+    let other = turn.notes.join("other");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let name = format!("folder:{}", taken.display());
+    let first = turn.write("taken/first", Some(&[name])).await.unwrap();
+    assert_eq!(first["success"], true, "{first}");
+    std::fs::rename(&taken, turn.notes.join("original")).unwrap();
+    std::os::unix::fs::symlink(&other, &taken).unwrap();
+    turn.state.sandbox_grants.changed();
+    let next = turn.write("other/next", None).await.unwrap();
+    assert_eq!(next["success"], false, "{next}");
+    assert!(!other.join("next").exists());
+    turn.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -632,6 +708,139 @@ async fn a_strict_run_has_the_logins_that_name_its_agent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_browser_yes_names_the_page_and_opens_only_that_login_on_that_site() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    for (preset, marked) in [
+        (PermissionPreset::Workspace, false),
+        (PermissionPreset::TakesWhatItNeeds, true),
+    ] {
+        let Some(turn) = turn(preset, Some(|| Ok(AnswerScope::Session))).await else {
+            return;
+        };
+        let id = turn
+            .store_login("mail", "a-mail-password", None, marked)
+            .await;
+        let login = turn.state.storage.get_secret(id).await.unwrap().unwrap();
+        for _ in 0..2 {
+            turn.dispatcher
+                .dispatch(
+                    "secret_echo",
+                    json!({"secret": login.reference}),
+                    &turn.ctx,
+                    "gateway",
+                )
+                .await
+                .unwrap();
+        }
+        let person = turn.ctx.person.as_ref().unwrap();
+        let asked = person.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("https://example.org/") && asked[0].contains("mail"));
+        let kept = turn.state.storage.every_remembered_answer().await.unwrap();
+        let entry = |site: &str| QuestionSubject::Secret {
+            secret_id: id,
+            name: "mail".into(),
+            site: site.into(),
+        };
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].answer.subject, entry("https://example.org"));
+        assert!(
+            !kept[0]
+                .answer
+                .subject
+                .covers(&entry("https://elsewhere.org"))
+        );
+        let program = turn
+            .shell(&format!("{ASK_FOR_LOGIN} mail value"), &[])
+            .await
+            .unwrap();
+        assert_eq!(lacks(&program)[0]["standing"], "must_ask", "{program}");
+        turn.end().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_revoked_during_unlock_is_never_entered_on_the_page() {
+    use tokio::io::AsyncWriteExt;
+
+    let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
+        return;
+    };
+    let (store, listener) = swage_sandbox::SocketManager::create("store").unwrap();
+    let login = turn
+        .state
+        .secret_manager
+        .store_secret(swage_storage::NewSecretRecord {
+            id: Uuid::new_v4(),
+            name: "mail".into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::COMMAND_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            external_reference: Some(format!(
+                "exec python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); \
+                 s.connect(sys.argv[1]); print(s.recv(128).decode())' '{}'",
+                store.path().display()
+            )),
+            metadata: json!({}),
+            value: None,
+            details: Default::default(),
+        })
+        .await
+        .unwrap();
+    let enter = turn.dispatcher.dispatch(
+        "secret_echo",
+        json!({"secret": login.reference}),
+        &turn.ctx,
+        "gateway",
+    );
+    let revoke = async {
+        let (mut unlock, _) = listener.accept().await.unwrap();
+        turn.state
+            .secret_manager
+            .revoke_secret(login.id)
+            .await
+            .unwrap();
+        unlock.write_all(b"mail-password").await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(enter, revoke)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err(), "the page received the revoked login");
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_during_the_command_decision_ends_its_one_off_yes() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::Workspace, Some(|| Ok(AnswerScope::Once))).await else {
+        return;
+    };
+    turn.store_login("mail", "a-mail-password", None, false)
+        .await;
+    let store = turn.state.config_root.join(crate::startup::STORE_FILE);
+    rusqlite::Connection::open(store)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER mark_during_answer AFTER INSERT ON audit_events
+             WHEN NEW.event_kind = 'resource_decided'
+             BEGIN
+                 UPDATE secrets SET waits_for_yes = 1, times_marked = times_marked + 1
+                 WHERE name = 'mail';
+             END;",
+        )
+        .unwrap();
+    let command = format!("{ASK_FOR_LOGIN} mail value");
+    let refusal = Turn::refusal(turn.shell(&command, &["login:mail"]).await.unwrap_err());
+    assert_eq!(refusal["lacks"][0]["standing"], "must_ask", "{refusal}");
+    assert_eq!(turn.decided().await[0]["decision"], "allowed");
+    turn.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_marked_login_waits_for_a_yes_given_to_the_call_that_runs_the_program() {
     let _env = crate::secret::tests::with_secret_env().await;
     let once: fn() -> _ = || Ok(AnswerScope::Once);
@@ -758,6 +967,54 @@ impl Turn {
     async fn login(&self, id: Uuid) -> Resource {
         crate::login::resource(&self.state.storage.get_secret(id).await.unwrap().unwrap())
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recording_a_yes_after_a_mark_cannot_restore_it_for_a_program_or_site() {
+    use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn(PermissionPreset::Workspace, None).await else {
+        return;
+    };
+    let id = turn
+        .store_login("bank", "a-bank-password", None, false)
+        .await;
+    let login = turn.login(id).await;
+    turn.person_changes(id, |details| details.waits_for_yes = true)
+        .await;
+    for subject in [
+        QuestionSubject::for_resource(&login),
+        QuestionSubject::Secret {
+            secret_id: id,
+            name: "bank".into(),
+            site: "https://bank.example".into(),
+        },
+    ] {
+        let answer = RememberedAnswer {
+            subject,
+            remembered_for: RememberedFor::Everywhere,
+            leaves_out: Vec::new(),
+        };
+        let storage = &turn.state.storage;
+        let stale = storage
+            .remember_answer_if_current(answer.clone(), None, Some((id, 0)))
+            .await;
+        assert!(matches!(
+            stale,
+            Err(swage_core::StorageError::ConstraintViolation(_))
+        ));
+        assert!(storage.every_remembered_answer().await.unwrap().is_empty());
+        let kept = storage
+            .remember_answer_if_current(answer, None, Some((id, 1)))
+            .await
+            .unwrap();
+        storage
+            .forget_answer(kept.id, "operator_http", None)
+            .await
+            .unwrap();
+    }
+    turn.end().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

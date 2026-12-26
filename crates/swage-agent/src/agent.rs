@@ -4103,7 +4103,7 @@ impl Agent {
             )
             .await?
         {
-            ApprovalGateOutcome::Approved { scope } => self
+            ApprovalGateOutcome::Approved { scope, .. } => self
                 .dispatch_into_locations(
                     dispatcher,
                     call,
@@ -4594,9 +4594,9 @@ impl Agent {
                     )
                     .await?
                 {
-                    ApprovalGateOutcome::Approved { scope } => {
+                    ApprovalGateOutcome::Approved { scope, login_marks } => {
                         // Re-dispatch skipping the permission check.
-                        admission.allow();
+                        admission.allow(login_marks);
                         let result = match self
                             .race_tool_dispatch(
                                 dispatcher,
@@ -5226,7 +5226,10 @@ impl Agent {
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     reason: d.reason,
                 });
-                Ok(ApprovalGateOutcome::Approved { scope: d.scope })
+                Ok(ApprovalGateOutcome::Approved {
+                    scope: d.scope,
+                    login_marks: registration.login_marks.get().copied(),
+                })
             }
             GateResult::Decision(d) => {
                 // Rejected by human.

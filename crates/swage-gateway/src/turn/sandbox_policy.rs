@@ -1125,7 +1125,7 @@ mod tests {
             })
             .await
             .unwrap();
-        crate::question::remember_answer(&state, &approval, AnswerScope::Session, &[])
+        crate::question::remember_answer(&state, &approval, AnswerScope::Session, &[], None)
             .await
             .unwrap();
         let allowed = sandbox.policy().await.unwrap().unwrap();

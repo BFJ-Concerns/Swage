@@ -1350,11 +1350,13 @@ fn signalling_approval_registrar(state: AppState) -> swage_agent::ApprovalChanne
         let registration = register(approval_id, sender);
         let ended = state.clone();
         let asked = state.clone();
-        swage_agent::approval::ApprovalChannelRegistration::new(move || {
+        let login_marks = Arc::clone(&registration.login_marks);
+        let mut child = swage_agent::approval::ApprovalChannelRegistration::new(move || {
             drop(registration);
             announce_approval_session(&ended, approval_id);
-        })
-        .when_asked(move || announce_approval_session(&asked, approval_id))
+        });
+        child.login_marks = login_marks;
+        child.when_asked(move || announce_approval_session(&asked, approval_id))
     })
 }
 

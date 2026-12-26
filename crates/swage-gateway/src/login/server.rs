@@ -137,25 +137,33 @@ async fn answer(stream: UnixStream, run: Weak<TurnAccess>) -> std::io::Result<()
         .read_line(&mut line)
         .await?;
     let request: LoginFetchRequest = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-    // The run is held only to settle the fetch and never while its value is
-    // read: it ends, and closes this with it, though a password store is still
-    // waiting to be unlocked.
-    let admitted = match run.upgrade() {
-        Some(run) => run.admit_fetch(&request).await,
-        None => Err(RUN_ENDED.into()),
-    };
-    let response = match admitted {
-        Err(why) => LoginFetchResponse::Refused(why),
-        Ok(fetch) => match (fetch.read().await, run.upgrade()) {
-            (Err(why), _) => LoginFetchResponse::Refused(why),
-            (Ok(_), None) => LoginFetchResponse::Refused(RUN_ENDED.into()),
-            (Ok(value), Some(run)) => {
-                run.keep_masked(fetch.login(), &value);
-                LoginFetchResponse::Given(value)
-            }
+    // One request per connection. EOF means the program is no longer
+    // waiting. Dropping the read also stops the password store's command.
+    let response = tokio::select! {
+        biased;
+        closed = stream.fill_buf() => return closed.map(|_| ()),
+        result = fetch(&run, &request) => match result {
+            Ok(value) => LoginFetchResponse::Given(value),
+            Err(why) => LoginFetchResponse::Refused(why),
         },
     };
     let mut body = serde_json::to_vec(&response).map_err(std::io::Error::other)?;
     body.push(b'\n');
     stream.get_mut().write_all(&body).await
+}
+
+async fn fetch(run: &Weak<TurnAccess>, request: &LoginFetchRequest) -> Result<String, String> {
+    // The run is held only to settle the fetch and never while its value is
+    // read: it ends, and closes this with it, though a password store is still
+    // waiting to be unlocked.
+    let fetch = run.upgrade().ok_or(RUN_ENDED)?.admit_fetch(request).await?;
+    let value = fetch.read().await?;
+    let value = run
+        .upgrade()
+        .ok_or(RUN_ENDED)?
+        .finish_fetch(request, &fetch, value)
+        .await?;
+    // The last check may itself have been the last holder of the turn.
+    run.upgrade().ok_or(RUN_ENDED)?;
+    Ok(value)
 }

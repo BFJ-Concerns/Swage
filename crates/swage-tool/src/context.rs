@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::path::{Path, PathBuf};
 
+use swage_protocol::client::question::AnswerScope;
 pub use swage_protocol::device::{SerializableToolContext, ToolOutputLocation, UserInfo};
 
 /// Where a call's tool output is kept, beneath its tool-output directory (or
@@ -286,10 +287,18 @@ impl dyn ToolContext + '_ {
     pub async fn ask(
         &self,
         question: crate::question::ToolQuestion,
-    ) -> Result<swage_protocol::client::question::AnswerScope, swage_core::ToolError> {
+    ) -> Result<AnswerScope, swage_core::ToolError> {
+        self.ask_with_marks(question).await.map(|(scope, _)| scope)
+    }
+
+    /// For the dispatcher that carries a reviewed login into execution.
+    pub async fn ask_with_marks(
+        &self,
+        question: crate::question::ToolQuestion,
+    ) -> Result<(AnswerScope, Option<u32>), swage_core::ToolError> {
         let name = question.tool_name.clone();
         let answer = match self.questions() {
-            Some(gate) => gate.ask(question).await,
+            Some(gate) => gate.ask_with_marks(question).await,
             None => Err(crate::question::QuestionError::Unavailable),
         };
         answer.map_err(|error| swage_core::ToolError::ExecutionFailed {

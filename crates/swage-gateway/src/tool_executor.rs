@@ -659,10 +659,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             ));
         }
         if let Ok(Some(secret)) = self.secret_use(tool, params, ctx).await {
-            return Some(format!(
-                "This enters the secret “{}” in the page at {}. The site {} then has its value.",
-                secret.record.name, secret.destination.address, secret.destination.site
-            ));
+            return Some(secret.note());
         }
         // A context the gateway already built — a nested call's — carries
         // what the note reads as it is.
@@ -733,6 +730,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let mut result = self
             .run_call(tool, tool_name, &params, ctx, &mut gateway_ctx)
             .await?;
+        drop(of_this_call);
         if let Some(access) = runs_programs {
             if self.call_policy.is_some_and(|policy| policy.sandboxed) {
                 access.explain(tool, &mut result).await;
@@ -845,18 +843,22 @@ impl GatewayExecutionStrategy {
             .before_execution());
         }
         if let Some(secret) = secret {
-            if let Some(access) = &self.access {
-                let call = crate::turn::NamingCall {
-                    tool,
-                    arguments: params,
-                    ctx,
-                    here: self.remote_device().is_none(),
-                };
-                access
-                    .sign_in_with(&secret.record, &secret.subject(), call)
-                    .await?;
-            }
-            let value = self
+            let call = crate::turn::NamingCall {
+                tool,
+                arguments: params,
+                ctx,
+                here: self.remote_device().is_none(),
+            };
+            let entry = secret.subject();
+            let allowed = match &self.access {
+                Some(access) => {
+                    access
+                        .sign_in_with(&secret.record, &entry, secret.note(), call)
+                        .await?
+                }
+                None => None,
+            };
+            let resolved = self
                 .secret_manager
                 .resolve_for_site(
                     &secret.record.reference,
@@ -864,10 +866,13 @@ impl GatewayExecutionStrategy {
                     &secret.destination.site,
                 )
                 .await
-                .map_err(secret_refusal)?
-                .value;
+                .map_err(secret_refusal)?;
+            let value = resolved.value;
             if let Some(access) = &self.access {
-                access.keep_masked(&secret.record, &value);
+                access
+                    .finish_sign_in(&resolved.record, &entry, allowed, call)
+                    .await?;
+                access.keep_masked(&resolved.record, &value);
             }
             resolved_params[secret.key.as_str()] = Value::String(value.clone());
             gateway_ctx.resolved_secret = Some(SecretForSite {
@@ -985,6 +990,13 @@ struct SecretUse {
 }
 
 impl SecretUse {
+    fn note(&self) -> String {
+        format!(
+            "This enters the secret “{}” in the page at {}. The site {} then has its value.",
+            self.record.name, self.destination.address, self.destination.site
+        )
+    }
+
     /// The question a review of the call asks.
     fn subject(&self) -> QuestionSubject {
         QuestionSubject::Secret {

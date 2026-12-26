@@ -102,7 +102,7 @@ impl Tool for ShellTool {
          A program that signs in somewhere can fetch a stored login as it runs. `swage-login \
          NAME` prints the password, token or key, or the one-time code valid now, and \
          `swage-login --username NAME` prints the user name kept with it. NAME is what `login` \
-         lists after `login:`, in quotes where it holds a space. Have the program call it, as \
+         lists including `login:`, in quotes where it holds a space. Have the program call it, as \
          its password command or as `$(swage-login NAME)` where it takes the value, so that no \
          copy is written to a file or printed. A printed password, token, key or code is blanked \
          before you read it. It works in programs that `shell` and `python_execute` start on the \

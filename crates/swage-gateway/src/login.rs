@@ -147,20 +147,11 @@ impl NoLogin {
     }
 }
 
-/// The name in what a program `asked` for, which can also be written as an
-/// agent is shown it, `login:` and the name. Where a login's own name begins
-/// so, the one an agent is shown under what was asked for is meant first.
-pub(crate) fn name_asked_for<'a>(logins: &[SecretRecord], asked: &'a str) -> &'a str {
+/// A listed reference always means the name after its first `login:`, even
+/// if that login goes away. Other names can also be given bare.
+pub(crate) fn name_asked_for(asked: &str) -> &str {
     let asked = asked.trim();
-    let is_called = |name: &str| {
-        logins
-            .iter()
-            .any(|login| same_login_name(&login.name, name))
-    };
-    match asked.strip_prefix("login:") {
-        Some(name) if is_called(name) || !is_called(asked) => name.trim(),
-        _ => asked,
-    }
+    asked.strip_prefix("login:").unwrap_or(asked).trim()
 }
 
 /// The login a program names. A name is matched without regard to case.
@@ -315,15 +306,17 @@ mod tests {
             (" login:work mail ", "work mail"),
             ("login:odd", "odd"),
             ("login:login:odd", "login:odd"),
-            ("login:lone", "login:lone"),
+            ("login:lone", "lone"),
+            ("login:login:lone", "login:lone"),
+            ("login::mail", ":mail"),
             ("odd", "odd"),
             ("login:post", "post"),
         ] {
-            assert_eq!(name_asked_for(&logins, asked), name, "{asked}");
+            assert_eq!(name_asked_for(asked), name, "{asked}");
         }
         for login in &logins {
             let shown = resource(login).to_string();
-            assert_eq!(name_asked_for(&logins, &shown), login.name);
+            assert_eq!(name_asked_for(&shown), login.name);
         }
     }
 }

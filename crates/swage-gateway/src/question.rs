@@ -72,6 +72,7 @@ pub(crate) async fn remember_answer(
     approval: &ApprovalRequest,
     scope: AnswerScope,
     leaves_out: &[Uuid],
+    login: Option<(Uuid, u32)>,
 ) -> Result<(), ApiError> {
     if scope.is_once() {
         return Ok(());
@@ -87,9 +88,18 @@ pub(crate) async fn remember_answer(
     };
     state
         .storage
-        .remember_answer(answer.leaving_out(leaves_out.to_vec()), Some(approval.id))
+        .remember_answer_if_current(
+            answer.leaving_out(leaves_out.to_vec()),
+            Some(approval.id),
+            login,
+        )
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?;
+        .map_err(|error| match error {
+            swage_core::StorageError::ConstraintViolation(_) if login.is_some() => {
+                ApiError::conflict("The login changed. The answer was not kept.".into())
+            }
+            error => ApiError::internal(error.to_string()),
+        })?;
     // A remembered location is a grant the turn's sandbox is derived from.
     state.sandbox_grants.changed();
     Ok(())

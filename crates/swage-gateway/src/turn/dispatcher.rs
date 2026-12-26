@@ -19,17 +19,22 @@ pub(crate) fn build_approval_registrar(
     >,
 ) -> swage_agent::ApprovalChannelRegistrar {
     Arc::new(move |approval_id, sender| {
-        approval_channels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(approval_id, sender.into());
         let channels = Arc::clone(&approval_channels);
-        swage_agent::approval::ApprovalChannelRegistration::new(move || {
+        let registration = swage_agent::approval::ApprovalChannelRegistration::new(move || {
             channels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&approval_id);
-        })
+        });
+        let waiter = crate::state::ApprovalWaiter {
+            sender: Some(sender),
+            login_marks: Arc::clone(&registration.login_marks),
+        };
+        approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(approval_id, waiter);
+        registration
     })
 }
 
@@ -814,8 +819,10 @@ pub(super) fn build_sandbox_config_with_placement(
     );
     let remembered: Vec<_> = policy
         .flat_map(|policy| &policy.remembered_locations)
-        .filter(|(path, _)| path.exists())
-        .map(|(path, access)| (sandbox_path(path), *access))
+        // The answer names the canonical place. Never substitute the
+        // destination of a link put there since the answer was read.
+        .filter(|(path, _)| path.canonicalize().ok().as_ref() == Some(path))
+        .cloned()
         .collect();
     let mut writable = Vec::new();
     if agent_config.working_directory_source == Some(super::ToolRootSource::ManagedScratch) {

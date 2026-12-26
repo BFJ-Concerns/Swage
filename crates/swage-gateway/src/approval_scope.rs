@@ -140,6 +140,19 @@ pub(crate) async fn decide_approval(
         restore_approval_waiter(state, approval, sender);
         return Err(refused_scope());
     }
+    // Count at the answer, before writing anything. The same count travels
+    // with the waiting call and guards any longer-lived grant.
+    let login = if decision.is_approved() {
+        match login_at_answer(state, &approval.subject).await {
+            Ok(login) => login,
+            Err(error) => {
+                restore_approval_waiter(state, approval, sender);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
         ApprovalDecisionValue::Rejected => ApprovalState::Rejected,
@@ -169,12 +182,21 @@ pub(crate) async fn decide_approval(
             current.state
         )));
     }
+    if let Some((_, marks)) = login
+        && let Some(waiter) = state
+            .approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&approval.id)
+    {
+        let _ = waiter.login_marks.set(marks);
+    }
     // An answer to be remembered is kept before the gate hears it, so that
     // the call it allows already runs under the turn's sandbox policy with
     // it (`SandboxGrants::changed` in `remember_answer`). An answer that
     // cannot be kept still settles the question it was given to.
     let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope, leaves_out).await
+        crate::question::remember_answer(state, approval, decision.scope, leaves_out, login).await
     } else {
         Ok(())
     };
@@ -182,6 +204,30 @@ pub(crate) async fn decide_approval(
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
     remembered
+}
+
+async fn login_at_answer(
+    state: &AppState,
+    subject: &swage_protocol::client::question::QuestionSubject,
+) -> Result<Option<(uuid::Uuid, u32)>, ApiError> {
+    use swage_protocol::client::question::QuestionSubject;
+    use swage_protocol::client::resource::ResourceItem;
+
+    let id = match subject {
+        QuestionSubject::Secret { secret_id, .. } => *secret_id,
+        QuestionSubject::Resource { resource } => match resource.item {
+            ResourceItem::Login { id: Some(id), .. } => id,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let record = state
+        .storage
+        .get_secret(id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("login", id))?;
+    Ok(Some((id, record.times_marked)))
 }
 
 /// Unactionable gates may expire only a pending row.

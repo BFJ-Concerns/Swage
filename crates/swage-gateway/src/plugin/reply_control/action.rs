@@ -572,7 +572,7 @@ pub(crate) struct ActionQuestion<'a> {
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
-    Allowed(AnswerScope),
+    Allowed(AnswerScope, Option<u32>),
     Refused(String),
     Expired(String),
 }
@@ -767,12 +767,12 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
-                ActionAnswer::Allowed(_) => match location {
+                ActionAnswer::Allowed(_, login_marks) => match location {
                     Some(path) => context = context.with_allowed_path(path),
                     None => {
                         tool_allowed = true;
                         if let Some(admission) = context.call_admission() {
-                            admission.allow();
+                            admission.allow(login_marks);
                         }
                     }
                 },
@@ -828,7 +828,7 @@ impl ReplyAction {
                 .await
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed(AnswerScope::Once));
+            return Ok(ActionAnswer::Allowed(AnswerScope::Once, None));
         }
         let offered = question.subject.offered_scopes(&self.place);
         let timeout_policy = question
@@ -862,10 +862,10 @@ impl ReplyAction {
             })
             .await?;
         Ok(match waited {
-            Waited::Answered(decision) if decision.is_approved() => {
-                ActionAnswer::Allowed(decision.scope)
+            Waited::Answered(decision, marks) if decision.is_approved() => {
+                ActionAnswer::Allowed(decision.scope, marks)
             }
-            Waited::Answered(decision) => ActionAnswer::Refused(match decision.reason {
+            Waited::Answered(decision, _) => ActionAnswer::Refused(match decision.reason {
                 Some(reason) => format!("the person declined: {reason}"),
                 None => "the person declined".to_owned(),
             }),
@@ -892,6 +892,13 @@ pub(super) struct ReplyActionQuestions {
 #[async_trait::async_trait]
 impl AskQuestion for ReplyActionQuestions {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        self.ask_with_marks(question).await.map(|(scope, _)| scope)
+    }
+
+    async fn ask_with_marks(
+        &self,
+        question: ToolQuestion,
+    ) -> Result<(AnswerScope, Option<u32>), QuestionError> {
         if !matches!(
             question.subject,
             QuestionSubject::ToolCall { .. }
@@ -925,7 +932,7 @@ impl AskQuestion for ReplyActionQuestions {
             .await
             .map_err(|_| QuestionError::Unavailable)?
         {
-            ActionAnswer::Allowed(scope) => Ok(scope),
+            ActionAnswer::Allowed(scope, marks) => Ok((scope, marks)),
             ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
             ActionAnswer::Expired(_) => Err(QuestionError::Expired),
         }
@@ -934,7 +941,7 @@ impl AskQuestion for ReplyActionQuestions {
 
 /// How an action's question ended while the action still ran.
 enum Waited {
-    Answered(swage_agent::ApprovalDecision),
+    Answered(swage_agent::ApprovalDecision, Option<u32>),
     /// Its timer ran out.
     Lapsed,
 }
@@ -979,7 +986,7 @@ impl InvocationEffect for QuestionWait {
         // answer at once, and an answer that finds nobody waiting expires it.
         let approval_id = Uuid::new_v4();
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-        let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
+        let registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
             approval_id,
             decision_tx,
         );
@@ -1061,7 +1068,7 @@ impl InvocationEffect for QuestionWait {
                         },
                     )
                     .await;
-                Waited::Answered(decision)
+                Waited::Answered(decision, registration.login_marks.get().copied())
             }
             None => {
                 state

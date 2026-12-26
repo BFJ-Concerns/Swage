@@ -805,8 +805,8 @@ impl NestedToolRuntime {
                                 &gateway_ctx,
                             )
                             .await;
-                        (&gateway_ctx as &dyn ToolContext)
-                            .ask(ToolQuestion {
+                        let (_, login_marks) = (&gateway_ctx as &dyn ToolContext)
+                            .ask_with_marks(ToolQuestion {
                                 subject,
                                 tool_name: gated_name.clone(),
                                 arguments: gated_arguments.clone(),
@@ -818,7 +818,7 @@ impl NestedToolRuntime {
                             })
                             .await
                             .map_err(swage_core::ToolError::before_execution)?;
-                        admission.allow();
+                        admission.allow(login_marks);
                     }
                     action = (gated_name, gated_arguments);
                     reviewed = true;

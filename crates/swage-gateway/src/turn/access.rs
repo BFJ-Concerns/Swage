@@ -106,7 +106,7 @@ enum Decision {
     /// Had by naming it, with nobody asked.
     Taken,
     /// The person said yes, for as long as the scope says.
-    Allowed(AnswerScope),
+    Allowed(AnswerScope, Option<u32>),
     Refused(Option<RefusedBecause>),
 }
 
@@ -161,7 +161,10 @@ impl TurnAccess {
         self.taken()
             .iter()
             .filter_map(|taken| match &taken.resource.item {
-                ResourceItem::Folder { path, access } => Some((PathBuf::from(path), *access)),
+                ResourceItem::Folder { path, access } => {
+                    let path = PathBuf::from(path);
+                    (path.canonicalize().ok().as_ref() == Some(&path)).then_some((path, *access))
+                }
                 _ => None,
             })
             .collect()
@@ -207,7 +210,11 @@ impl TurnAccess {
         }
         for (resource, standing) in wanted {
             let decision = match standing {
-                Standing::MustAsk => self.ask(&resource, call).await,
+                Standing::MustAsk => {
+                    let subject = QuestionSubject::for_resource(&resource);
+                    let prompt = prompt(&subject, call.ctx);
+                    self.ask(subject, prompt, call).await
+                }
                 _ => Decision::Taken,
             };
             // Constitutive (record_durability.rs): what the turn could use is
@@ -217,20 +224,31 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, because)];
                 return Err(self.refused(call, lacks, &access).await);
             }
-            let times_marked = match &decision {
-                // A mark made while the question waited was there to be seen
-                // before the yes was given.
-                Decision::Allowed(_) => self.marked_now(&resource).await,
+            // A remembered folder is already in the policy. A second copy
+            // here would keep it open after the person forgot the answer.
+            if let Decision::Allowed(scope, _) = decision
+                && !scope.is_once()
+                && matches!(resource.item, ResourceItem::Folder { .. })
+            {
+                continue;
+            }
+            let times_marked = match decision {
+                Decision::Allowed(_, Some(marks)) => Some(marks),
                 _ => logins.times_marked(&resource),
             };
+            if matches!(resource.item, ResourceItem::Login { .. })
+                && times_marked != self.marked_now(&resource).await
+            {
+                let lacks = vec![lacked(&resource, Standing::MustAsk, None)];
+                return Err(self.refused(call, lacks, &access).await);
+            }
             let had = Taken {
                 resource,
                 times_marked,
             };
-            // A login's use is one fetch, so it is asked about at each call. A
-            // folder stays with the turn, whose sandbox and file tools have it
-            // rather than one call.
-            if matches!(decision, Decision::Allowed(AnswerScope::Once))
+            // A one-off login answer belongs to this command. A one-off
+            // folder answer lasts for the turn.
+            if matches!(decision, Decision::Allowed(AnswerScope::Once, _))
                 && matches!(had.resource.item, ResourceItem::Login { .. })
             {
                 of_this_call.add(had);
@@ -305,19 +323,22 @@ impl TurnAccess {
         }
     }
 
-    /// Put the question whether the turn may have `resource`. The call waits
-    /// for the answer; a turn nobody attends has nobody to ask.
-    async fn ask(&self, resource: &Resource, call: NamingCall<'_>) -> Decision {
+    /// Ask about the use the person would be allowing.
+    async fn ask(
+        &self,
+        subject: QuestionSubject,
+        prompt: String,
+        call: NamingCall<'_>,
+    ) -> Decision {
         if super::session_policy(&self.config, &self.state.config).skip_questions {
             return Decision::Taken;
         }
         let Some(questions) = call.ctx.questions() else {
             return Decision::Refused(Some(RefusedBecause::NobodyToAsk));
         };
-        let subject = QuestionSubject::for_resource(resource);
         let answer = questions
-            .ask(ToolQuestion {
-                prompt: prompt(&subject, call.ctx),
+            .ask_with_marks(ToolQuestion {
+                prompt,
                 subject,
                 tool_name: call.tool.name().to_owned(),
                 arguments: call.arguments.clone(),
@@ -328,7 +349,7 @@ impl TurnAccess {
             })
             .await;
         match answer {
-            Ok(scope) => Decision::Allowed(scope),
+            Ok((scope, marks)) => Decision::Allowed(scope, marks),
             Err(QuestionError::Rejected) => Decision::Refused(Some(RefusedBecause::Declined)),
             Err(QuestionError::Expired) => Decision::Refused(Some(RefusedBecause::Unanswered)),
             Err(QuestionError::Unavailable | QuestionError::UnsupportedSubject) => {
@@ -374,7 +395,7 @@ impl TurnAccess {
     ) -> Result<(), String> {
         let (decided, scope, because) = match decision {
             Decision::Taken => ("taken", None, None),
-            Decision::Allowed(scope) => ("allowed", Some(scope), None),
+            Decision::Allowed(scope, _) => ("allowed", Some(scope), None),
             Decision::Refused(because) => ("refused", None, *because),
         };
         let (entity_kind, entity_id) = match (by.turn_id, by.session_id) {
@@ -476,9 +497,12 @@ impl TurnAccess {
             }
             place.is_some()
         });
-        let answers =
-            crate::question::SessionAnswers::load(&self.state, self.session_id, self.topic_id)
-                .await;
+        let answers = crate::question::SessionAnswers::load(
+            &self.state,
+            self.answer_session(),
+            self.topic_id,
+        )
+        .await;
         grant_remembered_locations(
             &mut policy,
             &answers,
@@ -538,13 +562,11 @@ impl TurnAccess {
             .chain(&self.agent_config.tool_output_directory)
             .filter_map(|path| folder(path, LocationAccess::Write))
             .chain(
-                // The logins among them are had as far as the list of logins
-                // says (`add_logins`).
-                self.taken()
-                    .iter()
-                    .map(|taken| &taken.resource)
-                    .filter(|resource| !matches!(resource.item, ResourceItem::Login { .. }))
-                    .cloned(),
+                self.taken_folders()
+                    .into_iter()
+                    .filter_map(|(path, access)| {
+                        path_text(&path).map(|path| Resource::folder(path, access))
+                    }),
             )
             .collect();
         let deny = &self.config.runtime.tools.permissions.deny;

@@ -4837,12 +4837,24 @@ impl ApprovalStore for MockStorage {
         Ok(count)
     }
 
-    async fn remember_answer(
+    async fn remember_answer_if_current(
         &self,
         answer: swage_protocol::client::question::RememberedAnswer,
         approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<swage_storage::StoredRememberedAnswer, StorageError> {
         let mut db = self.db.lock().await;
+        if let Some((id, marks)) = login
+            && db.secrets.get(&id).is_none_or(|record| {
+                record.times_marked != marks
+                    || record.status != "active"
+                    || record.ended_at.is_some()
+            })
+        {
+            return Err(StorageError::ConstraintViolation(
+                "The login changed.".into(),
+            ));
+        }
         if let Some(kept) = db
             .remembered_answers
             .iter()

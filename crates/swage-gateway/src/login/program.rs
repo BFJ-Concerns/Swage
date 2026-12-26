@@ -18,9 +18,10 @@ use super::{CALL_ENV, PROGRAM, SOCKET_ENV};
 const USAGE: &str = "\
 Usage: swage-login [--username] NAME
 
-Prints the login stored in Swage as NAME: its password, token or key, or for
-one-time codes the code that holds now. It works for a program an agent runs,
-while that run goes on.
+Prints the password, token, key or current one-time code. A leading login:
+marks a listed reference, so login:login:mail selects the login called
+login:mail. Other names can also be given bare. It works for a program an
+agent runs, while that run goes on.
 
   --username  print the user name or address kept with the login instead
   --help      print this";

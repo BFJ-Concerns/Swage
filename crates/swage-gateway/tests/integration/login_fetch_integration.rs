@@ -54,20 +54,27 @@ async fn a_command_and_a_python_program_fetch_a_login_by_name() {
                 call(
                     "in-a-command",
                     "shell",
-                    json!({ "command": format!(
-                        "swage-login --username mail && swage-login mail | tee '{}'; \
-                         swage-login post",
-                        used.display()
-                    ) }),
+                    json!({
+                        "needs": ["login:Mail", "login:login:mail", "login::mail"],
+                        "command": format!(
+                            "swage-login --username login:Mail && swage-login mail | tee '{}'; \
+                             swage-login --username login:login:mail; \
+                             swage-login --username login::mail; \
+                             swage-login login:post",
+                            used.display()
+                        )
+                    }),
                 ),
                 call(
                     "in-python",
                     "python_execute",
                     json!({ "code": format!(
-                        "import subprocess\n\
+                        "import subprocess, sys\n\
                          value = subprocess.run(['swage-login', 'mail'], capture_output=True, \
                          text=True, check=True).stdout\n\
-                         print('same' if value == open('{}').read() else 'different')",
+                         print('same' if value == open('{}').read() else 'different')\n\
+                         print('diagnostic-' + value, file=sys.stderr)\n\
+                         subprocess.run(['swage-login', 'missing'])",
                         used.display()
                     ) }),
                 ),
@@ -98,25 +105,37 @@ async fn a_command_and_a_python_program_fetch_a_login_by_name() {
             ]),
             None,
         );
+        let mail = |name: &str, username: &str| CreateSecretRequest {
+            name: name.into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(VALUE.into()),
+            external_reference: None,
+            details: swage_protocol::hosting::LoginDetails {
+                username: Some(username.into()),
+                ..Default::default()
+            },
+        };
         let login = state
             .secret_manager
-            .create_secret(CreateSecretRequest {
-                name: "Mail".into(),
-                material_kind: "password".into(),
-                owner_kind: "operator".into(),
-                backend_kind: "managed".into(),
-                scope_kind: "global".into(),
-                scope_id: None,
-                metadata: None,
-                value: Some(VALUE.into()),
-                external_reference: None,
-                details: swage_protocol::hosting::LoginDetails {
-                    username: Some("ada@example.org".into()),
-                    ..Default::default()
-                },
-            })
+            .create_secret(mail("Mail", "ada@example.org"))
             .await
             .unwrap();
+        for (name, username) in [
+            ("login:mail", "prefix@example.org"),
+            (":mail", "colon@example.org"),
+            ("login:post", "other@example.org"),
+        ] {
+            state
+                .secret_manager
+                .create_secret(mail(name, username))
+                .await
+                .unwrap();
+        }
         let gateway = LiveTestGateway::start(build_router(state), root).await;
         let (_, conversation) = live_http_json(
             gateway.address,
@@ -151,9 +170,34 @@ async fn a_command_and_a_python_program_fetch_a_login_by_name() {
             .map(|request| format!("{:?}", request.messages))
             .collect::<String>();
         assert!(seen.contains("ada@example.org"), "{seen}");
+        assert!(seen.contains("prefix@example.org"), "{seen}");
+        assert!(seen.contains("colon@example.org"), "{seen}");
         assert!(seen.contains("no login called"), "{seen}");
-        assert!(seen.contains("login:post"), "{seen}");
-        assert!(seen.contains("same"), "{seen}");
+        let answer = |id: &str| {
+            requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .messages
+                .iter()
+                .find(|message| message.answered_call_ids().any(|call| call == id))
+                .map(|message| format!("{message:?}"))
+                .unwrap()
+        };
+        let shell = answer("in-a-command");
+        assert!(
+            shell.contains("login:post") && shell.contains("not_found"),
+            "{shell}"
+        );
+        let python = answer("in-python");
+        assert!(python.contains("same"), "{python}");
+        assert!(python.contains("diagnostic-[REDACTED_SECRET]"), "{python}");
+        assert!(python.contains("swage-login: no login called"), "{python}");
+        assert!(
+            python.contains("login:missing") && python.contains("not_found"),
+            "{python}"
+        );
         assert!(!seen.contains(VALUE), "a printed login is blanked");
         assert_eq!(
             std::fs::read_to_string(&used).unwrap(),

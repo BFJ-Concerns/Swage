@@ -69,12 +69,14 @@ impl RouteOutputLimits {
 
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
+    pub(crate) login_marks: Arc<std::sync::OnceLock<u32>>,
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
 impl From<oneshot::Sender<ApprovalDecision>> for ApprovalWaiter {
     fn from(sender: oneshot::Sender<ApprovalDecision>) -> Self {
         Self {
+            login_marks: Arc::default(),
             sender: Some(sender),
         }
     }

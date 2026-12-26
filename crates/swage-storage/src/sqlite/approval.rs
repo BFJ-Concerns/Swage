@@ -579,13 +579,32 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
-    async fn remember_answer(
+    async fn remember_answer_if_current(
         &self,
         answer: RememberedAnswer,
         approval_id: Option<Uuid>,
+        login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError> {
-        self.with_conn(move |conn| store_remembered_answer(conn, answer, approval_id))
-            .await
+        self.with_conn(move |conn| {
+            let Some((id, marks)) = login else {
+                return store_remembered_answer(conn, answer, approval_id).map(Some);
+            };
+            let transaction = conn.unchecked_transaction()?;
+            let kept = store_remembered_answer(&transaction, answer, approval_id)?;
+            let current: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND times_marked = ?2
+                 AND status = 'active' AND ended_at IS NULL)",
+                params![id.to_string(), marks],
+                |row| row.get(0),
+            )?;
+            if !current {
+                return Ok(None);
+            }
+            transaction.commit()?;
+            Ok(Some(kept))
+        })
+        .await?
+        .ok_or_else(|| StorageError::ConstraintViolation("The login changed.".into()))
     }
 
     async fn remembered_answers(
