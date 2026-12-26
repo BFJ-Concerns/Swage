@@ -206,7 +206,7 @@
     }
     switch (opening.opened_for) {
       case "first":
-        return "This turn was the first to send system instructions and tool definitions.";
+        return "System instructions and tool definitions were sent fresh because there was no earlier opening to reuse.";
       case "model":
         return "System instructions and tool definitions were resent because another model answered this turn.";
       case "tools":
@@ -220,7 +220,7 @@
       case "secret":
         return "System instructions and tool definitions were resent because an earlier version or change contained a stored secret.";
       case "unrecoverable":
-        return "System instructions and tool definitions were resent because the previous opening could not be loaded.";
+        return "System instructions and tool definitions were resent because the previous opening could not be verified or updated in place.";
     }
   }
 

@@ -94,7 +94,7 @@ export function toolRunWords(summary: ToolRunSummary): string {
   if (summary.didNotRun.length) parts.push(didNotRunWords(summary));
   if (summary.stopped > 0) parts.push(stoppedWords(summary));
   if (summary.problems.length > 0) {
-    parts.push(`${summary.problems.length} failed: ${[...new Set(summary.problems)].join(", ")}`);
+    parts.push(`${summary.problems.length} ${summary.problems.length === 1 ? "problem" : "problems"}: ${[...new Set(summary.problems)].join(", ")}`);
   }
   return parts.join("; ");
 }

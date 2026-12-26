@@ -585,9 +585,11 @@ it("shows what each tool's definition adds to a request, the dearest first", asy
 });
 
 it.each([
+  ["this-turn", "first" as const, [], "no earlier opening to reuse"],
   ["this-turn", "tools" as const, [], "resent because a tool was added or changed"],
   ["this-turn", "assembly" as const, [], "context assembly changed which elements were included"],
   ["this-turn", "taken_away" as const, [], "a folder or reference file they drew on is no longer available to the agent"],
+  ["this-turn", "unrecoverable" as const, [], "could not be verified or updated in place"],
   ["this-turn", "secret" as const, ["The skill filing"], "Changes this turn told the model of: The skill filing"],
   ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
   ["earlier-turn", "first" as const, [], "reused from an earlier turn so the provider can use its prompt cache"],

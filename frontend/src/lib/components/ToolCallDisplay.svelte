@@ -365,7 +365,7 @@
             rememberOpen("args", argsOpen);
           }}
         >
-          <summary>{toolCall.admitted_as ? "Executed arguments" : "Arguments"}</summary>
+          <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
           <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
         </details>
       {/if}
