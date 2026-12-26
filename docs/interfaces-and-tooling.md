@@ -1820,8 +1820,9 @@ the picture, and what you write there is for the field the box names: it goes
 to no other, even if the page moves on before you press **Type it**.
 
 If the page stops taking what you type, because it showed a message or closed
-the window for instance, Swage says so and gives you back the part that did
-not get there.
+the window for instance, Swage says so. The box under the picture gets back
+the part that did not get there. What you typed straight onto the picture is
+not given back, so look at the page to see how much of it arrived.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
