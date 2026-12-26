@@ -596,8 +596,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_save_publishes_its_endpoint_and_key_when_the_cache_write_fails() {
-        let _key = crate::secret::tests::with_secret_env().await;
+        // Take the test home before the secret environment, as provider saves do.
         let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let _key = crate::secret::tests::with_secret_env().await;
         let endpoint = state.active_config().providers.entries["local"].clone();
         let keys = ProviderKeys::new(&state.secret_manager);
         follow_listing(
