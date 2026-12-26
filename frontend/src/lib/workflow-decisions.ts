@@ -30,7 +30,7 @@ export interface RunDecision {
   nonce: string | null;
   /** The script's own name for where in its work the question arose. */
   stage: string | null;
-  content: string;
+  content: unknown;
   verdicts: string[];
   /** `closed` is a question the run ended, or moved on, without an answer to. */
   state: "open" | "answered" | "closed";
@@ -102,7 +102,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
       holdId: null,
       nonce,
       stage: typeof payload.stage === "string" && payload.stage !== "" ? payload.stage : null,
-      content: typeof payload.content === "string" ? payload.content : "",
+      content: payload.content ?? "",
       verdicts,
       state: answer ? "answered" : live ? "open" : "closed",
       verdict: answer?.verdict ?? null,

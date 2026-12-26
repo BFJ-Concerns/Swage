@@ -528,13 +528,13 @@ describe("a run's decisions", () => {
   }
 
   /** The script's own question, posted as an event with a nonce to echo. */
-  function asked(nonce: string, options = ["land", "park"]): Journal[number] {
+  function asked(nonce: string, options = ["land", "park"], content: unknown = "Land the change?", stage = "verify"): Journal[number] {
     return {
       id: `asked-${nonce}`, seq: 1n, kind: "event", status: "completed", request: {}, started_at: raised,
       completed_at: raised,
       result: {
         kind: "event", seq: 1n, event_kind: "decision.needed",
-        payload: { stage: "verify", nonce, content: "Land the change?", options },
+        payload: { stage, nonce, content, options },
         source: { surface: "script" },
       },
     } as unknown as Journal[number];
@@ -616,6 +616,36 @@ describe("a run's decisions", () => {
     flushSync(() => verdictButton("approve").click());
     await vi.waitFor(() => expect(document.querySelector('.decision [role="alert"]')?.textContent).toContain(refusal.message));
     expect(verdictButton("approve").disabled).toBe(false);
+  });
+
+  it.each([
+    { admission: "ok", restatement: "Update the engine", approach: "Follow the dispatcher", disputes: "Scope unclear" },
+    { restatement: "Update the guide", approach: "Check every example", disputes: "Missing chapter" },
+    { admission: "refused", restatement: "Cover the editor", journeys: ["Open a draft", "Save changes"], disputes: "No editor" },
+  ])("shows the full restatement before offering the decision for $restatement", (content) => {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("restate-1", ["accept", "correct", "kill"], content, "restate")];
+    show(parked);
+    const question = document.querySelector(".decision .question")!;
+    for (const [field, value] of Object.entries(content)) {
+      expect(question.textContent).toContain(field);
+      for (const item of [value].flat()) expect(question.textContent).toContain(item);
+    }
+    expect(verdictButton("accept").disabled).toBe(false);
+  });
+
+  it("renders the evidence and round history of a structured question", () => {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("check-2", ["accept", "correct"], {
+      findings: [{ finding: "Lost note", severity: "severe", evidence: "Read the record" }],
+      autonomous_rounds: [{ fixed: "Restored the page", blocked: ["Storage"] }],
+      examined: "Persistence", complete: false, rounds: 3,
+    })];
+    show(parked);
+    const text = document.querySelector(".decision .question")!.textContent;
+    for (const part of ["Lost note", "severe", "Read the record", "Restored the page", "Storage", "Persistence", "false", "3"]) {
+      expect(text).toContain(part);
+    }
   });
 
   it("answers a question a script posted as an event by echoing its nonce", async () => {

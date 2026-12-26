@@ -424,7 +424,13 @@
   {@const error = answerErrors[key]}
   <div class="decision">
     {#if decision.stage}<h4>{decision.stage}</h4>{/if}
-    <div class="question"><RenderedMarkdown text={decision.content} /></div>
+    <div class="question">
+      {#if typeof decision.content === "string"}
+        <RenderedMarkdown text={decision.content} />
+      {:else}
+        {@render outputValue(decision.content)}
+      {/if}
+    </div>
     {#if decision.state === "answered"}
       <p class="answered">
         Answered <strong>{decision.verdict}</strong>{#if decision.answeredBy}{" "}by {describeAnswerer(decision.answeredBy)}{/if}{#if decision.answeredAt}{" "}at {@render recordedTime(decision.answeredAt)}{/if}
@@ -597,6 +603,11 @@
     gap: var(--space-2);
     padding: var(--space-3) 0;
     border-top: var(--rule);
+  }
+
+  .question {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .decision h4 {
