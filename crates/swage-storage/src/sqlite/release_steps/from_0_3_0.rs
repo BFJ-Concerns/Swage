@@ -59,4 +59,34 @@ mod tests {
             assert_eq!(kept, [("held".to_owned(), None)], "{version}");
         }
     }
+
+    /// What 0.3.0 noted of a conversation Claude Code or Antigravity keeps is
+    /// carried as it is, for the next turn to go on with.
+    #[test]
+    fn a_conversation_another_program_keeps_is_carried_as_it_was_noted() {
+        let noted = r#"{"id":"conversation-1","setup":"{\"command\":\"claude\",\"directory\":\"/work\",\"program\":\"Claude Code\",\"provider\":\"claude\",\"roots\":[\"/work\"]}","last_turn_id":"0f8fad5b-d9cb-469f-a165-70867728950e","said_before":""}"#;
+        let rows = format!(
+            "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+             VALUES ('topic', 'topic', 'topic', 1, 'now', 'now');
+             INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+             VALUES ('session', 'topic', 'gateway', 'now', 'now');
+             INSERT INTO threads (id, session_id, agent_id, program_conversation_json,
+                                  created_at, updated_at)
+             VALUES ('held', 'session', 'gateway', '{noted}', 'now', 'now');"
+        );
+        let (_directory, path) = made_by_release::store("0.3.0", &rows);
+        let from = CARRIED
+            .iter()
+            .position(|release| release.version == "0.3.0")
+            .unwrap();
+        carry::forward(&path, CARRIED, from, &NoDataRoot).unwrap();
+        let carried: String = Connection::open(path)
+            .unwrap()
+            .query_row("SELECT program_conversation_json FROM threads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(carried, noted);
+        serde_json::from_str::<crate::model::ProgramConversation>(&carried).unwrap();
+    }
 }

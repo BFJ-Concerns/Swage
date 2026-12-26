@@ -817,6 +817,126 @@ async fn a_thread_goes_on_in_the_program_s_own_conversation_while_it_is_whole() 
         .await;
 }
 
+/// Have the thread as release 0.3.0 left it: one completed turn, and the
+/// conversation the program held it in, noted in the words of that release.
+async fn held_by_0_3_0(session: &Session, setup: &Value) {
+    use swage_storage::TurnStore;
+    let turn = session
+        .storage
+        .create_turn(NewTurn {
+            thread_id: session.thread_id,
+            agent_id: "gateway".to_owned(),
+            state: TurnState::Completed,
+            user_input: Some("One?".to_owned()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    session
+        .storage
+        .set_program_conversation(
+            session.thread_id,
+            Some(&ProgramConversation {
+                id: "conversation-1".to_owned(),
+                setup: setup.to_string(),
+                last_turn_id: turn.id,
+                said_before: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+/// A conversation is worth keeping through an upgrade: begun again it is sent
+/// whole, and what else the program held is gone.
+#[tokio::test]
+async fn a_conversation_kept_by_an_earlier_release_goes_on() {
+    let second = vec![
+        system("Be brief."),
+        user("One?"),
+        assistant("One."),
+        user("Two?"),
+    ];
+
+    let session = Session::new(Program::ClaudeCode).await;
+    let workspace = session.workspace();
+    held_by_0_3_0(
+        &session,
+        &json!({
+            "command": "claude",
+            "directory": workspace,
+            "program": "Claude Code",
+            "provider": "subscription",
+            "roots": [workspace],
+        }),
+    )
+    .await;
+    session
+        .run(
+            second.clone(),
+            "Two?",
+            [claude_replies("conversation-1", "Two.", |stage, prompt| {
+                assert_eq!(stage.argument("--resume").unwrap(), "conversation-1");
+                assert_eq!(prompt, "Two?");
+            })],
+        )
+        .await;
+
+    let session = Session::new(Program::Antigravity).await;
+    let workspace = session.workspace();
+    held_by_0_3_0(
+        &session,
+        &json!({
+            "command": "agy",
+            "directory": workspace,
+            "program": "Antigravity",
+            "provider": "subscription",
+            "roots": [workspace],
+        }),
+    )
+    .await;
+    session
+        .run(
+            second,
+            "Two?",
+            [part(|mut stage: Stage| async move {
+                let (prompt, opening) = antigravity_opens(&mut stage).await;
+                assert_eq!(opening["method"], "session/resume");
+                assert_eq!(opening["sessionId"], "conversation-1");
+                assert_eq!(prompt["params"]["prompt"][0]["text"], "Two?");
+                antigravity_ends(&mut stage, &prompt, "Two.").await;
+            })],
+        )
+        .await;
+}
+
+/// The person's own setup may reach the model by another account, which is not
+/// sent what was said on their plan as its own conversation.
+#[tokio::test]
+async fn a_conversation_held_on_the_plan_is_not_gone_on_with_on_another_setup() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    let first = vec![system("Be brief."), user("One?")];
+    session
+        .run(
+            first.clone(),
+            "One?",
+            [claude_replies("on-the-plan", "One.", |_, _| {})],
+        )
+        .await;
+    session.on_own_setup = true;
+    let mut second = first;
+    second.extend([assistant("One."), user("Two?")]);
+    session
+        .run(
+            second,
+            "Two?",
+            [claude_replies("on-the-setup", "Two.", |stage, _| {
+                assert_eq!(stage.argument("--resume"), None);
+            })],
+        )
+        .await;
+}
+
 /// What the session's tools have done is told with the rest, so that a
 /// program taking over a thread does not do it again.
 #[tokio::test]

@@ -157,18 +157,27 @@ impl ProgramTurn {
 
     /// What a conversation the program kept has to match for this turn to
     /// go on with it: where it was held, and how `worker` opens one.
-    fn setup(&self, worker: &dyn Worker) -> String {
+    ///
+    /// The two are compared whole, so whatever is added here is left out where
+    /// it says nothing: a conversation noted before there was such a thing to
+    /// say is then the same as one noted since, and goes on after an upgrade.
+    fn setup(&self, worker: &dyn Worker) -> Value {
         let config = self.turn.config();
-        json!({
+        let mut setup = json!({
             "provider": self.provider_id,
             "program": self.program.name(),
             "command": self.command,
             "directory": config.working_directory,
             "roots": config.allowed_paths,
-            "on_own_setup": self.on_own_setup,
-            "opened_with": worker.opens_with(),
-        })
-        .to_string()
+        });
+        if self.on_own_setup {
+            setup["on_own_setup"] = true.into();
+        }
+        let opened_with = worker.opens_with();
+        if !opened_with.is_null() {
+            setup["opened_with"] = opened_with;
+        }
+        setup
     }
 
     /// Have the program stop what of the turn still goes on. The turn has
@@ -212,7 +221,7 @@ impl ProgramTurn {
             .and_then(|at| at.checked_sub(1))
             .map(|at| turns[at]);
         let holds_it = last == Some(kept.last_turn_id)
-            && kept.setup == self.setup(worker)
+            && serde_json::from_str(&kept.setup).ok() == Some(self.setup(worker))
             && worker.still_has(&kept.id).await;
         Ok(holds_it.then_some(kept))
     }
@@ -701,7 +710,7 @@ async fn run_model<'a>(
     if let Some(id) = conversation.filter(|_| !history_changed) {
         let kept = ProgramConversation {
             id,
-            setup: request.setup(worker),
+            setup: request.setup(worker).to_string(),
             last_turn_id: turn_id,
             said_before: before,
         };
