@@ -242,9 +242,9 @@ struct IncompleteDetails {
 #[derive(Deserialize, Debug, Default)]
 struct ResponsesUsage {
     #[serde(default)]
-    input_tokens: u32,
+    input_tokens: Option<u32>,
     #[serde(default)]
-    output_tokens: u32,
+    output_tokens: Option<u32>,
     #[serde(default)]
     input_tokens_details: Option<ResponsesInputDetails>,
 }
@@ -261,7 +261,7 @@ struct ResponsesInputDetails {
 
 impl ResponsesUsage {
     fn token_usage(&self) -> swage_core::TokenUsage {
-        let usage = swage_core::TokenUsage::new(self.input_tokens, self.output_tokens);
+        let usage = swage_core::TokenUsage::reported(self.input_tokens, self.output_tokens);
         match &self.input_tokens_details {
             Some(details) => details.writes.reported(usage, details.cached_tokens),
             None => usage,
@@ -269,10 +269,11 @@ impl ResponsesUsage {
     }
 
     /// The usage a streamed event's `usage` object reports.
-    fn from_event(usage: &Value) -> swage_core::TokenUsage {
-        serde_json::from_value::<Self>(usage.clone())
-            .unwrap_or_default()
-            .token_usage()
+    fn from_event(usage: &Value) -> Option<swage_core::TokenUsage> {
+        let reported = serde_json::from_value::<Self>(usage.clone())
+            .ok()?
+            .token_usage();
+        (reported != swage_core::TokenUsage::default()).then_some(reported)
     }
 }
 
@@ -849,8 +850,8 @@ impl ResponsesProvider {
                 // A failed response still reports what it spent; the counts
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
-                if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-                    chunks.push(StreamChunk::Usage(ResponsesUsage::from_event(usage)));
+                if let Some(usage) = response.get("usage").and_then(ResponsesUsage::from_event) {
+                    chunks.push(StreamChunk::Usage(usage));
                 }
                 if kind == "response.failed" {
                     let message = response
@@ -985,13 +986,9 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
 
         Ok(CompletionResponse {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response
@@ -1029,13 +1026,9 @@ impl LlmProvider for ResponsesProvider {
 
         let output =
             Self::extract_output(&response.output).map_err(ProviderError::InvalidResponse)?;
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
 
         Ok(ToolCompletionResponse {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason: Self::finish_reason(
                 response.status.as_deref(),
                 response
@@ -1302,7 +1295,7 @@ impl ResponsesStreamWitness {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
-                    self.witness.usage = Some(ResponsesUsage::from_event(usage));
+                    self.witness.usage = ResponsesUsage::from_event(usage);
                 }
             }
             delta if delta.rsplit('.').next() == Some("delta") => {
@@ -1554,7 +1547,8 @@ mod tests {
             "input_tokens": 2006,
             "input_tokens_details": { "cached_tokens": 1920 },
             "output_tokens": 300,
-        }));
+        }))
+        .unwrap();
         assert_eq!(
             usage,
             swage_core::TokenUsage::new(2006, 300).with_cache(Some(1920), None, None)
@@ -1567,7 +1561,8 @@ mod tests {
                 "cache_write_tokens_details": { "ttl_30m_tokens": 0, "ttl_12h_tokens": 1800 },
             },
             "output_tokens": 30,
-        }));
+        }))
+        .unwrap();
         assert_eq!(
             written,
             swage_core::TokenUsage::new(3000, 30)
@@ -1577,7 +1572,8 @@ mod tests {
         let unsaid = ResponsesUsage::from_event(&serde_json::json!({
             "input_tokens": 12,
             "output_tokens": 3,
-        }));
+        }))
+        .unwrap();
         assert_eq!(unsaid, swage_core::TokenUsage::new(12, 3));
     }
 
@@ -2227,7 +2223,7 @@ mod tests {
             [
                 StreamChunk::Usage(usage),
                 StreamChunk::Done { finish_reason: Some(FinishReason::Stop) }
-            ] if usage.input_tokens == 10 && usage.output_tokens == 5
+            ] if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
     }
 
@@ -2296,7 +2292,7 @@ mod tests {
         assert!(matches!(
             chunks.as_slice(),
             [StreamChunk::Usage(usage), StreamChunk::Error { message }]
-                if usage.input_tokens == 17 && usage.output_tokens == 3 && message == "server error"
+                if usage.input_tokens == Some(17) && usage.output_tokens == Some(3) && message == "server error"
         ));
     }
 
@@ -2371,7 +2367,7 @@ mod tests {
         let output = ResponsesProvider::extract_output(&response.output).expect("valid output");
         assert_eq!(output.text, "Hello!");
         assert!(output.calls.is_empty());
-        assert_eq!(response.usage.unwrap().input_tokens, 10);
+        assert_eq!(response.usage.unwrap().input_tokens, Some(10));
     }
 
     #[test]

@@ -373,9 +373,7 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
             self.summaries.send(request).unwrap();
             Ok(CompletionResponse {
                 content: "The fixture conversation continued.".into(),
-                input_tokens: 10,
-                output_tokens: 5,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(10, 5)),
                 finish_reason: swage_core::FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,

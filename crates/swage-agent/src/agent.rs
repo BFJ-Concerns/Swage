@@ -1449,9 +1449,7 @@ mod compaction_caller_tests {
         ) -> Result<CompletionResponse, ProviderError> {
             Ok(CompletionResponse {
                 content: "brief".into(),
-                input_tokens: 1,
-                output_tokens: 1,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
@@ -2189,15 +2187,10 @@ impl Agent {
 
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
-        let mut total_input_tokens: u32 = 0;
-        let mut total_output_tokens: u32 = 0;
+        let mut totals = swage_core::TokenUsage::default();
         // Of the input, what the provider's prompt cache served and wrote,
         // which the turn's cost prices at the cache's rates.
         let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
-        // Whether any provider round reported usage at all. A provider that
-        // reports none leaves the turn's token columns unset rather than at
-        // zero, so a reader can tell "spent nothing" from "cannot say".
-        let mut usage_reported = false;
         let mut total_tool_calls: u32 = 0;
         // Keyed by the tool and its arguments with every object's keys
         // sorted, so a call whose arguments differ only in key order is the
@@ -2234,10 +2227,8 @@ impl Agent {
                     &cancel_token,
                     &provider_withdrawal,
                     &accumulated,
-                    &mut total_input_tokens,
-                    &mut total_output_tokens,
+                    &mut totals,
                     &mut cached_input,
-                    &mut usage_reported,
                     true,
                     round,
                 )
@@ -2547,10 +2538,8 @@ impl Agent {
                         &cancel_token,
                         &provider_withdrawal,
                         &prior_attempts,
-                        &mut total_input_tokens,
-                        &mut total_output_tokens,
+                        &mut totals,
                         &mut cached_input,
-                        &mut usage_reported,
                         false,
                         round + attempt as usize,
                     )
@@ -2692,8 +2681,8 @@ impl Agent {
             incomplete_reason: incomplete_reason.clone(),
             incomplete_account,
             turn_id: turn.id,
-            input_tokens: usage_reported.then_some(total_input_tokens),
-            output_tokens: usage_reported.then_some(total_output_tokens),
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
             cached_input,
             tool_calls_count: total_tool_calls,
             structured_output: structured_output.clone(),
@@ -2704,8 +2693,8 @@ impl Agent {
             incomplete_reason,
             response: safe_content,
             turn_id: turn.id,
-            input_tokens: total_input_tokens,
-            output_tokens: total_output_tokens,
+            input_tokens: totals.input_tokens.unwrap_or_default(),
+            output_tokens: totals.output_tokens.unwrap_or_default(),
             tool_calls_count: total_tool_calls,
             structured_output,
         })
@@ -2720,10 +2709,8 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         withdrawal: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
-        total_input_tokens: &mut u32,
-        total_output_tokens: &mut u32,
+        totals: &mut swage_core::TokenUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
-        usage_reported: &mut bool,
         collect_tool_calls: bool,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
@@ -2836,10 +2823,10 @@ impl Agent {
                     if tokens_dirty {
                         let _ = self
                             .storage
-                            .update_tokens(
+                            .update_reported_tokens(
                                 execution.turn_id,
-                                (*total_input_tokens).into(),
-                                (*total_output_tokens).into(),
+                                totals.input_tokens.map(i64::from),
+                                totals.output_tokens.map(i64::from),
                             )
                             .await;
                     }
@@ -2882,10 +2869,10 @@ impl Agent {
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                             }
@@ -2966,9 +2953,7 @@ impl Agent {
                         }
                         Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
-                            *usage_reported = true;
-                            *total_input_tokens += usage.input_tokens;
-                            *total_output_tokens += usage.output_tokens;
+                            totals.add(&usage);
                             cached_input.add(
                                 swage_protocol::client::runtime_settings::CachedInput::of(&usage),
                             );
@@ -2979,10 +2964,10 @@ impl Agent {
                                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
                             {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                                 last_tokens_flush = Some(std::time::Instant::now());
@@ -3051,10 +3036,10 @@ impl Agent {
                             if tokens_dirty {
                                 let _ = self
                                     .storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await;
                             }
@@ -3106,10 +3091,10 @@ impl Agent {
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                             }
@@ -3158,10 +3143,10 @@ impl Agent {
         record_witness(&mut latest_witness);
         if tokens_dirty {
             self.storage
-                .update_tokens(
+                .update_reported_tokens(
                     execution.turn_id,
-                    (*total_input_tokens).into(),
-                    (*total_output_tokens).into(),
+                    totals.input_tokens.map(i64::from),
+                    totals.output_tokens.map(i64::from),
                 )
                 .await?;
         }

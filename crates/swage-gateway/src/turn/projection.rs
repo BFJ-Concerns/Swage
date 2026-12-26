@@ -123,8 +123,8 @@ pub(super) fn compute_turn_cost(
             let usage = swage_core::TokenUsage::deserialize(record.get("usage")?).ok()?;
             let cost = pricing_config.compute_cost_with_cache(
                 record.get("model_id")?.as_str()?,
-                usage.input_tokens,
-                usage.output_tokens,
+                usage.input_tokens?,
+                usage.output_tokens?,
                 swage_protocol::client::runtime_settings::CachedInput {
                     read: usage.cache_read_input_tokens.unwrap_or(0),
                     written: usage.cache_write_input_tokens.unwrap_or(0),

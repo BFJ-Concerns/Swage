@@ -403,6 +403,17 @@ it("names the serving model of a turn that recorded neither its model nor its ef
   expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Served by: openai · serving-model · route direct");
 });
 
+it("keeps a reported zero apart from an absent count", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...report, provider_attempts: [
+    { ...report.provider_attempts[0], usage: { output_tokens: 0 } },
+    { ...report.provider_attempts[0], id: "second", attempt: 2, usage: { input_tokens: 7 } },
+  ] }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "partial", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Usage: not reported in, 0 out"));
+  expect(document.body.textContent).toContain("Usage: 7 in, not reported out");
+});
+
 it("shows how much of an attempt's input the provider's prompt cache served and wrote", async () => {
   const report = recordedRequest();
   const usage = { input_tokens: 2000, output_tokens: 40, cache_read_input_tokens: 1800, cache_write_input_tokens: 150 };

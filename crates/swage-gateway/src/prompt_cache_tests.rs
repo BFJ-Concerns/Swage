@@ -27,7 +27,7 @@ fn call(session_id: Uuid, sent_at: DateTime<Utc>, body: &Value, usage: TokenUsag
         scope: Some(scope(session_id)),
         sent_at,
         opening: RequestOpening::of(body),
-        input_tokens: Some(usage.input_tokens),
+        input_tokens: usage.input_tokens,
         usage,
     }
 }

@@ -3615,11 +3615,16 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.input_tokens = Some(input);
-            t.output_tokens = Some(output);
+            t.input_tokens = input;
+            t.output_tokens = output;
         }
         Ok(())
     }

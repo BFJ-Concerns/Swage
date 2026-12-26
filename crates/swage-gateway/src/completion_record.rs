@@ -178,8 +178,7 @@ struct CompletionAccount {
     finish_reason: Option<FinishReason>,
     /// The provider's own words on why it stopped, when it gave any.
     provider_stop_reason: Option<String>,
-    input_tokens: Option<u32>,
-    output_tokens: Option<u32>,
+    usage: swage_provider::CallUsage,
     cost: Option<f64>,
     error: Option<String>,
     interrupted: bool,
@@ -203,9 +202,6 @@ struct CompletionAccount {
     sent_at: DateTime<Utc>,
     /// The opening of the body sent, to judge its prompt cache by.
     opening: Option<RequestOpening>,
-    /// The usage reported, summed; its cache counts are what the record of
-    /// the call's prompt cache reads.
-    cache_usage: TokenUsage,
 }
 
 impl CompletionAccount {
@@ -230,8 +226,7 @@ impl CompletionAccount {
             tool_calls: Vec::new(),
             finish_reason: None,
             provider_stop_reason: None,
-            input_tokens: None,
-            output_tokens: None,
+            usage: swage_provider::CallUsage::default(),
             cost: None,
             error: None,
             interrupted: false,
@@ -243,7 +238,6 @@ impl CompletionAccount {
             provider_id: None,
             sent_at: Utc::now(),
             opening: None,
-            cache_usage: TokenUsage::default(),
         }
     }
 
@@ -264,41 +258,12 @@ impl CompletionAccount {
     /// provider reported its usage; `None` for a call that failed having
     /// reported nothing, which no provider can be said to have read.
     fn judge_prompt_cache(&mut self) -> Option<PromptCacheAccount> {
-        let (input_tokens, output_tokens) = self.reported_tokens();
-        if (self.error.is_some() || self.interrupted)
-            && input_tokens.is_none()
-            && output_tokens.is_none()
-        {
+        let usage = self.usage.totals();
+        if (self.error.is_some() || self.interrupted) && usage.is_none() {
             return None;
         }
-        let mut usage = self.cache_usage.clone();
-        if let Some(witnessed) = self
-            .provider_witness
-            .as_ref()
-            .and_then(|witness| witness.usage.as_ref())
-        {
-            let larger = |mine: Option<u32>, theirs: Option<u32>| mine.max(theirs);
-            usage.cache_read_input_tokens = larger(
-                usage.cache_read_input_tokens,
-                witnessed.cache_read_input_tokens,
-            );
-            usage.cache_write_input_tokens = larger(
-                usage.cache_write_input_tokens,
-                witnessed.cache_write_input_tokens,
-            );
-            usage.cache_write_long_input_tokens = larger(
-                usage.cache_write_long_input_tokens,
-                witnessed.cache_write_long_input_tokens,
-            );
-            usage.cache_write_lifetime_seconds = larger(
-                usage.cache_write_lifetime_seconds,
-                witnessed.cache_write_lifetime_seconds,
-            );
-            usage.cache_lifetime_renewed_by_reads = usage
-                .cache_lifetime_renewed_by_reads
-                .or(witnessed.cache_lifetime_renewed_by_reads);
-        }
-        usage.input_tokens = input_tokens.unwrap_or(0);
+        let usage = usage.unwrap_or_default();
+        let input_tokens = usage.input_tokens;
         let provider_id = self.provider_id.clone().unwrap_or_default();
         let judgement = crate::prompt_cache::LEDGER.judge(CallToJudge {
             scope: self.attribution.map(|attribution| CacheScope {
@@ -332,21 +297,6 @@ impl CompletionAccount {
 
     fn session_id(&self) -> Option<Uuid> {
         self.sessions().first().copied()
-    }
-
-    /// The input and output tokens reported, the provider's own totals
-    /// supplementing partial usage chunks whatever order they came in.
-    fn reported_tokens(&self) -> (Option<u32>, Option<u32>) {
-        let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
-        if let Some(usage) = self
-            .provider_witness
-            .as_ref()
-            .and_then(|w| w.usage.as_ref())
-        {
-            input_tokens = input_tokens.max(Some(usage.input_tokens));
-            output_tokens = output_tokens.max(Some(usage.output_tokens));
-        }
-        (input_tokens, output_tokens)
     }
 
     /// The record of the supplied reasoning this request left out, beside
@@ -398,11 +348,7 @@ impl CompletionAccount {
             // Followed above, and counted only if the stream is cut short.
             StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
-            StreamChunk::Usage(usage) => {
-                *self.input_tokens.get_or_insert(0) += usage.input_tokens;
-                *self.output_tokens.get_or_insert(0) += usage.output_tokens;
-                self.cache_usage.add(usage);
-            }
+            StreamChunk::Usage(usage) => self.usage.add_increment(usage),
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
@@ -437,6 +383,9 @@ impl CompletionAccount {
                 if let Some(model) = witness.model.as_deref().filter(|model| !model.is_empty()) {
                     self.model = model.to_owned();
                 }
+                if let Some(usage) = &witness.usage {
+                    self.usage.report_totals(usage);
+                }
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderRequestSent { request, .. } => {
@@ -470,11 +419,7 @@ impl CompletionAccount {
                 self.sent_request = Some(request.clone());
             }
             CallObservation::ResponseModel(model) => self.model.clone_from(model),
-            CallObservation::Usage(usage) => {
-                self.input_tokens = Some(usage.input_tokens);
-                self.output_tokens = Some(usage.output_tokens);
-                self.cache_usage = usage.clone();
-            }
+            CallObservation::Usage(usage) => self.usage.report_totals(usage),
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
     }
@@ -486,8 +431,9 @@ impl CompletionAccount {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
-        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
-        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
+        if let Some(usage) = &response.usage {
+            self.usage.report_totals(usage);
+        }
         self.cost = response.cost;
     }
 
@@ -497,8 +443,9 @@ impl CompletionAccount {
         }
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
-        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
-        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
+        if let Some(usage) = &response.usage {
+            self.usage.report_totals(usage);
+        }
         self.cost = response.cost;
         self.tool_calls = response
             .tool_calls
@@ -523,7 +470,11 @@ impl CompletionAccount {
         prompt_cache: Option<&PromptCacheAccount>,
     ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
-        let (input_tokens, output_tokens) = self.reported_tokens();
+        let TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..
+        } = self.usage.totals().unwrap_or_default();
         // A wrapper or provider may have supplied the name, including
         // on a failed call. All copies must use the same safe value.
         if let Some(values) = secret_values {
@@ -1052,9 +1003,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(CompletionResponse {
                 content: self.content.clone(),
-                input_tokens: 40,
-                output_tokens: 8,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(40, 8)),
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,
@@ -1094,9 +1043,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(ToolCompletionResponse {
                 content: self.content.clone(),
-                input_tokens: 40,
-                output_tokens: 8,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(40, 8)),
                 finish_reason: FinishReason::Length,
                 cost: None,
                 tool_calls: Vec::new(),
@@ -1304,6 +1251,27 @@ mod tests {
 
         let events = completions(&storage, 1).await;
         assert_eq!(events[0].metadata["purpose"], "reply");
+    }
+
+    #[test]
+    fn a_partial_count_is_not_a_free_call_or_a_missing_report() {
+        for usage in [
+            TokenUsage::reported(None, Some(0)),
+            TokenUsage::reported(Some(7), None),
+        ] {
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+            account.take_chunk(&StreamChunk::Usage(usage.clone()));
+            account.take_chunk(&StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    usage: Some(usage.clone()),
+                    ..Default::default()
+                },
+            ));
+            let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+            assert_eq!(call.input_tokens, usage.input_tokens.map(u64::from));
+            assert_eq!(call.output_tokens, usage.output_tokens.map(u64::from));
+            assert!(event.metadata.get("usage_unavailable_reason").is_none());
+        }
     }
 
     /// A call made outside any session, for work a session set going, is

@@ -434,11 +434,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn update_tokens(
+        async fn update_reported_tokens(
             &self,
             _id: Uuid,
-            _input: i64,
-            _output: i64,
+            _input: Option<i64>,
+            _output: Option<i64>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

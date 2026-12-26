@@ -520,9 +520,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
         };
         Ok(CompletionResponse {
             content: summary,
-            input_tokens: 10,
-            output_tokens: 10,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 10)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

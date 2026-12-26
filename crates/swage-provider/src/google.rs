@@ -420,9 +420,9 @@ impl Candidate {
 #[serde(rename_all = "camelCase")]
 struct UsageMetadata {
     #[serde(default)]
-    prompt_token_count: u32,
+    prompt_token_count: Option<u32>,
     #[serde(default)]
-    candidates_token_count: u32,
+    candidates_token_count: Option<u32>,
     /// The part of the prompt the model's cache served, implicitly or from
     /// a cached content; Gemini reports no writes.
     #[serde(default)]
@@ -431,7 +431,7 @@ struct UsageMetadata {
 
 impl From<&UsageMetadata> for TokenUsage {
     fn from(usage: &UsageMetadata) -> Self {
-        Self::new(usage.prompt_token_count, usage.candidates_token_count).with_cache(
+        Self::reported(usage.prompt_token_count, usage.candidates_token_count).with_cache(
             usage.cached_content_token_count,
             None,
             None,
@@ -1272,9 +1272,7 @@ impl LlmProvider for GoogleProvider {
         let usage = gemini_response.usage_metadata.as_ref();
         Ok(CompletionResponse {
             content,
-            input_tokens: usage.map_or(0, |u| u.prompt_token_count),
-            output_tokens: usage.map_or(0, |u| u.candidates_token_count),
-            usage_reported: usage.is_some(),
+            usage: usage.map(TokenUsage::from),
             finish_reason,
             provider_stop_reason: gemini_response.stop_reason(),
             cost: None,
@@ -1304,9 +1302,7 @@ impl LlmProvider for GoogleProvider {
         let usage = gemini_response.usage_metadata.as_ref();
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: usage.map_or(0, |u| u.prompt_token_count),
-            output_tokens: usage.map_or(0, |u| u.candidates_token_count),
-            usage_reported: usage.is_some(),
+            usage: usage.map(TokenUsage::from),
             finish_reason,
             cost: None,
             tool_calls,
@@ -2331,7 +2327,10 @@ mod tests {
             r#"{"candidates":"not a list","usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
         );
         let usage = stream.usage.expect("the usage is kept");
-        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(7), Some(2))
+        );
     }
 
     #[test]
@@ -2463,8 +2462,8 @@ mod tests {
                 safety_ratings: Vec::new(),
             }],
             usage_metadata: Some(UsageMetadata {
-                prompt_token_count: 10,
-                candidates_token_count: 5,
+                prompt_token_count: Some(10),
+                candidates_token_count: Some(5),
                 cached_content_token_count: None,
             }),
             prompt_feedback: None,
@@ -2868,7 +2867,7 @@ mod tests {
                 .as_deref(),
             Some("Hi"),
         );
-        assert_eq!(response.usage_metadata.unwrap().prompt_token_count, 5);
+        assert_eq!(response.usage_metadata.unwrap().prompt_token_count, Some(5));
     }
 
     #[test]

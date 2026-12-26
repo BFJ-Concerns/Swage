@@ -409,7 +409,7 @@
               <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.usage}
                 {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
-                <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
+                <div>Usage: {attempt.usage.input_tokens ?? "not reported"} in, {attempt.usage.output_tokens ?? "not reported"} out</div>
                 {#if cached}<div>Prompt cache: {cached}</div>{/if}
               {/if}
               {#if attempt.error}<pre>{attempt.error}</pre>{/if}

@@ -53,9 +53,7 @@ impl swage_provider::LlmProvider for RecordingGateProvider {
         self.requests.lock().expect("requests").push(request);
         Ok(swage_core::CompletionResponse {
             content: r#"{"wake":true,"reasoning":"event is decisive"}"#.into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

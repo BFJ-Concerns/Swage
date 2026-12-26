@@ -45,9 +45,7 @@ impl LlmProvider for CountingProvider {
         self.completion_requests.lock().unwrap().push(request);
         Ok(CompletionResponse {
             content: "summary".into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

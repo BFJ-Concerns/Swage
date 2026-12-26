@@ -424,7 +424,7 @@ pub(crate) struct AnthropicMessage {
 struct MessagesResponse {
     model: Option<String>,
     content: Vec<ContentBlock>,
-    usage: ApiUsage,
+    usage: Option<ApiUsage>,
     /// Reason the model stopped — "end_turn", "tool_use", "max_tokens", or similar.
     stop_reason: Option<String>,
 }
@@ -452,10 +452,10 @@ enum ContentBlock {
     Thinking {},
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ApiUsage {
-    input_tokens: u32,
-    output_tokens: u32,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u32>,
     #[serde(default)]
@@ -475,15 +475,15 @@ impl ApiUsage {
     /// Everything the model read: `input_tokens` counts only what came after
     /// the last cache breakpoint, beside the prompt written to and read from
     /// the cache.
-    fn read_tokens(&self) -> u32 {
-        self.input_tokens
-            + self.cache_creation_input_tokens.unwrap_or(0)
-            + self.cache_read_input_tokens.unwrap_or(0)
+    fn read_tokens(&self) -> Option<u32> {
+        self.input_tokens?
+            .checked_add(self.cache_creation_input_tokens.unwrap_or(0))?
+            .checked_add(self.cache_read_input_tokens.unwrap_or(0))
     }
 
     fn token_usage(&self) -> TokenUsage {
         with_cache_terms(
-            TokenUsage::new(self.read_tokens(), self.output_tokens).with_cache(
+            TokenUsage::reported(self.read_tokens(), self.output_tokens).with_cache(
                 self.cache_read_input_tokens,
                 self.cache_creation_input_tokens,
                 self.cache_creation
@@ -541,7 +541,7 @@ struct DeltaBlock {
 #[derive(Deserialize)]
 struct MessageDeltaPayload {
     delta: Option<MessageDeltaInfo>,
-    usage: Option<MessageDeltaUsage>,
+    usage: Option<ApiUsage>,
 }
 
 #[derive(Deserialize)]
@@ -561,16 +561,6 @@ struct MessageStartInfo {
     usage: Option<ApiUsage>,
 }
 
-#[derive(Deserialize)]
-struct MessageDeltaUsage {
-    input_tokens: Option<u32>,
-    output_tokens: Option<u32>,
-    cache_creation_input_tokens: Option<u32>,
-    cache_read_input_tokens: Option<u32>,
-    #[serde(default)]
-    cache_creation: Option<CacheCreation>,
-}
-
 /// `error` event payload.
 #[derive(Deserialize)]
 struct ErrorPayload {
@@ -588,12 +578,9 @@ struct AnthropicStreamWitness {
     visible_text_bytes: u64,
     tool_outputs: u32,
     current_block_type: Option<String>,
-    /// The latest of each input count the stream has reported, summed into
-    /// the witness's `input_tokens`: what came after the last breakpoint,
-    /// what was written to the cache and what was read from it.
-    input_counts: [Option<u32>; 3],
-    /// Of the writes, the latest count of those kept for an hour.
-    hour_writes: Option<u32>,
+    /// The latest reported value of each count, including the uncached
+    /// input needed to reconstruct the complete prompt size.
+    usage: ApiUsage,
 }
 
 impl AnthropicStreamWitness {
@@ -608,21 +595,21 @@ impl AnthropicStreamWitness {
             visible_text_bytes: 0,
             tool_outputs: 0,
             current_block_type: None,
-            input_counts: [None; 3],
-            hour_writes: None,
+            usage: ApiUsage::default(),
         }
     }
 
-    /// The usage the stream has reported so far, with `output_tokens`.
-    fn usage(&self, output_tokens: u32) -> TokenUsage {
-        let [_, written, read] = self.input_counts;
-        with_cache_terms(
-            TokenUsage::new(self.input_counts.iter().flatten().sum(), output_tokens).with_cache(
-                read,
-                written,
-                self.hour_writes,
-            ),
-        )
+    fn report_usage(&mut self, usage: ApiUsage) {
+        self.usage.input_tokens = usage.input_tokens.or(self.usage.input_tokens);
+        self.usage.output_tokens = usage.output_tokens.or(self.usage.output_tokens);
+        self.usage.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .or(self.usage.cache_creation_input_tokens);
+        self.usage.cache_read_input_tokens = usage
+            .cache_read_input_tokens
+            .or(self.usage.cache_read_input_tokens);
+        self.usage.cache_creation = usage.cache_creation.or(self.usage.cache_creation);
+        self.witness.usage = Some(self.usage.token_usage());
     }
 
     fn observe(&mut self, event: &SseEvent) -> Result<(), serde_json::Error> {
@@ -634,15 +621,7 @@ impl AnthropicStreamWitness {
                         self.witness.model = Some(model);
                     }
                     if let Some(usage) = payload.message.usage {
-                        self.input_counts = [
-                            Some(usage.input_tokens),
-                            usage.cache_creation_input_tokens,
-                            usage.cache_read_input_tokens,
-                        ];
-                        self.hour_writes = usage
-                            .cache_creation
-                            .and_then(|creation| creation.ephemeral_1h_input_tokens);
-                        self.witness.usage = Some(self.usage(usage.output_tokens));
+                        self.report_usage(usage);
                     }
                 }
             }
@@ -678,29 +657,7 @@ impl AnthropicStreamWitness {
             Some("message_delta") => {
                 let payload: MessageDeltaPayload = serde_json::from_str(&event.data)?;
                 if let Some(usage) = payload.usage {
-                    let counts = [
-                        usage.input_tokens,
-                        usage.cache_creation_input_tokens,
-                        usage.cache_read_input_tokens,
-                    ];
-                    for (latest, reported) in self.input_counts.iter_mut().zip(counts) {
-                        if reported.is_some() {
-                            *latest = reported;
-                        }
-                    }
-                    if let Some(hour) = usage
-                        .cache_creation
-                        .and_then(|creation| creation.ephemeral_1h_input_tokens)
-                    {
-                        self.hour_writes = Some(hour);
-                    }
-                    let output_tokens = usage.output_tokens.unwrap_or_else(|| {
-                        self.witness
-                            .usage
-                            .as_ref()
-                            .map_or(0, |usage| usage.output_tokens)
-                    });
-                    self.witness.usage = Some(self.usage(output_tokens));
+                    self.report_usage(usage);
                 }
                 if let Some(stop_reason) = payload.delta.and_then(|delta| delta.stop_reason) {
                     self.witness.stop_reason = Some(stop_reason);
@@ -1726,7 +1683,9 @@ impl AnthropicProvider {
                 if let Some(model) = &response.model {
                     report(CallObservation::ResponseModel(model.clone()));
                 }
-                report(CallObservation::Usage(response.usage.token_usage()));
+                if let Some(usage) = &response.usage {
+                    report(CallObservation::Usage(usage.token_usage()));
+                }
             }
             Err(error) => self
                 .stated_output_limits
@@ -1868,9 +1827,7 @@ impl LlmProvider for AnthropicProvider {
 
         Ok(CompletionResponse {
             content,
-            input_tokens: response.usage.read_tokens(),
-            output_tokens: response.usage.output_tokens,
-            usage_reported: true,
+            usage: response.usage.as_ref().map(ApiUsage::token_usage),
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             provider_stop_reason: None,
             cost: None,
@@ -1916,9 +1873,7 @@ impl LlmProvider for AnthropicProvider {
 
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: response.usage.read_tokens(),
-            output_tokens: response.usage.output_tokens,
-            usage_reported: true,
+            usage: response.usage.as_ref().map(ApiUsage::token_usage),
             finish_reason: map_stop_reason(response.stop_reason.as_deref()),
             cost: None,
             tool_calls,
@@ -2035,11 +1990,11 @@ mod tests {
             .collect::<String>();
         assert_eq!(response.content, text);
         assert_eq!(
-            response.input_tokens,
+            response.usage.as_ref().unwrap().input_tokens.unwrap(),
             recorded["usage"]["input_tokens"].as_u64().unwrap() as u32
         );
         assert_eq!(
-            response.output_tokens,
+            response.usage.as_ref().unwrap().output_tokens.unwrap(),
             recorded["usage"]["output_tokens"].as_u64().unwrap() as u32
         );
         assert_eq!(response.finish_reason, FinishReason::Stop);
@@ -2425,7 +2380,7 @@ mod tests {
         assert_eq!(witness.request_id.as_deref(), Some("req_fixture"));
         assert_eq!(witness.terminal_event.as_deref(), Some("message_stop"));
         assert_eq!(witness.stop_reason.as_deref(), Some("end_turn"));
-        assert_eq!(witness.usage.as_ref().unwrap().input_tokens, 17);
+        assert_eq!(witness.usage.as_ref().unwrap().input_tokens, Some(17));
         assert!(witness.content_blocks.is_empty());
         assert!(matches!(
             chunks.last(),
@@ -2600,7 +2555,7 @@ mod tests {
             witness.terminal_event.as_deref(),
             Some("content_block_delta")
         );
-        assert_eq!(witness.usage.as_ref().unwrap().input_tokens, 17);
+        assert_eq!(witness.usage.as_ref().unwrap().input_tokens, Some(17));
         assert_eq!(
             witness.content_blocks,
             vec![ProviderContentBlockWitness {

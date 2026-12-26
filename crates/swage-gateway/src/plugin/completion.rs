@@ -298,8 +298,11 @@ async fn request_completion(
             .model
             .or(model)
             .unwrap_or_else(|| provider.model_id().to_owned()),
-        input_tokens: response.usage_reported.then_some(response.input_tokens),
-        output_tokens: response.usage_reported.then_some(response.output_tokens),
+        input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
+        output_tokens: response
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.output_tokens),
         cost: response.cost,
         finish_reason: response.finish_reason,
         provider_stop_reason: response.provider_stop_reason,

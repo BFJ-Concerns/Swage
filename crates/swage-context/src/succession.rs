@@ -358,8 +358,8 @@ impl SummaryCapture {
         }
         call.request = exchange.request;
         if let Some(usage) = exchange.usage {
-            call.input_tokens = Some(usage.input_tokens);
-            call.output_tokens = Some(usage.output_tokens);
+            call.input_tokens = usage.input_tokens;
+            call.output_tokens = usage.output_tokens;
         }
     }
 }
@@ -383,8 +383,11 @@ pub fn recorded_call(
         Ok(response) => SuccessionCall {
             stage,
             model: response.model.clone().unwrap_or(model),
-            input_tokens: response.usage_reported.then_some(response.input_tokens),
-            output_tokens: response.usage_reported.then_some(response.output_tokens),
+            input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
+            output_tokens: response
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.output_tokens),
             cost: response.cost,
             report: None,
             failure_reason: None,
@@ -863,9 +866,7 @@ mod tests {
             }
             Ok(CompletionResponse {
                 content: self.summary.to_string(),
-                input_tokens: 1,
-                output_tokens: 1,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: self.stop_reason.map(str::to_owned),
                 cost: None,

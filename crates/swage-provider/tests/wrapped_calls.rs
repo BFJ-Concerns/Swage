@@ -771,7 +771,7 @@ async fn a_gemini_usage_event_after_the_finish_is_counted() {
         });
         assert_eq!(
             usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
-            Some((7, 3)),
+            Some((Some(7), Some(3))),
             "wrapped {wrapped}: {chunks:?}"
         );
         let text: String = chunks

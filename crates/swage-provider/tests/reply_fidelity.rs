@@ -110,12 +110,14 @@ async fn chat_completions_keeps_usage_after_the_finish_choice() {
 fn summed_usage(chunks: &[StreamChunk]) -> TokenUsage {
     chunks
         .iter()
-        .fold(TokenUsage::default(), |total, chunk| match chunk {
-            StreamChunk::Usage(usage) => TokenUsage::new(
-                total.input_tokens + usage.input_tokens,
-                total.output_tokens + usage.output_tokens,
-            ),
-            _ => total,
+        .fold(TokenUsage::default(), |mut total, chunk| {
+            if let StreamChunk::Usage(usage) = chunk {
+                total.add(&TokenUsage::reported(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                ));
+            }
+            total
         })
 }
 
@@ -927,33 +929,48 @@ async fn native_non_streamed_calls_report_the_sent_body_serving_model_and_usage(
         ),
     ];
     for (provider, answer) in fixtures {
-        let (config, endpoint) = server("application/json", answer.to_string());
-        let provider = provider(config);
-        let observed = Mutex::new(Vec::new());
-        let response = provider
-            .complete_reporting(request(), &|observation| {
-                observed.lock().unwrap().push(observation)
-            })
-            .await
-            .unwrap();
-        let sent = endpoint.join().unwrap();
-        assert_eq!(response.model.as_deref(), Some("serving-version"));
-        assert_eq!(response.content, "answer");
-        assert_eq!((response.input_tokens, response.output_tokens), (3, 2));
+        let mut partial = answer.clone();
+        for (key, count) in [
+            ("usage", "output_tokens"),
+            ("usage", "completion_tokens"),
+            ("usageMetadata", "candidatesTokenCount"),
+        ] {
+            if let Some(obj) = partial.get_mut(key).and_then(Value::as_object_mut) {
+                obj.remove(count);
+            }
+        }
+        for (answer, expected) in [
+            (answer, TokenUsage::new(3, 2)),
+            (partial, TokenUsage::reported(Some(3), None)),
+        ] {
+            let (config, endpoint) = server("application/json", answer.to_string());
+            let provider = provider(config);
+            let observed = Mutex::new(Vec::new());
+            let response = provider
+                .complete_reporting(request(), &|observation| {
+                    observed.lock().unwrap().push(observation)
+                })
+                .await
+                .unwrap();
+            let sent = endpoint.join().unwrap();
+            assert_eq!(response.model.as_deref(), Some("serving-version"));
+            assert_eq!(response.content, "answer");
+            assert_eq!(response.usage.as_ref(), Some(&expected));
 
-        let observed = observed.into_inner().unwrap();
-        let [
-            CallObservation::RequestSent { model, request },
-            CallObservation::ResponseModel(served),
-            CallObservation::Usage(usage),
-        ] = observed.as_slice()
-        else {
-            panic!("expected request, serving model and usage: {observed:?}");
-        };
-        assert_eq!(model, "test-model");
-        assert_eq!(request["body"], sent);
-        assert_eq!(served, "serving-version");
-        assert_eq!(usage, &TokenUsage::new(3, 2));
+            let observed = observed.into_inner().unwrap();
+            let [
+                CallObservation::RequestSent { model, request },
+                CallObservation::ResponseModel(served),
+                CallObservation::Usage(usage),
+            ] = observed.as_slice()
+            else {
+                panic!("expected request, serving model and usage: {observed:?}");
+            };
+            assert_eq!(model, "test-model");
+            assert_eq!(request["body"], sent);
+            assert_eq!(served, "serving-version");
+            assert_eq!(usage, &expected);
+        }
     }
 }
 
@@ -995,4 +1012,43 @@ async fn responses_counts_before_output_are_kept_on_the_failed_attempt() {
         })
         .unwrap_or_else(|| panic!("failed attempt missing from {chunks:?}"));
     assert_eq!(attempt.usage, Some(TokenUsage::new(21, 0)));
+}
+
+#[tokio::test]
+async fn partial_stream_reports_preserve_each_count_including_zero() {
+    type NativeAdapter = fn(ProviderConfig) -> Box<dyn LlmProvider>;
+    let cases: [(NativeAdapter, Value, TokenUsage); 5] = [
+        (
+            |c| Box::new(OpenAiProvider::from_config(c)),
+            json!({"error":"stopped","usage":{"prompt_tokens":12}}),
+            TokenUsage::reported(Some(12), None),
+        ),
+        (
+            |c| Box::new(ResponsesProvider::from_config(c)),
+            json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4}}}),
+            TokenUsage::reported(Some(4), None),
+        ),
+        (
+            |c| Box::new(ResponsesProvider::from_config(c)),
+            json!({"type":"response.failed","response":{"usage":{"input_tokens":"unknown"}}}),
+            TokenUsage::default(),
+        ),
+        (
+            |c| Box::new(GoogleProvider::from_config(c)),
+            json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":0}}),
+            TokenUsage::reported(None, Some(0)),
+        ),
+        (
+            |c| Box::new(AnthropicProvider::from_config(c)),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            TokenUsage::reported(None, Some(2)),
+        ),
+    ];
+    for (adapter, frame, expected) in cases {
+        let named = frame.get("type").is_some();
+        let (config, endpoint) = server("text/event-stream", events(&[frame], named));
+        let chunks: Vec<_> = adapter(config).stream(request()).collect().await;
+        endpoint.join().unwrap();
+        assert_eq!(summed_usage(&chunks), expected, "{chunks:?}");
+    }
 }
