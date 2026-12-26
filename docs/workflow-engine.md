@@ -11,6 +11,12 @@ saved script (see [Starting a first run](#starting-a-first-run)), follow it
 on the **Activity** page, and read what it did on its run page
 (`/workflow-runs/{id}`) or from `GET /api/workflow-runs/{id}`.
 
+Under *Running*, **Activity** lists the runs in the order they started, each
+with what it was given (its `args`, in a line) and when it started, so two runs
+of one workflow can be told apart. Its workers are listed under it, each by the
+`label` its call gave it, or by its latest message where the call gave none.
+Open a worker to read its reasoning, calls and text as it writes them.
+
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
 off when it resumes, without repeating finished work. The live budget

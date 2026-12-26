@@ -45,7 +45,7 @@ use crate::record_durability;
 use crate::skill::SkillManager;
 use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
 
-use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerEvent};
+use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent};
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
@@ -60,6 +60,7 @@ mod dispatcher_settlement;
 mod entry_points;
 mod history;
 mod inbound_hooks;
+mod live_turn;
 mod missing_workspaces;
 mod opening;
 mod operator_guidance;
@@ -99,6 +100,7 @@ use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn
 pub use entry_points::process_turn;
 pub(crate) use entry_points::*;
 pub(crate) use inbound_hooks::*;
+pub(crate) use live_turn::LiveTurn;
 pub(crate) use operator_guidance::*;
 use projection::{ProjectedTurn, TurnProjection, project_agent_events};
 pub(crate) use provider_record::*;
@@ -153,6 +155,12 @@ pub(crate) enum TurnAuthority {
     Recorded(Uuid),
     /// The caller claimed the session and started this turn.
     Owned(ownership::OwnedTurn),
+    /// The session's queue claimed the session and started this turn on the
+    /// messages it held, named by the ids they were queued under.
+    Drained {
+        owner: ownership::OwnedTurn,
+        queued_ids: Vec<Uuid>,
+    },
 }
 
 impl TurnAuthority {
@@ -160,7 +168,7 @@ impl TurnAuthority {
         match self {
             Self::New(_) => None,
             Self::Recorded(turn_id) => Some(*turn_id),
-            Self::Owned(owner) => Some(owner.id()),
+            Self::Owned(owner) | Self::Drained { owner, .. } => Some(owner.id()),
         }
     }
 }
@@ -174,7 +182,7 @@ pub(crate) use swage_tool::session_policy::TurnAttendance;
 // Turn record exists.
 #[tracing::instrument(
     name = "turn",
-    skip(state, input, ws_tx, subscription, authority, composition, compaction_focus, admitted_workflow_model, workflow_observer),
+    skip(state, input, reader, authority, composition, compaction_focus, admitted_workflow_model, workflow_observer),
     fields(turn_id = tracing::field::Empty),
 )]
 #[allow(clippy::too_many_arguments)]
@@ -183,8 +191,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: TurnInput,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -204,9 +211,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // for all of them rather than at each exit.
     let mut prepared_turn_id = authority.turn_id();
     let mut held = None;
+    let mut drained_ids = None;
     let authority = match authority {
         TurnAuthority::Owned(owner) => {
             held = Some(owner);
+            None
+        }
+        TurnAuthority::Drained { owner, queued_ids } => {
+            held = Some(owner);
+            drained_ids = Some(queued_ids);
             None
         }
         // Held before admission, so that a turn refused there hands its
@@ -232,13 +245,13 @@ pub(super) async fn process_turn_with_composition_and_focus(
         session_id,
         target_thread_id,
         input,
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,
         authority,
         &mut held,
+        drained_ids,
         attendance,
         composition,
         agent_call_scope,
@@ -669,13 +682,13 @@ async fn coordinate_turn(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: TurnInput,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
     authority: Option<TurnAuthority>,
     held: &mut Option<ownership::OwnedTurn>,
+    drained_ids: Option<Vec<Uuid>>,
     mut attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -715,6 +728,55 @@ async fn coordinate_turn(
             .map(|owner| owner.cancellation().clone())
             .unwrap_or_default(),
     };
+
+    // Every turn opens on its conversation's views as soon as it holds the
+    // session, before anything it does can be shown or go wrong: one already
+    // recorded opens here, a new one once it is recorded below. A view that
+    // settled an earlier turn from the record knows by the opening that what
+    // follows is new.
+    let mut reader = reader;
+    let mut opened = None;
+    if let Some(turn_id) = held.as_ref().map(ownership::OwnedTurn::id) {
+        let thread_id = match target_thread_id {
+            Some(thread_id) => thread_id,
+            None => {
+                state
+                    .storage
+                    .get_turn(turn_id)
+                    .await?
+                    .ok_or_else(|| {
+                        GatewayError::RuntimeError(format!("turn {turn_id} is not recorded"))
+                    })?
+                    .thread_id
+            }
+        };
+        let opening = match drained_ids {
+            Some(queued_ids) => ServerEvent::QueueDrained {
+                session_id,
+                turn_id,
+                thread_id,
+                queued_ids,
+                began_ms_ago: None,
+            },
+            None => ServerEvent::TurnStarted {
+                turn_id,
+                thread_id,
+                client_id,
+                began_ms_ago: None,
+            },
+        };
+        opened = Some(
+            crate::turn_queue::deliver_turn_to_session(
+                state,
+                session_id,
+                turn_id,
+                opening,
+                reader.take(),
+            )
+            .await,
+        );
+    }
+
     let admission = state
         .session_authority
         .admit(session_id, cancel_token.clone())
@@ -929,11 +991,17 @@ async fn coordinate_turn(
     // input is recorded durably even when inbound processing blocks the turn.
     // The turn holds the session from here: Stop reaches it during
     // admission, and only it can hand the session on.
-    let prepared_turn_id = match authority {
-        None => held.as_ref().map(ownership::OwnedTurn::id).ok_or_else(|| {
-            GatewayError::RuntimeError("a turn ran without a holder for its session".into())
-        })?,
-        Some(TurnAuthority::Owned(_) | TurnAuthority::Recorded(_)) => {
+    let (prepared_turn_id, ws_tx) = match authority {
+        None => held
+            .as_ref()
+            .map(ownership::OwnedTurn::id)
+            .zip(opened)
+            .ok_or_else(|| {
+                GatewayError::RuntimeError("a turn ran without a holder for its session".into())
+            })?,
+        Some(
+            TurnAuthority::Owned(_) | TurnAuthority::Drained { .. } | TurnAuthority::Recorded(_),
+        ) => {
             unreachable!("a turn already recorded is held")
         }
         Some(TurnAuthority::New(_)) => {
@@ -968,7 +1036,17 @@ async fn coordinate_turn(
                 .map_err(|error| map_turn_creation_error(error, session_id))?
                 .id;
             *held = Some(claim.start(turn_id, cancel_token.clone()));
-            turn_id
+            let opening = ServerEvent::TurnStarted {
+                turn_id,
+                thread_id,
+                client_id,
+                began_ms_ago: None,
+            };
+            let events = crate::turn_queue::deliver_turn_to_session(
+                state, session_id, turn_id, opening, reader,
+            )
+            .await;
+            (turn_id, events)
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
@@ -1536,36 +1614,25 @@ async fn coordinate_turn(
             }),
         )
         .await?;
-        // Publish every recorded user request on the ordered session relay as
-        // soon as storage holds it and its attachments, so clients know the
-        // gateway has durably kept the message before it can be forgotten
-        // locally (and before any later interruption or shutdown).
-        let publish_session_request = origin == swage_storage::MessageOrigin::User
-            && state
-                .turn_event_deliveries
-                .lock()
-                .await
-                .contains_key(&prepared_turn_id);
-        if origin != swage_storage::MessageOrigin::User || publish_session_request {
-            let mut view = crate::service::message_view(
-                recorded,
-                crate::service::pending_turn_state(),
-                Vec::new(),
-            )?;
-            if content != before_inbound.canonical_content {
-                view.submitted_content = Some(content.clone());
-            }
-            if publish_session_request {
-                let _ = ws_tx.send(ServerEvent::RequestRecorded {
-                    session_id,
-                    message: view,
-                });
-                crate::service::announce_session_updated(&state.broadcast, session_id);
-            } else {
-                crate::service::announce_appended_message(state, session_id, view);
-            }
-        } else {
+        // Notify the session once the request and its attachments are durable,
+        // including requests that already have an optimistic row.
+        let publish_session_request = origin == swage_storage::MessageOrigin::User;
+        let mut view = crate::service::message_view(
+            recorded,
+            crate::service::pending_turn_state(),
+            Vec::new(),
+        )?;
+        if content != before_inbound.canonical_content {
+            view.submitted_content = Some(content.clone());
+        }
+        if publish_session_request {
+            let _ = ws_tx.send(ServerEvent::RequestRecorded {
+                session_id,
+                message: view,
+            });
             crate::service::announce_session_updated(&state.broadcast, session_id);
+        } else {
+            crate::service::announce_appended_message(state, session_id, view);
         }
     }
 
@@ -2149,7 +2216,6 @@ async fn coordinate_turn(
                 report_json: &mut report_json,
                 assembly_report: &assembly_report,
                 ws_tx: &ws_tx,
-                subscription: &subscription,
                 activity_tracker: &activity_tracker,
                 pricing_config: &pricing_config,
                 initial_model: (pin_default_model && config.models.default_model().is_some())
@@ -3013,7 +3079,9 @@ mod output_scratch_regressions {
             None,
             "Run the shell operation",
             mpsc::unbounded_channel().0,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+                true,
+            ))),
             None,
         )
         .await

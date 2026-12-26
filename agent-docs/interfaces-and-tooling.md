@@ -2362,6 +2362,17 @@ a view it has not heard from for one interval less than the silence limit,
 which releases the conversation to another view. The answer does not count
 as activity in the conversation.
 
+Every turn's frames reach the sockets attached to its conversation, whatever
+started it: a person, an HTTP submission, a schedule, a channel, a memory
+pass, a workflow or a delegating agent. The coordinator
+(`turn.rs`, `coordinate_turn`) opens each turn it runs on the conversation
+through `turn_queue::deliver_turn_to_session`, and a delegated child's turn is
+opened by `turn/delegation.rs`, `track_delegated_session`; nothing that starts a
+turn has to ask for it. Something that also reads a turn's frames for itself,
+as a workflow does to decide whether another model may be tried, passes a
+`TurnEventReader`. The frames of a turn nobody watches are kept only for the
+replay below, and dropped when the turn ends.
+
 Where a turn is running when the socket attaches, the gateway then sends
 that turn from its start: `turn_replay_started`, the turn's frames in the
 order they were sent — with each run of `token` or `reasoning` frames
@@ -2369,7 +2380,13 @@ coalesced separately, and oversized tool arguments or results replaced by a shor
 notice if the turn's retained tool payloads exceed the replay budget (the
 full values remain in the record) — then `turn_replay_ended`. Build the
 replay separately, replace the running output when the replay ends and
-read subsequent frames as live. A turn's
+read subsequent frames as live. In a replay, the frames that begin something —
+`turn_started`, `queue_drained`, `tool_preparing`, and `context_compaction` with
+`active: true` — carry `began_ms_ago`, how many milliseconds ago it began, so
+count a wait from then. The web UI times "Preparing reply" from the start of
+the turn, and "Preparing" a tool or "Summarising conversation history" from the
+start of that. A second window, whose socket is refused while the first holds
+the conversation, counts from when the turn's request was recorded. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
 `output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`

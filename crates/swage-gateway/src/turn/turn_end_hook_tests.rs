@@ -11,6 +11,8 @@ use swage_storage::store::{SessionStore, ThreadStore, TopicStore};
 use tokio::sync::Notify;
 
 use super::*;
+
+use crate::subscription::SubscriptionState;
 use crate::test_support::EmptyPendingProvider;
 
 /// A gateway whose turn graph attaches a `turn_end` hook that answers with
@@ -472,6 +474,7 @@ async fn drop_registered_child(
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
                 tokio_util::sync::CancellationToken::new(),
+                tokio::sync::mpsc::unbounded_channel().1,
                 started_rx,
                 None,
                 execution,

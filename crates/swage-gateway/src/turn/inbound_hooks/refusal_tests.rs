@@ -746,7 +746,6 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
                 session_id,
                 None,
                 TurnInput::text("cancel this request").with_client_id(Some(client_id)),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
             )
             .await
         }
@@ -828,7 +827,6 @@ async fn shutdown_during_inbound_hook_emits_no_request_recorded_while_admitted_r
                 None,
                 TurnInput::text("sent with picture before shutdown")
                     .with_client_id(Some(client_id)),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
             )
             .await
         }
@@ -888,7 +886,6 @@ async fn admitted_person_request_emits_request_recorded_before_reply_completes()
         session_id,
         None,
         TurnInput::text("admitted direct send").with_client_id(Some(client_id)),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
     )
     .await
     .unwrap();

@@ -149,6 +149,9 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
+    /// When each of `frames` was kept, in step with them: what began is sent
+    /// again saying how long ago it did.
+    kept_at: Vec<std::time::Instant>,
     // Only unfinished calls have previews. Keep a prefix for a view which
     // expands part-way through the call, never the history of its deltas.
     argument_previews: HashMap<u32, String>,
@@ -165,10 +168,20 @@ impl RunningTurn {
         Self {
             turn_id,
             frames: Vec::new(),
+            kept_at: Vec::new(),
             argument_previews: HashMap::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
         }
+    }
+
+    /// The turn's frames as a view attached now is sent them, in the order
+    /// kept.
+    fn replay(&self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.frames
+            .iter()
+            .zip(&self.kept_at)
+            .map(|(frame, kept_at)| replayed(frame, kept_at.elapsed()))
     }
 
     fn previews(&self) -> impl Iterator<Item = ServerEvent> + '_ {
@@ -240,6 +253,7 @@ impl RunningTurn {
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
         self.frames.push(kept_event);
+        self.kept_at.push(std::time::Instant::now());
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -256,6 +270,24 @@ impl RunningTurn {
             _ => false,
         }
     }
+}
+
+/// `frame` as it is sent again, `kept_for` after it was first sent: as it
+/// was, but that a beginning says how long ago it was, since a view reading
+/// the frame now would otherwise count from the moment it attached.
+fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
+    let mut frame = frame.clone();
+    if let ServerEvent::TurnStarted { began_ms_ago, .. }
+    | ServerEvent::QueueDrained { began_ms_ago, .. }
+    | ServerEvent::ToolPreparing { began_ms_ago, .. }
+    | ServerEvent::ContextCompaction {
+        active: true,
+        began_ms_ago,
+    } = &mut frame
+    {
+        *began_ms_ago = Some(u64::try_from(kept_for.as_millis()).unwrap_or(u64::MAX));
+    }
+    frame
 }
 
 fn estimate_json_bytes(value: &serde_json::Value) -> usize {
@@ -983,8 +1015,8 @@ impl AppState {
         if let Some(turn) = running {
             let turn_id = turn.turn_id;
             let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
-            for frame in &turn.frames {
-                let _ = sender.send(frame.clone());
+            for frame in turn.replay() {
+                let _ = sender.send(frame);
             }
             for preview in turn.previews() {
                 let _ = sender.send(preview);
@@ -1505,6 +1537,7 @@ mod tests {
             turn.keep(&ServerEvent::ToolPreparing {
                 index,
                 tool: "file_read".into(),
+                began_ms_ago: None,
             });
         }
         for (index, piece) in [(0, "a"), (1, "b"), (0, "c")] {
@@ -1519,6 +1552,64 @@ mod tests {
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
         turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
+    }
+
+    #[test]
+    fn what_began_is_sent_again_saying_how_long_ago_it_did() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let began = [
+            ServerEvent::TurnStarted {
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                client_id: None,
+                began_ms_ago: None,
+            },
+            ServerEvent::QueueDrained {
+                session_id: Uuid::new_v4(),
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                queued_ids: vec![Uuid::new_v4()],
+                began_ms_ago: None,
+            },
+            ServerEvent::ContextCompaction {
+                active: true,
+                began_ms_ago: None,
+            },
+            ServerEvent::ToolPreparing {
+                index: 0,
+                tool: "file_read".into(),
+                began_ms_ago: None,
+            },
+        ];
+        let half_a_minute = std::time::Duration::from_secs(30);
+        for frame in &began {
+            turn.keep(frame);
+            let mut again = serde_json::to_value(replayed(frame, half_a_minute)).unwrap();
+            assert_eq!(
+                again.as_object_mut().unwrap().remove("began_ms_ago"),
+                Some(serde_json::json!(30_000))
+            );
+            assert_eq!(again, serde_json::to_value(frame).unwrap());
+        }
+        // The frame that ends the wait has no beginning to count from.
+        let ended = ServerEvent::ContextCompaction {
+            active: false,
+            began_ms_ago: None,
+        };
+        turn.keep(&ended);
+        assert_eq!(
+            serde_json::to_value(replayed(&ended, half_a_minute)).unwrap(),
+            serde_json::json!({ "type": "context_compaction", "active": false })
+        );
+        let replay: Vec<ServerEvent> = turn.replay().collect();
+        assert_eq!(replay.len(), 5);
+        assert!(matches!(
+            replay[0],
+            ServerEvent::TurnStarted {
+                began_ms_ago: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

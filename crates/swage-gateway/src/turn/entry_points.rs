@@ -9,9 +9,10 @@
 
 use super::{
     AppState, Arc, CancellationToken, DispatchContextComposition, GatewayError, Mutex, ServerEvent,
-    SubscriptionState, TurnAttendance, TurnAuthority, TurnInput, Uuid, WorkflowTurnObserver, mpsc,
+    TurnAttendance, TurnAuthority, TurnEventReader, TurnInput, Uuid, WorkflowTurnObserver, mpsc,
     process_turn_with_composition_and_focus,
 };
+use crate::subscription::SubscriptionState;
 
 /// Orchestrate a complete agent turn: user message → provider stream → storage.
 ///
@@ -22,11 +23,14 @@ use super::{
 /// 4. Create a Turn record (state=Pending), immediately advance to Processing.
 /// 5. Store the user message with thread_id and position.
 /// 6. Build message history from the thread and send a streaming request to the provider.
-/// 7. For each chunk: forward Token events to the WebSocket, accumulate content.
+/// 7. For each chunk: send Token events to the session's views, accumulate content.
 /// 8. On Done: store the reply and any output-limit account, settle the turn, send TurnComplete.
 /// 9. On Stop: store any partial response, mark the turn Cancelled, send Cancelled.
 /// 10. On provider Error: mark the turn Failed, send an Error event.
 /// 11. Cleanup: hand the session on, draining its queue unless the turn was stopped.
+///
+/// Every event reaches the views open on the session (`deliver_turn_to_session`);
+/// `ws_tx` reads those `subscription` takes beside them.
 pub async fn process_turn(
     state: &AppState,
     session_id: Uuid,
@@ -42,8 +46,7 @@ pub async fn process_turn(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        Some(TurnEventReader::new(ws_tx, subscription)),
         output_schema_override,
         None,
         None,
@@ -61,44 +64,28 @@ pub(crate) async fn process_person_turn(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: TurnInput,
-    subscription: Arc<Mutex<SubscriptionState>>,
 ) -> Result<(), GatewayError> {
     let (turn, owner) = claim_person_turn(state, session_id, target_thread_id, &input)
         .await
         .map_err(|refusal| refusal.into_error(session_id))?;
-    run_person_turn(state, session_id, turn, owner, input, subscription).await
+    run_person_turn(state, session_id, turn, owner, input).await
 }
 
 /// Run the turn a person's message starts, which `claim_person_turn`
-/// recorded and claimed, delivered to the session rather than to the
-/// connection that sent it: a view that reconnects while the turn runs
-/// receives its approvals, calls and ending. The turn is recorded before it
-/// runs, as a drained one is, so its delivery can be settled when the
-/// session is released. How the turn ended reaches the views on the session
-/// here, before the session is handed on.
+/// recorded and claimed.
 pub(crate) async fn run_person_turn(
     state: &AppState,
     session_id: Uuid,
     turn: swage_storage::Turn,
     owner: super::ownership::OwnedTurn,
     input: TurnInput,
-    subscription: Arc<Mutex<SubscriptionState>>,
 ) -> Result<(), GatewayError> {
-    let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
-    // Every view on the session learns of the turn before its output, so one
-    // that settled an earlier turn from the record knows this output is new.
-    let _ = events.send(ServerEvent::TurnStarted {
-        turn_id: turn.id,
-        thread_id: turn.thread_id,
-        client_id: input.client_id,
-    });
     Box::pin(process_turn_with_existing_turn(
         state,
         session_id,
         Some(turn.thread_id),
         input,
-        events,
-        subscription,
+        None,
         None,
         None,
         None,
@@ -212,8 +199,7 @@ pub(crate) async fn process_turn_with_existing_turn(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: impl Into<TurnInput>,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -225,8 +211,7 @@ pub(crate) async fn process_turn_with_existing_turn(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,
@@ -243,8 +228,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: impl Into<TurnInput>,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -257,8 +241,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,
@@ -276,8 +259,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus_and_model(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: impl Into<TurnInput>,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -291,8 +273,7 @@ pub(crate) async fn process_turn_with_existing_turn_and_focus_and_model(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,
@@ -317,8 +298,7 @@ pub(crate) async fn process_turn_with_composition(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: impl Into<TurnInput>,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -332,8 +312,7 @@ pub(crate) async fn process_turn_with_composition(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,
@@ -360,8 +339,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: impl Into<TurnInput>,
-    ws_tx: mpsc::UnboundedSender<ServerEvent>,
-    subscription: Arc<Mutex<SubscriptionState>>,
+    reader: Option<TurnEventReader>,
     output_schema_override: Option<serde_json::Value>,
     max_output_retries_override: Option<u32>,
     effort_override: Option<swage_core::Effort>,
@@ -380,8 +358,7 @@ pub(crate) async fn process_turn_with_composition_and_model(
         session_id,
         target_thread_id,
         input.into(),
-        ws_tx,
-        subscription,
+        reader,
         output_schema_override,
         max_output_retries_override,
         effort_override,

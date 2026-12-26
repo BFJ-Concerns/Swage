@@ -457,15 +457,22 @@
   });
   const preparing = $derived(isGenerating && (preparingTool || !hasReplyOutput(liveParts)) && !providerRetry);
   const preparation = $derived(preparingTool ? `Preparing ${preparingTool}`
-    : stream?.compacting ? "Summarising conversation history" : "Preparing reply");
-  let waitingSeconds = $state(0);
+    : stream?.compactingSince ? "Summarising conversation history" : "Preparing reply");
+  // The figure beside a wait counts from when what the words name began, as
+  // the gateway tells it, so every window gives the same one. Until that is
+  // known the words stand alone.
+  const preparingSince = $derived(preparingTools.length
+    ? preparingTools.reduce((first, tool) => tool.startedAt < first ? tool.startedAt : first, preparingTools[0].startedAt)
+    : stream?.compactingSince ?? stream?.turnStartedAt ?? null);
+  let now = $state(Date.now());
+  const waitingSeconds = $derived(preparingSince === null
+    ? 0 : Math.max(0, Math.floor((now - Date.parse(preparingSince)) / 1000)));
   const preparationLabel = $derived(preparation + "…" + (waitingSeconds > 0
     ? ` ${Math.floor(waitingSeconds / 60)}:${String(waitingSeconds % 60).padStart(2, "0")}` : ""));
   $effect(() => {
     if (!preparing) return;
-    const started = Date.now();
-    waitingSeconds = 0;
-    const timer = setInterval(() => { waitingSeconds = Math.floor((Date.now() - started) / 1000); }, 1000);
+    now = Date.now();
+    const timer = setInterval(() => { now = Date.now(); }, 1000);
     return () => clearInterval(timer);
   });
 
