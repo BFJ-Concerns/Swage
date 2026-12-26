@@ -41,7 +41,7 @@
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        error = err instanceof Error ? err.message : `The ${resourceName} could not be read.`;
+        error = err instanceof Error ? err.message : `Could not load ${resourceName}.`;
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -57,7 +57,7 @@
       const answer = await switchSkill(skill.name, { switched_on: !skill.switched_on });
       skills = skills.map((item) => (item.name === answer.name ? { ...item, switched_on: answer.switched_on } : item));
     } catch (err: unknown) {
-      switchError = err instanceof Error ? err.message : `/${skill.name} could not be switched.`;
+      switchError = err instanceof Error ? err.message : `Could not update /${skill.name}.`;
     } finally {
       switching = false;
     }
@@ -83,7 +83,7 @@
   {:else if error}
     <p class="catalogue-state error" role="alert">{error}</p>
   {:else if skills.length === 0}
-    <p class="catalogue-state">No {resourceName} are available for {topicId ? "this topic" : "the default topic"}.</p>
+    <p class="catalogue-state">No {resourceName} for {topicId ? "this topic" : "General"}.</p>
   {:else}
     <div class="catalogue-list" role="list" aria-label={listLabel}>
       {#each skills as skill (skill.name)}
@@ -113,13 +113,13 @@
           <div><dt>What it is for</dt><dd>{selected.description || "No description"}</dd></div>
           <div><dt>Applies to</dt><dd>{scopeLabel(selected)}</dd></div>
           <div><dt>Tools</dt><dd>{selected.tools.length ? selected.tools.join(", ") : "None"}</dd></div>
-          <div><dt>When it loads</dt><dd>{!selected.switched_on ? "Never, while it is switched off" : selected.always_active ? "In every turn" : `When you send /${selected.name} or the agent activates it`}</dd></div>
-          <div><dt>Where it comes from</dt><dd>{selected.shipped ? "Shipped with Swage" : "Added on this install"}</dd></div>
+          <div><dt>When it loads</dt><dd>{!selected.switched_on ? "Off" : selected.always_active ? "In every turn" : `When you send /${selected.name} or the agent activates it`}</dd></div>
+          <div><dt>Where it comes from</dt><dd>{selected.shipped ? "Shipped with Swage" : "Added on this installation"}</dd></div>
         </dl>
         <div class="setting">
           <span class="setting-text" id="skill-switch">
             Switched on
-            <small>For every topic. A skill switched off is offered to no agent and has no slash command.</small>
+            <small>Applies to all topics. When off, agents cannot use this skill and its slash command is unavailable.</small>
           </span>
           <div class="setting-control">
             <button

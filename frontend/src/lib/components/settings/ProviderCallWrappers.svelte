@@ -50,7 +50,7 @@
     try {
       show(await fetchProviderWrappers());
     } catch (err) {
-      problem = err instanceof Error ? err.message : "The saved list could not be read.";
+      problem = err instanceof Error ? err.message : "Could not load the saved wrapper list.";
     }
   }
 
@@ -96,7 +96,7 @@
     try {
       show(await saveProviderWrappers($state.snapshot(draft), choicesIn(held.saved)));
     } catch (err) {
-      problem = err instanceof Error ? err.message : "The list could not be saved.";
+      problem = err instanceof Error ? err.message : "Could not save the wrapper list.";
       // Refused because the list has moved on, the change is made again from
       // the list as it is; refused for any other reason, it is still here.
       const live = await fetchProviderWrappers().catch(() => null);
@@ -119,26 +119,26 @@
   }
 </script>
 
-<section class="settings-group" aria-label="Around every provider call">
+<section class="settings-group" aria-label="Provider call wrappers">
   <div class="setting">
     <div class="setting-text">
-      Around every provider call
-      <small>Each request to a provider passes through the plugins placed here in this order, and its reply passes back through them in reverse. Conversations that run in a maker's installed program, such as Codex, pass through none. The list is kept in <code>{placement.file}</code>.</small>
+      Provider call wrappers
+      <small>Provider requests pass through these plugins in order, and replies return in reverse order. Installed programs (such as Codex) bypass wrappers. Stored in <code>{placement.file}</code>.</small>
     </div>
     <div class="setting-control">
       {#if placement.wrappers.length === 0}
-        <span class="none">No provider call wrappers placed</span>
+        <span class="none">None active</span>
       {:else}
         <ol class="wrappers">
           {#each placement.wrappers as placed (`${placed.plugin}/${placed.wrapper}`)}
             <li>
               <span class="name">{placed.wrapper} · {placed.plugin} · revision {placed.revision}</span>
               {#if placed.problem}
-                <p class="problem" role="alert">Every provider call is stopped, but for conversations that run in an installed program: {placed.problem}.</p>
+                <p class="problem" role="alert">Provider calls are blocked (except in installed programs): {placed.problem}.</p>
               {/if}
               {#if placed.evidence?.length}
                 <div class="evidence">
-                  <span>Before it decides on a call, Swage reads from that provider's address, without your key:</span>
+                  <span>Reads from the provider's address (without your key) before each call:</span>
                   <ul aria-label="What {placed.wrapper} reads from each provider">
                     {#each placed.evidence as source (source.name)}
                       <li><code>{source.path}</code> — {source.max_age_seconds === 0 ? "for every call" : `kept for ${keptFor(source.max_age_seconds)}`}</li>
@@ -155,23 +155,23 @@
 
   {#if held?.restart_required}
     <div class="notice warning">
-      <span>The saved list below differs from the one in force. It takes effect when Swage restarts, which ends every running turn.{canRestart ? "" : " Stop Swage and start it again to use it."}</span>
+      <span>The saved list differs from the active one. Restart Swage to apply it (this stops any running turns).{canRestart ? "" : " Stop and start Swage to apply it."}</span>
       {#if canRestart}<button type="button" class="btn small" disabled={restarting || edited || busy} onclick={onrestart}>Restart Swage</button>{/if}
     </div>
   {/if}
   {#if held?.problem}
-    <p class="notice error" role="alert"><span>The saved list cannot be read, and Swage would not start with it: {held.problem}. Saving a list here replaces it.</span></p>
+    <p class="notice error" role="alert"><span>Could not read the saved list, and Swage cannot start with it: {held.problem}. Save a new list below to replace it.</span></p>
   {/if}
 
   <div class="setting stacked">
     <div class="setting-text">
-      Saved list
-      <small>What stands around provider calls from the next start. A wrapper is offered here once its plugin is installed. While one in the list cannot be used, as after its plugin is updated or removed, provider calls are stopped, so choose the new revision or take it out.</small>
+      Next start
+      <small>Applied after Swage restarts. If a listed wrapper cannot run (for example after its plugin is updated or removed), provider calls are blocked until you update or remove it.</small>
     </div>
     <div class="setting-control stack">
       {#if held}
         {#if draft.length === 0}
-          <span class="none">None: provider calls go out as Swage makes them</span>
+          <span class="none">None</span>
         {:else}
           <ol class="wrappers" aria-label="Saved provider call wrappers">
             {#each draft as choice, index (`${choice.plugin}/${choice.wrapper}`)}
@@ -199,7 +199,7 @@
           <small class="setting-note">No installed plugin offers a wrapper.</small>
         {/if}
         {#if edited || held.problem}
-          <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save()}>{busy ? "Saving…" : "Save the list"}</button>
+          <button type="button" class="btn primary" disabled={busy || restarting} onclick={() => void save()}>{busy ? "Saving…" : "Save"}</button>
         {/if}
       {:else if !problem}
         <span class="none" role="status">Loading…</span>

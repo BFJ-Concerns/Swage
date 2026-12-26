@@ -47,7 +47,7 @@
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        error = err instanceof Error ? err.message : "The agents could not be read.";
+        error = err instanceof Error ? err.message : "Could not load agents.";
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -89,10 +89,10 @@
   {:else if error}
     <p class="catalogue-state error" role="alert">{error}</p>
   {:else if definitions.length === 0}
-    <p class="catalogue-state">No agents are defined for {topicId ? "this topic" : "this installation"}.</p>
+    <p class="catalogue-state">No agents defined for {topicId ? "this topic" : "this installation"}.</p>
   {:else}
     <label class="setting">
-      <span class="setting-text">Default agent for new chats</span>
+      <span class="setting-text">Default agent for new sessions</span>
       <select class="input" value={installationAssistant ? "" : defaultAgent ?? ""} disabled={saving} onchange={(event) => void changeDefault(event.currentTarget)}>
         <option value="">{topicId ? "Use installation default" : "Assistant (built in)"}</option>
         {#each defaultOptions as agent (agent.id)}
@@ -129,14 +129,14 @@
         </header>
         <dl class="facts">
           {#if selected.description}<div><dt>What it is for</dt><dd>{selected.description}</dd></div>{/if}
-          <div><dt>Instructions</dt><dd>{selected.instructions || "None of its own"}</dd></div>
+          <div><dt>Instructions</dt><dd>{selected.instructions || "None"}</dd></div>
           <div><dt>Model</dt><dd>{selected.model_id || "None of its own: the default model, or when delegated the conversation's"}</dd></div>
-          {#if selected.light_work}<div><dt>Work</dt><dd>{selected.model_id ? "Marked light, but its own model wins" : "Light: delegated work runs on the Light work model where one is chosen"}</dd></div>{/if}
-          <div><dt>Tool permissions</dt><dd>{#if selected.tool_permissions == null}The install's own{:else}<pre>{formatted(selected.tool_permissions)}</pre>{/if}</dd></div>
+          {#if selected.light_work}<div><dt>Work</dt><dd>{selected.model_id ? "Light work (overridden by its own model)" : "Light work (uses the Light work model when set)"}</dd></div>{/if}
+          <div><dt>Tool permissions</dt><dd>{#if selected.tool_permissions == null}Installation default{:else}<pre>{formatted(selected.tool_permissions)}</pre>{/if}</dd></div>
           {#if selected.tools_without_effect?.length}<div><dt>Tools it does not get</dt><dd>Named above, but not given to this agent:<ToolsWithoutEffect tools={selected.tools_without_effect} /></dd></div>{/if}
           <div><dt>Skills</dt><dd>{selected.skills.length ? selected.skills.join(", ") : "None"}</dd></div>
           <div><dt>Output schema</dt><dd>{#if selected.output_schema == null}None{:else}<pre>{formatted(selected.output_schema)}</pre>{/if}</dd></div>
-          <div><dt>Output retries</dt><dd>{selected.output_max_retries ?? "The default"}</dd></div>
+          <div><dt>Output retries</dt><dd>{selected.output_max_retries ?? "Default"}</dd></div>
         </dl>
       </article>
     {/if}

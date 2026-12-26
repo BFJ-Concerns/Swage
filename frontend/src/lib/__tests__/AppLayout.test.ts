@@ -1145,7 +1145,7 @@ describe("AppLayout shell navigation", () => {
     const index = document.querySelector('nav[aria-label="Settings pages"]')!;
 
     flushSync(() => buttonNamed("New topic", index).click());
-    const name = index.querySelector('input[aria-label="Name of the new topic"]') as HTMLInputElement;
+    const name = index.querySelector('input[aria-label="New topic name"]') as HTMLInputElement;
     name.value = "fresh";
     name.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();

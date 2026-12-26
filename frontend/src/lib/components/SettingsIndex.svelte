@@ -37,7 +37,7 @@
       naming = false;
       newTopicName = "";
     } catch (error) {
-      createError = error instanceof Error ? error.message : "The topic could not be created.";
+      createError = error instanceof Error ? error.message : "Could not create the topic.";
     } finally {
       creating = false;
     }
@@ -103,7 +103,7 @@
           <input
             class="input"
             type="text"
-            aria-label="Name of the new topic"
+            aria-label="New topic name"
             placeholder="Topic name"
             bind:value={newTopicName}
             autocomplete="off"

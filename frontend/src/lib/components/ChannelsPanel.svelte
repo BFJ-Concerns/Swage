@@ -37,7 +37,7 @@
       const issued = await createChannelLinkCode({ integration, ...(topicId ? { topic_id: topicId } : {}) });
       codes = [issued, ...codes];
     } catch (err) {
-      issueError = err instanceof Error ? err.message : "Failed to issue a link code.";
+      issueError = err instanceof Error ? err.message : "Could not create a link code.";
     } finally {
       issuing = false;
     }
@@ -51,7 +51,7 @@
         listChannelStatuses(), listChannelLinks(), listChannelLinkCodes(),
       ]);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load channels.";
+      error = err instanceof Error ? err.message : "Could not load channels.";
     } finally {
       loading = false;
     }
@@ -83,7 +83,7 @@
             </article>
           </li>
         {:else}
-          <li class="none">No channels reported.</li>
+          <li class="none">No channels configured.</li>
         {/each}
       </ul>
     </section>
@@ -104,13 +104,13 @@
             </article>
           </li>
         {:else}
-          <li class="none">No chat is linked yet.</li>
+          <li class="none">No linked chats.</li>
         {/each}
       </ul>
     </section>
     <section class="settings-group" aria-label="Unredeemed link codes">
       <div class="settings-group-head"><h2>Link a chat</h2></div>
-      <p class="settings-group-lead" aria-label="Link destination">A link code ties a chat on a messaging service to Swage. New codes link chats to {scopeName}.</p>
+      <p class="settings-group-lead" aria-label="Link destination">Link a chat on a messaging service to {scopeName}.</p>
       <form class="issue" onsubmit={(event) => { event.preventDefault(); void issueCode(); }}>
         <label for="link-integration">Integration</label>
         <select id="link-integration" class="input" bind:value={integration} disabled={issuing}>
@@ -118,7 +118,7 @@
             <option {value}>{channelName(value)}</option>
           {/each}
         </select>
-        <button type="submit" class="btn primary reactive" disabled={issuing}>{issuing ? "Issuing…" : "Issue link code"}</button>
+        <button type="submit" class="btn primary reactive" disabled={issuing}>{issuing ? "Creating…" : "Create link code"}</button>
       </form>
       {#if issueError}<p class="notice error" role="alert"><span>{issueError}</span></p>{/if}
       <ul class="ruled-list">
@@ -139,11 +139,11 @@
                 <p>Redeem this code through the {code.integration} integration.</p>
                 <code>{code.link_code}</code>
               {/if}
-              <p class="expiry">Expires <time datetime={code.expires_at}>{new Date(code.expires_at).toLocaleString()}</time>, in your local time.</p>
+              <p class="expiry">Expires <time datetime={code.expires_at}>{new Date(code.expires_at).toLocaleString()}</time>.</p>
             </article>
           </li>
         {:else}
-          <li class="none">No unredeemed link codes.</li>
+          <li class="none">No pending link codes.</li>
         {/each}
       </ul>
     </section>

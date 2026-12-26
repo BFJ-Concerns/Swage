@@ -158,7 +158,7 @@
       settings = loaded;
       savedRequest = requestKey(saveRequest(loaded, loaded));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load settings.";
+      error = err instanceof Error ? err.message : "Could not load settings.";
     }
   });
 
@@ -458,14 +458,14 @@
       savedRequest = requestKey(stored);
       await onSettingsSaved?.();
       status = archiveDelayChanged
-        ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`
-        : "Saved automatically. Changes apply to new turns.";
+        ? `Saved. Archive delay set to ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}.`
+        : "Saved. Changes apply to new turns.";
       saveSucceeded = true;
       return true;
     } catch (err) {
       failedSave = {
         draft: sentDraft,
-        message: err instanceof Error ? err.message : "Failed to save settings.",
+        message: err instanceof Error ? err.message : "Could not save settings.",
       };
       return false;
     } finally {
@@ -509,10 +509,10 @@
       readSettingsRevision = settingsRevision - 1;
       refreshAttempts += 1;
       saveSucceeded = true;
-      status = "Swage restarted. Every saved setting is in force.";
+      status = "Swage restarted. Saved settings are now active.";
     } catch (err) {
       status = "";
-      error = err instanceof Error ? err.message : "Swage could not be restarted.";
+      error = err instanceof Error ? err.message : "Could not restart Swage.";
     } finally {
       restarting = false;
     }
@@ -636,7 +636,7 @@
     {:else if settings.restart_required && tab !== "providers"}
       <!-- The Providers page says this beside the list it is about. -->
       <div class="notice warning">
-        <span>The saved change to what stands around provider calls takes effect when Swage restarts, which ends every running turn.</span>
+        <span>Saved changes to provider call wrappers take effect after Swage restarts (which stops running turns).</span>
         {#if settings.can_restart}
           <button type="button" class="btn small" disabled={restarting} onclick={restart}>Restart Swage</button>
         {/if}

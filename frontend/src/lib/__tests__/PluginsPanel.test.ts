@@ -151,7 +151,7 @@ describe("PluginsPanel", () => {
     expect(detail?.textContent).toContain("api_key");
     expect(detail?.textContent).toContain("tools.echo_tool");
     expect(detail?.textContent).toContain("Terminated: heap_limit");
-    expect(detail?.textContent).toContain("A script in its own isolate");
+    expect(detail?.textContent).toContain("Isolated script");
     expect(detail?.textContent).toContain("revision 1");
     const installToggle = detail?.querySelector<HTMLInputElement>('input[type="checkbox"]');
     expect(installToggle?.checked).toBe(true);
@@ -161,16 +161,16 @@ describe("PluginsPanel", () => {
     expect(quietButton?.textContent).toContain("Failed to load: SyntaxError: bad");
     flushSync(() => quietButton?.click());
     expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("Grants");
-    expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("serving 2 sessions");
+    expect(document.querySelector('[aria-label="quiet details"]')?.textContent).toContain("2 active sessions");
 
     // A shipped part sits in the same list with the same controls; only its
     // provenance tells it apart.
     const shippedButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("succession-summariser"))!;
-    expect(shippedButton.textContent).toContain("Shipped with the gateway");
+    expect(shippedButton.textContent).toContain("Shipped with Swage");
     flushSync(() => shippedButton.click());
     const shippedDetail = document.querySelector('[aria-label="succession-summariser details"]')!;
-    expect(shippedDetail.textContent).toContain("Shipped with the gateway");
-    expect(shippedDetail.textContent).toContain("shipped with the gateway");
+    expect(shippedDetail.textContent).toContain("Shipped with Swage");
+    expect(shippedDetail.textContent).toContain("shipped with Swage");
     expect(shippedDetail.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
     // The turn steps and hooks a plugin provides are listed beside its tools.
     const shippedText = shippedDetail.textContent!.replace(/\s+/g, " ");
@@ -206,7 +206,7 @@ describe("PluginsPanel", () => {
       "Choose a secret", "Held key", "Global key",
     ]);
     const grantStatus = () => select().closest("li")?.querySelector('[role="status"]')?.textContent;
-    expect(grantStatus()).toBe("Not given a secret");
+    expect(grantStatus()).toBe("Not granted");
 
     flushSync(() => {
       select().value = "held";
@@ -219,7 +219,7 @@ describe("PluginsPanel", () => {
     }));
 
     document.querySelector<HTMLButtonElement>('[aria-label="Revoke catalogue"]')!.click();
-    await vi.waitFor(() => expect(grantStatus()).toBe("Not given a secret"));
+    await vi.waitFor(() => expect(grantStatus()).toBe("Not granted"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
       method: "PUT", body: JSON.stringify({ action: "revoke", name: "catalogue", revision: 1 }),
     }));
@@ -313,10 +313,10 @@ describe("PluginsPanel", () => {
 
     const enablement = () => document.querySelector('[aria-label="echo details"] [aria-label="Where the plugin is enabled"]');
     await vi.waitFor(() => expect(enablement()?.querySelector("p")?.textContent).toBe(
-      "A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.",
+      "To override this per topic, select a topic under “Showing” above.",
     ));
     const labels = Array.from(enablement()!.querySelectorAll("label"), (label) => label.textContent?.trim());
-    expect(labels).toEqual(["Enable for the install"]);
+    expect(labels).toEqual(["Enable for this installation"]);
   });
 
   it("puts the box back when the gateway refuses the change", async () => {
@@ -349,7 +349,7 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: listed });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins are installed."));
+    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins installed."));
 
     const input = packageDirectory();
     input.value = "/home/ben/plugins/fresh";
@@ -373,13 +373,13 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: [] });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "topic-1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins installed"));
 
     const input = packageDirectory();
     const scope = installForm().querySelector<HTMLSelectElement>("select")!;
     expect(scope.value).toBe("install");
     expect(Array.from(scope.options, (option) => option.textContent)).toEqual([
-      "The whole install", "This topic", "Leave it as it is",
+      "This installation", "This topic", "Do not change",
     ]);
     const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     const installWith = async (choice: string) => {
@@ -525,7 +525,7 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: listed });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins installed"));
 
     const input = packageDirectory();
     input.value = "/plugins/fresh";
@@ -807,12 +807,12 @@ describe("PluginsPanel", () => {
     const inheritance = (label: string) => Array.from(form(label).querySelectorAll("p"), (p) => p.textContent);
     const followDefault = (label: string) => {
       const button = Array.from(form(label).querySelectorAll("button"))
-        .find((button) => button.textContent?.trim() === "Follow the default");
+        .find((button) => button.textContent?.trim() === "Use default");
       expect(button).toBeInstanceOf(HTMLButtonElement);
       button!.click();
     };
-    expect(inheritance("quick-route")).toContain("Follows the default");
-    expect(inheritance("slow+route")).toContain("Set for this one");
+    expect(inheritance("quick-route")).toContain("Uses default");
+    expect(inheritance("slow+route")).toContain("Overridden for this model");
     expect(mode("slow+route").value).toBe("thorough");
 
     const reads = (key: string) => fetch.mock.calls.filter(([input, init]) =>
@@ -825,11 +825,11 @@ describe("PluginsPanel", () => {
     expect(mode("slow+route").value).toBe("thorough");
 
     save("quick-route", "concise");
-    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Set for this one"));
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Overridden for this model"));
     expect(mode("Default").value).toBe("balanced");
 
     followDefault("slow+route");
-    await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Follows the default"));
+    await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Uses default"));
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
@@ -838,7 +838,7 @@ describe("PluginsPanel", () => {
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
     followDefault("quick-route");
-    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Follows the default"));
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Uses default"));
     expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
   it("shows a refreshed default under a model's edits and saves it with them", async () => {

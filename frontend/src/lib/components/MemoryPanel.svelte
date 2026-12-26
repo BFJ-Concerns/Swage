@@ -56,7 +56,7 @@
         return {
           ...scope,
           pages: previous.find((group) => group.topicId === scope.topicId)?.pages ?? [],
-          error: `${scope.label}: ${message(err, "Failed to load memory pages.")}`,
+          error: `${scope.label}: ${message(err, "Could not load memory pages.")}`,
         };
       }
     }));
@@ -73,7 +73,7 @@
       const page = await getMemoryPage(pageReference, topicId);
       if (generation === readGeneration) opened = { topicId, page };
     } catch (err) {
-      if (generation === readGeneration) error = message(err, "Failed to read the memory page.");
+      if (generation === readGeneration) error = message(err, "Could not load this memory page.");
     }
   }
 
@@ -128,7 +128,7 @@
     try {
       applied = await instructCurator(topicId, text);
     } catch (err) {
-      error = message(err, "The curator could not apply the instruction.");
+      error = message(err, "Could not update memory.");
       sending = false;
       return;
     }
@@ -234,7 +234,7 @@
       {#if loading}
         <p class="catalogue-state" role="status">Loading memory…</p>
       {:else if empty}
-        <p class="catalogue-state">Nothing is remembered yet. The curator writes memory pages from what you say in sessions.</p>
+        <p class="catalogue-state">No memory pages yet. The curator creates them from your sessions.</p>
       {:else}
         {#each groups as group (group.topicId ?? "general")}
           {#if group.pages.length > 0 || group.error}
@@ -272,9 +272,9 @@
       {/if}
 
       <form class="curator" onsubmit={(event) => { event.preventDefault(); void send(); }}>
-        <h2>Change what is remembered</h2>
-        <p class="lead">Say what to add, correct or forget, and the curator rewrites the pages.</p>
-        <select class="input" aria-label="Memory to instruct about" bind:value={instructionScope}>
+        <h2>Update memory</h2>
+        <p class="lead">Describe what to add, change, or forget. The curator updates the pages.</p>
+        <select class="input" aria-label="Memory scope" bind:value={instructionScope}>
           <option value="">{generalName} memory</option>
           {#each topics as topic (topic.id)}
             <option value={topic.id}>{topic.name}</option>
@@ -282,13 +282,13 @@
         </select>
         <textarea
           class="input"
-          aria-label="Instruction to the curator"
+          aria-label="Memory update instruction"
           placeholder="Forget that I take Fridays off"
           rows="3"
           bind:value={instruction}
         ></textarea>
         <button type="submit" class="btn primary reactive" disabled={sending || !instruction.trim()}>
-          {sending ? "The curator is working…" : "Send to the curator"}
+          {sending ? "Updating…" : "Update memory"}
         </button>
       </form>
 
@@ -299,7 +299,7 @@
             <p class="notice warning"><span>{notice}</span></p>
           {/each}
           {#if result.pages_changed.length === 0}
-            <p class="catalogue-state">No page changed.</p>
+            <p class="catalogue-state">No pages changed.</p>
           {:else}
             <div aria-label="Pages the curator changed">
               {#each result.pages_changed as page (page.reference)}

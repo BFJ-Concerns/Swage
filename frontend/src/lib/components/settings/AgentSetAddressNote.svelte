@@ -12,12 +12,12 @@
     try {
       await ontrust();
     } catch (error) {
-      failure = error instanceof Error ? error.message : "The address could not be trusted.";
+      failure = error instanceof Error ? error.message : "Could not trust this address.";
     } finally {
       trusting = false;
     }
   }
 </script>
 
-<p class="setting-note" role="status">An agent set this address, so Swage calls it only where it leads to a public address or to a host and port you already use, and no plugin sends it a secret you granted. <button type="button" class="text-btn" disabled={trusting} onclick={() => void trust()}>Trust this address</button></p>
+<p class="setting-note" role="status">Set by an agent. Swage calls it only if it resolves to a public address or a host and port you already use, and plugins will not send it your granted secrets. <button type="button" class="text-btn" disabled={trusting} onclick={() => void trust()}>Trust this address</button></p>
 {#if failure}<p class="setting-error" role="alert">{failure}</p>{/if}

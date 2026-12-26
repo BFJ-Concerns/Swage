@@ -33,7 +33,7 @@ const choices = [
   { group: "Movement", key: "motion", options: [["Off", "off"], ["On", "on"], ["Match the system", "system"]] },
   { group: "Background pattern", key: "background_field", options: [["Hidden", "off"], ["Shown", "on"]] },
   { group: "Contrast", key: "contrast", options: [["More", "more"], ["Standard", "standard"], ["Match the system", "system"]] },
-  { group: "Links", key: "link_underlines", options: [["Always underlined", "always"], ["Underlined under the pointer", "on-hover"]] },
+  { group: "Links", key: "link_underlines", options: [["Always underline", "always"], ["Underline on hover", "on-hover"]] },
   { group: "Text size", key: "text_size", options: [["Larger", "larger"], ["Largest", "largest"], ["Smaller", "smaller"], ["Standard", "standard"]] },
   { group: "Text spacing", key: "text_spacing", options: [["Wider", "wider"], ["Standard", "standard"]] },
 ] as const satisfies readonly {

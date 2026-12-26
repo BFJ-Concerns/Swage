@@ -222,7 +222,7 @@ test("General keeps its own settings and supplies only trusted folders to new ch
     await tab("Folders").click();
     await page.locator("#workspace-path").fill(folder);
     await page.getByRole("checkbox", { name: "Agents may change files in it" }).uncheck();
-    await page.getByRole("button", { name: "Attach the folder" }).click();
+    await page.getByRole("button", { name: "Attach folder" }).click();
     const row = page.getByRole("listitem").filter({ hasText: folder });
     await expect(row).toContainText("agents may only read");
     await page.reload();
@@ -243,7 +243,7 @@ test("General keeps its own settings and supplies only trusted folders to new ch
     await page.getByRole("button", { name: "Everyday", exact: true }).click();
     await tab("Folders").click();
     await row.getByRole("button", { name: "Detach" }).click();
-    await expect(page.getByText("No folder is attached to this topic.")).toBeVisible();
+    await expect(page.getByText("No folders attached.")).toBeVisible();
   } finally {
     for (const id of sessions) await request.delete(`/api/conversations/${id}`);
     const { workspaces } = await (await request.get(`${base}/workspaces`)).json();
@@ -2347,7 +2347,7 @@ test("keeps a long topic heading compact and all workspace controls visible", as
     page.getByRole("textbox", { name: /^Folder / }),
     page.getByRole("textbox", { name: /^Name / }),
     page.getByRole("checkbox", { name: "Agents may change files in it" }),
-    page.getByRole("button", { name: "Attach the folder", exact: true }),
+    page.getByRole("button", { name: "Attach folder", exact: true }),
   ]) {
     await expect(control).toBeInViewport({ ratio: 1 });
   }

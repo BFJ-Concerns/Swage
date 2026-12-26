@@ -1813,7 +1813,7 @@ describe("App", () => {
     await settleUi();
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("new-model");
-    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved automatically. Changes apply to new turns.");
+    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved. Changes apply to new turns.");
     // Back to the unstarted session, still in its topic.
     flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
@@ -3206,7 +3206,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/new-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
 
     flushSync(() => placeButton("Sessions")!.click());
@@ -3245,7 +3245,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/existing-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
     expect(document.body.textContent).not.toContain(
       "transient catalogue failure",
