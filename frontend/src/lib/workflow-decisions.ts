@@ -8,6 +8,7 @@
 // to answer, so both are read here into one shape.
 
 import { DECISION_ANSWER, DECISION_NEEDED } from "./api/workflow-runs";
+import type { WorkflowFindingDisposition } from "./protocol/WorkflowFindingDisposition";
 import type { WorkflowJournalEntry } from "./protocol/WorkflowJournalEntry";
 import type { WorkflowRunDetailResponse } from "./protocol/WorkflowRunDetailResponse";
 import type { WorkflowRunEventSource } from "./protocol/WorkflowRunEventSource";
@@ -36,6 +37,7 @@ export interface RunDecision {
   state: "open" | "answered" | "closed";
   verdict: string | null;
   note: string | null;
+  dispositions: WorkflowFindingDisposition[];
   answeredBy: WorkflowRunEventSource | null;
   answeredAt: string | null;
   refused: RefusedAnswer[];
@@ -58,13 +60,36 @@ function strings(value: unknown): string[] | null {
   return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null;
 }
 
+/** Only the Assembly triage convention asks for a choice per finding.
+ * Keep other scripts' structured questions intact. */
+export function triageQuestion(decision: RunDecision) {
+  const content = record(decision.content);
+  if (!content || !Array.isArray(content.findings) ||
+      !["land", "fix", "park"].every((verdict) => decision.verdicts.includes(verdict))) return null;
+  const { findings, ...context } = content;
+  const rounds = typeof context.fix_rounds_used === "string" && /^(\d+) of (\d+)$/.exec(context.fix_rounds_used);
+  return {
+    context,
+    findings: findings.map((value: unknown) => ({ value, severe: record(value)?.severity === "severe" })),
+    exhausted: !!rounds && Number(rounds[1]) >= Number(rounds[2]),
+  };
+}
+
+/** A journalled event may have been posted by any client. */
+function isDisposition(value: unknown): value is WorkflowFindingDisposition {
+  const item = record(value);
+  return !!item && Number.isInteger(item.finding) &&
+    (item.disposition === "fix" || item.disposition === "accept-with-note" || item.disposition === "contract-question") &&
+    (item.note === undefined || typeof item.note === "string");
+}
+
 /** An answer event a script took for the question with this nonce. */
 function answerTo(
   journal: WorkflowJournalEntry[],
   questionIndex: number,
   nonce: string,
   verdicts: string[],
-): { entry: WorkflowJournalEntry; verdict: string; note: string | null; source: WorkflowRunEventSource } | null {
+) {
   for (let index = questionIndex + 1; index < journal.length; index++) {
     const entry = journal[index];
     const result = entry.result;
@@ -77,7 +102,8 @@ function answerTo(
     if (typeof verdict !== "string" || !verdicts.includes(verdict)) continue;
     if (payload.note !== undefined && typeof payload.note !== "string") continue;
     const note = typeof payload.note === "string" && payload.note.trim() !== "" ? payload.note : null;
-    return { entry, verdict, note, source: result.source };
+    const dispositions = Array.isArray(payload.dispositions) ? payload.dispositions.filter(isDisposition) : [];
+    return { entry, verdict, note, dispositions, source: result.source };
   }
   return null;
 }
@@ -107,6 +133,7 @@ function eventDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
       state: answer ? "answered" : live ? "open" : "closed",
       verdict: answer?.verdict ?? null,
       note: answer?.note ?? null,
+      dispositions: answer?.dispositions ?? [],
       answeredBy: answer?.source ?? null,
       answeredAt: answer?.entry.completed_at ?? null,
       refused: [],
@@ -129,6 +156,7 @@ export function runDecisions(detail: WorkflowRunDetailResponse): RunDecision[] {
     state: hold.state === "open" && !live ? "closed" : hold.state,
     verdict: hold.verdict ?? null,
     note: hold.note ?? null,
+    dispositions: [],
     answeredBy: hold.answered_by ?? null,
     answeredAt: hold.answered_at ?? null,
     refused: hold.rejections.map((rejection) => ({

@@ -21,7 +21,8 @@
     cancelWorkflowRun,
     resumeWorkflowRun,
   } from "../api/workflow-runs";
-  import { describeAnswerer, runDecisions, runTakesAnswers, type RunDecision } from "../workflow-decisions";
+  import type { WorkflowFindingDisposition } from "../protocol/WorkflowFindingDisposition";
+  import { describeAnswerer, runDecisions, runTakesAnswers, triageQuestion, type RunDecision } from "../workflow-decisions";
   import RenderedMarkdown from "./RenderedMarkdown.svelte";
   import { describeRedispatchCause } from "../run-attempts";
   import { formatRunTime } from "../run-times";
@@ -94,6 +95,16 @@
 
   /** What the person has written beside each open question, by its slot. */
   let notes = $state<Record<string, string>>({});
+  let choices = $state<Record<string, WorkflowFindingDisposition[]>>({});
+
+  function choose(key: string, finding: number, action: string, note?: string) {
+    const remaining = (choices[key] ?? []).filter((choice) => choice.finding !== finding);
+    if (action === "fix" || action === "accept-with-note" || action === "contract-question") {
+      remaining.push({ finding, disposition: action, note });
+    }
+    choices[key] = remaining.sort((a, b) => a.finding - b.finding);
+  }
+
   /** The answer on its way to the gateway, where one is. */
   let answering = $state<{ key: string; verdict: string } | null>(null);
   /** Why the last answer to a question did not go through, by its slot. */
@@ -113,7 +124,11 @@
     answerErrors = { ...answerErrors, [key]: "" };
     try {
       if (decision.holdId !== null) await answerWorkflowRunHold(run.id, decision.holdId, verdict, note);
-      else if (decision.nonce !== null) await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note);
+      else if (decision.nonce !== null) {
+        const dispositions = choices[key]?.map(({ finding, disposition, note }) =>
+          ({ finding, disposition, note: note?.trim() || undefined }));
+        await answerWorkflowRunDecision(run.id, decision.nonce, verdict, note, dispositions);
+      }
       sent = { ...sent, [key]: { verdict, note: note.trim() } };
     } catch (error) {
       answerErrors = {
@@ -422,10 +437,58 @@
   {@const key = slot(decision)}
   {@const awaited = sent[key]}
   {@const error = answerErrors[key]}
+  {@const triage = triageQuestion(decision)}
+  {@const editing = decision.state === "open" && !awaited && takesAnswers}
+  {@const selected = decision.state === "answered" ? decision.dispositions : choices[key] ?? []}
+  {@const repair = selected.some((item) => item.disposition === "fix")}
+  {@const question = selected.some((item) => item.disposition === "contract-question")}
+  {@const missingReason = selected.some((item) => item.disposition === "accept-with-note" && !item.note?.trim())}
+  {@const missingSevere = triage?.findings.some((item, index) => item.severe && !selected.some((choice) => choice.finding === index))}
   <div class="decision">
     {#if decision.stage}<h4>{decision.stage}</h4>{/if}
     <div class="question">
-      {#if typeof decision.content === "string"}
+      {#if triage}
+        {@render outputValue(triage.context)}
+        {#each triage.findings as finding, index (index)}
+          {@const choice = selected.find((item) => item.finding === index)}
+          <section class="finding">
+            <h4>Finding {index + 1}</h4>
+            {@render outputValue(finding.value)}
+            {#if editing}
+              <label>
+                Action for finding {index + 1}
+                <select
+                  class="input"
+                  value={choice?.disposition ?? ""}
+                  disabled={answering !== null}
+                  onchange={(event) => choose(key, index, event.currentTarget.value, choice?.note ?? undefined)}
+                >
+                  <option value="">No action selected</option>
+                  <option value="fix" disabled={triage.exhausted}>Fix</option>
+                  <option value="accept-with-note">Accept with a note</option>
+                  <option value="contract-question">Contract question</option>
+                </select>
+              </label>
+              {#if choice}
+                <label>
+                  Note for finding {index + 1} {choice.disposition === "accept-with-note" ? "(required)" : "(optional)"}
+                  <textarea
+                    class="input"
+                    rows="2"
+                    required={choice.disposition === "accept-with-note"}
+                    value={choice.note ?? ""}
+                    disabled={answering !== null}
+                    oninput={(event) => choose(key, index, choice.disposition, event.currentTarget.value)}
+                  ></textarea>
+                </label>
+              {/if}
+            {:else if choice}
+              <p class="answered">{choice.disposition === "fix" ? "Fix" : choice.disposition === "accept-with-note" ? "Accept with a note" : "Contract question"}</p>
+              {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} /></div>{/if}
+            {/if}
+          </section>
+        {/each}
+      {:else if typeof decision.content === "string"}
         <RenderedMarkdown text={decision.content} />
       {:else}
         {@render outputValue(decision.content)}
@@ -453,10 +516,27 @@
           oninput={(event) => { notes = { ...notes, [key]: event.currentTarget.value }; }}
           disabled={answering !== null}
         ></textarea>
+        {#if triage}
+          <div class="detail" aria-live="polite">
+            {#if triage.exhausted}<p>All repair rounds have been used. Accept the remaining findings or park the run.</p>{/if}
+            {#if missingReason}<p>Give a reason for each finding you accept.</p>{/if}
+            {#if question}
+              <p>Park the run to resolve a contract question.</p>
+            {:else if repair}
+              <p>Choose fix to repair the selected findings. The run will ask again after verification.</p>
+            {:else if triage.findings.length}
+              {#if !triage.exhausted}<p>To request repairs, select Fix for at least one finding.</p>{/if}
+              {#if missingSevere}<p>To land, accept each severe finding with a note.</p>{/if}
+            {/if}
+          </div>
+        {/if}
         <div class="verdicts" role="group" aria-label="Answer">
           {#each decision.verdicts as verdict (verdict)}
             {@const going = answering?.key === key && answering.verdict === verdict}
-            <button type="button" class="btn small" onclick={() => answer(decision, verdict)} disabled={answering !== null}>
+            {@const blocked = triage && (missingReason ||
+              (verdict === "land" && (question || repair || missingSevere)) ||
+              (verdict === "fix" && (question || !repair || triage.exhausted)))}
+            <button type="button" class="btn small" onclick={() => answer(decision, verdict)} disabled={answering !== null || !!blocked}>
               {going ? "Sending…" : verdict}
             </button>
           {/each}
@@ -612,6 +692,20 @@
 
   .decision h4 {
     padding: 0;
+  }
+
+  .finding {
+    display: grid;
+    gap: var(--space-2);
+    border-top: var(--rule);
+    padding: var(--space-3) 0;
+  }
+
+  .finding label {
+    display: grid;
+    gap: var(--space-1);
+    max-width: 40rem;
+    font-size: var(--font-body-sm);
   }
 
   .answer {

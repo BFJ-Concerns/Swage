@@ -164,3 +164,46 @@ test("a later failure reaches the open conversation and its card", async ({ page
   await expect(notice.getByRole("link", { name: "Open run" })).toHaveAttribute("href", href!);
   await expect(page.getByLabel("Your message", { exact: true })).toHaveCount(1);
 });
+
+test("answers two rounds of triage and reads the actions beside the findings after reload", async ({ page, request }) => {
+  const runId = await startWorkflow(request, "Triage", `
+    const content = {
+      examined: "Read the saved answer",
+      findings: [
+        { severity: "minor", finding: "Unclear heading", evidence: "Two headings match" },
+        { severity: "severe", finding: "Lost note", evidence: "The note disappeared" }
+      ]
+    };
+    for (const [stage, action, verdict] of [["triage", "fix", "fix"], ["triage1", "accept-with-note", "land"]]) {
+      const nonce = stage + "-test";
+      await postEvent("decision.needed", { stage, nonce, content, options: ["land", "fix", "park"] });
+      const { payload } = await awaitEvent({ kinds: ["decision.answer"] });
+      const choice = payload.dispositions[0];
+      if (payload.nonce !== nonce || payload.verdict !== verdict || choice.finding !== 1 ||
+          choice.disposition !== action || (verdict === "land" && choice.note !== "No longer reproducible"))
+        throw new Error("Wrong decision");
+    }
+    return "Triage complete";
+  `);
+  await page.goto(`/workflow-runs/${runId}`);
+  const decisions = page.getByRole("region", { name: "Decisions" });
+  const severe = decisions.getByLabel("Action for finding 2");
+  const land = decisions.getByRole("button", { name: "land", exact: true });
+  const fix = decisions.getByRole("button", { name: "fix", exact: true });
+  await expect(decisions.getByText("The note disappeared", { exact: true })).toBeVisible();
+  await expect(land).toBeDisabled();
+  await expect(fix).toBeDisabled();
+  await severe.selectOption("fix");
+  await fix.click();
+  await expect(decisions.getByRole("heading", { name: "triage1" })).toBeVisible();
+  await expect(severe).toHaveValue("");
+  await severe.selectOption("accept-with-note");
+  await expect(land).toBeDisabled();
+  await decisions.getByLabel("Note for finding 2").fill("No longer reproducible");
+  await land.click();
+  await expect(page.getByText("Triage complete", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(decisions.getByText("No longer reproducible")).toBeVisible();
+  await expect(decisions.getByText("Fix", { exact: true })).toBeVisible();
+  await expect(decisions.getByText("Accept with a note", { exact: true })).toBeVisible();
+});

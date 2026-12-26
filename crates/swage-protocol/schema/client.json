@@ -16877,7 +16877,9 @@
     "WorkflowDecisionEventPayload": {
       "properties": {
         "dispositions": {
-          "items": true,
+          "items": {
+            "$ref": "#/$defs/WorkflowFindingDisposition"
+          },
           "type": [
             "array",
             "null"
@@ -16935,6 +16937,38 @@
       "required": [
         "run_id",
         "entry"
+      ],
+      "type": "object"
+    },
+    "WorkflowFindingAction": {
+      "enum": [
+        "fix",
+        "contract-question",
+        "accept-with-note"
+      ],
+      "type": "string"
+    },
+    "WorkflowFindingDisposition": {
+      "properties": {
+        "disposition": {
+          "$ref": "#/$defs/WorkflowFindingAction"
+        },
+        "finding": {
+          "description": "Zero-based position in the decision's findings.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "finding",
+        "disposition"
       ],
       "type": "object"
     },

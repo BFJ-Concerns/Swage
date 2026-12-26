@@ -686,9 +686,16 @@ posts `decision.needed` with `{ stage, nonce, content, options }` and waits
 for a `decision.answer` event carrying `{ nonce, verdict, note? }`. The run's
 page shows such a question under **Decisions**, beside its holds, with a
 button for each option and a place for a note, and posts the answer for you.
-The script checks that answer itself, so the page shows it as sent until the
-script has read it. A question that needs more than a verdict and a note is
-answered by posting the event yourself or by asking an agent.
+The page shows the whole question, including a structured restatement or
+review. The script checks the answer itself. A supplied note must be text.
+The page shows the answer as sent until the script has read it.
+
+In Assembly triage, choose an action beside each finding you want to
+address. **Fix** requests repairs and another review. To land, accept each
+severe finding with a note. A contract question requires parking the run.
+The page shows the recorded actions and reasons beside the findings. A
+fresh round has its own choices. For other event formats, post the event
+yourself or ask an agent.
 
 ### Wake-gate evaluation
 

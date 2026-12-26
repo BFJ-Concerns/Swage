@@ -648,6 +648,91 @@ describe("a run's decisions", () => {
     }
   });
 
+  function triage(rounds: string, stage = "triage") {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("triage-2", ["land", "fix", "park"], {
+      examined: "Reviewed the change", fix_rounds_used: rounds,
+      findings: [
+        { finding: "Missing heading", severity: "minor", evidence: "Two sections" },
+        { finding: "Missing verdict", severity: "severe", evidence: "No answer" },
+      ],
+    }, stage)];
+    return parked;
+  }
+
+  function selectAction(index: number, action: string) {
+    const select = document.querySelectorAll<HTMLSelectElement>(".finding select")[index];
+    select.value = action;
+    flushSync(() => select.dispatchEvent(new Event("change", { bubbles: true })));
+  }
+
+  function findingNote(index: number, value: string) {
+    const field = document.querySelectorAll(".finding")[index].querySelector("textarea")!;
+    field.value = value;
+    flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  it("sends unique findings by original index and keeps the notes with the chosen actions", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    show(triage("1 of 5", "triage1"));
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(true);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "   ");
+    expect(verdictButton("land").disabled).toBe(true);
+    findingNote(1, "  Found the answer  ");
+    expect(verdictButton("land").disabled).toBe(false);
+    selectAction(0, "fix");
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(false);
+    findingNote(0, "Fix both titles");
+    flushSync(() => verdictButton("fix").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      kind: "decision.answer",
+      payload: { nonce: "triage-2", verdict: "fix", dispositions: [
+        { finding: 0, disposition: "fix", note: "Fix both titles" },
+        { finding: 1, disposition: "accept-with-note", note: "Found the answer" },
+      ] },
+    });
+  });
+
+  it("allows parking a contract question and prevents a repair beyond the round limit", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    show(triage("5 of 5", "triage5"));
+    expect(document.querySelector<HTMLOptionElement>(".finding option[value=fix]")!.disabled).toBe(true);
+    selectAction(1, "contract-question");
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(true);
+    flushSync(() => verdictButton("park").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(JSON.parse(fetch.mock.calls[0][1].body).payload).toEqual({
+      nonce: "triage-2", verdict: "park", dispositions: [{ finding: 1, disposition: "contract-question" }],
+    });
+  });
+
+  it("shows a recorded agent disposition by index while a fresh decision waits", () => {
+    const parked = triage("1 of 5");
+    const event = taken("triage-2", "fix");
+    if (event.result?.kind !== "await_event") throw new Error("missing answer");
+    event.result.payload = { nonce: "triage-2", verdict: "fix",
+      dispositions: [{ finding: 1, disposition: "fix", note: "Keep the verdict" }] };
+    parked.journal.push(event, asked("triage-3", ["land", "fix", "park"], {
+      findings: [{ finding: "Short label", severity: "moderate" }],
+    }, "triage2"));
+    show(parked);
+    const [fresh, recorded] = document.querySelectorAll(".decision");
+    expect(fresh.querySelector("select")?.value).toBe("");
+    expect(verdictButton("land").disabled).toBe(false);
+    expect(recorded.querySelector("select")).toBeNull();
+    const findings = recorded.querySelectorAll(".finding");
+    expect(findings[0].querySelector(".note")).toBeNull();
+    expect(findings[1].querySelector(".note")?.textContent).toContain("Keep the verdict");
+    expect(findings[1].querySelector(".answered")?.textContent).toBe("Fix");
+  });
+
   it("answers a question a script posted as an event by echoing its nonce", async () => {
     const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetch);

@@ -4,4 +4,6 @@
   answered, the note and who gave them. This covers a script's holds and the
   questions the shipped workflows post as `decision.needed` events. A hold's
   answer can now carry a note, which the script reads beside the verdict.
+  Assembly reviews show the restatement and findings. You can request
+  repairs, accept a finding with a reason or flag a contract question.
   The page used to show the question and take no answer.

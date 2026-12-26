@@ -263,8 +263,25 @@ pub struct WorkflowDecisionEventPayload {
     #[ts(optional, as = "Option<_>")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "unknown[] | null")]
-    pub dispositions: Option<Vec<Value>>,
+    pub dispositions: Option<Vec<WorkflowFindingDisposition>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowFindingDisposition {
+    /// Zero-based position in the decision's findings.
+    pub finding: u32,
+    pub disposition: WorkflowFindingAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowFindingAction {
+    Fix,
+    ContractQuestion,
+    AcceptWithNote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]

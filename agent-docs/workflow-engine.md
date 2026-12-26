@@ -868,10 +868,13 @@ The run page reads one event convention (`workflow-decisions.ts`): a
 `decision.needed` event the script itself posted, whose payload is
 `{ stage, nonce, content, options }`, is shown under *Decisions* beside the
 run's holds, and choosing an option posts `decision.answer` with
-`WorkflowDecisionEventPayload`'s `{ nonce, verdict, note? }`. The page counts
-the question answered once an `await_event` entry records a
-`decision.answer` with that nonce and an offered verdict, which is what the
-shipped scripts accept. The card a conversation draws for a run
+`WorkflowDecisionEventPayload`'s `{ nonce, verdict, note?, dispositions? }`.
+The page shows structured content and, for Assembly triage, records each
+selected action with its zero-based finding index and any note. It displays
+the dispositions from the answer beside the original findings. The page
+counts the question answered once a subsequent `await_event` entry records
+a `decision.answer` with that nonce, an offered verdict and, if present,
+a string note. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
 (`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
 open holds and unanswered script decisions without loading worker bodies.
 A run started by `workflow_run` records its starting turn. The thread's

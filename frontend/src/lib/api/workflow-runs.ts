@@ -56,9 +56,11 @@ export async function answerWorkflowRunDecision(
   nonce: string,
   verdict: string,
   note = "",
+  dispositions: WorkflowDecisionEventPayload["dispositions"] = [],
 ): Promise<void> {
   const payload: WorkflowDecisionEventPayload = { nonce, verdict };
   const sent = sentNote(note);
   if (sent !== undefined) payload.note = sent;
+  if (dispositions?.length) payload.dispositions = dispositions;
   await generated.postWorkflowRunEvent(runId, { kind: DECISION_ANSWER, payload });
 }
