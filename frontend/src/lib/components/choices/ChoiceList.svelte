@@ -35,7 +35,10 @@
     addWords = "Find one to add…", disabled = false, invalid = false, describedBy, onchange,
   }: Props = $props();
 
-  const remaining = $derived(choices.filter((choice) => !values.includes(choice.value)));
+  // A saved list may hold an entry twice, which means no more than holding
+  // it once: it is listed once, and any change made here leaves it once.
+  const entries = $derived([...new Set(values)]);
+  const remaining = $derived(choices.filter((choice) => !entries.includes(choice.value)));
 
   // What an entry is: what the installation says of it, what the setting
   // makes of an entry outside the list, or that it is not offered here.
@@ -52,9 +55,9 @@
 </script>
 
 <div class="choice-list" role="group" aria-label={label}>
-  {#if values.length > 0}
+  {#if entries.length > 0}
     <ul class="ruled-list">
-      {#each values as value (value)}
+      {#each entries as value (value)}
         {@const { name, held, words, absent } = entry(value)}
         <li>
           <span class="what">
@@ -67,7 +70,7 @@
             class="btn small"
             {disabled}
             aria-label={`Remove ${name} from ${label}`}
-            onclick={() => onchange(values.filter((other) => other !== value))}
+            onclick={() => onchange(entries.filter((other) => other !== value))}
           >Remove</button>
         </li>
       {/each}
@@ -86,7 +89,7 @@
     {disabled}
     {invalid}
     {describedBy}
-    onpick={(value) => { if (!values.includes(value)) onchange([...values, value]); }}
+    onpick={(value) => { if (!entries.includes(value)) onchange([...entries, value]); }}
   />
 </div>
 

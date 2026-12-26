@@ -295,6 +295,18 @@ describe("a setting that holds several choices", () => {
     expect(onchange).toHaveBeenLastCalledWith([]);
   });
 
+  it("lists an entry the saved list holds twice once, and leaves it once after a change", () => {
+    const onchange = list(["shell", "browser_*", "shell", "browser_*"]);
+    expect(entries()).toEqual(["shell Runs a command on the machine.", "browser_* Not among what is offered here now."]);
+    press(field(), "ArrowDown");
+    expect(names()).toEqual(["web_search", "notes_search"]);
+    typeInto(field(), "pages");
+    press(field(), "Enter");
+    expect(onchange).toHaveBeenLastCalledWith(["shell", "browser_*", "web_search"]);
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove shell from Tool deny rules"]')!.click();
+    expect(onchange).toHaveBeenLastCalledWith(["browser_*"]);
+  });
+
   it("says what an empty list means", () => {
     list([]);
     expect(document.body).toHaveTextContent("No tool is withheld.");

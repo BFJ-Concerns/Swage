@@ -2159,6 +2159,24 @@ describe("SettingsPage", () => {
     expect(sent.tools?.allow).toEqual(["looking", "shell"]);
   });
 
+  it("holds a tool's name once in the allow rules when a bundle is renamed to it", async () => {
+    const settings = emptySettings();
+    settings.tools.allow = ["research", "shell"];
+    settings.tools.bundles = { research: ["web_search"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
+    await flushUi();
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Name of the bundle research"]')!;
+    name.value = "shell";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitForSaveCall();
+    await flushUi();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(sent.tools?.bundles).toEqual({ shell: ["web_search"] });
+    expect(sent.tools?.allow).toEqual(["shell"]);
+    expect(document.querySelectorAll('[role="group"][aria-label="Tool allow rules"] li')).toHaveLength(1);
+  });
+
   it("counts a bundle's new name as not saved while it is typed, and takes it when the page is left", async () => {
     const settings = emptySettings();
     settings.tools.allow = ["reading"];

@@ -125,8 +125,9 @@
       <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null} waitingForYes={bundlesWaitingForYes}
         onchange={(bundles, renamed) => {
           settings.tools.bundles = bundles;
-          // A renamed bundle is still what the allow rules named.
-          if (renamed) settings.tools.allow = settings.tools.allow.map((entry) => entry === renamed.from ? renamed.to : entry);
+          // A renamed bundle is still what the allow rules named. Where
+          // they already held the new name, as a tool's, they hold it once.
+          if (renamed) settings.tools.allow = [...new Set(settings.tools.allow.map((entry) => entry === renamed.from ? renamed.to : entry))];
           changed();
         }} />
     </div>
