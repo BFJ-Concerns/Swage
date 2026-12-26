@@ -1108,3 +1108,46 @@ async fn an_interrupted_reply_already_names_the_serving_model_on_the_call_and_at
         json!({"modelVersion":"served","candidates":[{"content":{"parts":[{"text":"Hi"}]}}]})
     ],false)).await;
 }
+
+#[tokio::test]
+async fn gemini_counts_thoughts_once_on_whole_and_streamed_replies() {
+    use swage_provider::retry::{RetryConfig, RetryProvider};
+    let reply = json!({"candidates":[{"content":{"parts":[{"text":"Answer"}]},"finishReason":"STOP"}],
+        "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":80}});
+    let (config, endpoint) = server("application/json", reply.to_string());
+    let whole = GoogleProvider::from_config(config)
+        .complete(request())
+        .await
+        .unwrap();
+    endpoint.join().unwrap();
+    assert_eq!(whole.usage, Some(TokenUsage::new(100, 100)));
+
+    for frames in [
+        vec![reply.clone()],
+        vec![
+            json!({"usageMetadata":{"thoughtsTokenCount":80}}),
+            reply.clone(),
+        ],
+        vec![
+            json!({"candidates":reply["candidates"],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20}}),
+            json!({"usageMetadata":{"thoughtsTokenCount":80}}),
+            json!({"usageMetadata":{"thoughtsTokenCount":80}}),
+        ],
+    ] {
+        let (config, endpoint) = server("text/event-stream", events(&frames, false));
+        let provider =
+            RetryProvider::new(GoogleProvider::from_config(config), RetryConfig::default());
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        endpoint.join().unwrap();
+        assert_eq!(summed_usage(&chunks), TokenUsage::new(100, 100));
+        let attempt = chunks
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                StreamChunk::ProviderAttempt(record) => Some(record),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(attempt.usage, whole.usage);
+    }
+}

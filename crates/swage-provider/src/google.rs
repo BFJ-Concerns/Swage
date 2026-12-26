@@ -423,6 +423,8 @@ struct UsageMetadata {
     prompt_token_count: Option<u32>,
     #[serde(default)]
     candidates_token_count: Option<u32>,
+    /// Gemini bills thoughts as output but counts them separately.
+    thoughts_token_count: Option<u32>,
     /// The part of the prompt the model's cache served, implicitly or from
     /// a cached content; Gemini reports no writes.
     #[serde(default)]
@@ -431,7 +433,10 @@ struct UsageMetadata {
 
 impl From<&UsageMetadata> for TokenUsage {
     fn from(usage: &UsageMetadata) -> Self {
-        Self::reported(usage.prompt_token_count, usage.candidates_token_count).with_cache(
+        let output = usage
+            .candidates_token_count
+            .and_then(|candidates| candidates.checked_add(usage.thoughts_token_count.unwrap_or(0)));
+        Self::reported(usage.prompt_token_count, output).with_cache(
             usage.cached_content_token_count,
             None,
             None,
@@ -1093,10 +1098,31 @@ struct GeminiStream {
     finish_reason: Option<FinishReason>,
     stop_reason: Option<String>,
     model_version: Option<String>,
-    usage: Option<TokenUsage>,
+    usage: Option<UsageMetadata>,
 }
 
 impl GeminiStream {
+    // Counts are cumulative and may arrive on different frames. Reconcile
+    // each component before adding candidates and thoughts together.
+    fn report_usage(&mut self, report: UsageMetadata) {
+        let Some(total) = self.usage.as_mut() else {
+            self.usage = Some(report);
+            return;
+        };
+        total.prompt_token_count = total.prompt_token_count.max(report.prompt_token_count);
+        total.candidates_token_count = total
+            .candidates_token_count
+            .max(report.candidates_token_count);
+        total.thoughts_token_count = total.thoughts_token_count.max(report.thoughts_token_count);
+        total.cached_content_token_count = total
+            .cached_content_token_count
+            .max(report.cached_content_token_count);
+    }
+
+    fn totals(&self) -> Option<TokenUsage> {
+        self.usage.as_ref().map(TokenUsage::from)
+    }
+
     /// After the finish only the accounting fields can still change.
     fn read_trailing_usage(&mut self, data: &str) {
         #[derive(Deserialize)]
@@ -1110,7 +1136,7 @@ impl GeminiStream {
                 self.model_version = Some(model);
             }
             if let Some(usage) = frame.usage_metadata {
-                self.usage = Some((&usage).into());
+                self.report_usage(usage);
             }
         }
     }
@@ -1132,8 +1158,8 @@ impl GeminiStream {
         {
             self.model_version = Some(model);
         }
-        if let Some(usage) = &response.usage_metadata {
-            self.usage = Some(usage.into());
+        if let Some(usage) = response.usage_metadata {
+            self.report_usage(usage);
         }
 
         let mut chunks = Vec::new();
@@ -1462,7 +1488,7 @@ impl LlmProvider for GoogleProvider {
                         return;
                     }
                 }
-                if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
+                if let Some(growth) = stream.totals().and_then(|u| forwarded.growth(u))
                     && tx.send(StreamChunk::Usage(growth)).is_err()
                 {
                     return;
@@ -1481,7 +1507,7 @@ impl LlmProvider for GoogleProvider {
                     ProviderResponseWitness {
                         http_status,
                         model: serving_model,
-                        usage: stream.usage.clone(),
+                        usage: stream.totals(),
                         ..ProviderResponseWitness::default()
                     },
                 ));
@@ -1496,7 +1522,7 @@ impl LlmProvider for GoogleProvider {
                 }
             }
             let finish_reason = stream.take_finish_reason();
-            if let Some(reason) = stream.stop_reason {
+            if let Some(reason) = stream.stop_reason.take() {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
@@ -1505,7 +1531,7 @@ impl LlmProvider for GoogleProvider {
                             &reason,
                             api_key.as_deref(),
                         )),
-                        usage: stream.usage.clone(),
+                        usage: stream.totals(),
                         ..ProviderResponseWitness::default()
                     },
                 ));
@@ -2326,7 +2352,7 @@ mod tests {
         stream.read_trailing_usage(
             r#"{"candidates":"not a list","usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
         );
-        let usage = stream.usage.expect("the usage is kept");
+        let usage = stream.totals().expect("the usage is kept");
         assert_eq!(
             (usage.input_tokens, usage.output_tokens),
             (Some(7), Some(2))
@@ -2464,6 +2490,7 @@ mod tests {
             usage_metadata: Some(UsageMetadata {
                 prompt_token_count: Some(10),
                 candidates_token_count: Some(5),
+                thoughts_token_count: None,
                 cached_content_token_count: None,
             }),
             prompt_feedback: None,
