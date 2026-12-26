@@ -250,9 +250,9 @@
   const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
   $effect(() => {
     if (sessionInView && surfacesStore && !showSurfaces) {
-      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true }).catch(() => {
-        // Cards retain their tool headline until a signal or opening the pane retries the list.
-      });
+      // Cards keep their tool headline until the list is read. The store
+      // reads it again after a failed read and when its signals come back.
+      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true });
     }
   });
 

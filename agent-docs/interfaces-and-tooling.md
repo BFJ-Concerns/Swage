@@ -1814,7 +1814,16 @@ The description is required — it is what an agent chooses by.
 `GET /api/surface-library?tag=` is the catalogue (`LibraryListResponse`:
 names, descriptions, tags, origin; no module content);
 `GET /api/surface-library/{entry_id}` reads an entry with its module rows;
-`DELETE` removes it, leaving surfaces added from it untouched.
+`PUT` (`UpdateLibraryEntryRequest`: `name`, `description`, `tags`, each
+optional) changes how the entry is catalogued and leaves a field it does not
+name as it is; `DELETE` removes the entry. Neither touches the surfaces added
+from it, and `PUT` leaves the entry's saved modules as they are. A change
+and its `surface_library_entry_updated` audit event are written in one
+transaction (`SurfaceStore::update_library_entry`); the event's metadata
+holds the entry's name, description and tags as they now stand and, under
+`prior`, as they were. The store settles both from its own read inside the
+transaction, so the record of a change that met another is still true. A
+request that asks for what the entry already has writes and records nothing.
 
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
@@ -1832,8 +1841,11 @@ default entries; the gateway opens them in every person-opened session of
 the topic (sessions with origin `direct`). Schedule runs and other
 automated sessions do not open default surfaces. General uses its own
 defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
-labels the `surface_library` tool narrows the catalogue by for a topic's
-sessions.
+labels the `surface_library` tool orders the catalogue by for a topic's
+sessions: it lists the whole library, the entries carrying one of the tags
+first and each marked `carries_topic_tag`. Its `tag` argument lists one
+tag's entries alone, and `entries_not_shown` in the result is the number of
+entries that left out.
 
 Library entries carry an `origin_topic_deleted` boolean, set when the entry's
 origin topic is deleted. Deleting a topic keeps the entries saved from it
@@ -1842,7 +1854,7 @@ catalogue marks the origin as deleted (`origin_topic_deleted: true`), and a
 surface seeded from such an entry carries its shape only, because the
 entry's content travels to no session once its origin topic is gone.
 
-A save or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
+A save, change or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
 the work-surface channel (`/api/work-surface/ws`), delivered like
 `surface_updated`: identity only, no content. The frontend's surfaces store
 answers it by refetching the catalogue, so the library page
@@ -1850,6 +1862,20 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+**Edit** on an entry changes its name, description and tags through the
+`PUT` route, sending only the fields the person altered.
+
+The store keeps the open surface, the session's list of surfaces and the
+catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
+A kept read holds the value and the state of its latest read (`pending`, `read` or
+`failed`), never lets an answer that comes late replace a newer one, and
+makes a read that failed again by itself, after one second and then at
+doubling intervals up to thirty, unless the gateway refused the request. A
+read never rejects, so a save that worked is not reported as failed because
+the read after it was. The store reads all three again on a `lagged` signal and
+when the channel reconnects. A view shows "could not load" from the state,
+and "none yet" only for a list that was read and is empty. A view or store
+that reads something the gateway holds and shows it keeps it the same way.
 
 ### Annotations
 
@@ -3284,7 +3310,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
+| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
 | `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling

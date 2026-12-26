@@ -160,6 +160,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export delete surface annotation");
     client::surface::SaveSurfaceToLibraryRequest::export_all(&cfg)
         .expect("export save surface to library");
+    client::surface::UpdateLibraryEntryRequest::export_all(&cfg)
+        .expect("export update library entry");
     client::surface::LibraryEntryResponse::export_all(&cfg).expect("export library entry");
     client::surface::LibraryListResponse::export_all(&cfg).expect("export library list");
     client::surface::TopicDefaultSurfaceRequest::export_all(&cfg)

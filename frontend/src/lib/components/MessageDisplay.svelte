@@ -8,7 +8,9 @@
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
-  import { addressedThread, conversationPath, messageAnchor, parseRoute, type Route } from "../router";
+  import {
+    addressedThread, conversationPath, conversationThreadPath, messageAnchor, parseRoute, type Route,
+  } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
   import { markedHighlight } from "marked-highlight";
@@ -169,15 +171,16 @@
   // ordinary click.
   function replyHref(href: string, parsed?: URL): string {
     if (!conversationInView || !href || href.startsWith("#")) return href;
-    const thread = addressedThread(route, conversationInView, store?.activeThreadId ?? null);
-    if (thread === null) return href;
+    const branchId = store?.activeThreadId ?? null;
+    if (addressedThread(route, conversationInView, branchId) === null) return href;
     try {
       const url = parsed ?? new URL(href, window.location.href);
       if (url.origin !== window.location.origin || url.protocol !== window.location.protocol) return href;
       const link = parseRoute(url.pathname + url.search);
       if (!link.surfaceId || link.conversationId !== conversationInView || link.namesThread) return href;
-      url.searchParams.set("branch", thread);
-      return url.pathname + url.search + url.hash;
+      return conversationThreadPath(
+        conversationInView, branchId, link.surfaceId, { query: url.search, fragment: url.hash },
+      );
     } catch {
       // Leave malformed addresses to the normal URI checks.
       return href;
