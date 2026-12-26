@@ -17,6 +17,7 @@ it("serves the agent-picker fixture when the prompt carries a platform time", as
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: "POST",
       body: JSON.stringify({
+        stream: true,
         messages: [{ role: "user", content: [
           { type: "text", text: "Create a preferred agent" },
           { type: "text", text: "\n\n[Platform note: this message reached you on Thursday 2026-12-10 at 23:06:00 UTC.]" },

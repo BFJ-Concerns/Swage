@@ -250,9 +250,9 @@
   const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
   $effect(() => {
     if (sessionInView && surfacesStore && !showSurfaces) {
-      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true }).catch(() => {
-        // Cards retain their tool headline until a signal or opening the pane retries the list.
-      });
+      // Cards keep their tool headline until the list is read. The store
+      // reads it again after a failed read and when its signals come back.
+      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true });
     }
   });
 
@@ -305,7 +305,7 @@
 </script>
 
 <div class="shell" class:has-index={place === "sessions" || place === "settings"} class:has-surfaces={showSurfaces} class:index-open={indexOpen}>
-  <a class="skip-link" href="#main">Skip to the main content</a>
+  <a class="skip-link" href="#main">Skip to main content</a>
 
   <nav class="spine" aria-label="Places">
     <svg class="brand" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -369,7 +369,7 @@
     </aside>
   {/if}
   {#if indexOpen}
-    <button type="button" class="index-scrim" aria-label="Close the list" onclick={() => (indexOpen = false)}></button>
+    <button type="button" class="index-scrim" aria-label="Close list" onclick={() => (indexOpen = false)}></button>
   {/if}
 
   <div class="page" id="main" tabindex="-1">
@@ -402,7 +402,7 @@
         {/if}
         {#if settingsTopicSlug}
           {#key settingsTopic?.id}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
+            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>
@@ -459,7 +459,7 @@
           {/if}
         </main>
       {:else if openingConversation}
-        <main class="opening"><p role="status">Opening the conversation…</p></main>
+        <main class="opening"><p role="status">Opening session…</p></main>
       {:else}
         <main class="conversation reading-band" use:fieldClearing>
           <ConversationChannel

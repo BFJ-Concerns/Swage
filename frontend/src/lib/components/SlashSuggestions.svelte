@@ -62,8 +62,8 @@
 </script>
 
 <div class="suggestions">
-  <div class="heading">Commands and skills <span>Enter to insert · Esc to close</span></div>
-  <div {id} role="listbox" aria-label="Commands and skills">
+  <div class="heading">Skills <span>Enter to insert · Esc to close</span></div>
+  <div {id} role="listbox" aria-label="Skills">
     {#each matches as skill (skill.name)}
       <button
         type="button"
@@ -82,7 +82,7 @@
   </div>
   {#if !matches.length}
     <div class="notice" role="status">
-      {failed ? "Could not load commands. Type / again to retry." : !skills ? "Loading commands…" : "No matching command. Send as text or press Esc to close."}
+      {failed ? "Could not load skills. Type / again to retry." : !skills ? "Loading skills…" : "No matching skill. Send as text or press Esc to close."}
     </div>
   {/if}
 </div>

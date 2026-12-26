@@ -148,6 +148,10 @@ function mockSurfacesStore(): SurfacesStore {
     get library() {
       return [];
     },
+    listRead: "read",
+    selectedSurfaceId: surface.id,
+    activeRead: "read",
+    libraryRead: "read",
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},
@@ -659,7 +663,7 @@ describe("AppLayout shell navigation", () => {
 
     expect(
       Array.from(document.querySelectorAll('[role="status"]')).some(
-        (status) => status.textContent === "Opening the conversation…",
+        (status) => status.textContent === "Opening session…",
       ),
     ).toBe(true);
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
@@ -677,8 +681,7 @@ describe("AppLayout shell navigation", () => {
     expect(fetchSpy).toHaveBeenCalledWith("/api/workflow-runs/run%201", { method: "GET" });
     const page = document.querySelector("main.workflow-run")!;
     await vi.waitFor(() => {
-      expect(page.textContent).toContain("There is no run at this address.");
-      expect(page.textContent).toContain("No run with that id was found.");
+      expect(page.textContent).toContain("Workflow run not found.");
     });
     expect(page.textContent).not.toContain("HTTP 404");
   });

@@ -33,6 +33,7 @@
   } from "../api/surfaces";
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
+  import { nameOrKey } from "../model-names";
   import type { TopicSettingsTab } from "../router";
   import type { Topic, ConversationSummary, ServerEvent, WorkspaceAttachment } from "../types";
 
@@ -47,9 +48,11 @@
     // also tells the person what the gateway says went with it or was kept,
     // since this page is left as soon as the topic is gone.
     deleteTopic?: (topicId: string) => Promise<unknown>;
+    /** What each model is called in place of its catalogue key. */
+    modelNames?: Record<string, string>;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway }: Props = $props();
+  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {} }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -89,7 +92,7 @@
   let workspaceCanWrite = $state(true);
   let isMutating = $state(false);
   // The surface library and this topic's defaults from it, with the tags
-  // that narrow the catalogue for the topic's sessions.
+  // whose entries an agent in the topic's sessions is shown first.
   let library = $state<LibraryEntrySummary[]>([]);
   let defaultSurfaces = $state<LibraryEntrySummary[]>([]);
   let tagsDraft = $state("");
@@ -228,28 +231,21 @@
       // A change made while the first read was on its way may not be in it.
       await firstSurfaceLoad;
       if (!showing) return;
-      // A first read that failed is tried again; its notice says so if it fails.
-      if (!surfacesLoaded) return loadSurfaceSettings();
-      const read = ++surfaceReads;
-      try {
-        const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
-        if (!showing || read !== surfaceReads) return;
-        library = catalogue.entries;
-        defaultSurfaces = defaults.entries;
-      } catch {
-        // A failed read leaves the surfaces as they were shown.
-      }
+      await readSurfaceSettings();
     };
     untrack(() => {
       if (!tagsFilled) {
         tagsDraft = (topic?.tags ?? []).join(", ");
         tagsFilled = true;
       }
-      void (surfacesLoaded ? readAgain() : loadSurfaceSettings());
+      void loadSurfaceSettings();
     });
     const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
     return () => {
       showing = false;
+      surfaceReads++;
+      isLoadingSurfaces = false;
+      surfaceError = null;
       stop();
     };
   });
@@ -525,7 +521,7 @@
         <dl class="facts">
           <div>
             <dt>Model</dt>
-            <dd>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ?? "No model is set"}</dd>
+            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "No model is set"}</dd>
           </div>
           <div><dt>Folders</dt><dd>{workspaces.length}</dd></div>
           <div><dt>Sessions</dt><dd>{sessionCount}</dd></div>
@@ -657,7 +653,9 @@
               </div>
             </li>
           {:else}
-            <li class="settings-empty">{surfacesLoaded ? "No default surfaces." : "Loading library…"}</li>
+            {#if !surfaceError}
+              <li class="settings-empty">{surfacesLoaded && !isLoadingSurfaces ? "No default surfaces." : "Loading library…"}</li>
+            {/if}
           {/each}
         </ul>
       </section>
@@ -689,15 +687,17 @@
               </div>
             </li>
           {:else}
-            <li class="settings-empty">
-              {#if !surfacesLoaded}
-                Loading library…
-              {:else if library.length === 0}
-                The library is empty. Save a surface from a session and it appears here.
-              {:else}
-                All library surfaces already open in new sessions.
-              {/if}
-            </li>
+            {#if !surfaceError}
+              <li class="settings-empty">
+                {#if !surfacesLoaded || isLoadingSurfaces}
+                  Loading library…
+                {:else if library.length === 0}
+                  The library is empty. Save a surface from a session and it appears here.
+                {:else}
+                  All library surfaces already open in new sessions.
+                {/if}
+              </li>
+            {/if}
           {/each}
         </ul>
       </section>

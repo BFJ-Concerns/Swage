@@ -39,7 +39,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     title: "Tools and safety",
     pages: [
-      { tab: "tools", title: "Tools", summary: "Web search, available tools, approval timeouts, and context limits." },
+      { tab: "tools", title: "Tools", summary: "Web search, available tools, approval timeouts, context limits, and legacy servers." },
       { tab: "security", title: "Security", summary: "The sandbox, what an agent must ask before doing, and the passwords kept for websites." },
       { tab: "recovery", title: "Recovery", summary: "Export installation records for backup or restore." },
     ],

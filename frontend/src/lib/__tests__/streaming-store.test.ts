@@ -1770,6 +1770,10 @@ describe("interrupted turns", () => {
     const settleUnansweredRequest = vi.fn();
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("Use echo");
+    store.handleServerEvent({ type: "request_recorded", session_id: "test-conversation", message: {
+      id: "request-1", client_id: store.streamFor("test-conversation").unansweredRequest!, role: "user",
+      content: "Use echo", timestamp: "2026-12-26T00:00:00Z", turn_id: "turn-1", turn_state: "processing",
+    } } as ServerEvent);
     if (content) store.handleServerEvent({ type: "token", content });
     store.handleServerEvent({ type: "error", code, message });
     if (content) {
@@ -1847,13 +1851,196 @@ describe("a message the page could not send", () => {
 });
 
 describe("gateway shutdown", () => {
-  it("settles an unanswered request as interrupted, as the gateway records it", () => {
+  it("settles a recorded unanswered request as interrupted, as the gateway records it", () => {
     const conv = createMockConversationStore();
     const settleUnansweredRequest = vi.fn();
     const store = createStreamingStore({ conversationStore: { ...conv, settleUnansweredRequest } });
     store.startTurn("question");
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    store.handleServerEvent({
+      type: "request_recorded",
+      session_id: "test-conversation",
+      message: {
+        id: "msg-1",
+        position: 1,
+        client_id: clientId,
+        thread_id: "root-1",
+        turn_id: "turn-1",
+        role: "user",
+        origin: "user",
+        content: "question",
+        attachments: [],
+        timestamp: "2026-12-26T00:00:00Z",
+        turn_state: "pending",
+        parts: [],
+        failure_message: null,
+        step_failure_notices: [],
+      },
+    });
     store.handleServerEvent({ type: "shutdown", reason: "admin shutdown request" });
-    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: null }, "test-conversation");
+    expect(settleUnansweredRequest).toHaveBeenCalledWith({ turn_state: "interrupted", tool_calls: [], thread_id: "root-1" }, "test-conversation");
+  });
+
+  it("keeps a message and its picture when shutdown arrives after turn_started but before request_recorded", () => {
+    const conv = createMockConversationStore();
+    const settleUnansweredRequest = vi.fn();
+    const discardOptimisticRequest = vi.fn();
+    const kept = new Map<string, KeptSend>();
+    const picture = { kind: "image_url" as const, url: "data:image/png;base64,aGVsbG8=" };
+    const store = createStreamingStore({
+      conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    store.startTurn("with a picture during admission", null, null, null, [picture]);
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+
+    // TurnStarted alone must not drop the kept send before storage confirms it.
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({
+      client_id: clientId,
+      content: "with a picture during admission",
+      attachments: [picture],
+      state: "written",
+    }));
+
+    store.handleServerEvent({ type: "shutdown", reason: "gateway shutdown signal" });
+
+    expect(settleUnansweredRequest).not.toHaveBeenCalled();
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.turnError).toBeNull();
+    expect(store.isStreaming).toBe(false);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({
+      client_id: clientId,
+      content: "with a picture during admission",
+      attachments: [picture],
+      state: "written",
+    }));
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "with a picture during admission", attachments: [picture] }),
+    ]);
+  });
+
+  const ENDINGS = [
+    [{ type: "cancelled", turn_id: "turn-1" }, "its turn was stopped first", null],
+    [{ type: "turn_interrupted", turn_id: "turn-1", code: "gateway_shutdown", message: "The gateway shut down while the turn was running." },
+      "its turn was interrupted first", null],
+    [{ type: "turn_failed", turn_id: "turn-1", code: "agent_error", message: "blocked by a hook" },
+      "its turn failed first", "blocked by a hook"],
+  ] as const;
+
+  function sendWithPicture(content: string) {
+    const conv = createMockConversationStore();
+    const settleUnansweredRequest = vi.fn();
+    const discardOptimisticRequest = vi.fn();
+    const kept = new Map<string, KeptSend>();
+    const picture = { kind: "image_url" as const, url: "data:image/png;base64,aGVsbG8=" };
+    const store = createStreamingStore({
+      conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    store.startTurn(content, null, null, null, [picture]);
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    return { store, kept, picture, clientId, settleUnansweredRequest, discardOptimisticRequest };
+  }
+
+  it.each(ENDINGS)("gives back a message and its picture where $type comes before the gateway holds it", (ending, because, cause) => {
+    const { store, kept, picture, clientId, settleUnansweredRequest, discardOptimisticRequest } =
+      sendWithPicture("ended in a hook");
+
+    store.handleServerEvent({ ...ending } as ServerEvent);
+
+    expect(settleUnansweredRequest).not.toHaveBeenCalled();
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.isStreaming).toBe(false);
+    expect(store.turnError?.message ?? null).toBe(cause);
+    const held = expect.objectContaining({ client_id: clientId, content: "ended in a hook", attachments: [picture] });
+    expect(kept.get(clientId)).toEqual(held);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([held]);
+
+    store.reconcileWaitingSends("test-conversation", null, [], [], new Set([clientId]));
+    expect(kept.get(clientId)).toEqual(held);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([expect.objectContaining({
+      client_id: clientId, attachments: [picture], unconfirmed: `Your message was not sent, because ${because}.`,
+    })]);
+  });
+
+  it.each(ENDINGS)("lets go of a message the gateway holds, where $type comes after", (ending) => {
+    const { store, kept, picture, clientId } = sendWithPicture("held by the gateway");
+    store.handleServerEvent({ type: "request_recorded", session_id: "test-conversation", message: {
+      id: "request-1", client_id: clientId, role: "user", content: "held by the gateway", attachments: [picture],
+      timestamp: "2026-12-26T00:00:00Z", turn_id: "turn-1", turn_state: "processing",
+    } } as ServerEvent);
+    expect(kept.size).toBe(0);
+
+    store.handleServerEvent({ ...ending } as ServerEvent);
+    expect(store.isStreaming).toBe(false);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([]);
+    expect(store.givenBackIn).toEqual([]);
+  });
+
+  it("marks an unrecorded turn unconfirmed after reconnect when the gateway no longer runs it", () => {
+    const conv = createMockConversationStore();
+    const discardOptimisticRequest = vi.fn();
+    const kept = new Map<string, KeptSend>();
+    const picture = { kind: "image_url" as const, url: "data:image/png;base64,aGVsbG8=" };
+    const store = createStreamingStore({
+      conversationStore: { ...conv, discardOptimisticRequest },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    store.startTurn("killed in hook", null, null, null, [picture]);
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+
+    // Reconnect finds no running turn on the gateway and no recorded message.
+    store.handleServerEvent({
+      type: "attached",
+      channels: [],
+      heartbeat_interval_ms: 5_000,
+      silence_limit_ms: 15_000,
+      running_turn_id: null,
+    });
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "test-conversation", [], [], true);
+
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.isStreaming).toBe(false);
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([
+      expect.objectContaining({
+        client_id: clientId,
+        content: "killed in hook",
+        attachments: [picture],
+        unconfirmed: "This message did not arrive: Swage has no record of it.",
+      }),
+    ]);
+  });
+
+  it("keeps an unacknowledged first message instead of marking it interrupted when shutdown arrives first", () => {
+    const conv = createMockConversationStore();
+    const settleUnansweredRequest = vi.fn();
+    const discardOptimisticRequest = vi.fn();
+    const kept = new Map<string, KeptSend>();
+    const store = createStreamingStore({
+      conversationStore: { ...conv, settleUnansweredRequest, discardOptimisticRequest },
+      keptSends: { put: (send) => kept.set(send.client_id, send), remove: (clientId) => kept.delete(clientId) },
+    });
+    store.startTurn("sent while shutting down");
+    const clientId = store.streamFor("test-conversation").unansweredRequest!;
+
+    store.handleServerEvent({ type: "shutdown", reason: "gateway shutdown signal" });
+
+    expect(settleUnansweredRequest).not.toHaveBeenCalled();
+    expect(discardOptimisticRequest).toHaveBeenCalledWith(clientId, "test-conversation");
+    expect(store.turnError).toBeNull();
+    expect(store.isStreaming).toBe(false);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({
+      client_id: clientId,
+      content: "sent while shutting down",
+      state: "written",
+    }));
+    expect(store.streamFor("test-conversation").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "sent while shutting down" }),
+    ]);
   });
 
   it("keeps a partial reply as interrupted", () => {
@@ -2190,7 +2377,18 @@ describe("a sent message, until the gateway answers for it", () => {
   it("holds its conversation's connection until the gateway has answered for it", () => {
     const { store, connection, lastSent } = conversation(true);
     store.startTurn("First request");
-    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    const first = lastSent();
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first }, "conv-1");
+    store.handleServerEvent({
+      type: "request_recorded",
+      session_id: "conv-1",
+      message: {
+        id: "msg-1", position: 1, client_id: first, thread_id: "root-1", turn_id: "turn-1",
+        role: "user", origin: "user", content: "First request", attachments: [],
+        timestamp: "2026-12-26T00:00:00Z", turn_state: "pending", parts: [],
+        failure_message: null, step_failure_notices: [],
+      },
+    }, "conv-1");
     store.startTurn("Follow-up");
     expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", true);
 
@@ -2198,13 +2396,14 @@ describe("a sent message, until the gateway answers for it", () => {
       type: "message_refused", client_id: lastSent(), code: "request_failed", message: "The chosen model is switched off.",
     }, "conv-1");
     expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId: lastSent(), conversationId: "conv-1", threadId: null }]);
   });
 
   it("holds the connection for the turn a follow-up starts before letting go of it for the follow-up", () => {
     const { store, connection, lastSent } = conversation(true);
     store.startTurn("First request");
-    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: lastSent() }, "conv-1");
+    const first = lastSent();
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first }, "conv-1");
     store.startTurn("Follow-up");
     const followUp = lastSent();
     // The first turn ends before the gateway has said anything of the follow-up.
@@ -2213,6 +2412,16 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", true);
 
     store.handleServerEvent({ type: "turn_started", turn_id: "turn-2", thread_id: "root-1", client_id: followUp }, "conv-1");
+    store.handleServerEvent({
+      type: "request_recorded",
+      session_id: "conv-1",
+      message: {
+        id: "msg-2", position: 2, client_id: followUp, thread_id: "root-1", turn_id: "turn-2",
+        role: "user", origin: "user", content: "Follow-up", attachments: [],
+        timestamp: "2026-12-26T00:00:01Z", turn_state: "pending", parts: [],
+        failure_message: null, step_failure_notices: [],
+      },
+    }, "conv-1");
 
     expect(connection.setStreamActive).toHaveBeenLastCalledWith("conv-1", true);
     expect(connection.setAwaitingAnswer).toHaveBeenLastCalledWith("conv-1", false);
@@ -2237,7 +2446,7 @@ describe("a sent message, until the gateway answers for it", () => {
       client_id: clientId, content: "Lost on the way", thread_id: null,
       unconfirmed: "This message did not arrive: Swage has no record of it.",
     })]);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId, conversationId: "conv-1", threadId: null }]);
 
     expect(store.clearUnconfirmedSend!(clientId)).toBe(true);
     expect(store.givenBackIn).toEqual([]);
@@ -2266,7 +2475,7 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
   });
 
-  it("is kept in the browser from the send until the gateway answers for it", () => {
+  it("is kept in the browser from the send until the gateway records it", () => {
     const { store, kept, lastSent } = conversation(false);
     store.startTurn("First message");
     const clientId = lastSent();
@@ -2277,7 +2486,21 @@ describe("a sent message, until the gateway answers for it", () => {
     store.messagesWritten("conv-1", [clientId]);
     expect(kept.get(clientId)?.state).toBe("written");
 
+    // TurnStarted alone precedes admission and storage, so the kept copy stays.
     store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId }, "conv-1");
+    expect(kept.size).toBe(1);
+
+    // Once storage confirms the request, the kept copy is forgotten.
+    store.handleServerEvent({
+      type: "request_recorded",
+      session_id: "conv-1",
+      message: {
+        id: "msg-1", position: 1, client_id: clientId, thread_id: "root-1", turn_id: "turn-1",
+        role: "user", origin: "user", content: "First message", attachments: [],
+        timestamp: "2026-12-26T00:00:00Z", turn_state: "pending", parts: [],
+        failure_message: null, step_failure_notices: [],
+      },
+    }, "conv-1");
     expect(kept.size).toBe(0);
   });
 
@@ -2335,7 +2558,7 @@ describe("a sent message, until the gateway answers for it", () => {
     kept.set("returned", { ...send, client_id: "returned", content: "Refused before the reload", state: "returned" });
     store.startTurn("Waiting for a connection");
     expect(kept.has(lastSent())).toBe(true);
-    expect(store.givenBackIn).toEqual([{ conversationId: "conv-1", threadId: null }]);
+    expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
     store.forgetSends("conv-1");
 
@@ -2351,5 +2574,160 @@ describe("a sent message, until the gateway answers for it", () => {
     }, "conv-1");
     expect(store.givenBackIn).toEqual([]);
     expect(kept.size).toBe(0);
+  });
+
+  it("keeps an unacknowledged first message when another turn is replayed so a following refusal is still shown", () => {
+    const { store, conversationStore, kept, lastSent } = conversation(true);
+    store.startTurn("First message racing a replay");
+    const clientId = lastSent();
+    expect(kept.has(clientId)).toBe(true);
+
+    // Another turn is replayed before the gateway answers for this send.
+    store.handleServerEvent({ type: "turn_replay_started", turn_id: "other-turn" }, "conv-1");
+    store.handleServerEvent({
+      type: "turn_started", turn_id: "other-turn", thread_id: "root-1", client_id: "other-client",
+    }, "conv-1");
+    store.handleServerEvent({ type: "turn_replay_ended", turn_id: "other-turn" }, "conv-1");
+
+    expect(conversationStore.discardOptimisticRequest).toHaveBeenCalledWith(clientId, "conv-1");
+    expect(kept.has(clientId)).toBe(true);
+
+    // The gateway then refuses the first message: it must still be given back.
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: "Model switched off.",
+    }, "conv-1");
+    expect(store.streamFor("conv-1").refusedSends).toEqual([
+      expect.objectContaining({ client_id: clientId, content: "First message racing a replay", reason: "Model switched off." }),
+    ]);
+    expect(kept.get(clientId)).toEqual(expect.objectContaining({ state: "returned", reason: "Model switched off." }));
+  });
+
+  it("preserves retry_of across kept sends, refusals, and unconfirmed sends", () => {
+    const { store, kept, lastSent } = conversation(true);
+    store.startTurn({ content: "Try this again", retry_of: "failed-turn-7" });
+    const clientId = lastSent();
+    expect(kept.get(clientId)?.retry_of).toBe("failed-turn-7");
+
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true);
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ client_id: clientId, retry_of: "failed-turn-7" }),
+    ]);
+
+    const taken = store.takeUpKeptSends([{
+      client_id: "refused-retry",
+      conversation_id: "conv-1",
+      thread_id: null,
+      content: "Retry refused",
+      retry_of: "failed-turn-8",
+      timestamp: "2026-12-26T00:00:00Z",
+      state: "returned",
+      reason: "Model switched off.",
+    }]);
+    expect(taken).toEqual([]);
+    expect(store.streamFor("conv-1").refusedSends).toEqual([
+      expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" }),
+    ]);
+  });
+
+  it("places a message sent while a follow-up is already queued after the queue rather than ahead of it", () => {
+    const conversationStore = {
+      activeConversation: {
+        id: "conv-1",
+        root_thread_id: "root-1",
+        messages: [],
+        queued: [{
+          id: "queued-1",
+          client_id: "client-q1",
+          thread_id: "root-1",
+          origin: "user" as const,
+          content: "Queued before restart",
+          queued_at: "2026-12-26T00:00:01Z",
+        }],
+      },
+      activeThreadId: null as string | null,
+      appendOptimisticUserMessage: vi.fn(),
+      appendAssistantMessage: vi.fn(),
+      discardOptimisticRequest: vi.fn(),
+    };
+    const connection = { sendMessage: vi.fn(() => false), setStreamActive: vi.fn(), setAwaitingAnswer: vi.fn() };
+    const store = createStreamingStore({ conversationStore, connectionStore: connection });
+
+    store.startTurn("Sent while restarting");
+
+    expect(conversationStore.appendOptimisticUserMessage).not.toHaveBeenCalled();
+    expect(store.streamFor("conv-1").waitingSends).toEqual([
+      expect.objectContaining({ content: "Sent while restarting" }),
+    ]);
+  });
+
+  it("clears a live gateway_shutdown error when the conversation reconnects", () => {
+    const { store, lastSent } = conversation(true);
+    store.startTurn("Running when gateway restarted");
+    const clientId = lastSent();
+    store.handleServerEvent({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId }, "conv-1");
+    store.handleServerEvent({
+      type: "request_recorded",
+      session_id: "conv-1",
+      message: {
+        id: "msg-1", position: 1, client_id: clientId, thread_id: "root-1", turn_id: "turn-1",
+        role: "user", origin: "user", content: "Running when gateway restarted", attachments: [],
+        timestamp: "2026-12-26T00:00:00Z", turn_state: "pending", parts: [],
+        failure_message: null, step_failure_notices: [],
+      },
+    }, "conv-1");
+    store.handleServerEvent({ type: "shutdown", reason: "the gateway is restarting" }, "conv-1");
+    expect(store.streamFor("conv-1").turnError).toEqual({ code: "gateway_shutdown", message: "the gateway is restarting" });
+
+    store.clearShutdownError("conv-1");
+    expect(store.streamFor("conv-1").turnError).toBeNull();
+  });
+
+  it("drops a returned send and its notice when another tab removes it from browser storage", async () => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "returned-elsewhere",
+      conversation_id: "conv-2",
+      thread_id: null,
+      content: "Dealt with in tab 1",
+      timestamp: "2026-12-26T00:00:00Z",
+      state: "returned",
+      reason: "Model switched off.",
+    }]);
+    expect(store.givenBackIn).toEqual([{ clientId: "returned-elsewhere", conversationId: "conv-2", threadId: null }]);
+    expect(store.streamFor("conv-2").refusedSends).toHaveLength(1);
+
+    const removed = await store.syncKeptSendFromStorage("returned-elsewhere", async () => undefined);
+    expect(removed).toBe(true);
+    expect(store.givenBackIn).toEqual([]);
+    expect(store.streamFor("conv-2").refusedSends).toEqual([]);
+  });
+
+  it("is not brought back from a reading made before another tab dealt with it", async () => {
+    const { store } = conversation(true);
+    // Read as the page opened, and taken up only after the other tab's word.
+    const read = [{
+      client_id: "dealt-with", conversation_id: "conv-2", thread_id: null, content: "Dealt with in tab 1",
+      timestamp: "2026-12-26T00:00:00Z", state: "returned" as const, reason: "Model switched off.",
+    }];
+    await store.syncKeptSendFromStorage("dealt-with", async () => undefined);
+    store.takeUpKeptSends(read);
+    expect(store.givenBackIn).toEqual([]);
+    expect(store.streamFor("conv-2").refusedSends).toEqual([]);
+  });
+
+  it("says that its pictures did not come back where the browser had no room to keep them", () => {
+    const { store } = conversation(true);
+    const send = {
+      conversation_id: "conv-1", thread_id: null, timestamp: "2026-12-26T00:00:00Z", left_out: ["attachments"],
+    };
+    store.takeUpKeptSends([
+      { ...send, client_id: "refused", content: "Look at this", state: "returned", reason: "Model switched off." },
+      { ...send, client_id: "written", content: "And this", state: "written" },
+    ]);
+    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
+    const lost = "Its pictures did not come back, because the page was reloaded before the browser had kept them. Attach them again.";
+    expect(store.streamFor("conv-1").refusedSends[0]!.reason).toBe(`Model switched off. ${lost}`);
+    expect(store.streamFor("conv-1").waitingSends[0]!.unconfirmed)
+      .toBe(`This message did not arrive: Swage has no record of it. ${lost}`);
   });
 });

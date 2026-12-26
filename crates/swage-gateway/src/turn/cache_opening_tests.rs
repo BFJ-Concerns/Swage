@@ -5,6 +5,7 @@ use swage_core::{FinishReason, StreamChunk};
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::make_state_with_capturing_tools;
 
 /// A turn that called a tool and answered, then the next turn: the next

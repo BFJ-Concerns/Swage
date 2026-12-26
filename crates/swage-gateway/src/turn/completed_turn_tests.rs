@@ -4,6 +4,7 @@ use swage_storage::store::SessionStore;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     MockStorage, SwageHomeGuard, make_state_with_capturing_tools, make_state_with_session,
     make_state_with_storage, make_state_with_tools,

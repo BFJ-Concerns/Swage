@@ -78,6 +78,7 @@ pub mod material;
 pub mod memory;
 pub mod memory_curation;
 pub mod model_calls;
+mod old_servers;
 pub mod onboarding;
 pub mod operator;
 pub mod page_token;
@@ -150,12 +151,14 @@ pub(crate) mod test_support {
     use swage_tool::{context::ToolContext, tool::Tool};
 
     mod gateway_state;
+    mod live_view;
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
     mod waiting;
 
     pub(crate) use gateway_state::*;
+    pub(crate) use live_view::*;
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;

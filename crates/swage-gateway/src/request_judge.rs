@@ -392,6 +392,7 @@ mod tests {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 

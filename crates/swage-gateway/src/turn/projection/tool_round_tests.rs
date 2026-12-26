@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use swage_core::{ChatMessage, Role, StreamChunk, ToolReplayPart};
 use swage_storage::model::TurnState;
+use tokio::sync::Mutex;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     CapturingMultiRoundProvider, MultiRoundMockProvider, SwageHomeGuard, echo_tool,
     make_state_with_capturing_tools, make_state_with_tool_provider_and_storage,
