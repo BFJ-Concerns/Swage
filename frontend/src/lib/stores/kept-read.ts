@@ -3,9 +3,8 @@
 //
 // It settles what each such read has to get right. An answer that comes late
 // never replaces a newer one. A view can tell "there are none" from "not read
-// yet" and "could not be read". A read that failed is made again without
-// anyone asking. A store or a view keeps one for each thing it reads, and
-// shows `current` and `state`:
+// yet" and "could not be read". Transient failures are retried automatically.
+// A view uses both `current` and `state` for each thing it reads.
 //
 //   const list = keptRead<SurfaceSummary[]>([]);
 //   const readList = (sessionId: string) =>
@@ -15,8 +14,14 @@
 //   list.reset();
 //   await readList(sessionId);
 //
-//   // In the view, an empty list says why it is empty.
-//   {#if list.current.length === 0 && list.state === "failed"}…{/if}
+//   // Show any rows even when the refresh failed.
+//   {#if list.state === "failed"}Could not refresh surfaces.{/if}
+//   {#each list.current as row (row.id)}
+//     {row.title}
+//   {:else}
+//     {#if list.state === "pending"}Loading surfaces…{/if}
+//     {#if list.state === "read"}No surfaces yet.{/if}
+//   {/each}
 //
 // When to read again is the owner's to say: on opening, when a person asks,
 // and on a gateway signal or a gap in them (`watchGatewaySignals`).
@@ -25,14 +30,14 @@ import { fromStore, get, writable } from "svelte/store";
 import { ApiError } from "../api/error";
 
 /**
- * Whether what is kept is known: `pending` until a read of it settles,
- * `failed` when none has answered, and `read` once one has. A read that fails
- * after that leaves it `read`, showing what was last read.
+ * Starts `pending`. An answer makes it `read`. If the latest read fails,
+ * `current` keeps its value and the state stays `failed` through retries
+ * until the most recently started read succeeds.
  */
 export type ReadState = "pending" | "read" | "failed";
 
 export interface KeptRead<T> {
-  /** What was last read, or the value given for nothing read yet. */
+  /** The last value or the initial one, including any confirmed changes. */
   readonly current: T;
   readonly state: ReadState;
   /**
@@ -98,17 +103,17 @@ export function keptRead<T>(unread: T): KeptRead<T> {
     } catch (error) {
       // A read begun since then says how things stand.
       if (turn !== latest) return;
-      if (get(stateStore) === "pending") stateStore.set("failed");
+      stateStore.set("failed");
       if (released || !mayPass(error)) return;
       retryTimer = setTimeout(() => void read(ask), retryDelay);
       retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
       return;
     }
     if (turn < shown) return;
-    // An older read may answer after the latest has failed. It is worth
-    // showing, but may predate what the latest was for, so that is still
-    // made again.
     show(turn, answer);
+    // A late answer can supply rows but may predate the change we missed.
+    // Only the latest read can clear a failure and reset the retry delay.
+    if (turn !== latest && get(stateStore) === "failed") return;
     stateStore.set("read");
     retryDelay = RETRY_BASE_MS;
   }
