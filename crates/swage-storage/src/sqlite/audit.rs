@@ -450,24 +450,29 @@ impl AuditStore for SqliteStorage {
             let totals = conn.query_row(
                 &format!(
                     "SELECT COUNT(*),
-                            COALESCE(SUM(input_tokens), 0),
-                            COALESCE(SUM(output_tokens), 0),
-                            COALESCE(SUM(cache_read_tokens), 0),
-                            COALESCE(SUM(cache_write_tokens), 0)
+                            SUM(input_tokens),
+                            SUM(output_tokens),
+                            SUM(cache_read_tokens),
+                            SUM(cache_write_tokens)
                      FROM model_calls
                      WHERE {whose}"
                 ),
                 rusqlite::params_from_iter(scope.iter().map(|value| value.as_ref())),
                 |row| {
-                    let total = |column: usize| -> rusqlite::Result<u64> {
+                    let count = |column: usize| -> rusqlite::Result<u64> {
                         Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
                     };
+                    let sum = |column: usize| -> rusqlite::Result<Option<u64>> {
+                        Ok(row
+                            .get::<_, Option<i64>>(column)?
+                            .and_then(|value| u64::try_from(value).ok()))
+                    };
                     Ok(ModelCallTotals {
-                        calls: total(0)?,
-                        input_tokens: total(1)?,
-                        output_tokens: total(2)?,
-                        cache_read_tokens: total(3)?,
-                        cache_write_tokens: total(4)?,
+                        calls: count(0)?,
+                        input_tokens: sum(1)?,
+                        output_tokens: sum(2)?,
+                        cache_read_tokens: sum(3)?,
+                        cache_write_tokens: sum(4)?,
                     })
                 },
             )?;
@@ -1199,10 +1204,10 @@ mod tests {
             first.totals,
             ModelCallTotals {
                 calls: 3,
-                input_tokens: 1300,
-                output_tokens: 70,
-                cache_read_tokens: 900,
-                cache_write_tokens: 100,
+                input_tokens: Some(1300),
+                output_tokens: Some(70),
+                cache_read_tokens: Some(900),
+                cache_write_tokens: Some(100),
             }
         );
         let unnamed = &first.calls[1];

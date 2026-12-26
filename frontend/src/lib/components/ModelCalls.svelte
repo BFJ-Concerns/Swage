@@ -192,7 +192,7 @@
     {#if calls.length === 0}
       <p class="quiet">
         {#if !scope}
-          No model call belongs to no session.
+          No model calls outside a session.
         {:else if programTurns.length > 0}
           Swage made no model call of its own for this session.
         {:else}
@@ -200,11 +200,16 @@
         {/if}
       </p>
     {:else}
+      {@const totalCached = cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}
       <p class="totals" aria-label="What the calls came to">
         <span>{tokenCount(totals.calls)} {totals.calls === 1 ? "call" : "calls"}</span>
-        <span>{tokenCount(totals.input_tokens)} tokens in</span>
-        <span>{tokenCount(totals.output_tokens)} out</span>
-        <span>{cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}</span>
+        {#if totals.input_tokens != null || totals.output_tokens != null}
+          <span>{totals.input_tokens != null ? `${tokenCount(totals.input_tokens)} tokens in` : "Tokens in not reported"}</span>
+          <span>{totals.output_tokens != null ? `${tokenCount(totals.output_tokens)} out` : "out not reported"}</span>
+        {:else}
+          <span>Tokens not reported</span>
+        {/if}
+        <span>{totalCached ?? "Cache not reported"}</span>
       </p>
       <div class="prose-tables calls-table">
         <table>
@@ -242,8 +247,12 @@
                 <td class:unsaid={!call.purpose}>{purposeWords(call.purpose)}</td>
                 <td class="mono">{call.model}</td>
                 <td>
-                  {#if call.input_tokens != null || call.output_tokens != null}
-                    {tokenCount(call.input_tokens ?? 0)} in, {tokenCount(call.output_tokens ?? 0)} out
+                  {#if call.input_tokens != null && call.output_tokens != null}
+                    {tokenCount(call.input_tokens)} in, {tokenCount(call.output_tokens)} out
+                  {:else if call.input_tokens != null}
+                    {tokenCount(call.input_tokens)} in, out not reported
+                  {:else if call.output_tokens != null}
+                    in not reported, {tokenCount(call.output_tokens)} out
                   {:else}
                     <span class="unsaid">Not reported</span>
                   {/if}

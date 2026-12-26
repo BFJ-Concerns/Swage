@@ -446,7 +446,9 @@ mod tests {
         assert_eq!(listed.calls[1].session_id, Some(delegated));
         assert_eq!(listed.calls[1].outcome, "asked for tools");
         assert_eq!(listed.totals.calls, 4);
-        assert_eq!(listed.totals.input_tokens, 170);
+        assert_eq!(listed.totals.input_tokens, Some(170));
+        assert_eq!(listed.totals.cache_read_tokens, None);
+        assert_eq!(listed.totals.cache_write_tokens, None);
         assert_eq!(listed.next_cursor, None);
 
         assert_eq!(listed.sessions[0].id, conversation);
@@ -500,10 +502,11 @@ mod tests {
         assert_eq!(of_none.calls.len(), 1);
         assert_eq!(of_none.calls[0].id, "schedule-check");
         assert_eq!(of_none.calls[0].session_id, None);
-        assert_eq!(
-            of_none.calls[0].purpose,
-            Some(ModelCallPurpose::ScheduleCheck)
-        );
+        assert_eq!(of_none.calls[0].purpose, Some(ModelCallPurpose::ScheduleCheck));
+        assert_eq!(of_none.totals.input_tokens, None);
+        assert_eq!(of_none.totals.output_tokens, None);
+        assert_eq!(of_none.totals.cache_read_tokens, None);
+        assert_eq!(of_none.totals.cache_write_tokens, None);
         assert!(of_none.sessions.is_empty());
     }
 

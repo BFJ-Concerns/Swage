@@ -5168,8 +5168,11 @@ impl swage_storage::store::AuditStore for MockStorage {
             })
             .cloned()
             .collect();
-        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
-            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> Option<u64> {
+            calls
+                .iter()
+                .filter_map(|recorded| of(&recorded.call))
+                .reduce(|acc, value| acc + value)
         };
         let totals = swage_storage::ModelCallTotals {
             calls: calls.len() as u64,

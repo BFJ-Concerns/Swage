@@ -128,57 +128,69 @@ pub struct OperatorSearchResult {
 }
 
 pub async fn operator_history(state: &AppState) -> Result<OperatorHistoryResponse, GatewayError> {
-    let events = state.storage.list_audit_events().await?;
-    let mut configuration_changes = Vec::new();
-    let mut variant_selections = Vec::new();
+    let config_events = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            event_kind: Some("configuration_change".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    let variant_events = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            event_kind: Some("variant_selected".into()),
+            limit: usize::MAX,
+            ..Default::default()
+        })
+        .await?;
+    let mut configuration_changes = Vec::with_capacity(config_events.len());
+    let mut variant_selections = Vec::with_capacity(variant_events.len());
 
-    for event in events {
-        match event.event_kind.as_str() {
-            "configuration_change" => {
-                configuration_changes.push(ConfigurationHistoryEvent {
-                    resource_kind: event.entity_kind,
-                    resource_id: event.entity_id,
-                    action: metadata_string(&event.metadata, "action")?,
-                    source: metadata_string(&event.metadata, "source")?,
-                    session_id: event.session_id,
-                    prior_state: metadata_value(&event.metadata, "prior_state")?,
-                    new_state: metadata_value(&event.metadata, "new_state")?,
-                    changes: serde_json::from_value(metadata_value(&event.metadata, "changes")?)
-                        .map_err(|error| {
-                            GatewayError::ConfigError(format!(
-                                "audit event {} has unreadable changes: {error}",
-                                event.id
-                            ))
-                        })?,
-                    id: event.id,
-                    recorded_at: event.created_at,
-                });
-            }
-            "variant_selected" => {
-                let turn_id = event
-                    .metadata
-                    .get("turn_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(Uuid::parse_str)
-                    .transpose()
-                    .map_err(|error| {
-                        GatewayError::ConfigError(format!(
-                            "audit event {} has an invalid turn_id: {error}",
-                            event.id
-                        ))
-                    })?;
-                variant_selections.push(VariantSelectionHistoryEvent {
-                    id: event.id,
-                    location_id: event.entity_id,
-                    variant: metadata_string(&event.metadata, "variant")?,
-                    reason: metadata_string(&event.metadata, "reason")?,
-                    turn_id,
-                    session_id: event.session_id,
-                    recorded_at: event.created_at,
-                });
-            }
-            _ => {}
-        }
+    for event in config_events {
+        configuration_changes.push(ConfigurationHistoryEvent {
+            resource_kind: event.entity_kind,
+            resource_id: event.entity_id,
+            action: metadata_string(&event.metadata, "action")?,
+            source: metadata_string(&event.metadata, "source")?,
+            session_id: event.session_id,
+            prior_state: metadata_value(&event.metadata, "prior_state")?,
+            new_state: metadata_value(&event.metadata, "new_state")?,
+            changes: serde_json::from_value(metadata_value(&event.metadata, "changes")?).map_err(
+                |error| {
+                    GatewayError::ConfigError(format!(
+                        "audit event {} has unreadable changes: {error}",
+                        event.id
+                    ))
+                },
+            )?,
+            id: event.id,
+            recorded_at: event.created_at,
+        });
+    }
+
+    for event in variant_events {
+        let turn_id = event
+            .metadata
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|error| {
+                GatewayError::ConfigError(format!(
+                    "audit event {} has an invalid turn_id: {error}",
+                    event.id
+                ))
+            })?;
+        variant_selections.push(VariantSelectionHistoryEvent {
+            id: event.id,
+            location_id: event.entity_id,
+            variant: metadata_string(&event.metadata, "variant")?,
+            reason: metadata_string(&event.metadata, "reason")?,
+            turn_id,
+            session_id: event.session_id,
+            recorded_at: event.created_at,
+        });
     }
 
     configuration_changes.sort_by_key(|entry| std::cmp::Reverse(entry.recorded_at));

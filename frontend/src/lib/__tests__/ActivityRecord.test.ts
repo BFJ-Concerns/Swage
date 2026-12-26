@@ -47,11 +47,11 @@ function inputLabelled(form: HTMLFormElement, label: string): HTMLInputElement {
 }
 
 describe("ActivityRecord", () => {
-  it("opens the model calls of the session its address asks for", async () => {
+  it("opens the model calls of the session its address asks for without reading audit history", async () => {
     vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     vi.mocked(fetchModelCalls).mockResolvedValue({
       calls: [], sessions: [{ id: "session-1", agent_id: "assistant", origin: { kind: "direct" } }],
-      totals: { calls: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      totals: { calls: 0, input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null },
       program_turns: [],
       next_cursor: null,
     });
@@ -60,6 +60,8 @@ describe("ActivityRecord", () => {
     expect(buttonNamed("Model calls")?.getAttribute("aria-pressed")).toBe("true");
     await vi.waitFor(() => expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: "session-1", limit: 100 }));
     await vi.waitFor(() => expect(document.body.textContent).toContain("This session has caused no model call."));
+    expect(fetchAuditEvents).not.toHaveBeenCalled();
+    expect(fetchOperatorHistory).not.toHaveBeenCalled();
   });
 
   it("names the whole record and renders configuration, tool, surface and knowledge events", async () => {

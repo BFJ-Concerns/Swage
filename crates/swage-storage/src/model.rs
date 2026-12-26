@@ -1412,10 +1412,10 @@ pub struct ModelCallRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelCallTotals {
     pub calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// A page of model calls with the totals of every call the read covers.

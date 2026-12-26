@@ -5,6 +5,22 @@
  */
 export type ModelCallTotals = { calls: number,
 /**
- * The input of the calls whose provider reported their usage.
+ * The input of the calls whose provider reported their usage; absent
+ * where none did.
  */
-input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, };
+input_tokens?: number | null,
+/**
+ * The output of the calls whose provider reported their usage; absent
+ * where none did.
+ */
+output_tokens?: number | null,
+/**
+ * Of the input, what the prompt cache served; absent where no call
+ * reported cache reads.
+ */
+cache_read_tokens?: number | null,
+/**
+ * Of the input, what was written to the prompt cache; absent where no
+ * call reported cache writes.
+ */
+cache_write_tokens?: number | null, };

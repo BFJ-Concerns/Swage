@@ -5,7 +5,7 @@
   changed.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords } from "../schedule-words";
   import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
@@ -29,7 +29,7 @@
     { id: "variants", label: "Variants chosen" },
     { id: "context", label: "Turn context" },
   ];
-  let view = $state<RecordView>("events");
+  let view = $state<RecordView>(untrack(() => (modelCalls ? "calls" : "events")));
 
   // An address that asks for model calls opens their view.
   $effect(() => {
@@ -37,6 +37,7 @@
   });
 
   let history = $state<OperatorHistoryResponse | null>(null);
+  let historyRequested = false;
   let errorMessage = $state<string | null>(null);
   let inspectorTarget: HTMLDivElement | undefined = $state();
 
@@ -51,6 +52,7 @@
   let auditNextCursor = $state<AuditEventCursor | null>(null);
   let auditError = $state<string | null>(null);
   let auditLoaded = $state(false);
+  let auditRequested = false;
 
   function formatState(state: unknown): string {
     return JSON.stringify(state, null, 2);
@@ -131,13 +133,28 @@
     }
   }
 
-  onMount(async () => {
-    void loadAudit();
+  async function loadHistory(): Promise<void> {
+    errorMessage = null;
     try {
       history = await fetchOperatorHistory();
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : "The record could not be read.";
     }
+  }
+
+  // Read each view's data only when that view is opened, so opening Model
+  // calls never waits on the audit stream or operator history.
+  $effect(() => {
+    const active = view;
+    untrack(() => {
+      if (active === "events" && !auditRequested) {
+        auditRequested = true;
+        void loadAudit();
+      } else if ((active === "settings" || active === "variants" || active === "context") && !historyRequested) {
+        historyRequested = true;
+        void loadHistory();
+      }
+    });
   });
 </script>
 
