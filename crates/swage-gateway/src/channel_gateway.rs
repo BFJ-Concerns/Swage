@@ -949,8 +949,13 @@ async fn deliver_to_target(
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {
-                GatewayError::ValidationError(format!("“{url}” is not a web address ({error})"))
+                GatewayError::ValidationError(format!(
+                    "The destination is not a web address ({error})"
+                ))
             })?;
+            // A webhook's path and query often hold a key. Only name the
+            // origin in the run, delivery problem and log.
+            let origin = parsed.origin().ascii_serialization();
             let client = WEBHOOK_CLIENT.as_ref().map_err(|reason| {
                 GatewayError::DeliveryFailed(format!(
                     "nothing could be sent to a web address from here ({reason})"
@@ -965,14 +970,17 @@ async fn deliver_to_target(
                 .send()
                 .await
                 .map_err(|error| {
-                    GatewayError::DeliveryFailed(format!(
-                        "the web address could not be reached ({error})"
-                    ))
+                    let problem = if error.is_timeout() {
+                        "did not answer in time"
+                    } else {
+                        "could not be reached"
+                    };
+                    GatewayError::DeliveryFailed(format!("the web address {origin} {problem}"))
                 })?;
 
             if !response.status().is_success() {
                 return Err(GatewayError::DeliveryFailed(format!(
-                    "the web address did not take it, and answered with status {}",
+                    "the web address {origin} did not take it, and answered with status {}",
                     response.status()
                 )));
             }
