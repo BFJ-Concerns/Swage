@@ -202,32 +202,32 @@
 
   function openingStatement(opening: OpeningAccount): string {
     if (opening.first_sent_by !== turnId) {
-      return "The instructions and tools sent ahead of the conversation are the ones an earlier turn sent, so the provider can reuse what it has already read.";
+      return "System instructions and tool definitions were reused from an earlier turn so the provider can use its prompt cache.";
     }
     switch (opening.opened_for) {
       case "first":
-        return "This turn was the first to send the instructions and tools ahead of the conversation.";
+        return "This turn was the first to send system instructions and tool definitions.";
       case "model":
-        return "The instructions and tools ahead of the conversation were sent afresh, because another model answered this turn.";
+        return "System instructions and tool definitions were resent because another model answered this turn.";
       case "tools":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a tool was added or changed.";
+        return "System instructions and tool definitions were resent because a tool was added or changed.";
       case "compaction":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages, or some of those were left out.";
+        return "System instructions and tool definitions were resent because earlier messages were summarised or omitted.";
       case "assembly":
-        return "The instructions and tools ahead of the conversation were sent afresh, because what composes the context leaves out different parts than before.";
+        return "System instructions and tool definitions were resent because context assembly changed which elements were included.";
       case "taken_away":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a folder or reference material they drew on is no longer the agent's to use.";
+        return "System instructions and tool definitions were resent because a folder or reference file they drew on is no longer available to the agent.";
       case "secret":
-        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before, or a change to them, held a value you have stored as a secret.";
+        return "System instructions and tool definitions were resent because an earlier version or change contained a stored secret.";
       case "unrecoverable":
-        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back.";
+        return "System instructions and tool definitions were resent because the previous opening could not be loaded.";
     }
   }
 
   function fillerLabel(filler: StepFiller): string {
     switch (filler.kind) {
       case "builtin":
-        return "the kernel's own";
+        return "built-in";
       case "plugin":
         return `plugin ${filler.name}`;
       case "workflow":
@@ -252,7 +252,7 @@
 
   <div class="body">
   {#if loadState === "loading"}
-    <p class="status">Reading what this turn was given…</p>
+    <p class="status">Loading turn context…</p>
   {:else if loadState === "absent"}
     <p class="status">
       No context report was recorded for this turn. Reports exist for turns
@@ -401,7 +401,7 @@
             <li>Round {attempt.round}, attempt {attempt.attempt}: {outcomeLabel(attempt.outcome)}
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
-              <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
+              <div>Ended: {attempt.ended_at_ms == null ? "In progress" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.usage}
                 {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
                 <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
@@ -429,12 +429,12 @@
           <p>Sent to the model: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
         {/if}
         {#if toolPermissions.without_effect?.length}
-          <p>Named by the agent but not given to it:</p>
+          <p>Requested by agent, not granted:</p>
           <ToolsWithoutEffect tools={toolPermissions.without_effect} />
         {/if}
         <p>Allowed: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
-        <p>Need approval: {names(toolPermissions.require_approval)}</p>
+        <p>May require approval: {names(toolPermissions.require_approval)}</p>
       {/if}
       {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
     </section>
@@ -532,7 +532,7 @@
 
     {#if (report.declared_omissions ?? []).length > 0}
       <section>
-        <h3>Declared omissions</h3>
+        <h3>Omitted from context</h3>
         <ul>
           {#each report.declared_omissions ?? [] as omission}
             <li>

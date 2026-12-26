@@ -111,7 +111,7 @@
       {#if problemTools.length > 0}
         <span class="problems">
           <Icon name="alert" size={0.8} />
-          {summary.problems.length === 1 && summary.settled === 1 ? "It went wrong" : `${summary.problems.length} went wrong`}: {problemTools.join(", ")}
+          {summary.problems.length === 1 && summary.settled === 1 ? "Failed" : `${summary.problems.length} failed`}: {problemTools.join(", ")}
         </span>
       {/if}
     </span>

@@ -112,7 +112,7 @@ describe("tool run summary", () => {
       problems: ["read_file"],
       durationMs: null,
     });
-    expect(toolRunWords(endedSummary)).toBe("1 went wrong: read_file");
+    expect(toolRunWords(endedSummary)).toBe("1 failed: read_file");
   });
 
   it("counts every failed call and names each affected tool once in the line", () => {
@@ -125,7 +125,7 @@ describe("tool run summary", () => {
 
     expect(summary.settled).toBe(4);
     expect(summary.problems).toEqual(["search", "search", "delegate"]);
-    expect(toolRunWords(summary)).toBe("Ran search twice, read_file once, delegate once; 3 went wrong: search, delegate");
+    expect(toolRunWords(summary)).toBe("Ran search twice, read_file once, delegate once; 3 failed: search, delegate");
   });
 
   it.each(["blocked", "rejected", "expired", "refused"])("excludes %s calls from the run count", status => {
@@ -138,7 +138,7 @@ describe("tool run summary", () => {
       makeCall({ status: "rejected", execution: { outcome: "rejected", stage: "finished", completion: "confirmed" } }),
       makeCall({ tool: "write", status: "error", execution: { outcome: "refused", stage: "not_started", completion: "not_run" } }),
     ], false);
-    expect(toolRunWords(summary)).toBe("Ran read_file once; 1 did not run: write; 1 went wrong: read_file");
+    expect(toolRunWords(summary)).toBe("Ran read_file once; 1 did not run: write; 1 failed: read_file");
   });
 
   it("has no summary words for an empty run", () => {

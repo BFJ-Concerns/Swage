@@ -106,7 +106,7 @@ describe("ModelCalls", () => {
 
     expect(fetchModelCalls).toHaveBeenCalledExactlyOnceWith({ sessionId: undefined, limit: 100 });
     expect(cells(rows()[0]).slice(1, 3)).toEqual(["No session", "Schedule's check before a run"]);
-    expect(document.body.textContent).toContain("Calls that belong to no session");
+    expect(document.body.textContent).toContain("Calls outside any session");
   });
 
   it("says which turns' calls it cannot list, and what their program reported of them", async () => {
@@ -141,8 +141,8 @@ describe("ModelCalls", () => {
     const said = document.body.textContent?.replace(/\s+/g, " ") ?? "";
     expect(said).toContain("1 turn here ran in Claude Code");
     expect(said).toContain("Claude Code reported none of the calls it made.");
-    expect(said).toContain("Swage made no model call of its own for this session.");
-    expect(said).not.toContain("This session has caused no model call.");
+    expect(said).toContain("Swage made no direct model calls for this session.");
+    expect(said).not.toContain("No model calls for this session.");
     expect(document.querySelector("table")).toBeNull();
   });
 
@@ -194,7 +194,7 @@ describe("ModelCalls", () => {
     component = mount(ModelCalls, { target: document.body, props: { sessionId: SESSION } });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
 
-    buttonNamed("Everything sent")!.click();
+    buttonNamed("View record")!.click();
     await vi.waitFor(() => expect(document.querySelector("tr.recorded pre")?.textContent).toContain("What was sent"));
     expect(fetchAuditEvents).toHaveBeenCalledExactlyOnceWith({
       entityKind: "completion", entityId: "call-1", eventKind: "completion", limit: 1,
@@ -218,7 +218,7 @@ describe("ModelCalls", () => {
     } }));
     const navigate = vi.fn();
     component = mount(ModelCalls, { target: document.body, props: { onNavigate: navigate } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No model call belongs to no session."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls outside a session."));
 
     const input = document.querySelector<HTMLInputElement>('form[aria-label="Whose model calls"] input')!;
     input.value = ` ${SESSION} `;
@@ -226,7 +226,7 @@ describe("ModelCalls", () => {
     document.querySelector<HTMLFormElement>('form[aria-label="Whose model calls"]')!
       .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("This session has caused no model call."));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No model calls for this session."));
     expect(fetchModelCalls).toHaveBeenLastCalledWith({ sessionId: SESSION, limit: 100 });
     expect(navigate).toHaveBeenCalledExactlyOnceWith(`/activity?calls=${SESSION}`);
   });

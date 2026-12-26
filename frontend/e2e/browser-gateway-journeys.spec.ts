@@ -2120,8 +2120,8 @@ swage.provide.hook("tool_call", (event) =>
   await approval.getByRole("button", { name: "Allow once", exact: true }).click();
 
   const card = page.locator(".tool-call");
-  const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
-  const original = card.getByText("Original request for shell", { exact: true });
+  const argumentsUsed = card.getByText("Executed arguments", { exact: true });
+  const original = card.getByText("Original arguments (shell)", { exact: true });
   const checkCard = async () => {
     await expandToolCalls(page);
     await card.getByRole("button", { name: /shell.*printf approval-ok/ }).click();

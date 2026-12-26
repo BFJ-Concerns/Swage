@@ -106,7 +106,7 @@ describe("TurnContextInspector", () => {
     const text = document.querySelector(".turn-graph")!.textContent!.replace(/\s+/g, " ");
     expect(text).toContain("Revision 1");
     expect(text).toContain("succession: plugin marker-summariser; served by plugin marker-summariser");
-    expect(text).toContain("context program: the kernel's own; served by builtin");
+    expect(text).toContain("context program: built-in; served by builtin");
     expect(text).toContain("guard at tool_call (veto)");
     expect(text).toContain("hooks skipped (plugin not serving): gone at turn_end");
     expect(text).toContain("branches: trial");
@@ -231,7 +231,7 @@ describe("TurnContextInspector", () => {
     });
 
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("Declared omissions");
+      expect(document.body.textContent).toContain("Omitted from context");
     });
     expect(document.body.textContent).toContain("working_norms");
     expect(document.querySelector(".reason")?.textContent).toBe(
@@ -441,7 +441,7 @@ it("shows the tool permissions and workspace root the turn ran with", async () =
   const tools = document.querySelector('[aria-label="Tool settings"]')!.textContent!;
   expect(tools).toContain("Allowed: file_read, shell");
   expect(tools).toContain("Denied: web_fetch");
-  expect(tools).toContain("Need approval: shell, file_write");
+  expect(tools).toContain("May require approval: shell, file_write");
   expect(tools).toContain("Workspace root: /srv/topics/example");
 });
 
@@ -585,12 +585,12 @@ it("shows what each tool's definition adds to a request, the dearest first", asy
 });
 
 it.each([
-  ["this-turn", "tools" as const, [], "sent afresh, because a tool was added or changed"],
-  ["this-turn", "assembly" as const, [], "what composes the context leaves out different parts than before"],
-  ["this-turn", "taken_away" as const, [], "a folder or reference material they drew on is no longer the agent's to use"],
+  ["this-turn", "tools" as const, [], "resent because a tool was added or changed"],
+  ["this-turn", "assembly" as const, [], "context assembly changed which elements were included"],
+  ["this-turn", "taken_away" as const, [], "a folder or reference file they drew on is no longer available to the agent"],
   ["this-turn", "secret" as const, ["The skill filing"], "Changes this turn told the model of: The skill filing"],
   ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
-  ["earlier-turn", "first" as const, [], "are the ones an earlier turn sent, so the provider can reuse"],
+  ["earlier-turn", "first" as const, [], "reused from an earlier turn so the provider can use its prompt cache"],
 ])("says whether the turn opened as %s did", async (first_sent_by, opened_for, told, expected) => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     opening: { first_sent_by, opened_for, told },
