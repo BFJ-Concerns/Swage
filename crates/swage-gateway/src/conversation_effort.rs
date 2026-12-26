@@ -10,16 +10,12 @@
 //! recorded with both values, and a session's changes are made one at a
 //! time, so each records the effort the change before it left.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, Weak};
-
 use swage_core::GatewayError;
 use swage_protocol::client::conversation::{
     ConversationEffortResponse, SetConversationEffortRequest,
 };
 use swage_protocol::client::settings::Effort;
 use swage_storage::model::Session;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event, write_change};
@@ -28,32 +24,6 @@ use crate::state::AppState;
 
 /// The session metadata key a conversation's chosen effort is kept under.
 pub(crate) const EFFORT_METADATA_KEY: &str = "effort";
-
-/// Makes each session's effort changes one at a time: a change reads the
-/// effort it replaces only once the change before it has been kept and
-/// recorded.
-#[derive(Default)]
-pub(crate) struct EffortChanges {
-    sessions: Mutex<HashMap<Uuid, Weak<AsyncMutex<()>>>>,
-}
-
-impl EffortChanges {
-    pub(crate) async fn take_turn(&self, session_id: Uuid) -> OwnedMutexGuard<()> {
-        let turn = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            match sessions.get(&session_id).and_then(Weak::upgrade) {
-                Some(turn) => turn,
-                None => {
-                    sessions.retain(|_, turn| turn.strong_count() != 0);
-                    let turn = std::sync::Arc::new(AsyncMutex::new(()));
-                    sessions.insert(session_id, std::sync::Arc::downgrade(&turn));
-                    turn
-                }
-            }
-        };
-        turn.lock_owned().await
-    }
-}
 
 /// The effort chosen for `session`, where one is kept. A worker session
 /// pinned to no effort at all (`null`) has none chosen in this sense.

@@ -52,6 +52,7 @@ use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
 use one_time_code::OneTimeCodes;
 
 use crate::config_change::{ConfigChangeCaller, HeldConfigChangeCaller, RouteCaller};
+use crate::one_at_a_time::OneAtATime;
 
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
@@ -135,6 +136,9 @@ pub struct SecretManager {
     /// The password store that keeps the logins somebody stores, where the
     /// person has named one of their own ([`SecretManager::storing_in`]).
     store: LoginsConfig,
+    /// Shared by every manager made from this one, so that a login is never
+    /// removed at its end while a change gives it a later one.
+    retention: Arc<OneAtATime>,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -287,6 +291,7 @@ impl SecretManager {
             storage,
             caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
             store: LoginsConfig::default(),
+            retention: Arc::default(),
         }
     }
 
@@ -296,6 +301,7 @@ impl SecretManager {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
             store: self.store.clone(),
+            retention: Arc::clone(&self.retention),
         }
     }
 
@@ -511,6 +517,7 @@ impl SecretManager {
         id: Uuid,
         request: ChangeSecretRequest,
     ) -> Result<SecretResponse, GatewayError> {
+        let _turn = self.retention.take_turn(id).await;
         let existing = self.required_secret(id).await?;
         let name = request.name.trim().to_owned();
         if name.is_empty() {
@@ -632,12 +639,27 @@ impl SecretManager {
             return Ok(presented);
         }
         for record in &ended {
-            if let Err(error) = self.remove(record, "kept only until now").await {
+            if let Err(error) = self.remove_if_ended(record.id).await {
                 tracing::warn!(secret = %record.id, %error, "a login that has reached its end could not be removed; it is not used and is tried again");
             }
         }
         self.refresh_registered_values().await;
         Ok(presented)
+    }
+
+    /// Remove the login `id`, unless it was given a later end or removed since
+    /// it was found to have ended.
+    async fn remove_if_ended(&self, id: Uuid) -> Result<(), GatewayError> {
+        let _turn = self.retention.take_turn(id).await;
+        let record = self
+            .storage
+            .get_secret(id)
+            .await
+            .map_err(GatewayError::Storage)?;
+        match record.filter(|record| record.ended_at.is_some()) {
+            Some(record) => self.remove(&record, "kept only until now").await,
+            None => Ok(()),
+        }
     }
 
     async fn remove(&self, record: &SecretRecord, why: &str) -> Result<(), GatewayError> {
@@ -2885,6 +2907,67 @@ pub(crate) mod tests {
         first.remove_ended().await.unwrap();
         assert!(storage.list_secrets().await.unwrap().is_empty());
         assert!(!root.path().join("first").join(bank.id.to_string()).exists());
+    }
+
+    /// Logins are removed one after another, and each may wait on the person's
+    /// password store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_kept_for_longer_while_others_are_removed_is_kept() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let kept = format!("'{}/'$SWAGE_LOGIN_ID", root.path().display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone()).storing_in(&LoginsConfig {
+            save_command: format!("cat > {kept}"),
+            read_command: format!("cat {kept}"),
+            remove_command: format!(
+                "touch '{}'; until [ -e '{}' ]; do sleep 0.01; done; rm {kept}",
+                at("removing").display(),
+                at("go").display()
+            ),
+        });
+        let until = |hours| LoginDetails {
+            kept_until: Some(KeptUntil::Date {
+                at: Utc::now() + chrono::Duration::hours(hours),
+            }),
+            ..LoginDetails::default()
+        };
+        let mut logins = Vec::new();
+        for name in ["mail", "bank"] {
+            let stored = manager.create_secret(login(name)).await.unwrap();
+            let maker = ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker();
+            storage
+                .set_secret_details(stored.id, name.into(), until(-1), maker)
+                .await
+                .unwrap();
+            logins.push(stored);
+        }
+        let keep_longer = |login: &SecretResponse| {
+            let (manager, id) = (manager.clone(), login.id);
+            let request = ChangeSecretRequest {
+                name: login.name.clone(),
+                details: until(24),
+            };
+            tokio::spawn(async move { manager.change_secret(id, request).await })
+        };
+
+        let removing = manager.clone();
+        let removal = tokio::spawn(async move { removing.remove_ended().await });
+        while !at("removing").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        keep_longer(&logins[1]).await.unwrap().unwrap();
+        let too_late = keep_longer(&logins[0]);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(at("go"), "").unwrap();
+        removal.await.unwrap().unwrap();
+
+        let bank = manager.resolve(&logins[1].reference).await;
+        assert_eq!(bank.expect("it was to be kept").value, "the-value");
+        // Nobody is told that one is kept which was already going.
+        assert!(too_late.await.unwrap().is_err());
+        assert!(storage.get_secret(logins[0].id).await.unwrap().is_none());
     }
 
     /// Listing the logins runs none of the person's commands: their store
