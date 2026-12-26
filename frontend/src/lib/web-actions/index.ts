@@ -1,6 +1,12 @@
 import type { WebActionModules } from "../protocol/WebActionModules";
 
-export type WebActions = WebActionModules | null;
+export type WebActions =
+  | { status: "pending" }
+  | { status: "failed" }
+  | ({ status: "ready" } & WebActionModules);
+
+/** A draft before its first session has no session choice to look up. */
+export const unscopedWebActions: WebActions = { status: "ready", modules: {} };
 
 /**
  * Define one built-in action and the data its replacement may see and return.
@@ -9,8 +15,9 @@ export type WebActions = WebActionModules | null;
  * name and media type, or otherwise act on the result.
  *
  * Example — copying a heading. In the conversation component, load once with
- * const actions = webActionsFor(() => store.activeConversation). On a press,
- * give the result of heading(actions(), title) to the clipboard writer.
+ * const actions = webActionsFor(() => store.activeConversation). Enable the
+ * button when actions().status === "ready" and report a failed lookup.
+ * On a press, give heading(actions(), title) to the clipboard writer.
  *
  *     const heading = webAction({
  *       name: "heading",
@@ -29,7 +36,9 @@ export function webAction<Input, Result>(action: {
   result: (bytes: ArrayBuffer) => Result;
 }) {
   return (actions: WebActions, value: Input): Result | Promise<Result> => {
-    if (!actions || !Object.hasOwn(actions.modules, action.name)) return action.builtIn(value);
+    if (actions.status === "pending") throw new Error("This action is still loading.");
+    if (actions.status === "failed") throw new Error("This action could not be loaded.");
+    if (!Object.hasOwn(actions.modules, action.name)) return action.builtIn(value);
     return runModule(actions.modules[action.name], action.input(value)).then(action.result);
   };
 }

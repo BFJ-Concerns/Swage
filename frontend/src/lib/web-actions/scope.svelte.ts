@@ -1,6 +1,8 @@
 import { selectWebActions } from "../protocol/client";
 import type { ConversationDetail } from "../protocol/ConversationDetail";
-import type { WebActions } from "./index";
+import { unscopedWebActions, type WebActions } from "./index";
+
+const pending: WebActions = { status: "pending" };
 
 /** Take one snapshot per open conversation and topic. A press needs no
  * gateway request, even while the gateway is down. */
@@ -16,14 +18,21 @@ export function webActionsFor(current: () => Pick<ConversationDetail, "id" | "to
     if (!sessionId) return;
     let active = true;
     void selectWebActions(sessionId).then(
-      actions => {
-        if (active) loaded = { id: sessionId, topic: topicId, actions };
+      ({ modules }) => {
+        if (active) loaded = { id: sessionId, topic: topicId, actions: { status: "ready", modules } };
       },
-      error => console.warn("Could not load web actions. Using the built-in actions.", error),
+      error => {
+        if (!active) return;
+        loaded = { id: sessionId, topic: topicId, actions: { status: "failed" } };
+        console.warn("Could not load web actions.", error);
+      },
     );
     return () => { active = false; };
   });
 
   // A switch can reach the controls before the effect has run.
-  return (): WebActions => loaded && loaded.id === id && loaded.topic === topic ? loaded.actions : null;
+  return (): WebActions => {
+    if (!id) return unscopedWebActions;
+    return loaded && loaded.id === id && loaded.topic === topic ? loaded.actions : pending;
+  };
 }
