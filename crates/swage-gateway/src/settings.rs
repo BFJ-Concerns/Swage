@@ -1422,6 +1422,61 @@ async fn change_settings_adopting(
     .await
 }
 
+/// Check only changes, so a pattern kept by an older installation does
+/// not block unrelated saves. Topic and agent rules can refer to a bundle
+/// they inherit from the installation.
+fn check_tool_rules(
+    root: &std::path::Path,
+    previous: &swage_config::ResolvedConfig,
+    next: &swage_config::ToolPermissionConfig,
+) -> Result<(), ApiError> {
+    let before = &previous.runtime.tools.permissions;
+    for entry in &next.deny {
+        if !before.deny.contains(entry)
+            && entry.contains(['*', '?', '['])
+            && let Err(error) = glob::Pattern::new(entry)
+        {
+            return Err(ApiError::validation(format!(
+                "Tool deny rule '{entry}' is not a valid pattern ({error}). Use * for any text or ? for one character."
+            )));
+        }
+    }
+    if !before
+        .bundles
+        .keys()
+        .any(|name| !next.bundles.contains_key(name))
+    {
+        return Ok(());
+    }
+    crate::security_settings::protect_approval_bundles(
+        &before.bundles,
+        &next.bundles,
+        &before.require_approval,
+    )?;
+    let mut updated = previous.clone();
+    updated.runtime.tools.permissions = next.clone();
+    for layer in scope_files::scope_layers(root) {
+        let overlay = |config| {
+            swage_config::overlay_scope_configuration(
+                config,
+                root,
+                &layer.scope,
+                layer.agent.as_deref(),
+            )
+            .map(|resolved| resolved.runtime.tools.permissions)
+            .map_err(|error| ApiError::validation(error.to_string()))
+        };
+        let prior = overlay(previous.clone())?;
+        let after = overlay(updated.clone())?;
+        crate::security_settings::protect_approval_bundles(
+            &prior.bundles,
+            &after.bundles,
+            &after.require_approval,
+        )?;
+    }
+    Ok(())
+}
+
 /// The save every settings change goes through. Beside the document it
 /// keeps the record of the service addresses agents set: an address a
 /// change from an agent sets is recorded as the agent's, one the person
@@ -1865,6 +1920,11 @@ pub(super) async fn change_catalogue_on_publish(
             if write_settings {
                 config_write_pause::wait(&path).await;
             }
+            check_tool_rules(
+                &state.config_root,
+                &previous_config,
+                &runtime_config.runtime.tools.permissions,
+            )?;
             let refused =
                 scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
             if !refused.is_empty() {
@@ -3970,6 +4030,80 @@ mod tests {
             .await
             .expect_err("removed assembly");
         assert!(error.message().contains("missing-assembly"));
+    }
+
+    fn tool_rules_state(home: &SwageHomeGuard, text: &str) -> AppState {
+        std::fs::write(global_config_path(home.path()), text).unwrap();
+        let config = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_keep_a_bundle_named_for_approval() {
+        let home = SwageHomeGuard::new();
+        let text = "[tools]\nrequire_approval = ['review']\n[tools.bundles]\nreview = ['shell']\n";
+        let state = tool_rules_state(&home, text);
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.bundles.remove("review");
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("the approval would be lost");
+        assert!(error.message().contains("review"), "{error:?}");
+        assert_eq!(
+            std::fs::read_to_string(global_config_path(home.path())).unwrap(),
+            text
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_keep_a_bundle_another_scope_names_for_approval() {
+        let home = SwageHomeGuard::new();
+        let state = tool_rules_state(&home, "[tools.bundles]\nreview = ['shell']\n");
+        let topic = home.path().join("topics/orchard");
+        std::fs::create_dir_all(&topic).unwrap();
+        std::fs::write(
+            topic.join("config.toml"),
+            "[tools]\nrequire_approval = ['review']\n",
+        )
+        .unwrap();
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.bundles.remove("review");
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("the topic's approval would be lost");
+        assert!(error.message().contains("review"), "{error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_rules_load_bad_patterns_but_refuse_new_ones() {
+        let home = SwageHomeGuard::new();
+        let state = tool_rules_state(&home, "[tools]\ndeny = ['[']\n");
+        let mut request = succession_settings_request(None);
+        let mut tools = state.active_config().runtime.tools;
+        tools.permissions.deny.push("browser_**".into());
+        request.runtime.tools = Some(tools_save(tools));
+        let error = save_settings(&state, request)
+            .await
+            .expect_err("invalid pattern");
+        assert!(error.message().contains("browser_**"), "{error:?}");
     }
 
     fn succession_settings_request(context: Option<serde_json::Value>) -> SaveSettingsRequest {

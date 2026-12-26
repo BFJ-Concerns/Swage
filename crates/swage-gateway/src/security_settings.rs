@@ -81,6 +81,14 @@ pub async fn save_security_settings(
         .prior_reading(state, &before, last_record(state, &resolved).await?)
         .await?;
 
+    // A save of another security setting must not ratify a bundle
+    // removal made in a file since this scope was last used.
+    let approvals = match &request.require_approval {
+        Some(entries) => entries.as_deref().unwrap_or_default(),
+        None => &before.response.effective.require_approval,
+    };
+    protect_approval_bundles(&prior.bundles, &before.bundles, approvals)?;
+
     let file = resolved.file();
     let mut partial = read_partial(&file.path, &file.level).await?;
     apply_overrides(&mut partial, &request);
@@ -204,6 +212,24 @@ pub(crate) async fn record_install_settings_in_force(
         .map_err(|error| swage_core::GatewayError::ConfigError(error.to_string()))
 }
 
+/// A vanished bundle would turn its approval rule into a rule for just
+/// the label. Keep the previous reading until the rule or file is fixed.
+pub(crate) fn protect_approval_bundles(
+    before: &Bundles,
+    after: &Bundles,
+    approvals: &[swage_config::RequireApprovalEntry],
+) -> Result<(), ApiError> {
+    for entry in approvals {
+        let name = entry.tool_name();
+        if before.contains_key(name) && !after.contains_key(name) {
+            return Err(ApiError::validation(format!(
+                "The tools in bundle '{name}' still need your approval. Restore the bundle or change the rule that names it in Settings → Security or in tools.require_approval in config.toml."
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Result<(), ApiError> {
     // A scope whose settings do not read here — an install file mistyped
     // while the gateway runs, not in force until a restart that reports it —
@@ -221,6 +247,11 @@ async fn record_file_change(state: &AppState, resolved: &ResolvedScope) -> Resul
     let prior = resolved
         .prior_reading(state, &current, last_record(state, resolved).await?)
         .await?;
+    protect_approval_bundles(
+        &prior.bundles,
+        &current.bundles,
+        &current.response.effective.require_approval,
+    )?;
     if recorded_settings(&prior)? == recorded_settings(&current)? {
         return Ok(());
     }
@@ -297,8 +328,8 @@ fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
 
 /// A scope's reading beside what produced it: the tools a turn in it asks
 /// about, bundles expanded, each scope's own overrides from the install
-/// inward, ending with this scope's, and the approval bundles the scope
-/// itself defines — the install's as they are in force — which a record
+/// inward, ending with this scope's, and the bundles the scope defines or
+/// names in its own approval rules — the install's as they are in force — which a record
 /// keeps so that a later reading expands the earlier approval list as it
 /// was defined.
 struct Reading {
@@ -317,7 +348,7 @@ struct SecurityLayer {
 type Bundles = std::collections::BTreeMap<String, Vec<String>>;
 
 /// What a record of a scope's security settings holds: the reading, and
-/// the approval bundles the scope defined when it was taken.
+/// the bundles it defined or named for approval when it was taken.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RecordedReading {
     #[serde(flatten)]
@@ -528,7 +559,7 @@ impl ResolvedScope {
     }
 
     async fn reading(&self, state: &AppState) -> Result<Reading, ApiError> {
-        let (config, layers, bundles) = self.configuration(state).await?;
+        let (config, layers, mut bundles) = self.configuration(state).await?;
         let effective = EffectiveSecurityChecks {
             sandbox_enabled: config.sandbox.enabled,
             sandbox_network: config.sandbox.network,
@@ -552,6 +583,17 @@ impl ResolvedScope {
             .last()
             .map(|layer| layer.overrides.clone())
             .unwrap_or_default();
+        // A topic or agent can name a bundle from an enclosing file.
+        // Keep that meaning alongside its own rule so a later hand edit
+        // removing the inherited bundle is visible at this scope too.
+        for entry in overrides.require_approval.iter().flatten() {
+            let name = entry.tool_name();
+            if let Some(members) = config.runtime.tools.permissions.bundles.get(name) {
+                bundles
+                    .entry(name.to_owned())
+                    .or_insert_with(|| members.clone());
+            }
+        }
         Ok(Reading {
             response: SecuritySettingsResponse {
                 available_tools: available_tools(state),
@@ -2445,6 +2487,78 @@ mod tests {
                 .map(String::as_str),
             Some("security settings saved for the install: approval prompts tightened")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_keeps_the_meaning_of_an_inherited_approval_bundle() {
+        let (state, storage, _root) = fixture().await;
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            NewTopic {
+                name: "Orchard".into(),
+                slug: "orchard".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let scope = SettingsScope::Topic { topic_id: topic.id };
+        let mut config = state.active_config();
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("editing".into(), vec!["file_edit".into()]);
+        *state.runtime_config.write().unwrap() = config.clone();
+        save_security_settings(
+            &state,
+            scope.clone(),
+            serde_json::from_value(serde_json::json!({"require_approval": ["editing"]})).unwrap(),
+        )
+        .await
+        .unwrap();
+        config.runtime.tools.permissions.bundles.remove("editing");
+        *state.runtime_config.write().unwrap() = config;
+        let error = record_relaxations_set_in_files(&state, Some(topic.id), AGENT)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("editing"));
+        save_security_settings(
+            &state,
+            scope,
+            serde_json::from_value(serde_json::json!({"require_approval": ["file_edit"]})).unwrap(),
+        )
+        .await
+        .unwrap();
+        record_relaxations_set_in_files(&state, Some(topic.id), AGENT)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_approval_bundle_removed_in_a_file_is_refused_until_its_rule_changes() {
+        let (state, _, _root) = fixture().await;
+        let mut config = state.active_config();
+        config
+            .runtime
+            .tools
+            .permissions
+            .bundles
+            .insert("editing".into(), vec!["file_edit".into()]);
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::RequireApprovalEntry::Simple("editing".into())];
+        *state.runtime_config.write().unwrap() = config.clone();
+        record_install_settings_in_force(&state).await.unwrap();
+
+        config.runtime.tools.permissions.bundles.remove("editing");
+        *state.runtime_config.write().unwrap() = config.clone();
+        let error = record_install_settings_in_force(&state)
+            .await
+            .expect_err("the tools would stop asking");
+        assert!(error.to_string().contains("editing"));
+        config.runtime.tools.permissions.require_approval.clear();
+        *state.runtime_config.write().unwrap() = config;
+        record_install_settings_in_force(&state).await.unwrap();
     }
 
     /// A bundle on the approval list whose members change under the same
