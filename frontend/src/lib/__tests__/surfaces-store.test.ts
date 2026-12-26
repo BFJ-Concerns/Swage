@@ -658,7 +658,8 @@ describe("surfaces store", () => {
     await store.loadSurfaces(SESSION_ID);
     expect([store.listRead, store.libraryRead]).toEqual(["read", "read"]);
     expect(store.surfaces[0].title).toBe("Planning");
-    await expect(store.refreshLibrary()).rejects.toThrow("Refused");
+    // The catalogue read before stays on show.
+    expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
   });
 
   it("says the catalogue could not be read when its first read fails", async () => {
@@ -668,8 +669,75 @@ describe("surfaces store", () => {
     )));
     const store = createSurfacesStore({ channelFactory: fakeChannel });
     expect(store.libraryRead).toBe("pending");
-    await expect(store.refreshLibrary()).rejects.toThrow("Refused");
+    // The read's failure is in the catalogue's state: nothing is thrown.
+    await store.refreshLibrary();
     expect(store.libraryRead).toBe("failed");
+    expect(store.library).toEqual([]);
+  });
+
+  it("still reads a list again when its latest read failed and an older one then answered", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const older = Promise.withResolvers<Response>();
+    const renamed = { surfaces: [{ ...listBody.surfaces[0], title: "Renamed since" }] };
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(older.promise)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse(renamed));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    onTestFinished(() => store.stopListening());
+    const first = store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    // A second read, made for a change since the first began, fails.
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.listRead).toBe("failed");
+
+    // The first answers. It is shown, but it may predate that change.
+    older.resolve(jsonResponse(listBody));
+    await first;
+    expect(store.listRead).toBe("read");
+    expect(store.surfaces[0].title).toBe("Planning");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // So the read that failed is still made again.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(store.surfaces[0].title).toBe("Renamed since"));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports a surface saved to the library as saved though the catalogue cannot then be read", async () => {
+    let catalogueReads = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === `/api/sessions/${SESSION_ID}/surfaces`) return jsonResponse(listBody);
+      if (url === "/api/surface-library") {
+        if (catalogueReads++ === 0) return jsonResponse(libraryBody);
+        throw new TypeError("Failed to fetch");
+      }
+      if (url === `/api/surfaces/${SURFACE_ID}/save` && init?.method === "POST") {
+        return jsonResponse({
+          id: "99999999-9999-4999-8999-999999999999",
+          name: "Planning",
+          description: "A planning board.",
+          tags: [],
+          created_at: "2026-08-28T00:00:00Z",
+          updated_at: "2026-08-28T00:00:00Z",
+          modules: [],
+        });
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    // The catalogue read that failed is tried again later: not after this test.
+    onTestFinished(() => store.stopListening());
+    await store.loadSurfaces(SESSION_ID);
+
+    // Saying this save failed would have the person save again, and a
+    // second save makes a second entry.
+    await expect(store.saveToLibrary(SURFACE_ID, "Planning", "A planning board.")).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls.filter(([url]) => url === `/api/surfaces/${SURFACE_ID}/save`)).toHaveLength(1);
+    expect(store.libraryRead).toBe("read");
+    expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
   });
 
   it("reads the session's titles again when the signal connection comes back, with no surface open", async () => {

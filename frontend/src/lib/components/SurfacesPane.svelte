@@ -56,7 +56,9 @@
   // A list that was read and is empty, as distinct from one not read yet or
   // one whose read failed: only the first means the session has no surfaces.
   const noSurfaces = $derived(store.surfaces.length === 0 && store.listRead === "read");
-  const listUnread = $derived(store.surfaces.length === 0 && store.listRead === "failed");
+  // No read of the list has answered. A surface made meanwhile is shown,
+  // and is not the whole list.
+  const listUnread = $derived(store.listRead === "failed");
 
   let newTitle = $state("");
   let renamingSurfaceId = $state<string | null>(null);
@@ -499,7 +501,7 @@
       {:else if store.libraryRead === "failed"}
         <p class="hint">
           Could not load the library, so this surface will start blank.
-          <button type="button" class="text-btn" onclick={() => void store.refreshLibrary().catch(() => {})}>Try again</button>
+          <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
         </p>
       {/if}
       {#if createError}<p class="notice error" role="alert">{createError}</p>{/if}

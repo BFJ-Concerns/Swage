@@ -19,7 +19,8 @@ import * as pluginApi from "../api/plugins";
 import * as surfacesApi from "../api/surfaces";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
-import type { ReadState, SurfacesStore } from "../stores/surfaces";
+import type { SurfacesStore } from "../stores/surfaces";
+import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
@@ -536,6 +537,16 @@ describe("what the surfaces pane says of a list or a library it could not read",
     expect(form()).not.toBeNull();
     expect(form()!.textContent).not.toContain("This session has no surfaces yet");
     expect(() => button("Cancel", form()!)).not.toThrow();
+  });
+
+  it("says the surfaces could not be loaded beside a surface made since, which is not the whole list", () => {
+    show("failed", {
+      surfaces: [{ id: SURFACE_ID, title: "Made since", updated_at: "2026-10-04T10:00:00Z" }],
+    });
+    expect(() => button("Made since")).not.toThrow();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load this session's surfaces.");
+    expect(() => button("Try again")).not.toThrow();
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
   });
 
   it("says the surfaces are loading until the list has been read", () => {

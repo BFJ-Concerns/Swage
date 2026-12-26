@@ -50,7 +50,7 @@
 
   onMount(() => {
     // A read that fails is said on the page, from the store's own account of it.
-    void store.refreshLibrary().catch(() => {});
+    void store.refreshLibrary();
   });
 
   // The person left the library. A surface still being added is added, and
@@ -117,9 +117,9 @@
     } finally {
       busyEntryId = null;
     }
-    // The change is saved. A catalogue that cannot be read just now is read
-    // again by the store, and by the signal the change sends.
-    await store.refreshLibrary().catch(() => {});
+    // The change is saved, whatever comes of reading the catalogue again:
+    // the store reads it again itself, and on the signal the change sends.
+    await store.refreshLibrary();
   }
 
   async function remove(entryId: string): Promise<void> {
@@ -172,7 +172,7 @@
   {#if store.library.length === 0 && store.libraryRead === "failed"}
     <p class="notice error" role="alert">
       <span>Could not load the library.</span>
-      <button type="button" class="text-btn" onclick={() => void store.refreshLibrary().catch(() => {})}>Try again</button>
+      <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
     </p>
   {:else if store.library.length === 0 && store.libraryRead === "pending"}
     <p class="empty" role="status">Loading library…</p>

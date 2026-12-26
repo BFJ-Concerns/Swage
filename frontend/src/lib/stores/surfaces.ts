@@ -12,10 +12,10 @@
 // refetches the shared catalogue the same way, so an entry saved by an agent
 // or from another session is offered here without a reload.
 //
-// The session's list and the catalogue are each kept as their latest read
-// (`keptRead`): a read that settles late never replaces a newer one, a view
-// can tell a list that is empty from one that could not be read, and a read
-// that failed is made again without anyone asking.
+// The session's list and the catalogue are each kept as they were last read
+// (`keptRead`, in `kept-read.ts`): a read that settles late never replaces a
+// newer one, a view can tell a list that is empty from one that could not be
+// read, and a read that failed is made again without anyone asking.
 
 import { fromStore, writable } from "svelte/store";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
@@ -24,17 +24,10 @@ import type { SurfaceSummary } from "../protocol/SurfaceSummary";
 import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
 import type { ServerEvent } from "../types";
 import * as surfacesApi from "../api/surfaces";
-import { ApiError } from "../api/error";
 import { openSharedWorkSurfaceChannel } from "../api/work-surface";
 import type { WorkSurfaceChannel } from "../api/work-surface";
-
-/**
- * Whether something the views show is known: `pending` until its first read
- * answers, `failed` when that read failed and nothing is known of it, and
- * `read` once one has answered. A later read that fails leaves it `read`,
- * showing what was last read.
- */
-export type ReadState = "pending" | "read" | "failed";
+import { keptRead } from "./kept-read";
+import type { ReadState } from "./kept-read";
 
 export interface SurfacesStore {
   readonly surfaces: SurfaceSummary[];
@@ -60,7 +53,8 @@ export interface SurfacesStore {
     libraryEntryId?: string,
   ): Promise<SurfaceResponse | null>;
   // Reread the shared catalogue — the library page's own load, and the
-  // answer to a library_updated signal. Rejects when the read fails.
+  // answer to a library_updated signal. It resolves when the read has
+  // answered or failed and never rejects: `libraryRead` says which.
   refreshLibrary(): Promise<void>;
   // Preserve a surface in the library. Opens nothing; the catalogue refreshes.
   saveToLibrary(
@@ -112,106 +106,11 @@ export interface SurfacesStoreOptions {
   channelFactory?: () => WorkSurfaceChannel;
 }
 
-// How long after a failed read the next is made: doubling from the first to
-// the last, as the signal channel's own reconnection does.
-const RETRY_BASE_MS = 1_000;
-const RETRY_MAX_MS = 30_000;
-
-// A failure that may pass: the gateway could not be reached, or said the
-// fault was its own or that it was busy. A request it refused for what it
-// asked would be refused again.
-function mayPass(error: unknown): boolean {
-  return !(error instanceof ApiError) || error.status >= 500 || error.status === 429;
-}
-
-/**
- * One thing the views show, kept as its latest read. `show` installs a
- * read's answer. Answers are installed in the order their reads began, so
- * one that settles late never replaces a newer one. `state` says whether
- * anything is known yet. A read that fails for a reason that may pass is
- * made again, at a lengthening interval, until one succeeds or `reset` says
- * that what is being read has changed.
- */
-function keptRead<T>(show: (value: T) => void) {
-  const stateStore = writable<ReadState>("pending");
-  const state = fromStore(stateStore);
-  // Counts what is being read, so a read begun for the last subject is dropped.
-  let subject = 0;
-  let begun = 0;
-  let shown = 0;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  let retryDelay = RETRY_BASE_MS;
-  // Set once nobody is left to show a read to: nothing is tried again.
-  let released = false;
-
-  function stopRetrying(): void {
-    clearTimeout(retryTimer);
-    retryTimer = undefined;
-    retryDelay = RETRY_BASE_MS;
-  }
-
-  // Make a read by `ask`. `otherwise` is what to show if it fails:
-  // something known by another route, which takes this read's place in the
-  // order. Rejects with the read's failure either way.
-  async function read(ask: () => Promise<T>, otherwise?: () => T): Promise<void> {
-    const asked = subject;
-    const turn = ++begun;
-    const install = (value: T): boolean => {
-      if (asked !== subject || turn < shown) return false;
-      shown = turn;
-      show(value);
-      return true;
-    };
-    let value: T;
-    try {
-      value = await ask();
-    } catch (error) {
-      if (asked === subject && turn >= shown) {
-        if (otherwise) install(otherwise());
-        if (state.current !== "read") stateStore.set("failed");
-        if (!released && mayPass(error) && retryTimer === undefined) {
-          retryTimer = setTimeout(() => {
-            retryTimer = undefined;
-            // A retry that fails arranges the next; its failure is already shown.
-            void read(ask).catch(() => {});
-          }, retryDelay);
-          retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
-        }
-      }
-      throw error;
-    }
-    if (install(value)) {
-      stateStore.set("read");
-      stopRetrying();
-    }
-  }
-
-  return {
-    state,
-    read,
-    // What is being read has changed: nothing is known of the new subject
-    // yet, and whatever was begun or arranged for the last one is dropped.
-    reset(): void {
-      subject++;
-      stopRetrying();
-      stateStore.set("pending");
-    },
-    release(): void {
-      released = true;
-      stopRetrying();
-    },
-  };
-}
-
 export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesStore {
-  const surfacesStore = writable<SurfaceSummary[]>([]);
   const activeSurfaceStore = writable<SurfaceResponse | null>(null);
-  const libraryStore = writable<LibraryEntrySummary[]>([]);
-  const surfacesState = fromStore(surfacesStore);
   const activeSurfaceState = fromStore(activeSurfaceStore);
-  const libraryState = fromStore(libraryStore);
-  const list = keptRead<SurfaceSummary[]>((rows) => surfacesStore.set(rows));
-  const catalogue = keptRead<LibraryEntrySummary[]>((entries) => libraryStore.set(entries));
+  const list = keptRead<SurfaceSummary[]>([]);
+  const catalogue = keptRead<LibraryEntrySummary[]>([]);
 
   let currentSessionId: string | null = null;
 
@@ -221,10 +120,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   // until the new session's has been read.
   function turnTo(sessionId: string): void {
     if (currentSessionId === sessionId) return;
-    if (currentSessionId !== null) {
-      activeSurfaceStore.set(null);
-      surfacesStore.set([]);
-    }
+    if (currentSessionId !== null) activeSurfaceStore.set(null);
     currentSessionId = sessionId;
     list.reset();
   }
@@ -239,14 +135,14 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   }
 
   // Read the list of the session on show; a session that is not on show has
-  // no list here to refresh. `otherwise` is what the list is taken to be if
-  // the read fails.
+  // no list here to refresh. `known` is a change just made to that list,
+  // shown at once. Never rejects: `listRead` says what came of the read.
   async function refreshList(
     sessionId: string,
-    otherwise?: () => SurfaceSummary[],
+    known?: (rows: SurfaceSummary[]) => SurfaceSummary[],
   ): Promise<void> {
     if (sessionId !== currentSessionId) return;
-    await list.read(async () => (await surfacesApi.listSurfaces(sessionId)).surfaces, otherwise);
+    await list.read(async () => (await surfacesApi.listSurfaces(sessionId)).surfaces, known);
   }
 
   async function refreshLibrary(): Promise<void> {
@@ -258,8 +154,8 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
   function rereadAll(): void {
     const active = activeSurfaceState.current;
     if (active) void refreshActive(active.id).catch(() => {});
-    if (currentSessionId) void refreshList(currentSessionId).catch(() => {});
-    void refreshLibrary().catch(() => {});
+    if (currentSessionId) void refreshList(currentSessionId);
+    void refreshLibrary();
   }
 
   // Keep surfaces live whenever the store is in use.
@@ -272,7 +168,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
     if (event.type === "library_updated") {
       // The catalogue is shared: whoever saved or removed an entry, the
       // picker offering it must show the library as it now is.
-      void refreshLibrary().catch(() => {});
+      void refreshLibrary();
       return;
     }
     if (event.type !== "surface_updated") return;
@@ -284,9 +180,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
         // manual open retries.
       });
     }
-    if (currentSessionId) {
-      void refreshList(currentSessionId).catch(() => {});
-    }
+    if (currentSessionId) void refreshList(currentSessionId);
   }
 
   const channel = (options?.channelFactory ?? openSharedWorkSurfaceChannel)();
@@ -298,19 +192,19 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
 
   return {
     get surfaces() {
-      return surfacesState.current;
+      return list.current;
     },
     get listRead() {
-      return list.state.current;
+      return list.state;
     },
     get activeSurface() {
       return activeSurfaceState.current;
     },
     get library() {
-      return libraryState.current;
+      return catalogue.current;
     },
     get libraryRead() {
-      return catalogue.state.current;
+      return catalogue.state;
     },
 
     async loadSurfaces(sessionId: string, options?: { titlesOnly?: boolean }): Promise<void> {
@@ -320,7 +214,7 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       // shared, one catalogue whichever session is open.
       const reads = [refreshList(sessionId)];
       if (!options?.titlesOnly) reads.push(refreshLibrary());
-      await Promise.allSettled(reads);
+      await Promise.all(reads);
     },
 
     async openSurface(surfaceId: string): Promise<void> {
@@ -341,21 +235,15 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       // surface it just gained is the one to show.
       if (currentSessionId === null) turnTo(sessionId);
       const surface = await surfacesApi.createSurface(sessionId, title, libraryEntryId);
-      // Once creation succeeds a retry would make a second copy. If the
-      // list cannot be read, the confirmed row stands in for that read, in
-      // its place among the reads: one begun before the surface existed and
-      // settling afterwards cannot take the row out again.
-      const withCreated = (): SurfaceSummary[] => {
-        const rows = surfacesState.current;
+      // Once creation succeeds a retry would make a second copy, so the
+      // confirmed row goes into the list at once, whatever comes of reading
+      // the list again: a read begun before the surface existed and
+      // settling afterwards cannot take the row out.
+      const withCreated = (rows: SurfaceSummary[]): SurfaceSummary[] => {
         const { id, title, updated_at } = surface;
         return rows.some((row) => row.id === id) ? rows : [...rows, { id, title, updated_at }];
       };
-      try {
-        await refreshList(sessionId, withCreated);
-      } catch (err) {
-        if (sessionId !== currentSessionId) return null;
-        console.error("Failed to refresh the surface list after creation", err);
-      }
+      await refreshList(sessionId, withCreated);
       if (sessionId !== currentSessionId) return null;
       activeSurfaceStore.set(surface);
       return surface;

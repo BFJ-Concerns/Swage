@@ -1778,6 +1778,18 @@ door, removal is available and adding a surface requires an open session.
 **Edit** on an entry changes its name, description and tags through the
 `PUT` route, sending only the fields the person altered.
 
+The store keeps a session's list of surfaces and the catalogue each as it
+was last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`). A
+kept read holds the value and whether it is known (`pending`, `read` or
+`failed`), never lets an answer that comes late replace a newer one, and
+makes a read that failed again by itself, after one second and then at
+doubling intervals up to thirty, unless the gateway refused the request. A
+read never rejects, so a save that worked is not reported as failed because
+the read after it was. The store reads both again on a `lagged` signal and
+when the channel reconnects. A view shows "could not load" from the state,
+and "none yet" only for a list that was read and is empty. A view or store
+that reads something the gateway holds and shows it keeps it the same way.
+
 ### Annotations
 
 Annotations are notes hung on individual modules of a surface, anchored at
