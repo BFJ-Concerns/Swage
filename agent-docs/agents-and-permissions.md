@@ -70,8 +70,8 @@ create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
 Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
-**Tool bundles** must map that name to `["agent_definition", "task_definition"]`
-if the shipped mapping has been overridden. Denies and narrower agent or
+The bundle of that name under **Tool bundles** must hold `agent_definition`
+and `task_definition` if the shipped mapping has been overridden. Denies and narrower agent or
 delegation grants still apply; this tool cannot grant itself access.
 
 | Operation or field | Behaviour |

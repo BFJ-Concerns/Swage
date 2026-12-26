@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { choiceWords, isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
+  import { choiceWords, emptyChoice, isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
+  import { choicesOf, type SettingsChoicesResponse } from "../../settings-choices";
+  import ChoiceField from "../choices/ChoiceField.svelte";
+  import ChoiceList from "../choices/ChoiceList.svelte";
   import type { SettingsResponse } from "../../types";
   import type { Snippet } from "svelte";
 
@@ -9,13 +12,15 @@
     sections?: readonly string[];
     settings: SettingsResponse;
     refusals: RuntimeRefusals;
+    /** What the installation offers for the fields that name one of its own things; null until it has been read. */
+    choices?: SettingsChoicesResponse | null;
     /** Holds the panel's fields still, as while it checks what they name. */
     disabled?: boolean;
     /** Panel-specific guidance shown under a field's control, by field path. */
     fieldNote?: Snippet<[string]>;
   }
 
-  let { panel, sections, settings = $bindable(), refusals, disabled = false, fieldNote }: Props = $props();
+  let { panel, sections, settings = $bindable(), refusals, choices = null, disabled = false, fieldNote }: Props = $props();
   const id = $props.id();
   const controls = $derived(runtimeControls
     .filter((control) =>
@@ -64,6 +69,12 @@
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
           checked={value === true} onchange={(event) => change(control, event.currentTarget.checked)}
         />
+      {:else if schema.type === "array" && schema["x-settings-offers"]}
+        <ChoiceList id={fieldId} {disabled} label={schema["x-input-label"] ?? schema.title}
+          values={Array.isArray(value) ? value : []} choices={choicesOf(choices, schema["x-settings-offers"])} known={choices !== null}
+          allowOther emptyWords="Nothing is chosen." invalid={!!problem} describedBy={describedBy}
+          onchange={(values) => change(control, values)}
+        />
       {:else if schema.type === "array"}
         <textarea id={fieldId} {disabled} class="input mono" rows="3"
           aria-label={schema["x-input-label"] ?? schema.title}
@@ -77,6 +88,13 @@
             change(control, scalarInputValue(schema, currentTarget))}>
           {#each schema.enum as choice (choice)}<option value={choice ?? ""}>{choiceWords(control.path, choice)}</option>{/each}
         </select>
+      {:else if schema["x-settings-offers"]}
+        {@const empty = emptyChoice(control.path, schema)}
+        <ChoiceField id={fieldId} {disabled} label={schema["x-input-label"] ?? schema.title}
+          value={typeof value === "string" ? value : ""} choices={choicesOf(choices, schema["x-settings-offers"])} known={choices !== null}
+          allowOther emptyWords={empty?.words} invalid={!!problem} describedBy={describedBy}
+          onchange={(chosen) => change(control, chosen === "" && empty ? empty.value : chosen)}
+        />
       {:else}
         <input id={fieldId} {disabled} type="text" class="input" autocomplete="off"
           aria-label={schema["x-input-label"] ?? schema.title}

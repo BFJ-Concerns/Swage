@@ -23,6 +23,7 @@ use tokio_tungstenite::tungstenite::{
     http::StatusCode,
     protocol::WebSocketConfig,
 };
+use tokio_util::sync::CancellationToken;
 
 /// Where a browser started with `--remote-debugging-pipe` reads commands and
 /// writes answers.
@@ -88,8 +89,9 @@ impl DevToolsPipe {
 
     /// The WebSocket address of this pipe, good for one connection. The
     /// connection closes when the browser does, and the browser when the
-    /// connection does.
-    pub(super) async fn into_address(self) -> std::io::Result<String> {
+    /// connection does; `closed` is cancelled then, since the DevTools client
+    /// goes on waiting for answers after its connection has closed.
+    pub(super) async fn into_address(self, closed: CancellationToken) -> std::io::Result<String> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         // Two random UUIDs hold 244 random bits.
@@ -100,6 +102,7 @@ impl DevToolsPipe {
         );
         let url = format!("ws://{address}{path}");
         tokio::spawn(async move {
+            let _closed = closed.drop_guard();
             match tokio::time::timeout(CLIENT_CONNECT_TIMEOUT, admit_one(listener, path)).await {
                 Ok(Some(client)) => {
                     if let Err(error) = self.join(client).await {
@@ -233,7 +236,7 @@ mod tests {
     async fn one_client_that_knows_the_path_speaks_to_the_browser_and_no_other_can() {
         let (_browser, mut pipe) = echoing();
         pipe.ready().await.unwrap();
-        let url = pipe.into_address().await.unwrap();
+        let url = pipe.into_address(CancellationToken::new()).await.unwrap();
         let address = url
             .trim_start_matches("ws://")
             .split('/')
@@ -262,7 +265,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_closes_when_the_browser_exits() {
         let (mut browser, pipe) = echoing();
-        let url = pipe.into_address().await.unwrap();
+        let url = pipe.into_address(CancellationToken::new()).await.unwrap();
         let (mut client, _) = connect_async(&url).await.unwrap();
         browser.kill().await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(5), async {

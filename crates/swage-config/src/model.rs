@@ -242,6 +242,20 @@ pub use swage_protocol::client::settings::{
 };
 
 impl ModelEndpointConfig {
+    /// What the model is called wherever one is chosen or named, in place
+    /// of its catalogue key: the name its owner gave it, which is the first
+    /// of the names it answers to, else the name its provider's listing
+    /// gives it. A model with neither is called by its key.
+    ///
+    /// The name a person gives and an alias are one thing: whatever a model
+    /// is shown as, it answers to ([`ModelCatalogConfig::lookup`]).
+    pub fn shown_name(&self) -> Option<&str> {
+        self.aliases
+            .first()
+            .map(String::as_str)
+            .or(self.listed.name.as_deref())
+    }
+
     /// The protocol a request for this model is made in on a provider of
     /// `protocol`: `protocol` itself, but on an `openai` provider the API
     /// settled for the model ([`Self::served_api`]). Every answer below
@@ -1818,6 +1832,36 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model is called by the name its owner gave it, then by the name
+    /// its listing gives it, and whatever it is called it answers to.
+    #[test]
+    fn a_model_is_shown_by_its_owners_name_and_answers_to_it() {
+        let mut model = ModelEndpointConfig {
+            provider_id: "relay".into(),
+            model_id: "vendor/big-model-20261001".into(),
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(
+            model.shown_name(),
+            None,
+            "a model with no name goes by its key"
+        );
+        model.listed.name = Some("Vendor Big Model".into());
+        assert_eq!(model.shown_name(), Some("Vendor Big Model"));
+        model.aliases = vec!["Big one".into(), "big".into()];
+        assert_eq!(model.shown_name(), Some("Big one"));
+
+        let catalogue = ModelCatalogConfig {
+            entries: HashMap::from([("relay:vendor/big-model-20261001".to_owned(), model)]),
+            ..ModelCatalogConfig::default()
+        };
+        let (key, _) = catalogue
+            .lookup("Big one")
+            .expect("one model has the name")
+            .expect("the name shown names the model");
+        assert_eq!(key, "relay:vendor/big-model-20261001");
+    }
 
     /// A switch a listing gives with no request field is served on
     /// OpenRouter, whose endpoint takes `reasoning.enabled`, and on a plain

@@ -17,11 +17,18 @@ import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettin
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { ProviderWrapperChoice } from "../protocol/ProviderWrapperChoice";
 import type { ProviderWrapperSettings } from "../protocol/ProviderWrapperSettings";
+import type { SettingsChoicesResponse } from "../protocol/SettingsChoicesResponse";
 import * as generated from "../protocol/client";
 import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
 export async function fetchSettings(): Promise<SettingsResponse> {
   return generated.getSettings();
+}
+
+// What the installation offers for each setting that names one of its own
+// things: its tools, models, context assemblies and the rest.
+export async function fetchSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return generated.getSettingsChoices();
 }
 
 export async function saveSettings(payload: SettingsPayload): Promise<SettingsResponse> {

@@ -1107,6 +1107,7 @@ impl AppState {
     ) {
         let previous_communication = self.active_config().runtime.communication;
         let next_communication = config.runtime.communication.clone();
+        crate::old_servers::allow_configured(&config);
         *self
             .runtime_config
             .write()

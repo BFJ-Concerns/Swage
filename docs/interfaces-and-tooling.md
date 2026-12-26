@@ -222,8 +222,40 @@ post-quantum offer, even to a server that agreed a classical key exchange
 last time, so a server that has since added post-quantum key exchange is
 met with it.
 
-A server that offers only finite-field Diffie-Hellman or RSA key
-exchange, only CBC cipher suites, or only TLS 1.0 or 1.1 is refused.
+### Older servers
+
+A server with nothing newer than TLS 1.2 and its older algorithms (RSA or
+finite-field Diffie-Hellman key exchange, CBC cipher suites, SHA-1
+signatures) connects with nothing to set, as it does for the programs on a
+current Windows, Debian or Ubuntu. Swage asks for its usual algorithms first
+and for the older ones only when a server has none of those, so a server that
+is brought up to date is met on its new algorithms from the next connection.
+
+A server too old even for those systems, such as one that has only TLS 1.0 or
+1.1, is refused, and the error says what it offers. You can have Swage connect
+to it all the same:
+
+1. Open **Settings → Tools** and find **Old servers**.
+2. Add the server on a line of its own, as `printer.example`, or as
+   `printer.example:8443` where its port is not 443.
+
+The change takes effect on the next connection, for that server and no other.
+It gives up some protection: someone on the network between Swage and the
+server could read or change what is sent, passwords and keys included. The
+server's certificate is still checked. To take it back, remove the line; Swage
+closes any connection that needed it.
+
+For `swage run` or a device whose gateway is behind such a server, add it to
+`config.toml` on the machine the command runs on:
+
+```toml
+[connections]
+old_servers = ["gateway.example:8443"]
+```
+
+A server is refused whatever you add if it has only SSL 3.0 or older, or only
+cipher suites that use single DES, are export-grade, encrypt nothing or check
+no certificate.
 
 Two kinds of connection keep their own TLS and are not covered:
 
@@ -263,7 +295,8 @@ The curator cites where each fact came from as
 `(conversation <id>, message <n>)`, or as
 `(conversation <id>, branch <thread id>, message <n>)` for a message said on
 a branch. In a page opened on the Memory tab, each such citation is a link:
-it opens that conversation, on the branch where the citation names one,
+it opens that conversation, on the branch where the citation names one and
+on the main thread where it names none,
 scrolled to the message and outlined so you can find it. A fact that an
 instruction given in the Memory tab states is cited as
 `(settings instruction, <date>)`, the date the instruction was given; that
@@ -577,6 +610,26 @@ from no longer exists, or has no text, the entry shows the branch's number
 and creation time alone. Hover over the switcher to read the
 active thread's whole label where it is cut short.
 
+A conversation opens on the thread something last happened on: where a
+message was last said or a turn last started or ended, or, for a branch
+nothing has been said on yet, where the branch was made. That is the main
+thread when nothing newer happened on a branch. A branch you abandoned is
+never the one a conversation opens on; it stays in the thread switcher,
+and a link to it still opens it.
+
+Once a branch is shown, or you choose a thread in the switcher, the page's
+address says which thread it is: `?branch=<thread id>` for a branch and
+`?branch=main` for the main thread. A reload, a bookmark or a link you copy
+then comes back to that thread whatever has happened on another since. An
+address with no `?branch=` opens the conversation where something last
+happened, except that a link to one of the main thread's messages
+(`#message-<n>`) opens the main thread. Choosing the session that is already
+open leaves you on the thread you are reading.
+
+This decides only where a conversation is shown. A message sent to a
+conversation without naming a thread, through the HTTP API or from a channel
+or a schedule, goes to the main thread as before.
+
 ## A message until it is sent
 
 What you type in the message box is yours until you send it or clear it.
@@ -771,6 +824,33 @@ asked which of OpenAI's two APIs to use: Swage [finds out by asking each
 model](#what-swage-finds-out-by-asking-a-model). Anthropic and Google base URLs
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
+
+A provider opens as you add it, with its **Base URL** first, since that says
+where the key is sent, and its **API key** below. For a provider with an
+address of its own, such as OpenAI or Anthropic, leave **Base URL** empty
+unless you go through a proxy. On a later visit every provider is a closed
+heading that says what it is, how many models it offers and whether it has a
+key; choose a heading to open it. A link that names a provider, such as the
+one beside a turn that failed on it, opens the page on that provider.
+
+**API key** is one control. It says which key the provider uses now and where
+that key is kept: stored on this machine for this provider, another saved
+key, an environment variable or a file. Paste a key there to store one for
+the provider, or to replace the one stored for it; a key kept in the
+environment or a file, or one another provider also uses, is left where it
+is and the pasted key is stored for this provider in its place, so a key
+pasted for one provider never changes the key another sends. The control
+names the other providers that use the same key. **Use
+another saved key** switches to a key Swage already holds, and **Use no
+key** leaves the provider without one. A stored key is never shown again.
+When the provider refuses the key, the field says so in place of its stored
+mark, and a new key goes in the same field. Swage learns of a refusal as it
+reads the provider's models: most providers answer a key they do not know
+with HTTP 401 or 403, Google answers HTTP 400 and says the key is not valid,
+and OpenRouter, which lists its models for any key, is asked about the key
+itself. An address that wants a key
+where the provider has none says so beside the models, as a step not yet
+taken.
 
 Codex, Antigravity and Claude subscription run each turn in the installed
 program and take no address and no key. You sign in to Codex on its row in
@@ -1157,6 +1237,20 @@ The models Swage offers are two things combined:
   a default effort, and whether it is offered. A row takes what its model's
   listing declares, matched by provider and model ID, whatever its key.
 
+A model can have a name of your own. Open a model's row in Settings and fill
+in **Name**: the composer, the **Default model** and **Light work model**
+choices, an agent's definition and a topic's settings then show that name
+in place of the model's key, and the key stays in view on the row and when
+you point at the name. The name is the first of the model's `aliases`, so the model also
+answers to it wherever a model is named: an agent's definition, a workflow's
+`model`, `swage run --model`. A model with no name of yours is shown by the
+name its provider's listing gives it, and with neither by its key. The row
+shows any other aliases the configuration holds, to be changed or removed;
+they stay where they are while you retype the name, and a model whose name
+you leave empty is shown by the first of them.
+A name another model has, as its key or as one of its aliases, is refused
+as you type it, with the model that has it, and is not saved.
+
 Each model's row in Settings opens with a switch, labelled for screen
 readers **Offer** and the model's key. A model switched off
 (`offered = false` on its row) is offered nowhere a model is chosen: not in
@@ -1276,7 +1370,8 @@ removing the chosen one from the provider's models leaves none chosen.
 Swage follows each listing as it changes. It reads a provider's listing
 again:
 
-- when Settings opens a saved provider's models, and on **Read listing**;
+- when a saved provider's section is opened in Settings, and on **Read
+  listing**; a section left closed is not asked;
 - when an agent asks for a provider's models with the `settings` tool;
 - when a script calls `POST /api/settings/providers/{id}/models/refresh`, which
   answers with the models, or with 502 and the reason where the provider
@@ -1667,7 +1762,8 @@ api_key_secret_ref = "secret://file/<returned-id>"
 ### Registering a managed secret
 
 For a key that is not already in a file, **Settings → Providers** stores it
-as a managed secret. An API client can also send `POST /api/secrets` with
+as a managed secret, named after its provider (“Anthropic API key”) with a
+line saying what it is. An API client can also send `POST /api/secrets` with
 the key inline in the JSON body:
 
 ```json
@@ -2493,6 +2589,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | The provider runtime could not be reached |
@@ -3488,11 +3585,11 @@ plain `http`, where nothing vouches for the peer:
 
 | Field | Holds |
 |---|---|
-| `version` | `"1.2"` or `"1.3"` |
-| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384` |
+| `version` | `"1.3"` or `"1.2"`, or with an [older server](#older-servers) `"1.1"` or `"1.0"` |
+| `group`, `cipher_suite` | The key exchange group and cipher suite by their IANA names, such as `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384`. `group` is `null` where an older server exchanged keys with RSA or in a finite field of its own |
 | `certificates` | The chain the peer presented, its own certificate first, each the base64 of its DER encoding |
 | `public_key_sha384` | The SHA-384 digest of the peer certificate's SubjectPublicKeyInfo, in lower-case hexadecimal |
-| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` on TLS 1.2 |
+| `exporter` | On TLS 1.3, the RFC 9266 `tls-exporter` channel binding (label `EXPORTER-Channel-Binding`, empty context, 32 bytes) in lower-case hexadecimal, which only the two ends of this connection can derive; `null` before TLS 1.3 |
 
 The peer has already been verified against the machine's certificate store
 for the endpoint's host, and no TLS session is resumed, so the peer proved
@@ -3761,14 +3858,29 @@ Each settings field gets its type and initial value from its manifest
 `default`. Settings draws a text box, checkbox or whole-number box for text,
 booleans and signed 32-bit integers respectively.
 
-To let someone choose the model for a plugin completion, give the field
-`selector = "completion_model"` and `default = ""`. The picker lists offered
-catalogue keys that can serve completions. **Conversation model** saves an
-empty string. In the script, omit `model` from `swage.complete` for that
-choice and pass the selected key otherwise. If you switch off a saved model,
-the picker marks it as unavailable. Saving other settings in the
-section keeps that choice. You can switch the model back on, choose
-another one or select **Conversation model**.
+To have someone choose a field's value from what the installation holds, in
+place of typing its exact name, give the field a `selector` and
+`default = ""`. Settings then draws a field that finds a choice by its name
+or by what it does, and takes nothing the installation does not offer:
+
+| `selector` | The field holds |
+|---|---|
+| `completion_model` | The key of a switched-on model that can serve a plugin completion |
+| `offered_model` | The key of any switched-on model |
+| `tool` | The name of a tool: one of Swage's own, or of a serving plugin |
+| `context_assembly` | The name of a context assembly |
+| `voice_provider` | The id of a provider that serves voice |
+| `voice_model` | A model id from the voice provider's listing |
+| `image_reference_scheme` | A URI scheme, without its colon |
+
+An empty string means nothing is chosen, and what that means is the plugin's
+to say. For `completion_model` Settings calls it **Conversation model**: in
+the script, omit `model` from `swage.complete` for that choice and pass the
+selected key otherwise.
+
+If a saved choice stops being offered, for example because you switch its
+model off, the field says so. Saving other settings in the section keeps that
+choice. You can bring it back, choose another one or clear the field.
 
 A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model

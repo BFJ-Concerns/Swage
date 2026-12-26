@@ -214,6 +214,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
+    client::settings_choices::SettingsChoicesResponse::export_all(&cfg)
+        .expect("export settings choices");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
     client::settings::SettingsChangeRequest::export_all(&cfg).expect("export settings change");

@@ -99,6 +99,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
 /// `run`, keeping this client's pairings in the file at `pairings`.
 async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), ClientError> {
     let url = resolve_gateway_url(args);
+    crate::old_servers::allow_configured_on_this_machine(&url);
     let path = pairings;
     let mut client = GatewayClient::with_saved_pairing(&url, path)?;
     let access = client.access_status().await?;

@@ -113,7 +113,7 @@ to one, is exempt from pairing on every forwarded request. Enforce downstream ac
 
 Every HTTPS and secure WebSocket connection the `swage` binary opens (provider
 calls, model listings, the fetch and search tools, channels, deliveries,
-webhooks, `swage run` and a device's link to its gateway) offers:
+webhooks, `swage run` and a device's link to its gateway) first offers:
 
 | What | Order |
 |---|---|
@@ -123,8 +123,28 @@ webhooks, `swage run` and a device's link to its gateway) offers:
 | Signature schemes | ML-DSA, then ECDSA P-384 and P-521, then the rest |
 | Cipher suites | AEAD suites only, SHA-384 before SHA-256 |
 
-- A peer that offers only finite-field DHE or RSA key exchange, only CBC
-  suites, or only TLS 1.0 or 1.1 is refused.
+- A server that fails that handshake as an old one does is dialled again and
+  offered older algorithms after the ones above. Each later connection starts
+  again at the first offer.
+
+| Server's best | Result |
+|---|---|
+| TLS 1.2 with RSA or finite-field DHE key exchange, a CBC suite (AES or 3DES), a SHA-1 signature, or RSA and DH keys from 1024 bits | Connects with nothing set |
+| TLS 1.0 or 1.1; RC4 and other suites no current system enables; RSA or DH keys under 1024 bits; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
+| SSL 3.0 or older; single DES, export, unencrypted or anonymous suites | Refused always |
+
+- `connections.old_servers` (**Settings → Tools → Old servers**, or
+  `[connections] old_servers` in `config.toml`) is a list of `host` or
+  `host:port`, port 443 where none is given, global only. A save applies to the
+  next connection; removing an entry closes the connections that needed it.
+  `swage run` and `swage device connect` read the list from the `config.toml`
+  of the machine they run on.
+- An old server's certificate is checked against the same roots, for its host
+  and its dates. Someone on the network between can read or change what is sent
+  to a server that connects only by `old_servers`.
+- A server never settles for less than it has because its first handshake was
+  interfered with, except one that has TLS 1.2 at most and itself prefers an
+  old suite to a stronger one it also has.
 - A peer's certificate is checked against the machine's certificate store.
   Where that store cannot be read, HTTPS and `wss` connections cannot be
   made, nor can a delivery to a webhook target at any address; other plain
@@ -147,6 +167,56 @@ writing to it:
 | Command | Does | Exit |
 |---|---|---|
 | `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every algorithm it read is allowed: SHA-384 or SHA-512 for a hash, post-quantum, P-384 or P-521 for a public-key algorithm Swage chose. Digests, files and keys it could not read are listed and counted in the last line without failing it, so 0 with an unread count above zero does not cover the whole data root; the operator's own keys under `secrets` never fail it. 1 when one it read is not allowed; 2 when the data root cannot be read |
+
+## What Settings offers as choices
+
+A setting that names something the installation holds is picked from a list
+in place of typed as an exact name. `GET /api/settings/choices`
+(`settings/choices.rs`, `SettingsChoicesResponse` in
+`swage-protocol/src/client/settings_choices.rs`) returns every
+`SettingsCatalogue` as the gateway stands when asked. Each `SettingsChoice`
+has the `value` the setting holds and, where there is one, a `label` to show
+in its place, a `description` and a `group` heading:
+
+| Catalogue | Offers | Read from |
+|---|---|---|
+| `tool` | Every tool an agent can be offered, with the opening sentence of the description an agent is given | The active tool registry, then each serving plugin's tools; `EXPLICIT_GRANT_TOOLS` under a heading of their own |
+| `offered_model` | Switched-on model keys, under their provider | `models.entries` |
+| `completion_model` | Those of them a plugin completion can use | The same, less providers that run an installed program |
+| `context_assembly` | `default` and every `assemblies/<name>.js`, saying which scopes keep it | The installation's directory, each topic's and each of their agents' |
+| `voice_provider` | Providers whose protocol has the audio API | `providers.entries` |
+| `voice_model` | The voice provider's listed model ids, those that answer no chat first | The provider's saved listing |
+| `image_reference_scheme` | `https`, `data` and `http` | A fixed list |
+
+A catalogue lists what is known and limits nothing for Swage's own settings:
+each still takes a value its catalogue lacks, such as `*`, a deny pattern or
+a model no listing names, and is validated as before. A setting declares its
+catalogue with `offers: <Catalogue>` in `settings_section!`, which emits
+`x-settings-offers` into the runtime settings schema and so into the
+generated `settings-controls.ts`; `RuntimeSettingsFields.svelte` draws any
+such field as a picker without naming the setting. A plugin's settings field
+names its catalogue in `selector` and is limited to it (see [Reply controls
+and plugin settings](#reply-controls-and-plugin-settings)). A new kind of
+choice is a new `SettingsCatalogue` variant and its arm in
+`settings::choices::read`.
+
+The pickers are `frontend/src/lib/components/choices/`: `ChoiceCombobox`
+(an editable combobox with a list box, which matches what is typed against
+each choice's name, value, description and heading), `ChoiceField` for one
+value and `ChoiceList` for several. Nothing is taken while a person types: a
+choice is taken when it is picked, and typed text on Enter or, in a
+`ChoiceField`, on leaving the field. The Settings page counts text typed and
+not yet taken as an unsaved change and takes it when the page is left. It
+reads the choices when it opens and again after each save, since a save can
+change what is offered.
+
+`settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
+neither renames nor removes a bundle that an entry of
+`tools.require_approval` names: Security saves that list by its own route, so
+the entry would keep the old name, which `expand_require_approval_entries`
+(`turn/workspace.rs`) no longer finds among the bundles, and the bundle's
+tools would run without their gate. A bundle's new name is taken when its
+field is left, and counts as unsaved until then.
 
 ## Settings memory view
 
@@ -197,9 +267,16 @@ for a message on the conversation's root thread and as
 a branch, `<n>` being the message's `position` and `<thread-uuid>` the
 branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
 tab renders each citation in a page body as a link: to
-`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=main#message-<n>` for the root thread, and to
 `/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
-for a branch. The conversation view opens the thread `?branch=` names, gives
+for a branch. The conversation view opens the thread `?branch=` names
+(`main` is the root thread), and where the address has no `?branch=`, the
+thread `most_recent_thread_id` names, or the root thread for an address
+that carries a `#message-<n>` fragment (`threadNamedBy` in `router.ts`). It
+writes the thread into its own address once a branch is shown or a thread
+is chosen (`shownThreadPath`), and by the same rule (`addressedThread`)
+into the surface links its replies carry and into an address it is sent to
+that names no thread. It gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it. An instruction pass
@@ -469,7 +546,16 @@ it completes.
 
 A conversation can be branched from any message. The conversation's detail
 carries a `root_thread_id` — the thread it started on — and its `messages`
-are that thread's messages. A branch is a sibling thread
+are that thread's messages. It also carries `most_recent_thread_id`, the
+thread something last happened on among the root and the branches not
+abandoned (`most_recent_thread` in `thread_selection.rs`): the latest of
+a thread's making, a message recorded on it, and a turn of its own starting
+or ending (`ThreadStore::latest_activity_by_session`). A branch's copies of
+its parent's messages and turns keep their first times, so a branch dates
+from its making until something is said on it. A view that was told no
+thread opens there. A request that names no thread, a `POST /api/turns`
+without `thread_id` among them, still resolves the root
+(`resolve_thread_for_session`). A branch is a sibling thread
 (`ConversationBranchResponse`) that carries the parent's messages up to the
 message it was branched from, then diverges. A branch's messages are read
 from `GET /api/threads/{id}` (`ConversationThreadDetail`).
@@ -726,10 +812,16 @@ key, else the first offered key in sort order. A save that names another
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
-Settings opens a saved provider's models, on **Read listing**, and
+a saved provider's section is opened in Settings (a closed one is not
+asked), on **Read listing**, and
 by `settings`' `discover_provider_models`
 (`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read). No read changes an owner setting or
+the provider cannot be read, and 502 `provider_refused_key` where its
+endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
+reason or an `INVALID_ARGUMENT` whose message names the API key, or its
+adapter reported an authentication failure; an `openrouter` provider with a
+key is also asked at `<base>/key`, since its listing answers any key, and a
+401 or 403 there is the same refusal). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -843,8 +935,27 @@ choose a kind. For **OpenAI compatible**, enter **Provider name** and
 **Base URL**, then choose **Connect**. Paste the credential into **API key**.
 This tab autosaves; wait for the saved notice and stored-credential indicator
 before continuing.
-A new key becomes an encrypted managed `provider_key` secret and the saved
-provider entry receives its `api_key_secret_ref`. No shell export is needed.
+A provider's section (`section[data-provider-id]`, header
+`button.provider-collapse`) starts closed on every visit; one added on that
+visit, one a link names (`/settings/providers?provider=<id>`) and one
+holding a refused Base URL start open. **Base URL** is the first field of
+every provider that takes a key, above **API key**.
+A new key becomes an encrypted managed `provider_key` secret named
+`<provider display name> API key`, with `metadata.provider_id` and a
+`metadata.description` line, and the saved provider entry receives its
+`api_key_secret_ref`. No shell export is needed. The key field replaces
+that secret on a later paste; over a key read from the environment or a
+file, one whose `metadata.provider_id` is another provider's, or one
+another provider also names, the page sends the pasted key with no
+`api_key_secret_ref`, which stores a new secret for this provider and
+leaves the other where it is. The save holds to the same rule for any
+client: a pasted key sent with an `api_key_secret_ref` that another provider
+in the request also names is stored as a new secret, never as a rotation of
+the shared one. **Use another saved
+key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
+with `provider_refused_key` is said at the key field (**Key refused**) while
+the provider has a key, and beside the models as a key not yet entered
+while it has none.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -887,7 +998,15 @@ as a diagnosis model is kept on and its switch disabled;
 provider's models, or to the ones a typed search found. **Make default** on
 a row (or the **Default model** selector) chooses the default; on the row
 of a default Swage chose, **Keep as default** makes it the person's choice;
-a chosen default's row has neither. Wait for autosave confirmation. Discovery reads the saved credential;
+a chosen default's row has neither. A row's settings open with **Name**
+(`input[aria-label="Name for <key>"]`), the first of the model's `aliases`
+and what the composer, the default and Light work choices, an agent's
+definition and a topic's settings show in place of the key (`frontend/src/lib/model-names.ts`;
+`ModelEndpointConfig::shown_name` for the names served with a
+conversation's model choices); other aliases are listed under it, and
+with the field emptied the first of them is the name. A save
+that gives a model a name another model has as key or alias is refused with
+422, naming the other model. Wait for autosave confirmation. Discovery reads the saved credential;
 an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
@@ -2131,6 +2250,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
@@ -3776,11 +3896,11 @@ attempt with no wrapper asked. `connection` holds:
 |---|---|
 | `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
 | `tls` | `null` over plain `http`; otherwise the fields below |
-| `tls.version` | `"1.2"` or `"1.3"` |
-| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` |
+| `tls.version` | `"1.3"` or `"1.2"`; `"1.1"` or `"1.0"` for a server `connections.old_servers` names |
+| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`; `group` is `null` for an RSA key exchange or a finite field of the server's own |
 | `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
 | `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |
-| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` on TLS 1.2 |
+| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` before TLS 1.3 |
 
 The peer is verified against the machine's certificate store for the endpoint's
 host, with resumption off. The request leaves on that connection or not at all,
@@ -3940,14 +4060,19 @@ section's dimension when declared and returns the offered model keys
 as unknown by both while it is off (`plugin/settings.rs`, `target`); its
 override is kept.
 
-A text field with `selector = "completion_model"` requires `default = ""`.
-To change the selection, send an exact offered catalogue key for a provider
-that supports plugin completions, or the empty string for the conversation
-model. For the latter, the plugin omits `model` when calling
-`swage.complete`. The tool lists the selector by field in `selectors`
-and its choices in `keys.completion_model`. If a saved key becomes unavailable,
-reads still return it. A save may keep that field's current value when
-editing other fields. Once replaced or cleared, the key must be available
+A text field's `selector` names the `SettingsCatalogue` its value is chosen
+from (see [What Settings offers as
+choices](#what-settings-offers-as-choices)) and requires `default = ""`
+(`swage-plugin/src/manifest.rs`). To change the selection, send a value the
+catalogue offers now, or the empty string for nothing chosen. For
+`completion_model` that is an offered catalogue key for a provider that
+supports plugin completions, and the empty string is the conversation model:
+the plugin omits `model` when calling `swage.complete`. The tool lists the
+selector by field in `selectors` and each used catalogue's values in `keys`
+under the catalogue's name, such as `keys.completion_model`. If a saved value
+stops being offered, reads still return it. A save may keep that field's
+current value when editing other fields (`plugin/settings.rs`,
+`validate_settings`). Once replaced or cleared, the value must be offered
 again before it can be selected.
 
 SQLite keys settings by plugin, section, dimension and catalogue key.

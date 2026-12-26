@@ -7,11 +7,13 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, untrack } from "svelte";
-  import { fetchSettings, saveSettings } from "../api/settings";
+  import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
+  import type { SettingsChoicesResponse } from "../settings-choices";
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
+  import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -84,49 +86,47 @@
 
   const pendingRequest = $derived(settings && saved ? requestKey(saveRequest(settings, saved)) : "");
   const editsPending = $derived(pendingRequest !== "" && pendingRequest !== savedRequest);
-  // Tool bundles text that does not parse, held here so it outlives the
-  // Automation page and counts toward what is not saved.
-  let bundlesDraft = $state<string | null>(null);
-  // Preset metadata text that does not parse as JSON, by preset: held, like
-  // the bundles draft, so the save state counts it.
+  // Preset metadata text that does not parse as JSON, by preset: held here
+  // so it outlives the Generation page and counts toward what is not saved.
   let metadataDrafts = $state<Record<string, string>>({});
   // Provider base URL text the page refuses, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || bundlesDraft !== null || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
-  // A number field gives its figure when the person leaves it or presses
-  // Enter. Until then the figure typed is an edit the page has not been
-  // given: it counts as unsaved, and is taken when the page or this
-  // browser tab is left with the field still in focus, since closing,
-  // reloading and Back leave no field.
-  let untakenNumber = $state<HTMLInputElement | null>(null);
-  function noteNumberTyped(event: Event): void {
+  // A number field gives its figure, and a field that finds a choice the
+  // text typed in it, when the person leaves it or presses Enter. Until then
+  // what was typed is an edit the page has not been given: it counts as
+  // unsaved, and is taken when the page or this browser tab is left with
+  // the field still in focus, since closing, reloading and Back leave no
+  // field.
+  let untakenField = $state<HTMLInputElement | null>(null);
+  function noteFieldTyped(event: Event): void {
     const field = event.target;
-    if (field instanceof HTMLInputElement && field.type === "number") untakenNumber = field;
+    if (field instanceof HTMLInputElement && (field.type === "number" || "takenOnLeave" in field.dataset)) untakenField = field;
   }
-  function noteNumberTaken(event: Event): void {
-    if (event.target === untakenNumber) untakenNumber = null;
+  function noteFieldTaken(event: Event): void {
+    if (event.target === untakenField) untakenField = null;
   }
-  function takeTypedNumber(): void {
-    const field = untakenNumber;
+  function takeTypedField(): void {
+    const field = untakenField;
     if (!field) return;
-    untakenNumber = null;
+    untakenField = null;
     // What leaving the field would have raised.
     field.dispatchEvent(new Event("change", { bubbles: true }));
   }
   // Another Settings page, or another place, takes the field off the
-  // screen: its figure is taken first, while the field is still there.
+  // screen: what was typed is taken first, while the field is still there.
   $effect.pre(() => {
     void tab;
     void active;
-    untrack(takeTypedNumber);
+    untrack(takeTypedField);
   });
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
-    takeTypedNumber();
+    takeTypedField();
     if (!editsPending && !isPersisting && !refusedEditsShown) return;
     event.preventDefault();
     event.returnValue = "";
@@ -150,6 +150,30 @@
     return () => window.clearTimeout(timer);
   });
   let error = $state<string | null>(null);
+
+  // What the installation offers for the settings that name one of its own
+  // things. It is read again whenever the gateway's answer changes, since a
+  // save can change what is offered: a switched-on model, or the voice
+  // provider whose models are listed. Until a reading arrives the pickers
+  // offer what the last one held.
+  let choices = $state<SettingsChoicesResponse | null>(null);
+  let choicesProblem = $state<string | null>(null);
+  let choicesReading = 0;
+  function readChoices(): void {
+    const reading = ++choicesReading;
+    void fetchSettingsChoices().then((offered) => {
+      if (destroyed || reading !== choicesReading) return;
+      choices = offered;
+      choicesProblem = null;
+    }).catch((err: unknown) => {
+      if (destroyed || reading !== choicesReading) return;
+      choicesProblem = err instanceof Error ? err.message : "The gateway did not answer.";
+    });
+  }
+  $effect(() => {
+    if (!saved) return;
+    untrack(readChoices);
+  });
 
   onMount(async () => {
     try {
@@ -255,7 +279,11 @@
   // preset clears its binding in the same request.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
-    for (const [id, model] of Object.entries(current.models)) {
+    // A name another model has is refused where it is typed: the model is
+    // sent with the names it had at the last save.
+    const refusedNames = new Set(modelsWithRefusedNames(current.models, last.models));
+    for (const [id, edited] of Object.entries(current.models)) {
+      const model = refusedNames.has(id) ? { ...edited, aliases: last.models[id]?.aliases ?? [] } : edited;
       const binding = model.generation_preset;
       if (!binding || presets[binding]) {
         models[id] = model;
@@ -569,10 +597,19 @@
 <svelte:window onbeforeunload={warnBeforeUnload} />
 
 {#snippet saveStatus()}
-  {@const unsaved = editsPending || refusedEditsShown || untakenNumber !== null}
+  {@const unsaved = editsPending || refusedEditsShown || untakenField !== null}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
     {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
   </span>
+{/snippet}
+
+{#snippet choicesNotice()}
+  {#if choicesProblem}
+    <div class="notice warning" role="status">
+      <span>What this installation offers could not be read, so the fields that choose from it list {choices ? "what they last held" : "nothing"}. A name can still be typed. {choicesProblem}</span>
+      <button type="button" class="btn small" onclick={readChoices}>Try again</button>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet errorNotice()}
@@ -599,7 +636,7 @@
         {#if failedSave}{@render errorNotice()}{/if}
       </div>
     {/if}
-    <div class="settings-scroll" oninput={noteNumberTyped} onchange={noteNumberTaken} onfocusout={noteNumberTaken}>
+    <div class="settings-scroll" oninput={noteFieldTyped} onchange={noteFieldTaken} onfocusout={noteFieldTaken}>
       {@render settingsForm()}
     </div>
   </div>
@@ -655,6 +692,7 @@
       <ProviderSettingsPanel
         bind:settings
         savedProviders={saved?.providers ?? {}}
+        savedModels={saved?.models ?? {}}
         modelEffortChoices={saved?.model_effort_choices ?? {}}
         {providerCredentialRevisions}
         focusProvider={provider}
@@ -670,9 +708,11 @@
     {:else if tab === "generation" && settings}
       <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
-      <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
+      {@render choicesNotice()}
+      <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
-      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} bind:bundlesDraft {onNavigate} {refusals} />
+      {@render choicesNotice()}
+      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
@@ -684,7 +724,7 @@
     {:else if tab === "memory"}
       <MemoryPanel {topics} {generalName} page={memoryPage} />
     {:else if tab === "plugins"}
-      <PluginsPanel topicId={scopeTopicId} models={saved?.models} providers={saved?.providers} />
+      <PluginsPanel topicId={scopeTopicId} models={saved?.models} />
     {:else if tab === "turn-graph"}
       <TurnGraphPanel />
     {:else if tab === "channels"}

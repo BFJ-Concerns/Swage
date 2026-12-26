@@ -847,15 +847,31 @@ impl BrowserHost {
 }
 
 impl BrowserState {
-    /// The install's Chromium, started on first use. A Chromium that died
-    /// since takes every page with it: the pages are dropped, the next
-    /// navigation starts afresh, and this call says so.
+    /// Forget a Chromium that ended by itself, so the next use starts one.
+    /// The pages that went with it stay on record until their sessions have
+    /// been told ([`SessionPages::existing`]).
+    async fn forget_ended(&mut self) {
+        let Some(process) = self.processes.current(INSTALL_SCOPE).await else {
+            return;
+        };
+        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
+            warn!(
+                pid = process.pid,
+                "the agents' browser had stopped by itself"
+            );
+            process.closed.cancel();
+            process.reap().await;
+            self.processes.forget(INSTALL_SCOPE, &process).await;
+        }
+    }
+
+    /// The install's Chromium, started on first use.
     async fn ensure_process(
         &mut self,
         config: &BrowserConfig,
         own_port: &OwnPort,
     ) -> Result<Arc<BrowserProcess>, ToolError> {
-        let process = self
+        self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
                 match spawn_browser(config, own_port, false).await {
@@ -875,19 +891,7 @@ impl BrowserState {
                 name: "browser".to_string(),
                 message: "the gateway is stopping; no browser starts now".to_string(),
             })
-            .await?;
-        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
-            process.closed.cancel();
-            process.reap().await;
-            self.sessions = SessionPages::default();
-            self.processes.forget(INSTALL_SCOPE, &process).await;
-            return Err(ToolError::ExecutionFailed {
-                name: "browser".to_string(),
-                message: "the browser restarted and page state was lost — navigate again"
-                    .to_string(),
-            });
-        }
-        Ok(process)
+            .await
     }
 }
 
@@ -1045,7 +1049,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Ok(None);
         };
@@ -1112,6 +1116,8 @@ impl BrowserTurn {
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
+            state.forget_ended().await;
+            state.sessions.existing(&self.session_id)?;
             let process = state
                 .ensure_process(&self.host.config, &self.host.own_port)
                 .await?;
@@ -1624,7 +1630,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Err(refused(NO_PAGE).before_execution());
         };
@@ -3018,8 +3024,12 @@ async fn spawn_browser(
             message: format!("failed to start Chromium: {error}"),
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
+    let closed = CancellationToken::new();
     let endpoint = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
-        Ok(()) => devtools.into_address().await.map_err(pipe_failed),
+        Ok(()) => devtools
+            .into_address(closed.clone())
+            .await
+            .map_err(pipe_failed),
         Err(error) => Err(error),
     };
     let endpoint = match endpoint {
@@ -3049,7 +3059,6 @@ async fn spawn_browser(
             return Err(error);
         }
     };
-    let closed = CancellationToken::new();
     let connection = closed.clone().drop_guard();
     let handler = tokio::spawn(async move {
         let _connection = connection;

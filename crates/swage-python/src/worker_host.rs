@@ -55,6 +55,9 @@ pub enum PythonWorkerError {
     SpawnFailed(String),
     #[error("worker protocol error: {0}")]
     Protocol(String),
+    /// The worker ended without saying so, before the program was done.
+    #[error("the program's interpreter ended before the program finished")]
+    Ended,
     #[error("worker startup timed out after {0}s")]
     StartupTimeout(u64),
     #[error("worker execution timed out after {0}s")]
@@ -296,14 +299,18 @@ impl PythonWorkerRuntime {
             // Each worker has its own listener. The bootstrap connects
             // the control socket first and stdout second, before user code.
             let accept = async || {
-                tokio::time::timeout(
-                    Duration::from_secs(self.config.startup_timeout_secs),
-                    listener.accept(),
-                )
-                .await
-                .map_err(|_| PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs))?
-                .map(|(stream, _)| stream)
-                .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string()))
+                let limit = Duration::from_secs(self.config.startup_timeout_secs);
+                tokio::select! {
+                    biased;
+                    accepted = listener.accept() => accepted
+                        .map(|(stream, _)| stream)
+                        .map_err(|error| PythonWorkerError::SpawnFailed(error.to_string())),
+                    ended = child.exited(limit) => Err(if ended {
+                        PythonWorkerError::Ended
+                    } else {
+                        PythonWorkerError::StartupTimeout(self.config.startup_timeout_secs)
+                    }),
+                }
             };
             let mut transport = WorkerTransport::new(accept().await?);
             match transport
@@ -331,7 +338,13 @@ impl PythonWorkerRuntime {
             }),
             Err(error) => {
                 child.end().await;
-                Err(error)
+                Err(match error {
+                    // No program had been given to it yet.
+                    PythonWorkerError::Ended => PythonWorkerError::SpawnFailed(
+                        "the interpreter ended before it was ready".into(),
+                    ),
+                    error => error,
+                })
             }
         }
     }
@@ -599,16 +612,23 @@ impl ReadyWorker {
     /// one that exits abnormally [`PythonWorkerError::ExitFailed`].
     async fn finish(&mut self) -> Result<(), PythonWorkerError> {
         let cut_off = |error: PythonWorkerError| PythonWorkerError::ExitCutOff(error.to_string());
-        self.transport
-            .send(&HostToWorkerMessage::Shutdown)
-            .await
-            .map_err(cut_off)?;
-        match self
-            .transport
-            .receive_timeout(Duration::from_secs(2))
-            .await
-            .map_err(cut_off)?
-        {
+        let answer = async {
+            self.transport.send(&HostToWorkerMessage::Shutdown).await?;
+            self.transport.receive_timeout(Duration::from_secs(2)).await
+        };
+        let answer = match answer.await {
+            // It went by itself, and was not killed for taking too long.
+            Err(PythonWorkerError::Ended) => {
+                let status = self
+                    .child
+                    .exit_after_shutdown(Duration::from_secs(2))
+                    .await
+                    .map_err(cut_off)?;
+                return Err(PythonWorkerError::ExitFailed(status.to_string()));
+            }
+            answer => answer.map_err(cut_off)?,
+        };
+        match answer {
             WorkerToHostMessage::ShutdownAck => {
                 let status = self
                     .child
@@ -1016,24 +1036,22 @@ impl WorkerTransport {
         self.writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|error| PythonWorkerError::Protocol(error.to_string()))?;
+            .map_err(|error| transport_failed(&error))?;
         self.writer
             .flush()
             .await
-            .map_err(|error| PythonWorkerError::Protocol(error.to_string()))
+            .map_err(|error| transport_failed(&error))
     }
 
     async fn receive(&mut self) -> Result<WorkerToHostMessage, PythonWorkerError> {
         let mut line = String::new();
-        let bytes = self
-            .reader
+        self.reader
             .read_line(&mut line)
             .await
-            .map_err(|error| PythonWorkerError::Protocol(error.to_string()))?;
-        if bytes == 0 {
-            return Err(PythonWorkerError::Protocol(
-                "worker connection closed".into(),
-            ));
+            .map_err(|error| transport_failed(&error))?;
+        // Nothing, or a message it was part-way through.
+        if !line.ends_with('\n') {
+            return Err(PythonWorkerError::Ended);
         }
         serde_json::from_str(line.trim_end())
             .map_err(|error| PythonWorkerError::Protocol(error.to_string()))
@@ -1048,6 +1066,16 @@ impl WorkerTransport {
         tokio::time::timeout(timeout, self.receive())
             .await
             .map_err(|_| PythonWorkerError::Protocol("timeout waiting for worker message".into()))?
+    }
+}
+
+/// A read or a write that failed: because the worker is gone, or for the
+/// reason the system gives.
+fn transport_failed(error: &std::io::Error) -> PythonWorkerError {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    match error.kind() {
+        BrokenPipe | ConnectionReset => PythonWorkerError::Ended,
+        _ => PythonWorkerError::Protocol(error.to_string()),
     }
 }
 
@@ -1844,6 +1872,101 @@ print([name for name in dir(swage) if name.startswith("memory_")])
             .find(|path| path.exists())
     }
 
+    #[tokio::test]
+    async fn an_interpreter_that_ends_part_way_is_said_to_have_ended() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import os\nprint(123, flush=True)\nos.kill(os.getpid(), 9)\n",
+                Path::new("/tmp"),
+                &NoopToolHost,
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.stdout, "123\n");
+        assert!(
+            matches!(
+                execution.result.interruption,
+                Some(PythonWorkerError::Ended)
+            ),
+            "{:?}",
+            execution.result.interruption
+        );
+    }
+
+    /// Kills the interpreter that asked for the call, and waits for it to go.
+    #[cfg(target_os = "linux")]
+    struct EndsTheInterpreter;
+
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl NestedToolHost for EndsTheInterpreter {
+        async fn dispatch_tool(&self, _: &str, arguments: Value) -> Result<Value, WorkerToolError> {
+            let pid = arguments["path"].as_str().unwrap().parse::<u32>().unwrap();
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            assert!(gone(&pid.to_string()).await);
+            Ok(Value::Null)
+        }
+    }
+
+    /// The host finds the interpreter gone as it writes: the answer to a call
+    /// the program made, and the program itself to a worker kept ready.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_interpreter_gone_before_it_is_written_to_is_said_to_have_ended() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        let execution = runtime
+            .execute_python(
+                &mut worker,
+                "import os\nswage.read_file(str(os.getpid()))\n",
+                Path::new("/tmp"),
+                &EndsTheInterpreter,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                execution.result.interruption,
+                Some(PythonWorkerError::Ended)
+            ),
+            "{:?}",
+            execution.result.interruption
+        );
+
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        worker.child.kill().await;
+        let error = runtime
+            .execute_python(&mut worker, "print(1)", Path::new("/tmp"), &NoopToolHost)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PythonWorkerError::Ended), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_message_cut_off_by_the_interpreters_end_is_its_end() {
+        let (host, mut worker) = UnixStream::pair().unwrap();
+        let mut transport = WorkerTransport::new(host);
+        worker.write_all(b"{\"type\":").await.unwrap();
+        drop(worker);
+        let error = transport.receive().await.unwrap_err();
+        assert!(matches!(error, PythonWorkerError::Ended), "{error}");
+    }
+
+    /// The program had finished, so its end is not taken for the program's,
+    /// nor said to have been a kill for taking too long.
+    #[tokio::test]
+    async fn an_interpreter_gone_before_it_is_told_to_exit_exited_abnormally() {
+        let runtime = unsandboxed_test_runtime(5);
+        let mut worker = runtime.spawn_ready_worker(false).await.unwrap();
+        worker.child.signal_group(libc::SIGKILL);
+        assert!(worker.child.exited(Duration::from_secs(5)).await);
+        let error = worker.finish().await.unwrap_err();
+        assert!(matches!(error, PythonWorkerError::ExitFailed(_)), "{error}");
+    }
+
     /// An interpreter that exits abnormally after the program finished is
     /// not reported as having run to its end.
     #[tokio::test]
@@ -2140,6 +2263,31 @@ print([name for name in dir(swage) if name.startswith("memory_")])
         })
         .await
         .expect("timed-out worker should be terminated promptly");
+    }
+
+    /// Whether it ends before it connects or after, a worker that ends as it
+    /// starts is said to have ended, without waiting out the start-up limit.
+    #[tokio::test]
+    async fn a_worker_that_ends_as_it_starts_is_said_to_have_ended() {
+        let temp_dir = TempDir::new().unwrap();
+        let python = unsandboxed_test_runtime(1).runtime.executable_path.clone();
+        let connects = format!(
+            "exec {} -c 'import os, socket\nsocket.socket(socket.AF_UNIX).connect(os.environ[\"SWAGE_PYTHON_WORKER_SOCKET\"])'",
+            python.display()
+        );
+        for (name, ends) in [("at-once", "exit 3"), ("connected", connects.as_str())] {
+            let script = temp_dir.path().join(name);
+            fs::write(&script, format!("#!/bin/sh\n{ends}\n")).unwrap();
+            fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let runtime = custom_test_runtime(script, 30, BTreeMap::new());
+            let started = Instant::now();
+            let error = runtime.spawn_ready_worker(false).await.err().unwrap();
+            assert!(
+                error.to_string().contains("ended before it was ready"),
+                "{name}: {error}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(20), "{name}");
+        }
     }
 
     /// A worker that says it is ready and never connects its printout is
