@@ -623,6 +623,33 @@ describe("surfaces store", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["reconnect", "lagged", "reopen"])("reports failed refreshes after empty reads on %s until both reads recover", async (trigger) => {
+    vi.useFakeTimers();
+    onTestFinished(() => vi.useRealTimers());
+    let phase = "empty";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (phase === "failed") return new Response("Unavailable", { status: 503 });
+      const catalogue = url === "/api/surface-library";
+      if (phase === "empty") return jsonResponse(catalogue ? { entries: [] } : { surfaces: [] });
+      return jsonResponse(catalogue ? libraryBody : listBody);
+    }));
+    const channel = fakeChannel();
+    const store = createSurfacesStore({ channelFactory: () => channel });
+    onTestFinished(() => store.stopListening());
+    await store.loadSurfaces(SESSION_ID);
+    expect([store.listRead, store.libraryRead]).toEqual(["read", "read"]);
+    phase = "failed";
+    if (trigger === "reconnect") channel.reconnect();
+    else if (trigger === "lagged") channel.emit({ type: "lagged" });
+    else await store.loadSurfaces(SESSION_ID);
+    await vi.waitFor(() => expect([store.listRead, store.libraryRead]).toEqual(["failed", "failed"]));
+    phase = "recovered";
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => expect([store.listRead, store.libraryRead]).toEqual(["read", "read"]));
+    expect(store.surfaces[0].title).toBe("Planning");
+    expect(store.library[0].name).toBe("Standup");
+  });
+
   it("keeps the last list read when a later read of it fails", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse(listBody))
@@ -632,7 +659,7 @@ describe("surfaces store", () => {
     onTestFinished(() => store.stopListening());
     await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
     await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
-    expect(store.listRead).toBe("read");
+    expect(store.listRead).toBe("failed");
     expect(store.surfaces[0].title).toBe("Planning");
   });
 
@@ -656,7 +683,7 @@ describe("surfaces store", () => {
     // Asking again is how a view retries; this time the catalogue fails.
     failing = "library";
     await store.loadSurfaces(SESSION_ID);
-    expect([store.listRead, store.libraryRead]).toEqual(["read", "read"]);
+    expect([store.listRead, store.libraryRead]).toEqual(["read", "failed"]);
     expect(store.surfaces[0].title).toBe("Planning");
     // The catalogue read before stays on show.
     expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
@@ -695,7 +722,7 @@ describe("surfaces store", () => {
     // The first answers. It is shown, but it may predate that change.
     older.resolve(jsonResponse(listBody));
     await first;
-    expect(store.listRead).toBe("read");
+    expect(store.listRead).toBe("failed");
     expect(store.surfaces[0].title).toBe("Planning");
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -736,7 +763,7 @@ describe("surfaces store", () => {
     // second save makes a second entry.
     await expect(store.saveToLibrary(SURFACE_ID, "Planning", "A planning board.")).resolves.toBeUndefined();
     expect(fetchMock.mock.calls.filter(([url]) => url === `/api/surfaces/${SURFACE_ID}/save`)).toHaveLength(1);
-    expect(store.libraryRead).toBe("read");
+    expect(store.libraryRead).toBe("failed");
     expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
   });
 

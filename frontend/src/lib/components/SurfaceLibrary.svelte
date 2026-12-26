@@ -172,21 +172,23 @@
     <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
-  {#if store.library.length === 0 && store.libraryRead === "failed"}
+  {#if store.libraryRead === "failed"}
     <p class="notice error" role="alert">
-      <span>Could not load the library.</span>
+      <span>{store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library."}</span>
       <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
     </p>
-  {:else if store.library.length === 0 && store.libraryRead === "pending"}
+  {/if}
+
+  {#if store.libraryRead === "pending"}
     <p class="empty" role="status">Loading library…</p>
-  {:else if store.library.length === 0}
+  {:else if store.libraryRead === "read" && store.library.length === 0}
     <div class="empty">
       <p class="empty-title">No saved surfaces yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
     </div>
-  {:else if entries.length === 0}
+  {:else if store.libraryRead === "read" && entries.length === 0}
     <p class="empty">Nothing in the library matches “{filter.trim()}”.</p>
-  {:else}
+  {:else if entries.length > 0}
     <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
         <li class="entry">

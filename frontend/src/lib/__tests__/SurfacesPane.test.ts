@@ -570,6 +570,13 @@ describe("what the surfaces pane says of a list or a library it could not read",
     expect(store.refreshLibrary).toHaveBeenCalledOnce();
   });
 
+  it("warns beside the last library choices when a refresh fails", () => {
+    show("read", { libraryRead: "failed", library: [{ id: "entry", name: "Standup" }] });
+    expect(form()!.querySelector("select")?.textContent).toContain("Standup");
+    expect(form()!.textContent).toContain("Could not refresh the library.");
+    expect(form()!.textContent).not.toContain("will start blank");
+  });
+
   it("says nothing of the library where it was read and holds nothing", () => {
     show("read");
     expect(form()!.textContent).not.toContain("Could not load the library");
@@ -830,6 +837,23 @@ describe("what the library page says of a catalogue it could not read", () => {
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load the library.");
     expect(document.querySelector(".empty-title")).toBeNull();
     expect(store.refreshLibrary).toHaveBeenCalledTimes(1);
+    button("Try again").click();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps earlier entries visible with a retry and makes no claim about a filtered list", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "failed", library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector(".entry-name")?.textContent).toBe("Plan");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not refresh");
+    const filter = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    filter.value = "New plan";
+    filter.dispatchEvent(new Event("input"));
+    flushSync();
+    expect(document.querySelector(".entry-name")).toBeNull();
+    expect(document.body.textContent).not.toContain("Nothing in the library matches");
     button("Try again").click();
     expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
   });
