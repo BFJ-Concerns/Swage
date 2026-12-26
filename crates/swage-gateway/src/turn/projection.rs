@@ -95,6 +95,49 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
     }
 }
 
+/// Price a completed turn from its recorded provider attempts, each at the
+/// model that actually served that attempt, or from the turn's aggregate
+/// counts when no attempt-level usage was recorded.
+fn compute_turn_cost(
+    report_json: &serde_json::Value,
+    pricing_config: &PricingConfig,
+    fallback_model: &str,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cached_input: swage_protocol::client::runtime_settings::CachedInput,
+) -> Option<i64> {
+    if let Some(attempts) = report_json.get("provider_attempts").and_then(|value| {
+        serde_json::from_value::<Vec<swage_protocol::client::context::ProviderAttemptRecord>>(
+            value.clone(),
+        )
+        .ok()
+    }) {
+        let with_usage: Vec<_> = attempts
+            .iter()
+            .filter_map(|attempt| attempt.usage.as_ref().map(|usage| (&attempt.model_id, usage)))
+            .collect();
+        if !with_usage.is_empty() {
+            return with_usage.into_iter().try_fold(0i64, |acc, (model, usage)| {
+                let cached = swage_protocol::client::runtime_settings::CachedInput {
+                    read: usage.cache_read_input_tokens.unwrap_or(0),
+                    written: usage.cache_write_input_tokens.unwrap_or(0),
+                    written_for_longer: usage.cache_write_long_input_tokens.unwrap_or(0),
+                };
+                let cost = pricing_config.compute_cost_with_cache(
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    cached,
+                )?;
+                acc.checked_add(cost)
+            });
+        }
+    }
+    input_tokens.zip(output_tokens).and_then(|(input, output)| {
+        pricing_config.compute_cost_with_cache(fallback_model, input, output, cached_input)
+    })
+}
+
 /// What the loop learned that the coordinator acts on after the agent
 /// settles.
 pub(super) struct ProjectedTurn {
@@ -619,18 +662,23 @@ pub(super) async fn project_agent_events<T>(
                     &mut record_integrity_lost,
                 )
                 .await;
-                // Estimate cost only when both token counts were reported.
-                // Input the provider's prompt cache served or wrote is
-                // priced at the model's cache prices where it has them.
-                let cost_microcents =
-                    input_tokens.zip(output_tokens).and_then(|(input, output)| {
-                        pricing_config.compute_cost_with_cache(
-                            model_name,
-                            input,
-                            output,
-                            cached_input,
-                        )
-                    });
+                // Price each recorded attempt at the model that served it
+                // (covering failover, wrapper rewrites and response-named
+                // models), falling back to the turn's aggregate counts when
+                // no attempt-level usage was recorded.
+                let cost_microcents = compute_turn_cost(
+                    report_json,
+                    pricing_config,
+                    model_name,
+                    input_tokens,
+                    output_tokens,
+                    cached_input,
+                );
+                if let Some(cost) = cost_microcents
+                    && let Err(error) = state.storage.update_cost(turn_id, cost).await
+                {
+                    tracing::warn!(%session_id, %turn_id, %error, "failed to persist turn cost");
+                }
                 let input_unavailable_reason = input_tokens
                     .is_none()
                     .then_some("provider reported no input count");

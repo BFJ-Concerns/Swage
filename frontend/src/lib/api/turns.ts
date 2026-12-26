@@ -23,6 +23,8 @@ export interface TurnContextRecord {
   running: boolean;
   // Whether its commands ran sandboxed; null until its tools were set up.
   isolation: TurnIsolationView | null;
+  // What the turn cost in microcents once it ended; null while running or unpriced.
+  costMicrocents?: number | null;
 }
 
 /**
@@ -36,8 +38,8 @@ export async function fetchTurnContext(
   turnId: string,
 ): Promise<TurnContextRecord | null> {
   try {
-    const { report, running, execution_isolation } = await generated.getTurnContext(turnId);
-    return { report, running, isolation: execution_isolation ?? null };
+    const { report, running, execution_isolation, cost_microcents } = await generated.getTurnContext(turnId);
+    return { report, running, isolation: execution_isolation ?? null, costMicrocents: cost_microcents ?? null };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return null;

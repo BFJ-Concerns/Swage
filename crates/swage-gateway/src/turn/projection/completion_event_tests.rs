@@ -903,3 +903,122 @@ async fn turn_complete_omits_usage_when_not_subscribed() {
         other => panic!("expected TurnComplete, got: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn completed_turn_persists_its_cost_on_the_turn_record() {
+    use swage_core::TokenUsage;
+
+    let chunks = vec![
+        StreamChunk::Delta {
+            content: "ok".to_string(),
+        },
+        StreamChunk::Usage(TokenUsage::new(100, 50)),
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ];
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "fixture".into();
+    config.models.entries.insert(
+        "fixture".into(),
+        swage_config::ModelEndpointConfig {
+            model_id: "mock-model".into(),
+            provider_id: "fixture-provider".into(),
+            ..Default::default()
+        },
+    );
+    config.runtime.pricing.models.insert(
+        "mock-model".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 2_000_000,
+            output_price_per_mtok: 4_000_000,
+            ..Default::default()
+        },
+    );
+    let config = with_mock_provider_entries(config);
+    let (state, session_id) = make_state_with_config(chunks, config).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "test".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(false))),
+        None,
+    )
+    .await
+    .expect("turn should complete");
+
+    let mut turn_id = None;
+    while let Ok(event) = rx.try_recv() {
+        if let ServerEvent::TurnComplete { turn_id: id, .. } = event {
+            turn_id = Some(id);
+        }
+    }
+    let turn_id = turn_id.expect("TurnComplete event");
+    let turn = state
+        .storage
+        .get_turn(turn_id)
+        .await
+        .expect("get_turn")
+        .expect("stored turn");
+    assert_eq!(turn.cost_microcents, Some(400));
+}
+
+#[test]
+fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    use swage_protocol::client::runtime_settings::CachedInput;
+    use swage_protocol::provider::TokenUsage;
+
+    let mut pricing = swage_config::PricingConfig::default();
+    pricing.models.insert(
+        "requested-model".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 10_000_000,
+            output_price_per_mtok: 20_000_000,
+            ..Default::default()
+        },
+    );
+    pricing.models.insert(
+        "serving-model".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 2_000_000,
+            ..Default::default()
+        },
+    );
+    let attempt = ProviderAttemptRecord {
+        id: "attempt-1".into(),
+        round: 1,
+        attempt: 1,
+        provider: "openai".into(),
+        provider_id: Some("openai".into()),
+        model_id: "serving-model".into(),
+        contributed_output: true,
+        route_id: "direct".into(),
+        destination: None,
+        request: None,
+        started_at_ms: 0,
+        ended_at_ms: Some(10),
+        outcome: ProviderAttemptOutcome::Succeeded,
+        usage: Some(TokenUsage::new(1_000_000, 500_000)),
+        error: None,
+    };
+    let report_json = serde_json::json!({
+        "provider_attempts": [attempt],
+    });
+
+    let cost = super::compute_turn_cost(
+        &report_json,
+        &pricing,
+        "requested-model",
+        Some(1_000_000),
+        Some(500_000),
+        CachedInput::default(),
+    );
+    // 1M input at 1_000_000 + 500k output at 2_000_000 = 2_000_000 microcents
+    assert_eq!(cost, Some(2_000_000));
+}

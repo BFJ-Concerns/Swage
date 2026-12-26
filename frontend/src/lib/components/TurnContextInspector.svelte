@@ -25,7 +25,7 @@
   import Icon from "./Icon.svelte";
   import ToolsWithoutEffect from "./ToolsWithoutEffect.svelte";
   import { formatElapsed } from "../run-times";
-  import { cachedInputWords } from "../model-call-words";
+  import { cachedInputWords, costWords } from "../model-call-words";
 
   interface Props {
     turnId: string;
@@ -55,6 +55,7 @@
   let report = $state<TurnContextReport | null>(null);
   let running = $state(false);
   let isolation = $state<TurnIsolationView | null>(null);
+  let costMicrocents = $state<number | null>(null);
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
@@ -78,6 +79,7 @@
           report = loaded?.report ?? null;
           running = loaded?.running ?? false;
           isolation = loaded?.isolation ?? null;
+          costMicrocents = loaded?.costMicrocents ?? null;
           loadState = loaded === null ? "absent" : "loaded";
           if (running || sawRunning) refresh = setTimeout(load, RUNNING_REFRESH_MS);
           sawRunning = running;
@@ -337,7 +339,7 @@
       </section>
     {/if}
 
-    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null}
+    {#if model || effort || attempts.length > 0 || report.budget != null || report.budget_remaining != null || costMicrocents != null}
       <section aria-label="Effective request">
         <h3>Effective request</h3>
         {#if model?.model_id}<p>Selected model: {model.model_id}</p>{/if}
@@ -355,6 +357,7 @@
         {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
         {#if report.budget_remaining != null}<p>Remaining: {report.budget_remaining} tokens</p>{/if}
+        {#if costMicrocents != null}<p>Turn cost: {costWords(costMicrocents)}</p>{/if}
       </section>
     {/if}
 

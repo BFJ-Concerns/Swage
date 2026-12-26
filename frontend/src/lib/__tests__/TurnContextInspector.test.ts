@@ -599,3 +599,18 @@ it.each([
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
   expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
 });
+
+it("shows the turn's cost when recorded", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({
+    report: recordedRequest(),
+    running: false,
+    isolation: null,
+    costMicrocents: 1_230_000,
+  });
+  component = mount(TurnContextInspector, {
+    target: document.body,
+    props: { turnId: "priced-turn", onClose: () => {} },
+  });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Effective request"]')).not.toBeNull());
+  expect(document.querySelector('[aria-label="Effective request"]')!.textContent).toContain("Turn cost: $0.0123");
+});

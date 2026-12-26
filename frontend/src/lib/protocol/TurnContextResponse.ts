@@ -12,4 +12,9 @@ running: boolean,
  * Whether the turn's commands ran sandboxed, as the turn recorded when
  * its tools were set up; absent until then.
  */
-execution_isolation?: TurnIsolationView | null, };
+execution_isolation?: TurnIsolationView | null,
+/**
+ * What the turn cost in microcents, as stored on the turn once it ended;
+ * absent while running or where no price or usage was known.
+ */
+cost_microcents?: number | null, };
