@@ -386,12 +386,13 @@
   // conversation still working when the page reloaded, say, once its turn
   // ends), and whether a conversation out of view that holds a message given
   // back, or words in its message box, still exists.
-  function lookForWhatIsKept(conversationId?: string): void {
-    // The gateway says here what becomes of a message it holds for a
-    // conversation this page is connected to and shows.
-    const told = (id: string) => id === conversationStore.activeConversation?.id && connectionStore.status === "connected";
+  function lookForWhatIsKept(conversationId?: string, fromSignal = false): void {
+    // A routine update need not duplicate what the open socket tells us.
+    // On takeover the refusal may predate that socket, so check even here.
+    const watching = fromSignal && conversationId === conversationStore.activeConversation?.id &&
+      connectionStore.status === "connected";
     const adrift = streamingStore.adriftSends(conversationId)
-      .filter((send) => !(send.held && told(send.conversationId)))
+      .filter((send) => !(send.held && watching))
       .map((send) => send.conversationId);
     const heldOffScreen = [
       ...streamingStore.givenBackIn.map((place) => place.conversationId),
@@ -1130,7 +1131,7 @@
       }
       if (event.type === "session_updated") {
         refreshUnseenRecovery(event.session_id);
-        lookForWhatIsKept(event.session_id);
+        lookForWhatIsKept(event.session_id, true);
       }
       if (event.type === "lagged") {
         refreshUnseenRecoveries();

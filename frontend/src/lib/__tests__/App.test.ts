@@ -1395,6 +1395,24 @@ describe("ambient channel control path", () => {
       expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Waiting in the other tab");
     });
 
+    it("checks a held message inherited after connecting, where the earlier tab missed its refusal", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      await mountWith({
+        "sent:held": {
+          ...sent, client_id: "held", conversation_id: "conv-1", content: "Refused while away",
+          state: "held", page: "sender",
+        },
+      });
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      await tick();
+      expect(document.body.textContent).not.toContain("Refused while away");
+      other.close();
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Refused while away"));
+      expect(document.body.textContent).toContain("a plugin refused it");
+    });
+
     it("warns that a silent tab may still send and leaves its waiting message alone", async () => {
       const shelf = await mountWith({
         "sent:silent": {
