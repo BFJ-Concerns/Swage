@@ -63,6 +63,7 @@ impl Agent {
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Secret { .. }
+                | QuestionSubject::Resource { .. }
         ) {
             let _ = answer.send(Err(QuestionError::UnsupportedSubject));
             return Ok(());

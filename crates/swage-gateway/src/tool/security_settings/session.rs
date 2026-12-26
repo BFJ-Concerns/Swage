@@ -7,7 +7,7 @@ use swage_tool::context::ToolContext;
 
 use super::NAME;
 use crate::config_change::ConfigChangeCaller;
-use crate::permission_preset::{held_to, read_session, session_preset};
+use crate::permission_preset::{read_session, session_choice};
 use crate::state::AppState;
 use crate::tool::{configuration_call_error, invalid_configuration_call};
 
@@ -33,16 +33,20 @@ pub(super) async fn read(
     };
     let failure = |error| configuration_call_error(NAME, error);
     let session = read_session(state, session_id).await.map_err(failure)?;
-    // The turn that asks may be held to the preset of the work that started
-    // it, so the answer is what this turn runs under.
-    let work = crate::work_behind::of_session(state, session_id)
-        .await
-        .map_err(|error| failure(error.into()))?;
-    let own = session_preset(state, &session)
-        .await
-        .map_err(|error| failure(error.into()))?;
-    let preset = held_to(state, &session, own, &work)
-        .await
-        .map_err(|error| failure(error.into()))?;
-    Ok(json!({"permission_preset": preset}))
+    // The turn that asks may be held to less than its conversation is, so the
+    // answer is what the turn runs under.
+    let of_turn = context
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|context| context.access())
+        .map(|access| access.permission_choice());
+    let choice = match of_turn {
+        Some(choice) => Ok(choice),
+        None => session_choice(state, &session).await,
+    }
+    .map_err(|error| failure(error.into()))?;
+    Ok(json!({
+        "permission_preset": choice.preset,
+        "ask_before_changes": choice.ask_before_changes,
+    }))
 }

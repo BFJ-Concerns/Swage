@@ -19,12 +19,18 @@ that. Two optional steps give its agent more to work with:
 
 1. Configure a provider and choose its default model in
    [Provider setup](interfaces-and-tooling.md#provider-setup).
-2. Open the web UI. It opens on **Sessions** with a new session ready:
+2. Open the web UI. A new install first asks how your agents should run. The
+   way offered first is already chosen, so you can take it, choose another or
+   skip the question; [Permission
+   presets](agents-and-permissions.md#permission-presets) says what each
+   means, and you can change it later.
+3. Swage opens on **Sessions** with a new session ready:
    leave **Topic** at **General (default)** above the page, and keep
    **Assistant** as the agent in the composer. To run the conversation
    under another agent, choose it now: see [Choose an
-   agent](#choose-an-agent).
-3. Send “Use the shell to print your working directory.” The first send
+   agent](#choose-an-agent). **Permissions**, beside the topic, says how the
+   agent will run and lets you choose differently for this session.
+4. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
    command and approve it. The reply can now tell you which directory the
    command ran in.

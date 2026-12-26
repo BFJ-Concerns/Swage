@@ -1,6 +1,6 @@
 <!--
   The session's permission preset, shown where the session is and switched
-  from here in one step. A switch to unrestricted waits on a question the
+  from here in one step. A switch to no limits waits on a question the
   gateway keeps for the session, answered through the same question card
   every other question uses; the gateway says when the person has already
   chosen not to be asked again. A switch or an answer given anywhere else
@@ -11,35 +11,35 @@
   import ApprovalCard from "./ApprovalCard.svelte";
   import { getPermissionPreset, switchPermissionPreset } from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import type { PermissionPreset } from "../protocol/PermissionPreset";
+  import type { PermissionChoice } from "../ways-of-running";
   import type { PermissionPresetResponse } from "../protocol/PermissionPresetResponse";
+  import PermissionSelect from "./PermissionSelect.svelte";
+  import type { SelfConfiningProgram } from "../protocol/SelfConfiningProgram";
 
   interface Props {
     sessionId: string;
-    /** The preset the conversation's detail carried, where it did. */
-    initial?: PermissionPreset;
+    /** How the conversation's detail said it runs, where it did. */
+    initial?: PermissionChoice;
+    /** Whether the settings the session runs under turn the sandbox on. */
+    sandboxEnabled?: boolean;
     /** The gateway's session signal; the shared one unless a test supplies its own. */
     openChannel?: () => WorkSurfaceChannel;
   }
 
-  let { sessionId, initial, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
+  let { sessionId, initial, sandboxEnabled = true, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
-  const LABELS: Record<PermissionPreset, string> = {
-    workspace: "Workspace",
-    read_only: "Read-only",
-    unrestricted: "Unrestricted",
-  };
-
-  let preset = $state<PermissionPreset | null>(null);
+  let choice = $state<PermissionChoice | null>(null);
+  let program = $state<SelfConfiningProgram | null>(null);
   let pending = $state<Extract<PermissionPresetResponse, { status: "confirmation_required" }> | null>(null);
   let error = $state<string | null>(null);
 
   function settle(response: PermissionPresetResponse): void {
     if (response.status === "current") {
-      preset = response.preset;
+      choice = { preset: response.preset, ask_before_changes: response.ask_before_changes };
+      program = response.program ?? null;
       pending = null;
     } else if (response.status === "confirmation_required") {
-      preset = response.current_preset;
+      choice = { preset: response.current_preset, ask_before_changes: response.current_ask_before_changes };
       pending = response;
     }
   }
@@ -73,7 +73,8 @@
     const id = sessionId;
     const seed = untrack(() => initial);
     activeSessionId = id;
-    preset = seed ?? null;
+    choice = seed ?? null;
+    program = null;
     pending = null;
     error = null;
     switching = false;
@@ -93,18 +94,18 @@
     };
   });
 
-  async function request(next: PermissionPreset): Promise<void> {
+  async function request(next: PermissionChoice): Promise<void> {
     const id = activeSessionId;
     if (id === null) return;
     const version = ++responseVersion;
     switching = true;
     error = null;
     try {
-      const response = await switchPermissionPreset(id, { preset: next });
+      const response = await switchPermissionPreset(id, next);
       if (isCurrent(id, version)) settle(response);
     } catch (err) {
       if (isCurrent(id, version)) {
-        error = err instanceof Error ? err.message : "Could not switch the preset.";
+        error = err instanceof Error ? err.message : "The permissions could not be changed.";
         refreshAfterSwitch = true;
       }
     } finally {
@@ -119,25 +120,13 @@
   }
 </script>
 
-<label class="preset" title="What this session may read and change without asking you first">
-  <span class="preset-label">Permissions</span>
-  <select
-    class="input"
-    aria-label="Permission preset"
-    value={preset ?? "workspace"}
-    disabled={preset === null || pending !== null}
-    onchange={(event) => {
-      const control = event.currentTarget;
-      const next = control.value as PermissionPreset;
-      control.value = preset ?? "workspace";
-      void request(next);
-    }}
-  >
-    {#each Object.entries(LABELS) as [value, label] (value)}
-      <option {value}>{label}</option>
-    {/each}
-  </select>
-</label>
+<PermissionSelect
+  {choice}
+  {sandboxEnabled}
+  {program}
+  disabled={pending !== null}
+  onChoose={(next) => void request(next)}
+/>
 {#if error}<p class="preset-error" role="alert">{error}</p>{/if}
 {#if pending}
   <div class="preset-question">
@@ -155,38 +144,17 @@
 {/if}
 
 <style>
-  .preset {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--ink-mute);
-    font-size: var(--font-label-md);
-  }
-
-  select {
-    width: auto;
-    min-height: 1.75rem;
-    padding-block: 0.15rem;
-    font-size: var(--font-label-md);
-  }
-
   .preset-error {
     color: var(--error);
     font-size: var(--font-label-md);
   }
 
-  /* The question a switch to unrestricted waits on hangs below the header. */
+  /* The question a switch to no limits waits on hangs below the header. */
   .preset-question {
     position: absolute;
     z-index: 15;
     left: 0;
     right: 0;
     top: 100%;
-  }
-
-  @media (max-width: 640px) {
-    .preset-label {
-      display: none;
-    }
   }
 </style>

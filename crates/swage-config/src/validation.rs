@@ -207,12 +207,18 @@ const KNOWN_SECTIONS: &[&str] = &[
     "channels",
 ];
 
+/// The preset that refused every change, which releases to 0.2.0 wrote as
+/// `permission_preset`. It is read as `workspace` with `ask_before_changes`
+/// on, for as long as a release that wrote it is carried, and never written.
+pub const RETIRED_READ_ONLY_PRESET: &str = "read_only";
+
 /// Top-level scalar keys (i.e. fields that live above any [section] header).
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
 const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
     ("dangerously_skip_permissions", "boolean"),
     ("default_agent", "string"),
     ("permission_preset", "string"),
+    ("ask_before_changes", "boolean"),
 ];
 
 /// Valid field names for each known section.
@@ -1125,15 +1131,19 @@ fn validate_toml_at_level(
             }
             // A session starts under its install's or topic's preset; the
             // agent it talks to does not choose its own starting authority.
-            if section_name == "permission_preset" && *level == HierarchyLevel::Agent {
+            if matches!(
+                section_name.as_str(),
+                "permission_preset" | "ask_before_changes"
+            ) && *level == HierarchyLevel::Agent
+            {
                 problems.push(make_problem(
                     file_path,
                     Some(section_name.clone()),
                     ConfigProblemKind::SemanticError {
-                        message: "permission_preset is set in the install's or a topic's \
-                                  config.toml: a new session starts under its scope's preset, \
-                                  not one its agent chooses"
-                            .to_string(),
+                        message: format!(
+                            "{section_name} is set in the install's or a topic's config.toml: \
+                             a new session starts as its scope says, not as its agent chooses"
+                        ),
                     },
                 ));
             }
@@ -1280,7 +1290,16 @@ pub fn parse_and_validate_at_level(
 
     // Validation passed — safe to deserialize. All types and sections are
     // schema-conformant so serde deserialization should not fail.
-    let partial = toml::from_str(content).map_err(|e| {
+    let partial = content.parse::<Table>().and_then(|mut table| {
+        if table.get("permission_preset").and_then(toml::Value::as_str)
+            == Some(RETIRED_READ_ONLY_PRESET)
+        {
+            table.insert("permission_preset".into(), "workspace".into());
+            table.insert("ask_before_changes".into(), true.into());
+        }
+        table.try_into::<PartialConfig>()
+    });
+    let partial = partial.map_err(|e| {
         // This branch should never be reached after successful validation;
         // guard it anyway so errors surface rather than panic.
         vec![make_problem(
@@ -2376,14 +2395,37 @@ allowed_fields = ["user"]
 
     #[test]
     fn only_the_install_and_a_topic_choose_a_sessions_starting_preset() {
-        let body = "permission_preset = \"unrestricted\"\n";
-        for level in [HierarchyLevel::Global, HierarchyLevel::Topic] {
-            assert!(parse_and_validate_at_level(body, &path("config.toml"), &level).is_ok());
+        for (field, value) in [
+            ("permission_preset", "\"unrestricted\""),
+            ("ask_before_changes", "true"),
+        ] {
+            let body = format!("{field} = {value}\n");
+            for level in [HierarchyLevel::Global, HierarchyLevel::Topic] {
+                assert!(parse_and_validate_at_level(&body, &path("config.toml"), &level).is_ok());
+            }
+            let problems =
+                parse_and_validate_at_level(&body, &path("config.toml"), &HierarchyLevel::Agent)
+                    .unwrap_err();
+            assert_eq!(problems[0].field_path.as_deref(), Some(field));
         }
-        let problems =
-            parse_and_validate_at_level(body, &path("config.toml"), &HierarchyLevel::Agent)
-                .unwrap_err();
-        assert_eq!(problems[0].field_path.as_deref(), Some("permission_preset"));
+    }
+
+    #[test]
+    fn a_file_that_says_read_only_asks_before_changes_and_is_written_back_so() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        for level in [HierarchyLevel::Global, HierarchyLevel::Topic] {
+            let read = |body: &str| {
+                let partial =
+                    parse_and_validate_at_level(body, &path("config.toml"), &level).unwrap();
+                assert_eq!(partial.permission_preset, Some(PermissionPreset::Workspace));
+                assert_eq!(partial.ask_before_changes, Some(true));
+                toml::to_string(&partial).unwrap()
+            };
+            let written = read("permission_preset = \"read_only\"\n");
+            assert!(!written.contains(RETIRED_READ_ONLY_PRESET), "{written}");
+            read(&written);
+        }
     }
 
     #[test]

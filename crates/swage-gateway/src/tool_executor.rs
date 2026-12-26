@@ -15,7 +15,8 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::resource::ResourceItem;
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
 use swage_tool::context::{SerializableToolContext, ToolContext, serialise_tool_context};
@@ -63,6 +64,8 @@ pub struct PythonExecution {
 pub(crate) enum ToolInvocation {
     Turn(uuid::Uuid),
     ReplyAction(Arc<ReplyAction>),
+    /// The script a schedule's run starts with.
+    ScheduleRun(uuid::Uuid),
 }
 
 #[derive(Clone)]
@@ -94,6 +97,12 @@ pub struct GatewayToolContext {
     /// plugin's brokered process): the sandbox its commands run in, or
     /// none where the turn runs without one.
     process_placement: Option<Arc<crate::plugin::process::ProcessPlacement>>,
+    /// What the turn this call belongs to may use, for a tool that opens
+    /// something of its own to the run, as a site, or that hands on work.
+    pub(crate) access: Option<Arc<crate::turn::TurnAccess>>,
+    /// The places outside the turn's own that it took or was allowed, each
+    /// open to the file tools for the access it was given for.
+    pub(crate) taken_places: Vec<(std::path::PathBuf, LocationAccess)>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
     /// Where the dispatcher reports what this context's call was handed to
     /// execution as (`swage_tool::admission`): set for a call a host-side
@@ -155,6 +164,8 @@ impl GatewayToolContext {
             app_state: None,
             session_dispatcher: None,
             process_placement: None,
+            access: None,
+            taken_places: Vec::new(),
             plugin_completion_config: None,
             call_admission: None,
             call_stop: None,
@@ -233,6 +244,21 @@ impl GatewayToolContext {
         self.invocation = Some(ToolInvocation::ReplyAction(action));
         self.base.turn_id = None;
         self
+    }
+
+    pub(crate) fn for_schedule_run(mut self, run_id: uuid::Uuid) -> Self {
+        self.invocation = Some(ToolInvocation::ScheduleRun(run_id));
+        self
+    }
+
+    /// What the turn this call belongs to may use.
+    pub(crate) fn access(&self) -> Option<&Arc<crate::turn::TurnAccess>> {
+        self.access.as_ref()
+    }
+
+    /// The limits the call's work came with, where another run handed it on.
+    pub(crate) fn handed_on(&self) -> Option<&crate::turn::HandedOn> {
+        self.access.as_ref()?.handed_on()
     }
 
     pub(crate) fn invocation(&self) -> Option<&ToolInvocation> {
@@ -423,6 +449,9 @@ impl ToolExecutionStrategy for SandboxedExecutor {
 /// `SandboxedExecutor`) or direct execution.
 pub struct GatewayExecutionStrategy {
     skill_files: crate::skill::TurnSkillFiles,
+    /// What the turn may use: asked before a call that names something it
+    /// needs, and after a command that was stopped at something.
+    access: Option<Arc<crate::turn::TurnAccess>>,
     /// Optional inner strategy — e.g. `SandboxedExecutor` when sandbox is enabled.
     inner: Option<Arc<dyn ToolExecutionStrategy>>,
     python_execution: Option<PythonExecution>,
@@ -461,6 +490,11 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_access(mut self, access: Arc<crate::turn::TurnAccess>) -> Self {
+        self.access = Some(access);
+        self
+    }
+
     pub fn new(
         inner: Option<Arc<dyn ToolExecutionStrategy>>,
         ws_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -471,6 +505,7 @@ impl GatewayExecutionStrategy {
     ) -> Self {
         Self {
             skill_files: Default::default(),
+            access: None,
             inner,
             python_execution: None,
             ws_tx,
@@ -545,6 +580,7 @@ impl GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.skill_files = self.skill_files.clone();
+        gateway_ctx.access = self.access.clone();
         gateway_ctx._admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
@@ -634,9 +670,65 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         tool.approval_note(params, &gateway_ctx).await
     }
 
-    /// Run the call, then save among its tool output a copy of each image
-    /// its result returns, read with the call's own file access, so the
-    /// result names each image by its copy (`swage_tool::result_images`).
+    async fn have_tool(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+        reviewed: bool,
+        refusal: ToolError,
+    ) -> Result<(), ToolError> {
+        let Some(access) = &self.access else {
+            return Err(refusal);
+        };
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &self.gateway_context(ctx),
+            // The turn has a tool, on whichever machine a call of it runs.
+            here: true,
+        };
+        if let ToolError::PermissionDenied {
+            reason: swage_core::PermissionDeniedReason::NobodyToAllowChange,
+            ..
+        } = &refusal
+        {
+            access.refuse_a_change(call).await?;
+            return Err(refusal);
+        }
+        access.have_tool(reviewed, call).await
+    }
+
+    async fn have_granted_tool(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+        reviewed: bool,
+    ) -> Result<(), ToolError> {
+        let Some(access) = &self.access else {
+            return Ok(());
+        };
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &self.gateway_context(ctx),
+            here: true,
+        };
+        access.have_granted_tool(reviewed, call).await
+    }
+
+    fn tools_taken(&self) -> Vec<String> {
+        self.access
+            .as_ref()
+            .map(|access| access.taken_tools())
+            .unwrap_or_default()
+    }
+
+    /// Have what the call names that it needs, run it, then save among its
+    /// tool output a copy of each image its result returns, read with the
+    /// call's own file access, so the result names each image by its copy
+    /// (`swage_tool::result_images`).
     async fn execute(
         &self,
         tool: &dyn Tool,
@@ -644,16 +736,100 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
+        let mut params = params.clone();
+        let arguments = params.clone();
+        let needs = swage_tool::run_access::take_needs(tool, &mut params)
+            .map_err(ToolError::before_execution)?;
+        let naming_ctx = self.gateway_context(ctx);
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: &arguments,
+            ctx: &naming_ctx,
+            here: self.remote_device().is_none(),
+        };
+        if let Some(access) = &self.access {
+            access.obtain(&needs, call).await?;
+        } else if !needs.is_empty() {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.to_owned(),
+                message: "nothing can be named to a call made outside a turn".into(),
+            }
+            .before_execution());
+        }
+        // What the call was given is among the places its context reaches.
         let mut gateway_ctx = self.file_access_context(ctx).await;
+        // Leaving the sandbox is for the call that names it. The next one is
+        // held again.
+        let unconfined = needs
+            .iter()
+            .any(|named| named.item == ResourceItem::Unconfined);
+        if unconfined && let Some(python) = &mut gateway_ctx.python_execution {
+            python.boundary = PythonBoundary::Host;
+        }
         let started = chrono::Utc::now();
-        let mut result = self
-            .run_call(tool, tool_name, params, ctx, &mut gateway_ctx)
-            .await?;
-        if let Some(sandbox) = &self.turn_sandbox
-            && self.remote_device().is_none()
-            && tool.effect(params) == swage_tool::session_policy::CallEffect::Run
+        let mut result = loop {
+            let open = match (&self.access, call.here) {
+                (Some(access), true) => {
+                    access
+                        .check_writes(ctx.allowed_paths(), tool_name, &params, &gateway_ctx)
+                        .await
+                }
+                _ => Ok(()),
+            };
+            let ran = match open {
+                Ok(()) => {
+                    self.run_call(tool, tool_name, &params, ctx, &mut gateway_ctx, unconfined)
+                        .await
+                }
+                Err(shut) => Err(shut.before_execution()),
+            };
+            let refused = match ran {
+                Err(ToolError::RequiresLocationApproval { request }) => request,
+                settled => break settled?,
+            };
+            let (Some(access), true) = (&self.access, call.here) else {
+                return Err(ToolError::RequiresLocationApproval { request: refused });
+            };
+            // The tool found the place shut before it did anything, so the
+            // call has not run, whatever is decided about it.
+            if let Some(admission) = ctx.call_admission() {
+                admission.withdraw().await;
+            }
+            match access.reach_place(&refused, call).await? {
+                // One that is open and that the tool still cannot use is not
+                // Swage's to open.
+                Some(place) if gateway_ctx.taken_places.contains(&place) => {
+                    return Err(ToolError::ExecutionFailed {
+                        name: tool_name.to_owned(),
+                        message: format!("{} cannot be used", refused.path),
+                    }
+                    .before_execution());
+                }
+                Some(place) => gateway_ctx.taken_places.push(place),
+                None => {
+                    return Err(ToolError::RequiresLocationApproval { request: refused });
+                }
+            }
+            if let Some(admission) = ctx.call_admission() {
+                admission.hand_over(tool_name, &arguments).await;
+            }
+        };
+        if self.remote_device().is_none()
+            && !unconfined
+            && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
         {
-            crate::tool::sandbox_refusal::explain(params, &mut result, sandbox, started).await;
+            let kept = match &self.turn_sandbox {
+                Some(sandbox) => {
+                    crate::tool::sandbox_refusal::explain(&params, &mut result, sandbox, started)
+                        .await
+                }
+                None => Vec::new(),
+            };
+            if let Some(access) = &self.access
+                && self.call_policy.is_some_and(|policy| policy.sandboxed)
+            {
+                access.explain(call, kept, &mut result).await;
+            }
         }
         crate::tool::result_images::save_result_images(
             &mut result,
@@ -692,15 +868,32 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
 impl GatewayExecutionStrategy {
     /// The context a call runs with in the gateway, the folders attached to
-    /// its session so far among the places it may read.
+    /// its session so far and those the turn has taken among the places it
+    /// may read.
     async fn file_access_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
         let mut gateway_ctx = self.gateway_context(ctx);
+        let known = gateway_ctx.base.allowed_paths.len();
         crate::turn::refresh_attachment_roots(
             &self.storage,
             ctx.session_id(),
             &mut gateway_ctx.base.allowed_paths,
         )
         .await;
+        if let Some(access) = &self.access {
+            gateway_ctx.taken_places = access
+                .settle_places(&mut gateway_ctx.base.allowed_paths, known)
+                .await;
+        }
+        // A process started for the call runs where a command would now.
+        if let Some(sandbox) = &self.turn_sandbox {
+            gateway_ctx.process_placement = match sandbox.process_placement().await {
+                Ok(placement) => Some(Arc::new(placement)),
+                Err(error) => {
+                    tracing::warn!(%error, "no process can be started for this call");
+                    None
+                }
+            };
+        }
         gateway_ctx
     }
 
@@ -722,7 +915,8 @@ impl GatewayExecutionStrategy {
     }
 
     /// Run the call under `gateway_ctx`, the context it runs with in the
-    /// gateway, its attachment roots already refreshed.
+    /// gateway, its attachment roots already refreshed; on the host where it
+    /// is `unconfined`.
     async fn run_call(
         &self,
         tool: &dyn Tool,
@@ -730,6 +924,7 @@ impl GatewayExecutionStrategy {
         params: &Value,
         ctx: &dyn ToolContext,
         gateway_ctx: &mut GatewayToolContext,
+        unconfined: bool,
     ) -> Result<Value, ToolError> {
         let mut resolved_params = params.clone();
         let review = ctx
@@ -844,7 +1039,7 @@ impl GatewayExecutionStrategy {
                     .await
                     .map_err(ToolError::execution_uncertain);
             }
-            match &self.inner {
+            match self.inner.as_ref().filter(|_| !unconfined) {
                 Some(strategy) => {
                     ctx.mark_execution_started();
                     strategy

@@ -15,9 +15,10 @@ use swage_protocol::plugin::ReplyControlRequest;
 use swage_storage::MessageOrigin;
 
 use super::{
-    AppState, ContentPart, GatewayError, MessageAttachment, Uuid, apply_dispatch_bounds,
-    apply_dispatch_task_bounds, apply_task_definition, apply_workflow_call_tools,
-    conversation_model_config, load_agent_config, resolve_offered_model_key,
+    AppState, ContentPart, GatewayError, HandedOn, HandedWork, MessageAttachment, Uuid,
+    apply_dispatch_bounds, apply_dispatch_task_bounds, apply_task_definition,
+    apply_workflow_call_tools, conversation_model_config, load_agent_config,
+    resolve_offered_model_key,
 };
 
 /// What a caller submits for one turn: the message text, the content parts
@@ -291,8 +292,23 @@ pub(crate) async fn resolve_turn_admission_config(
     scope: &swage_core::ScopeLocation,
     session: &swage_storage::Session,
     instructions: Option<&str>,
-    behind: &crate::work_behind::Behind,
 ) -> Result<(swage_config::ResolvedConfig, bool), GatewayError> {
+    let person = &HandedWork::BY_THE_PERSON;
+    let (config, task_defines_output_retries, _) =
+        resolve_turn_config_within(state, scope, session, instructions, person).await?;
+    Ok((config, task_defines_output_retries))
+}
+
+/// The configuration [`resolve_turn_admission_config`] resolves, for a turn
+/// doing `work`: held to its limits, with what the turn's own account keeps
+/// of them.
+pub(crate) async fn resolve_turn_config_within(
+    state: &AppState,
+    scope: &swage_core::ScopeLocation,
+    session: &swage_storage::Session,
+    instructions: Option<&str>,
+    work: &HandedWork,
+) -> Result<(swage_config::ResolvedConfig, bool, Option<HandedOn>), GatewayError> {
     let topic_id = session.topic_id;
     let session_id = session.id;
     // The session's topic and agent layers overlaid on the running
@@ -349,20 +365,20 @@ pub(crate) async fn resolve_turn_admission_config(
         None => (config, false),
     };
 
-    // The turn runs under the session's own preset: the scope's default it
-    // started with, or the one the person switched it to. A turn an agent
-    // started is held to that agent's as well.
+    // The turn runs as its session does: the scope's default it started
+    // with, or what the person switched it to. A turn an agent started is
+    // held to that agent's limits as well.
     let mut config = config;
-    let own =
-        crate::permission_preset::settle(state.storage.as_ref(), session, config.permission_preset)
-            .await?;
-    config.permission_preset =
-        crate::permission_preset::held_to(state, session, own, behind).await?;
-    // The unrestricted preset relaxes the sandbox for this session.
-    config.sandbox.enabled =
-        super::workspace::session_policy(&config, &state.config).requests_sandbox();
+    let choice = crate::permission_preset::settle(
+        state.storage.as_ref(),
+        session,
+        config.permission_choice(),
+    )
+    .await?;
+    config.set_permission_choice(choice);
+    let handed_on = work.take_up(state, Some(session), &mut config).await?;
 
-    Ok((config, task_defines_output_retries))
+    Ok((config, task_defines_output_retries, handed_on))
 }
 
 /// Resolve the request's effective model and admit its attachments against

@@ -104,6 +104,7 @@ pub mod session_archive;
 mod session_authority;
 mod session_lineage;
 pub mod settings;
+mod setup;
 pub mod shipped_docs;
 mod shipped_plugins;
 mod shipped_skill_projection;
@@ -162,6 +163,13 @@ pub(crate) mod test_support {
     pub(crate) type ProcessEnvGuard =
         crate::fixtures::ProcessEnvGuard<tokio::sync::MutexGuard<'static, ()>>;
     pub(crate) use waiting::*;
+
+    /// A workspace session that asks the person before it changes anything.
+    pub(crate) const ASKS_BEFORE_CHANGES: swage_protocol::client::permission::PermissionChoice =
+        swage_protocol::client::permission::PermissionChoice {
+            preset: swage_protocol::client::permission::PermissionPreset::Workspace,
+            ask_before_changes: true,
+        };
 
     /// What `message` says, without the time its turn began that a turn's
     /// opening message carries.
@@ -316,6 +324,13 @@ pub(crate) mod test_support {
 
         fn description(&self) -> &str {
             "Test tool"
+        }
+
+        fn effect(&self, _params: &Value) -> swage_tool::session_policy::CallEffect {
+            match self.name {
+                "shell" => swage_tool::session_policy::CallEffect::Run,
+                _ => swage_tool::session_policy::CallEffect::Act,
+            }
         }
 
         fn parameters(&self) -> Value {

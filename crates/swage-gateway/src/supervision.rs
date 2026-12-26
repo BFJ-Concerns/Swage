@@ -346,6 +346,7 @@ mod tests {
                     command: "./check.sh".into(),
                     then: ScriptFollowUp::WakeAgent,
                     timeout_secs,
+                    needs: Vec::new(),
                 },
                 started_at: ago(began),
                 ended_at: ended.map(ago),

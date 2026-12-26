@@ -163,6 +163,17 @@ describe("createConversation", () => {
       }),
     });
   });
+
+  it("names the permissions chosen, and says they were confirmed only where they were", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue(mockResponse({ id: "new-conv" }, 201));
+    const sent = () => JSON.parse(fetchMock.mock.lastCall![1]!.body as string);
+
+    await createConversation(null, null, null, null, { preset: "takes_what_it_needs", ask_before_changes: true, confirmed: false });
+    expect(sent()).toEqual({ permission_preset: "takes_what_it_needs", ask_before_changes: true });
+    await createConversation(null, null, null, null, { preset: "unrestricted", ask_before_changes: false, confirmed: true });
+    expect(sent()).toEqual({ permission_preset: "unrestricted", permission_preset_confirmed: true });
+  });
 });
 
 // ---------------------------------------------------------------------------

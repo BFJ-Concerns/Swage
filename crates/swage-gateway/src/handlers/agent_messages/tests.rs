@@ -649,12 +649,12 @@ async fn external_delegate_message_confines_child_to_sender_grants() {
         .expect("list child tool calls");
     assert_eq!(tool_calls.len(), 1);
     assert_eq!(tool_calls[0].tool, "target_only");
-    assert_eq!(tool_calls[0].status.as_deref(), Some("error"));
+    assert_eq!(tool_calls[0].status.as_deref(), Some("refused"));
     assert!(
         tool_calls[0]
             .result
             .as_deref()
-            .is_some_and(|result| result.contains("not permitted")),
+            .is_some_and(|result| result.contains("refused") && result.contains("tool:target_only")),
         "the excluded tool call should leave a denied audit record: {tool_calls:?}"
     );
 }

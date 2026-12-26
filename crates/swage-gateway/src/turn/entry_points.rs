@@ -147,7 +147,15 @@ pub(crate) async fn claim_person_turn(
         .claim_or_holder()
         .await
         .map_err(|turn_id| PersonTurnRefusal::Held { turn_id })?;
-    let turn = match create_person_turn(state, claim.session_id(), target_thread_id, input).await {
+    let turn = match create_person_turn(
+        state,
+        claim.session_id(),
+        target_thread_id,
+        input,
+        super::Limits::NONE,
+    )
+    .await
+    {
         Ok(turn) => turn,
         Err(GatewayError::TurnInProgress { .. }) => return Err(PersonTurnRefusal::Queued),
         Err(error) => return Err(PersonTurnRefusal::Failed(error)),
@@ -159,12 +167,14 @@ pub(crate) async fn claim_person_turn(
 /// The pending turn a person's message runs as, on the thread it names or
 /// the session's current one: attended, and carrying the submission's
 /// client id. A turn a person starts by other means — a reply control's
-/// fresh reply — is made here too, so it is recorded as theirs.
+/// fresh reply — is made here too, so it is recorded as theirs. An agent that
+/// runs the control in the person's place gives the turn its `limits`.
 pub(crate) async fn create_person_turn(
     state: &AppState,
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
+    limits: super::Limits,
 ) -> Result<swage_storage::Turn, GatewayError> {
     let session = state
         .storage
@@ -190,6 +200,7 @@ pub(crate) async fn create_person_turn(
             swage_storage::model::TurnAttribution {
                 attended: true,
                 client_id: input.client_id,
+                limits_handed_on: limits.stored(),
                 ..Default::default()
             },
         )

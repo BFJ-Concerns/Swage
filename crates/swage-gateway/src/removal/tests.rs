@@ -514,6 +514,7 @@ async fn a_schedule_that_ran_in_a_deleted_conversation_is_named() {
     let session_id = open(&storage, topic_id).await;
     let schedule = storage
         .create_schedule(swage_storage::NewSchedule {
+            limits_handed_on: None,
             id: Uuid::new_v4(),
             message: "Make the weekly plot report".into(),
             status: swage_storage::ScheduleStatus::Active,
@@ -608,6 +609,7 @@ async fn a_schedules_run_says_that_its_conversation_was_deleted() {
     let (state, storage, topic_id) = quiet().await;
     let schedule = storage
         .create_schedule(swage_storage::NewSchedule {
+            limits_handed_on: None,
             id: Uuid::new_v4(),
             message: "Make the weekly plot report".into(),
             status: swage_storage::ScheduleStatus::Active,

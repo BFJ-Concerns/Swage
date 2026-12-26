@@ -5,9 +5,9 @@ use swage_storage::store::{AuditStore, PluginStore, SessionStore};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
+    use crate::test_support::ASKS_BEFORE_CHANGES;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
-    use swage_protocol::client::permission::PermissionPreset;
     use swage_tool::context::MockToolContext;
     const PLUGIN_SETTINGS: &str = swage_tool::configuration::PLUGIN_SETTINGS.kind();
     use tower::ServiceExt;
@@ -48,10 +48,10 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         .unwrap()
         .unwrap();
     let scope = SessionScope::resolve(state, &session).await.unwrap();
-    let build = |allow, preset| {
+    let build = |allow, choice| {
         let mut config = scope.config.clone();
         config.runtime.tools.permissions.allow = allow;
-        config.permission_preset = preset;
+        config.set_permission_choice(choice);
         let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
         // An unattended caller exercises the tool grant without a person
         // answering the unsandboxed session's call review.
@@ -75,6 +75,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
                     turn_id: None,
                     call_hook: None,
                     conversation_position: None,
+                    handed_on: None,
                 },
             )
             .await
@@ -82,21 +83,27 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         }
     };
     let context = MockToolContext::new(&session.agent_id, session.id.to_string());
-    let denied = build(vec![], scope.config.permission_preset).await;
+    let denied = build(vec![], scope.config.permission_choice()).await;
     assert!(!denied.dispatcher.offered_tools().contains(PLUGIN_SETTINGS));
-    assert!(matches!(
-        denied
-            .dispatcher
-            .dispatch(
-                PLUGIN_SETTINGS,
-                json!({"action": "list"}),
-                &context,
-                &session.agent_id
-            )
-            .await,
-        Err(swage_core::ToolError::PermissionDenied { .. }),
-    ));
-    let granted = build(vec![PLUGIN_SETTINGS.into()], scope.config.permission_preset).await;
+    let refused = denied
+        .dispatcher
+        .dispatch(
+            PLUGIN_SETTINGS,
+            json!({"action": "list"}),
+            &context,
+            &session.agent_id,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("tool:plugin_settings"),
+        "{refused}"
+    );
+    let granted = build(
+        vec![PLUGIN_SETTINGS.into()],
+        scope.config.permission_choice(),
+    )
+    .await;
     let definition = granted
         .dispatcher
         .tool_definitions()
@@ -168,25 +175,25 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     assert_eq!(operator, for_agent);
     let revision = for_agent["revision"].as_u64().unwrap();
 
-    let read_only = build(vec![PLUGIN_SETTINGS.into()], PermissionPreset::ReadOnly).await;
-    let dispatch_read_only = |params| {
-        read_only
+    let asking = build(vec![PLUGIN_SETTINGS.into()], ASKS_BEFORE_CHANGES).await;
+    let dispatch_asking = |params| {
+        asking
             .dispatcher
             .dispatch(PLUGIN_SETTINGS, params, &context, &session.agent_id)
     };
     assert_eq!(
-        dispatch_read_only(json!({"action": "list"}))
+        dispatch_asking(json!({"action": "list"}))
             .await
             .unwrap()
             .result,
         listing
     );
     assert_eq!(
-        dispatch_read_only(read.clone()).await.unwrap().result,
+        dispatch_asking(read.clone()).await.unwrap().result,
         operator
     );
     assert_eq!(
-        dispatch_read_only(json!({
+        dispatch_asking(json!({
             "action": "list", "plugin": "", "section": "", "revision": 0, "values": {}
         }))
         .await
@@ -195,7 +202,7 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         listing
     );
     assert_eq!(
-        dispatch_read_only(json!({
+        dispatch_asking(json!({
             "action": "read", "plugin": "reply-notes", "section": "notes",
             "revision": 0, "values": {}
         }))
@@ -205,14 +212,14 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         operator
     );
     assert!(matches!(
-        dispatch_read_only(save(revision, json!("read-only.md"))).await,
+        dispatch_asking(save(revision, json!("read-only.md"))).await,
         Err(swage_core::ToolError::PermissionDenied {
-            reason: swage_core::PermissionDeniedReason::ReadOnlySession,
+            reason: swage_core::PermissionDeniedReason::NobodyToAllowChange,
             ..
         })
     ));
     assert_eq!(
-        dispatch_read_only(read.clone()).await.unwrap().result,
+        dispatch_asking(read.clone()).await.unwrap().result,
         operator
     );
 

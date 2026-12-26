@@ -4,6 +4,7 @@
 import type { AnswerScope } from "./protocol/AnswerScope";
 import type { QuestionSubject } from "./protocol/QuestionSubject";
 import type { RememberedFor } from "./protocol/RememberedFor";
+import type { Resource } from "./protocol/Resource";
 
 /** Where an answer of a remembered scope reaches, as the card says it. */
 const REACH: Record<Exclude<AnswerScope, "once">, string> = {
@@ -17,6 +18,29 @@ const REACH: Record<Exclude<AnswerScope, "once">, string> = {
 function toolCallWords(subject: Extract<QuestionSubject, { kind: "tool_call" }>): string {
   if (subject.action == null) return subject.tool;
   return subject.action === "" ? `${subject.tool} with no action named` : `${subject.tool} ${subject.action}`;
+}
+
+/** What a question about a named thing calls it. */
+function resourceWords({ machine, item }: Resource): string {
+  const where = machine == null ? "" : ` on ${machine}`;
+  switch (item.kind) {
+    case "folder":
+      return `${item.access === "write" ? "read and write" : "read"} ${item.path}${where}`;
+    case "tool":
+      return `run ${item.name}${where}`;
+    case "login":
+      return `use the login ${item.name}${where}`;
+    case "setting":
+      return `change ${item.name}${where}`;
+    case "site":
+      return `use the browser on ${item.host}${where}`;
+    case "local_service":
+      return `connect to ${item.path}${where}`;
+    case "administrator":
+      return `run commands as an administrator${where}`;
+    case "unconfined":
+      return `run something outside Swage's limits${where}`;
+  }
 }
 
 /** The card's button for allowing `subject` with `scope`. */
@@ -36,6 +60,8 @@ export function allowLabel(subject: QuestionSubject, scope: AnswerScope): string
       return `Allow ${subject.host} ${reach}`;
     case "secret":
       return `Allow ${subject.name} on ${subject.site} ${reach}`;
+    case "resource":
+      return `Allow this ${reach}`;
     case "unsandboxed":
       return `Run without the sandbox ${reach}`;
     case "unrestricted":
@@ -62,12 +88,16 @@ export function allowedWords(subject: QuestionSubject): string {
       return `Use the browser on ${subject.host}`;
     case "secret":
       return `Enter the secret ${subject.name} on ${subject.site}`;
+    case "resource": {
+      const words = resourceWords(subject.resource);
+      return words.charAt(0).toUpperCase() + words.slice(1);
+    }
     case "unsandboxed":
       return "Run commands without the sandbox";
     case "sign_in":
       return `Use ${subject.site} yourself when an agent asks`;
     case "unrestricted":
-      return "Switch a session to unrestricted without confirming";
+      return "Switch a session to no limits without confirming";
   }
 }
 

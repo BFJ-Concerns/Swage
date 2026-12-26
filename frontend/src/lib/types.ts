@@ -113,15 +113,23 @@ export type ConversationResponse = Omit<WireConversationResponse, "selected_mode
   selected_model_id?: string | null;
 };
 export type { QueuedMessageView } from "./protocol/QueuedMessageView";
+import type { PermissionChoice } from "./ways-of-running";
 import type { QueuedMessageView as WireQueuedMessageView } from "./protocol/QueuedMessageView";
 export type ConversationDetail = Omit<
   WireConversationDetail,
-  "messages" | "selected_model_id" | "root_thread_id" | "most_recent_thread_id" | "queued" | "permission_preset"
+  | "messages"
+  | "selected_model_id"
+  | "root_thread_id"
+  | "most_recent_thread_id"
+  | "queued"
+  | "permission_preset"
+  | "ask_before_changes"
 > & {
   selected_model_id?: string | null;
-  // The preset the session runs under; a detail built locally for a
-  // just-created conversation learns it on the first fetch.
+  // How the session runs; a detail built locally for a just-created
+  // conversation learns it on the first fetch.
   permission_preset?: PermissionPreset;
+  ask_before_changes?: boolean;
   // The thread the detail's messages belong to; a detail built locally for
   // a just-created conversation learns it on the first fetch.
   root_thread_id?: string;
@@ -307,3 +315,9 @@ export type ServerEvent = WireServerEvent;
 // -------------------------------------------------------------------------
 
 export type ConnectionStatus = "connected" | "disconnected" | "reconnecting" | "error";
+
+/** How the person chose that a session about to start will run. */
+export interface ChosenPermissions extends PermissionChoice {
+  /** Whether they confirmed it where starting so has to be confirmed. */
+  confirmed: boolean;
+}

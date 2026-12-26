@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::SessionStore;
-use swage_protocol::client::permission::PermissionPreset;
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 
 /// The session columns every read selects, in `row_to_session` order.
 /// Table-qualified so the activity join can add its own `created_at`.
@@ -22,7 +22,7 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
     sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json, \
-    sessions.unmatched_model_choice";
+    sessions.unmatched_model_choice, sessions.ask_before_changes";
 
 pub(super) fn preset_column(preset: PermissionPreset) -> String {
     match serde_json::to_value(preset) {
@@ -90,6 +90,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
                 })
             })
             .transpose()?,
+        ask_before_changes: row.get(15)?,
         created_at: parse_dt(&created)?,
         updated_at: parse_dt(&updated)?,
     })
@@ -98,9 +99,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(15)?;
-    let latest_message: Option<String> = row.get(16)?;
-    let has_interrupted_turn: bool = row.get(17)?;
+    let last_activity: String = row.get(16)?;
+    let latest_message: Option<String> = row.get(17)?;
+    let has_interrupted_turn: bool = row.get(18)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -118,18 +119,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(20)?;
+    let has_processing_turn = row.get(21)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(18, 19)?,
+        latest_turn: read_turn(19, 20)?,
         active_turn: if has_processing_turn {
-            read_turn(21, 22)?
+            read_turn(22, 23)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(23)?,
+        opening_message: row.get(24)?,
         has_interrupted_turn,
         session,
     })
@@ -812,14 +813,15 @@ impl SessionStore for SqliteStorage {
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: PermissionPreset,
+        choice: PermissionChoice,
     ) -> Result<Session, StorageError> {
-        let stored = preset_column(preset);
+        let stored = preset_column(choice.preset);
         let affected = self
             .with_conn(move |conn| {
                 conn.execute(
-                    "UPDATE sessions SET permission_preset = ?2 WHERE id = ?1",
-                    params![id.to_string(), stored],
+                    "UPDATE sessions SET permission_preset = ?2, ask_before_changes = ?3 \
+                     WHERE id = ?1",
+                    params![id.to_string(), stored, choice.ask_before_changes],
                 )
             })
             .await?;
@@ -840,14 +842,14 @@ impl SessionStore for SqliteStorage {
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: PermissionPreset,
+        choice: PermissionChoice,
     ) -> Result<Session, StorageError> {
-        let stored = preset_column(preset);
+        let stored = preset_column(choice.preset);
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE sessions SET permission_preset = ?2 \
+                "UPDATE sessions SET permission_preset = ?2, ask_before_changes = ?3 \
                      WHERE id = ?1 AND permission_preset IS NULL",
-                params![id.to_string(), stored],
+                params![id.to_string(), stored, choice.ask_before_changes],
             )
         })
         .await?;
@@ -1484,24 +1486,27 @@ mod tests {
     /// switch made meanwhile is never overwritten by a stale default.
     #[tokio::test(flavor = "multi_thread")]
     async fn initialising_a_preset_keeps_one_already_set() {
-        use swage_protocol::client::permission::PermissionPreset;
-
         let (storage, topic_id) = make_storage_with_topic().await;
         let session = storage.create_session(new_session(topic_id)).await.unwrap();
+        let scope_default = PermissionChoice {
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: true,
+        };
         let first = storage
-            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .initialise_session_permission_preset(session.id, scope_default)
             .await
             .unwrap();
-        assert_eq!(first.permission_preset, Some(PermissionPreset::Workspace));
+        assert_eq!(first.permission_choice(), Some(scope_default));
+        let switched = PermissionChoice::from(PermissionPreset::Unrestricted);
         storage
-            .set_session_permission_preset(session.id, PermissionPreset::ReadOnly)
+            .set_session_permission_preset(session.id, switched)
             .await
             .unwrap();
         let again = storage
-            .initialise_session_permission_preset(session.id, PermissionPreset::Workspace)
+            .initialise_session_permission_preset(session.id, scope_default)
             .await
             .unwrap();
-        assert_eq!(again.permission_preset, Some(PermissionPreset::ReadOnly));
+        assert_eq!(again.permission_choice(), Some(switched));
     }
 
     #[tokio::test(flavor = "multi_thread")]

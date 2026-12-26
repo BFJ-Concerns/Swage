@@ -300,6 +300,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Option<serde_json::Value>,
         _: Option<bool>,
         _: Option<Uuid>,
+        _: Option<Option<serde_json::Value>>,
     ) -> Result<swage_storage::WorkflowScriptRecord, StorageError> {
         unimplemented!()
     }
@@ -1358,6 +1359,7 @@ impl SessionStore for MockStorage {
             unmatched_model_choice: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             permission_preset: None,
+            ask_before_changes: false,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
@@ -1726,7 +1728,7 @@ impl SessionStore for MockStorage {
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1736,14 +1738,15 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset = Some(preset);
+        session.permission_preset = Some(choice.preset);
+        session.ask_before_changes = choice.ask_before_changes;
         Ok(session.clone())
     }
 
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError> {
         let mut db = self.db.lock().await;
         let session = db
@@ -1753,7 +1756,10 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
-        session.permission_preset.get_or_insert(preset);
+        if session.permission_preset.is_none() {
+            session.permission_preset = Some(choice.preset);
+            session.ask_before_changes = choice.ask_before_changes;
+        }
         Ok(session.clone())
     }
 
@@ -2110,6 +2116,7 @@ impl ScheduleStore for MockStorage {
             last_run_at: schedule.last_run_at,
             created_at: now,
             updated_at: now,
+            limits_handed_on: schedule.limits_handed_on,
         };
         self.db
             .lock()
@@ -2189,6 +2196,9 @@ impl ScheduleStore for MockStorage {
         }
         if let Some(last_run_at) = update.last_run_at {
             schedule.last_run_at = last_run_at;
+        }
+        if let Some(limits) = update.limits_handed_on {
+            schedule.limits_handed_on = limits;
         }
         schedule.updated_at = chrono::Utc::now();
         Ok(schedule.clone())
@@ -4010,6 +4020,7 @@ impl MessageStore for MockStorage {
                     client_id: None,
                     automation_owned: draining.attribution.automation_owned,
                     delivery_targets: Vec::new(),
+                    limits_handed_on: draining.attribution.limits_handed_on.clone(),
                 },
             )
             .await?;
@@ -5336,6 +5347,7 @@ fn enqueue_mock_turn_input(
         schedule_run_id: input.schedule_run_id,
         channel_message_ids: input.channel_message_ids,
         created_at: chrono::Utc::now(),
+        limits_handed_on: input.limits_handed_on,
     };
     db.turn_queue.push(queued.clone());
     queued

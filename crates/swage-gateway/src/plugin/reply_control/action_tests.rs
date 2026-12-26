@@ -271,7 +271,7 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
         .storage
         .set_session_permission_preset(
             fixture.session_id,
-            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted.into(),
         )
         .await
         .unwrap();
@@ -292,7 +292,7 @@ async fn a_browser_site_question_is_owned_and_answered_by_the_reply_action() {
     assert!(
         events
             .iter()
-            .any(|event| event.event_kind == "reach_allowed_unanswered"
+            .any(|event| event.event_kind == "resource_decided"
                 && event.entity_kind == "reply_action"
                 && event.metadata["owner"]["reply_action"]["message_id"]
                     == fixture.reply_id.to_string())
@@ -945,6 +945,7 @@ const PATHS_SCRIPT: &str = r#"
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reply_location_reach_follows_the_session_preset() {
+    use crate::test_support::ASKS_BEFORE_CHANGES;
     use swage_protocol::client::permission::PermissionPreset;
     use swage_protocol::client::question::{LocationAccess, RememberedAnswer, RememberedFor};
     use swage_storage::SessionStore;
@@ -978,7 +979,7 @@ async fn reply_location_reach_follows_the_session_preset() {
 
     fixture
         .storage
-        .set_session_permission_preset(fixture.session_id, PermissionPreset::ReadOnly)
+        .set_session_permission_preset(fixture.session_id, ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     let person = RouteCaller::default();
@@ -989,13 +990,19 @@ async fn reply_location_reach_follows_the_session_preset() {
             call_for(&fixture, fixture.reply_id, "read", 1, Some(path)),
         )
     };
-    let denied = tokio::select! {
-        result = read() => result.unwrap_err(),
-        question = super::tests::next_question(&mut listened) => {
-            panic!("read-only reply action asked about an unanswered location: {question:?}")
-        }
+    let refused = async {
+        let (approval_id, _, asked, _) = super::tests::next_question(&mut listened).await;
+        assert_eq!(asked, subject);
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
     };
-    assert!(denied.to_string().contains("read-only session"), "{denied}");
+    let (outcome, ()) = tokio::join!(read(), refused);
+    outcome.expect_err("the person did not allow the location");
 
     let remembered = fixture
         .storage
@@ -1026,7 +1033,7 @@ async fn reply_location_reach_follows_the_session_preset() {
 
     fixture
         .storage
-        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted)
+        .set_session_permission_preset(fixture.session_id, PermissionPreset::Unrestricted.into())
         .await
         .unwrap();
     let program = format!("print(swage.read_file({path:?}))");
@@ -1049,9 +1056,11 @@ async fn reply_location_reach_follows_the_session_preset() {
     let audit = fixture.storage.list_audit_events().await.unwrap();
     let reaches: Vec<_> = audit
         .iter()
-        .filter(|event| event.event_kind == "reach_allowed_unanswered")
+        .filter(|event| {
+            event.event_kind == "resource_decided" && event.metadata["preset"] == "unrestricted"
+        })
         .collect();
-    assert_eq!(reaches.len(), 2);
+    assert_eq!(reaches.len(), 2, "{reaches:#?}");
     for event in &reaches {
         assert_eq!(event.entity_kind, "reply_action");
         assert_eq!(event.session_id, Some(fixture.session_id));
@@ -1060,27 +1069,96 @@ async fn reply_location_reach_follows_the_session_preset() {
             fixture.reply_id.to_string()
         );
         assert_eq!(event.metadata["tool"], "file_read");
-        assert_eq!(event.metadata["subject"], json!(subject));
+        assert_eq!(
+            event.metadata["resource"],
+            subject.resource().unwrap().to_string()
+        );
+        assert_eq!(event.metadata["decision"], "had");
     }
-    assert_eq!(
-        reaches
-            .iter()
-            .filter(|event| event.metadata["parent_call_id"].is_null())
-            .count(),
-        1
-    );
-    let python_call = audit
+    // Each is recorded against the call that reached there, the one made
+    // from Python included.
+    let calls: Vec<_> = audit
         .iter()
-        .find(|event| {
-            event.event_kind == "plugin_reply_control_call"
-                && event.metadata["tool"] == "python_execute"
+        .filter(|event| {
+            event.event_kind == "plugin_reply_control_call" && event.metadata["tool"] == "file_read"
         })
-        .expect("the Python call is recorded");
+        .map(|event| &event.metadata["call_id"])
+        .collect();
     assert!(
         reaches
             .iter()
-            .any(|event| event.metadata["parent_call_id"] == python_call.metadata["call_id"])
+            .all(|event| calls.contains(&&event.metadata["call_id"]))
     );
+}
+
+/// Where the session asks before changes, a tool the person has allowed for
+/// the conversation is still asked about each time it could change something,
+/// and the question offers a yes for that call alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remembered_tool_is_asked_about_where_the_session_asks_before_changes() {
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::question::AnswerScope;
+    use swage_storage::SessionStore;
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-paths",
+            manifest: PATHS_MANIFEST,
+            script: PATHS_SCRIPT,
+            tools: vec![python_tool()],
+        },
+        |_| async {},
+    )
+    .await;
+    remember_tool(&fixture, "python_execute").await;
+    fixture
+        .storage
+        .set_session_permission_preset(fixture.session_id, crate::test_support::ASKS_BEFORE_CHANGES)
+        .await
+        .unwrap();
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+
+    let state = fixture.state.clone();
+    let call = call_for(
+        &fixture,
+        fixture.reply_id,
+        "run_python",
+        1,
+        Some("print('allowed')"),
+    );
+    let pressed = tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
+    let (approval_id, offered) = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), listened.recv())
+            .await
+            .expect("the call is asked about")
+            .expect("listening");
+        if let crate::websocket::ServerEvent::ApprovalRequired {
+            approval_id,
+            offered,
+            ..
+        } = event
+        {
+            break (approval_id, offered);
+        }
+    };
+    assert_eq!(offered, [AnswerScope::Once]);
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        ApprovalDecisionValue::Approved,
+        AnswerScope::Once,
+    )
+    .await;
+    let done = pressed.await.unwrap().unwrap();
+    assert!(done.message.contains("allowed"), "{}", done.message);
 }
 
 /// An answer the person remembered for the place holding Swage's own data
@@ -1321,6 +1399,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     ));
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
     fixture
@@ -1346,6 +1425,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 tool_arguments: None,
                                 prompt: "Run tool: file_write".into(),
                                 context: Some(json!({ "destination": "notes" })),
+                                each_time: false,
                                 clock: None.into(),
                             },
                         )
@@ -1587,6 +1667,7 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let ran_as = json!({ "tool": "file_read", "arguments": { "path": "b" } });
@@ -1866,6 +1947,7 @@ async fn a_failed_call_keeps_the_result_its_tool_returned() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let command = json!({ "output": "half written", "exit_code": 1, "success": false });
@@ -1927,6 +2009,7 @@ async fn a_stopped_action_keeps_what_its_call_answered() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     ));
     let storage = Arc::clone(&fixture.state.storage);
     let stopper = Arc::clone(&action);
@@ -2023,6 +2106,7 @@ async fn a_handover_ready_with_the_actions_stop_runs_nothing() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let storage = Arc::clone(&fixture.state.storage);
     let (release, released) = tokio::sync::oneshot::channel::<()>();
@@ -2099,6 +2183,7 @@ async fn a_call_dropped_while_its_settlement_is_written_keeps_its_outcome() {
         "Save to notes",
         place,
         swage_config::model::HitlConfig::default(),
+        None,
     );
     let mock = Arc::new(crate::test_support::MockStorage::new());
     let storage: Arc<dyn swage_storage::Storage> = mock.clone();
@@ -2209,6 +2294,11 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+            state,
+            agents_session,
+            swage_protocol::client::permission::PermissionPreset::Workspace,
+        ))),
     }
     .into();
     let person = RouteCaller::default();
@@ -2292,23 +2382,49 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         assert_eq!(act.metadata["detail"]["control"], "run-starter/start_run");
     }
 
-    // The control does no more for an agent than the agent may do itself.
+    // The control does no more for an agent than the agent may do itself:
+    // what it changes waits for the person where the agent's own calls do.
     fixture
         .storage
-        .set_session_permission_preset(
-            agents_session,
-            swage_protocol::client::permission::PermissionPreset::ReadOnly,
-        )
+        .set_session_permission_preset(agents_session, crate::test_support::ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
+    let agent: RouteCaller = crate::config_change::AgentCaller {
+        access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+            state,
+            agents_session,
+            crate::test_support::ASKS_BEFORE_CHANGES,
+        ))),
+        ..agent.agent().unwrap().clone()
+    }
+    .into();
     let start = || call_for(&fixture, fixture.reply_id, "start_run", 1, None);
-    let refused = invoke(state, &agent, start())
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(fixture.session_id, events).await;
+    let says_no = async {
+        let (approval_id, ..) = super::tests::next_question(&mut listened).await;
+        super::tests::answer_question(
+            &fixture,
+            approval_id,
+            swage_protocol::client::approval::ApprovalDecisionValue::Rejected,
+            swage_protocol::client::question::AnswerScope::Once,
+        )
+        .await;
+    };
+    let within = std::time::Duration::from_secs(30);
+    let asked = async { tokio::join!(invoke(state, &agent, start()), says_no) };
+    let (refused, ()) = Box::pin(tokio::time::timeout(within, asked))
         .await
-        .expect_err("a read-only agent starts no run");
-    assert!(format!("{refused:?}").contains("read-only"), "{refused:?}");
-    invoke(state, &person, start())
-        .await
-        .expect("the person's own press does as before");
+        .expect("the person is asked about the agent's run");
+    refused.expect_err("the person did not let the agent start a run");
+    tokio::select! {
+        ran = invoke(state, &person, start()) => {
+            ran.expect("the person's own press does as before");
+        }
+        asked = super::tests::next_question(&mut listened) => {
+            panic!("the person was asked about their own press: {asked:?}")
+        }
+    }
 }
 
 /// An agent stopped while its control waits stops the control with it, and
@@ -2331,6 +2447,7 @@ async fn a_control_stops_with_the_agent_that_ran_it() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        access: None,
     }
     .into();
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();

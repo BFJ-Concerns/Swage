@@ -222,11 +222,13 @@ pub static SECURITY_SETTINGS: LazyLock<SettingLabels> = LazyLock::new(|| {
         ("sandbox_network", "Sandbox network"),
         ("require_approval", "Approval prompts"),
         ("access_gate", "Access gate"),
-        ("permission_preset", "Preset new sessions start under"),
+        ("permission_preset", "How agents run in new sessions"),
+        ("ask_before_changes", "Asking before changes"),
         ("questions_skipped", "Questions"),
         ("approval_bundles", "Tool bundles"),
         ("local_sockets", "Local sockets"),
         ("egress_hosts", "Hosts reached without asking"),
+        ("browser_hosts", "Sites the browser opens without asking"),
         ("environment_passthrough", "Variables passed to commands"),
     ];
     let mut labels = BTreeMap::new();

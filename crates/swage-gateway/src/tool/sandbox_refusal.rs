@@ -1,22 +1,24 @@
-//! What a program's result says when the sandbox kept a local socket, the
-//! gateway's port or a host from it.
+//! What the sandbox kept from a program beside the folders it may not write
+//! to: a local socket, the gateway's own port or a host.
 //!
 //! The kernel tells a refused program "Permission denied" or, where the
 //! sandbox does not show the socket, that there is none, and the program
-//! passes that on. Neither says that the sandbox refused it, nor that the
-//! person can allow it. The gateway knows both: it sees the machine's own
+//! passes that on. The gateway knows better: it sees the machine's own
 //! sockets and holds the policy the program ran under. So where a program
-//! says that it was kept from something, and that is a socket or a port the
-//! policy keeps from it, the result carries the refusal in words, in
-//! [`REFUSALS_FIELD`]. A program that says it was kept from something else,
-//! or says nothing, was refused neither as far as can be told. A host the
-//! recording proxy turned away is known from the proxy's own record.
+//! says that it was kept from something, and that is a socket the policy
+//! keeps from it, the socket is one of the things the result says the call
+//! lacked (`TurnAccess::explain`). A program that says it was kept from
+//! something else, or says nothing, was not refused one as far as can be
+//! told. A host the recording proxy turned away is known from the proxy's own
+//! record, and is lacked too. The gateway's port can never be had, and is
+//! said in words, in [`REFUSALS_FIELD`], as is what the proxy answered.
 //! Nothing here decides what is refused.
 
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use swage_protocol::client::resource::{Resource, ResourceItem};
 
 /// The result field holding the refusals, each in words for the model.
 pub(crate) const REFUSALS_FIELD: &str = "sandbox_refused";
@@ -40,31 +42,47 @@ const COMPLAINTS: &[&str] = &[
     "error connecting",
 ];
 
-/// Add to `result` what the turn's sandbox kept from the call that produced
-/// it, which began at `started`.
+/// What the turn's sandbox kept from the call that produced `result`, which
+/// began at `started`: the local sockets and the sites it can name to have.
+/// `result` says itself where it was the gateway's port, and why a site was
+/// refused.
 pub(crate) async fn explain(
     params: &Value,
     result: &mut Value,
     sandbox: &crate::turn::TurnSandbox,
     started: DateTime<Utc>,
-) {
+) -> Vec<Resource> {
     let account = Account::of(params, result);
-    let mut refusals = Vec::new();
+    let mut kept = Vec::new();
+    let mut said = Vec::new();
     if let Some(complaint) = account.complaint() {
-        refusals.extend(kept_by_the_policy(complaint, sandbox).await);
+        let (sockets, ports) = kept_by_the_policy(complaint, sandbox).await;
+        kept.extend(
+            sockets
+                .iter()
+                .filter_map(|socket| socket.canonicalize().ok()?.to_str().map(str::to_owned))
+                .map(|path| Resource::here(ResourceItem::LocalService { path })),
+        );
+        said.extend(in_words(&ports));
     }
     for (host, reason) in sandbox.hosts_refused_since(started).await {
         // Calls of a turn run side by side, so a refusal is told to the one
-        // that names the host, unless the program passed the words on.
-        if account.names_host(&host) && !account.said.contains(&reason) {
-            refusals.push(reason);
+        // that names the host.
+        if !account.names_host(&host) {
+            continue;
         }
+        if !account.said.contains(&reason) {
+            said.push(reason);
+        }
+        let host = host.to_ascii_lowercase();
+        kept.push(Resource::here(ResourceItem::Site { host }));
     }
-    if !refusals.is_empty()
+    if !said.is_empty()
         && let Some(result) = result.as_object_mut()
     {
-        result.insert(REFUSALS_FIELD.into(), Value::String(refusals.join(" ")));
+        result.insert(REFUSALS_FIELD.into(), Value::String(said.join(" ")));
     }
+    kept
 }
 
 /// What the recording proxy told the programs of a call it turned away, for
@@ -88,12 +106,12 @@ pub(crate) fn of_hosts_named(
     (!refusals.is_empty()).then(|| refusals.join(" "))
 }
 
-/// The sockets and the port `complaint` is about that the policy keeps from
-/// the turn's commands, in words.
+/// The sockets and the ports `complaint` is about that the policy keeps from
+/// the turn's commands.
 async fn kept_by_the_policy(
     complaint: Complaint,
     sandbox: &crate::turn::TurnSandbox,
-) -> Option<String> {
+) -> (Vec<PathBuf>, Vec<u16>) {
     let mut sockets = Vec::new();
     if sandbox.refuses_sockets() {
         let text = complaint.about.clone();
@@ -106,12 +124,19 @@ async fn kept_by_the_policy(
         sockets.extend(complaint.buses);
     }
     if sockets.is_empty() && !complaint.about.bytes().any(|byte| byte.is_ascii_digit()) {
-        return None;
+        return Default::default();
     }
     // Without the policy nothing is known to have been refused.
-    let policy = sandbox.policy().await.ok()??;
+    let Ok(Some(policy)) = sandbox.policy().await else {
+        return Default::default();
+    };
     let policy = policy.reach();
-    sockets.retain(|socket| swage_sandbox::refuses_socket(policy, socket));
+    sockets.retain(|socket| {
+        swage_sandbox::refuses_socket(policy, socket)
+            || socket
+                .canonicalize()
+                .is_ok_and(|socket| policy.masked_paths.contains(&socket))
+    });
     let ports: Vec<_> = if policy.host_network && swage_sandbox::KernelRefusals::here().tcp_ports {
         policy
             .refused_ports
@@ -122,7 +147,7 @@ async fn kept_by_the_policy(
     } else {
         Vec::new()
     };
-    in_words(&sockets, &ports)
+    (sockets, ports)
 }
 
 /// What a call was given and what it said.
@@ -253,22 +278,12 @@ fn names_port(text: &str, port: u16) -> bool {
     })
 }
 
-/// What was refused and what the person can change about it.
-fn in_words(sockets: &[PathBuf], ports: &[u16]) -> Option<String> {
+/// What is said of a connection to the gateway's own port.
+fn in_words(ports: &[u16]) -> Option<String> {
     let mut said = Vec::new();
-    if !sockets.is_empty() {
-        let listed: Vec<_> = sockets
-            .iter()
-            .map(|socket| socket.display().to_string())
-            .collect();
-        said.push(format!(
-            "The sandbox refuses commands a connection to {}, because what listens there runs outside the sandbox and can act as the person. Do not retry, or look for another way to reach the same service. If the work needs it, tell the person which path and what it is for: they can allow it by adding the path to Local sockets, under Settings → Security, which applies from the next turn.",
-            listed.join(" or ")
-        ));
-    }
     for port in ports {
         said.push(format!(
-            "The sandbox refuses commands a connection to port {port} on any machine, because on this one it is Swage's own and Swage takes a request there as the person's. No setting opens it to a sandboxed command, so do not retry, or look for another way to reach Swage from a command. What you may read or change in Swage, you do with your own tools."
+            "The sandbox refuses commands a connection to port {port} on any machine, because on this one it is Swage's own and Swage takes a request there as the person's. No setting opens it to a sandboxed command, and nor does anything named in `needs`, so do not retry, or look for another way to reach Swage from a command. What you may read or change in Swage, you do with your own tools."
         ));
     }
     (!said.is_empty()).then(|| said.join(" "))
@@ -445,11 +460,9 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_says_what_was_refused_and_what_the_person_can_change() {
-        assert_eq!(in_words(&[], &[]), None);
-        let said = in_words(&[PathBuf::from("/run/docker.sock")], &[3000]).unwrap();
-        assert!(said.contains("/run/docker.sock"), "{said}");
-        assert!(said.contains("Settings → Security"), "{said}");
+    fn a_connection_to_the_gateway_is_said_to_be_refused() {
+        assert_eq!(in_words(&[]), None);
+        let said = in_words(&[3000]).unwrap();
         assert!(said.contains("port 3000"), "{said}");
     }
 }

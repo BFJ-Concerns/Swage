@@ -13,12 +13,14 @@
 //!   goes through [`HostedTurn::review`], judged as the call of the
 //!   session's own tool it amounts to. The same hooks, grants, session
 //!   preset, remembered answers and question decide it.
+//! - **Something an action needs that a call of that tool does not say**, such
+//!   as a folder outside the session's, is settled in [`HostedTurn::settling`].
 //! - **The reply** is shown to views through [`HostedTurn::show`], and kept as
 //!   [`HostedTurn::safe_reply`] gives it.
 //!
 //! The adapter says which tool an action amounts to, and tells the program
 //! the answer. A review judges the action as that tool's call and no more, so
-//! what the call cannot express is the adapter's to refuse, before the review
+//! what the call cannot express is the adapter's to settle, before the review
 //! or after it: a wider sandbox, network access, a path outside what the
 //! session may write. It never allows what a review refused.
 //!
@@ -35,10 +37,14 @@ use super::{
     Value,
 };
 use crate::approval::ApprovalGateOutcome;
+use swage_protocol::client::resource::RefusedBecause;
+use swage_storage::Decision;
 
 /// Something the program asks leave to do itself.
 #[derive(Debug, Clone)]
 pub struct ProposedAction {
+    /// The program's name for the action, by which the record knows it.
+    pub id: String,
     /// The session's tool the action amounts to: whether it is granted, and
     /// what a remembered answer about it covers, are that tool's.
     pub tool: String,
@@ -256,6 +262,51 @@ impl HostedTurn {
         Ok(ActionReview::Allowed(reasons.join("; ")))
     }
 
+    /// Run `settle`, which decides something of an action the program asks
+    /// leave for that no tool's call can express, in a context that can put a
+    /// question to the person where the turn has somebody to ask. `call_id`
+    /// is the program's name for the action. An error ends the turn, as it
+    /// does in [`Self::review`].
+    pub async fn settling<T, F>(
+        &self,
+        call_id: &str,
+        settle: impl FnOnce(AgentToolContext) -> F,
+    ) -> Result<T, AgentError>
+    where
+        F: Future<Output = T>,
+    {
+        let scope = &mut self.progress.lock().await.approval_scope;
+        let (questions, mut asked) = crate::tool_questions::channel();
+        let mut ctx = self.action_context(call_id);
+        ctx.questions = scope.asks_the_person().then_some(questions);
+        let settling = settle(ctx);
+        tokio::pin!(settling);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                settled = &mut settling => return Ok(settled),
+                Some(question) = asked.recv() => {
+                    self.agent
+                        .answer_tool_question(
+                            question,
+                            &self.execution,
+                            &self.event_tx,
+                            &self.cancel_token,
+                            scope,
+                        )
+                        .await?;
+                }
+            }
+        }
+    }
+
+    /// The turn, as an action the program calls `call_id` is judged in it.
+    /// It asks nobody anything ([`Self::settling`]).
+    pub fn action_context(&self, call_id: &str) -> AgentToolContext {
+        self.tool_context().with_call_id(call_id)
+    }
+
     /// What a proposed action is judged in: the turn, and no call of its own.
     fn tool_context(&self) -> AgentToolContext {
         AgentToolContext::new(
@@ -283,7 +334,10 @@ impl HostedTurn {
         {
             Ok(()) => None,
             Err(swage_core::ToolError::RequiresApproval { call }) => Some(*call),
-            Err(refused) => return Err(refused.to_string()),
+            Err(refused) => {
+                self.record_refusal(dispatcher, action, &refused).await;
+                return Err(refused.to_string());
+            }
         };
         let hook = match self.agent.dispatch_pre_tool_use(tool, arguments).await {
             Ok(PreToolUseOutcome::Proceed) => None,
@@ -310,6 +364,37 @@ impl HostedTurn {
         }))
     }
 
+    /// Record that `action` waited for a yes nobody was there to give, which
+    /// is what the record says of a call the session runs itself. It stays
+    /// refused where that cannot be written.
+    async fn record_refusal(
+        &self,
+        dispatcher: &ToolDispatcher,
+        action: &ProposedAction,
+        refused: &swage_core::ToolError,
+    ) {
+        let swage_core::ToolError::PermissionDenied {
+            reason: swage_core::PermissionDeniedReason::NobodyToAllowChange,
+            ..
+        } = refused
+        else {
+            return;
+        };
+        let recorded = self
+            .agent
+            .record_decision(
+                &self.execution,
+                &action.tool,
+                Some(&action.id),
+                &dispatcher.approval_subject(&action.tool, &action.arguments),
+                &Decision::Refused(Some(RefusedBecause::NobodyToAsk)),
+            )
+            .await;
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "a refusal is missing from the turn's record");
+        }
+    }
+
     /// Put `question` about `action` to the person, unless an answer they
     /// gave already covers it.
     async fn ask(
@@ -320,6 +405,7 @@ impl HostedTurn {
         question: OpenQuestion,
     ) -> Result<ActionReview, AgentError> {
         let ProposedAction {
+            id,
             tool,
             arguments,
             note,
@@ -335,7 +421,9 @@ impl HostedTurn {
             Some(paused) => paused.subject.clone(),
             None => dispatcher.approval_subject(&tool, &arguments),
         };
-        if progress.approval_scope.passes_review(&subject) {
+        if progress.approval_scope.passes_review(&subject)
+            && !dispatcher.asks_each_time(&subject, &tool, &arguments)
+        {
             return Ok(ActionReview::Allowed("already allowed".into()));
         }
         let ctx = self.tool_context();
@@ -366,12 +454,12 @@ impl HostedTurn {
                 .question_timer(subject.kind(), hook_timeout.or(gate_timeout), gate_policy);
         let outcome = self
             .agent
-            .handle_approval_gate(
+            .ask_about_call(
                 &self.execution,
+                Some(&id),
                 subject,
-                Some(tool),
-                Some(arguments),
-                None,
+                &tool,
+                &arguments,
                 prompt,
                 hook_context,
                 timer,
@@ -622,6 +710,7 @@ mod tests {
 
     fn proposal(tool: &str) -> ProposedAction {
         ProposedAction {
+            id: "item".to_owned(),
             tool: tool.to_owned(),
             arguments: json!({"command": "make"}),
             confined: false,

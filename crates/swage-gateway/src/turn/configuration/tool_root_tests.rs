@@ -199,6 +199,7 @@ fn agent_workspace_uses_active_workspace_and_attachment_grants() {
         missing: Vec::new(),
         read_only_limits: Vec::new(),
         remembered_locations: Vec::new(),
+        changes_wait: false,
         permissions: WorkspacePermissionSummary {
             has_read: true,
             has_write: true,

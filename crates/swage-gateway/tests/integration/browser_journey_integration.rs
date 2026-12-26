@@ -437,6 +437,7 @@ fn unrestricted() -> swage_tool::session_policy::TurnCallPolicy {
     swage_tool::session_policy::TurnCallPolicy {
         session: swage_tool::session_policy::SessionPolicy {
             preset: swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -616,10 +617,8 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     assert_eq!(fixture.landed(), 0, "no request reached the site");
     drop(hold);
 
-    // A form's submission is held the same way when a click starts it. An
-    // allowed site still meets the address checks, which refuse a loopback
-    // host that is not configured, so nothing lands here either.
-    let (asker, asked) = answer_sites(Ok(()));
+    // A form's submission is held the same way when a click starts it.
+    let (asker, asked) = answer_sites(Err("refused here".into()));
     let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
         .turn("cross-site")
@@ -631,13 +630,13 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
         .turn("cross-site")
         .click(&send)
         .await
-        .expect_err("a blocked submission fails the click");
+        .expect_err("a refused submission fails the click");
     assert_eq!(
         asked.lock().unwrap().len(),
         1,
         "the submission was asked about"
     );
-    assert!(error.to_string().contains("localhost"), "{error}");
+    assert!(error.to_string().contains("refused here"), "{error}");
     assert_eq!(fixture.landed(), 0);
 
     // A submission into a child frame meets the same checks while the
@@ -669,11 +668,9 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     host.shutdown().await;
 
     // A request let go on is the page's own: a form's POST arrives with its
-    // body.
+    // body, and a site on this machine needs no more than that decision.
     let temp = TempDir::new().expect("temporary browser root");
-    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
-    config.allow_hosts.push("localhost".into());
-    let host = FixtureBrowser::new(config);
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
     let (asker, _) = answer_sites(Ok(()));
     let _hold = host.hold_sites("cross-site", asker, true, unrestricted());
     let form = host
@@ -922,7 +919,8 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
         .unwrap();
     let (ws, _) = tokio::sync::mpsc::unbounded_channel();
     let mut policy = unrestricted();
-    policy.session.preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
+    policy.session.preset = swage_protocol::client::permission::PermissionPreset::Workspace;
+    policy.attendance = swage_tool::session_policy::TurnAttendance::Unattended;
     let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, storage.clone())
         .with_call_policy(Some(policy));
 
@@ -1795,12 +1793,6 @@ async fn browser_survives_settings_save_and_grant_update() {
             })
             .collect()
     }
-    let (status, initially_blocked, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
-    assert_eq!(status, "error", "{initially_blocked}");
-    assert!(
-        initially_blocked.to_string().contains("Blocked private"),
-        "{initially_blocked}"
-    );
     let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
     tools.as_object_mut().unwrap().remove("require_approval");
     tools["browser"]["allow_hosts"] = json!([fixture.host()]);
@@ -1827,8 +1819,9 @@ async fn browser_survives_settings_save_and_grant_update() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(!response.restart_required);
 
-    let (status, initial, _) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
+    let (status, initial, asked) = navigate(&state, session_id, fixture.url("/set-cookie")).await;
     assert_eq!(status, "success", "{initial}");
+    assert_eq!(asked, None, "a listed site is opened with nobody asked");
     let pids = profile_pids(temp.path());
     struct ProfileOwnerCleanup<'a>(&'a Path);
     impl Drop for ProfileOwnerCleanup<'_> {
@@ -1873,24 +1866,22 @@ async fn browser_survives_settings_save_and_grant_update() {
     let mut tools = serde_json::to_value(&state.active_config().runtime.tools).unwrap();
     tools.as_object_mut().unwrap().remove("require_approval");
     tools["allow"] = json!(["browser_snapshot"]);
-    tools["deny"] = json!([]);
+    tools["deny"] = json!(["browser_navigate"]);
     tools["bundles"] = json!({});
     request.runtime.tools = Some(serde_json::from_value(tools).unwrap());
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("remove navigation grant");
     let (status, denied, _) = navigate(&state, session_id, fixture.url("/whoami")).await;
-    assert_eq!(status, "error", "{denied}");
-    assert!(denied.to_string().contains("not permitted"), "{denied}");
+    assert_eq!(status, "refused", "{denied}");
+    assert!(
+        denied.to_string().contains("tool:browser_navigate"),
+        "{denied}"
+    );
 
-    request
-        .runtime
-        .tools
-        .as_mut()
-        .unwrap()
-        .permissions
-        .allow
-        .push("browser_navigate".into());
+    let permissions = &mut request.runtime.tools.as_mut().unwrap().permissions;
+    permissions.deny.clear();
+    permissions.allow.push("browser_navigate".into());
     swage_gateway::settings::save_settings(&state, request.clone())
         .await
         .expect("restore navigation grant");
@@ -3484,50 +3475,79 @@ async fn a_person_corrects_a_long_text_without_losing_its_end() {
 }
 
 /// A page handed back is on a website the agent may open without another
-/// question. One on the gateway's own network is still refused where the
-/// browser's settings do not name it.
+/// question, one on the person's own network like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_handed_back_is_read_with_no_question_about_its_website() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
-    let mut pages = TakenPages::start(&binary).await;
-    pages.browser.allow_hosts.clear();
-    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
-    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    browser.allow_hosts.clear();
+    let (read, read_round) = tokio::sync::mpsc::channel(4);
+    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let (router, addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![read_round, finish_round]),
+        browser,
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    let (_, body) = http(&router, "POST", "/api/conversations").await;
+    let conversation = body["id"].as_str().expect("conversation id").to_owned();
     let (status, page) = send_json(
-        &pages.router,
+        &router,
         "/api/browser-pages",
-        json!({"session_id": session, "address": pages.site.url("/fields")}),
+        json!({"session_id": conversation, "address": site.url("/fields")}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let page = page["id"].as_str().expect("page id").to_owned();
-    view_until(&pages.router, &page, |view| {
+    view_until(&router, &page, |view| {
         parts(view).any(|part| part["kind"] == "heading")
     })
     .await;
     let (status, body) = send_json(
-        &pages.router,
+        &router,
         &format!("/api/browser-pages/{page}/close"),
         json!({"finished": true}),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
-    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
-    let (asker, mut asked) = tokio::sync::mpsc::unbounded_channel();
-    let _hold = pages
-        .host
-        .hold_sites(&session, asker, false, unrestricted());
-    let refused = tokio::time::timeout(std::time::Duration::from_secs(20), agent.snapshot())
-        .await
-        .expect("no question holds the call")
-        .expect_err("this site is on the gateway's own network");
-    assert!(refused.to_string().contains("private"), "{refused}");
-    assert!(asked.try_recv().is_err(), "nobody is asked");
-    pages.host.shutdown().await;
+    let (mut ws_write, mut ws_read) = connect_ws(addr, &conversation).await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "send_message", "content": "Read the page"}),
+    )
+    .await;
+    for chunk in [
+        StreamChunk::ToolUse {
+            call_id: "read-page".into(),
+            name: "browser_navigate".into(),
+            arguments: json!({"url": site.url("/fields")}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ] {
+        read.send(chunk).await.expect("send the agent's call");
+    }
+    let answered = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "approval_required"
+            || (event["type"] == "tool_end" && event["call_id"] == "read-page")
+    })
+    .await;
+    assert_eq!(answered["type"], "tool_end", "nobody is asked: {answered}");
+    assert_eq!(answered["status"], "success", "{answered}");
+    host.shutdown().await;
 }
 
 /// The browser stopped by itself with an agent's page in it. The person who

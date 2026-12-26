@@ -49,6 +49,7 @@ use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerE
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+mod access;
 mod configuration;
 mod context;
 mod context_selection;
@@ -58,6 +59,7 @@ mod detached_delivery;
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
+mod handed_on;
 mod history;
 mod inbound_hooks;
 mod missing_workspaces;
@@ -75,11 +77,15 @@ mod turn_input;
 pub(crate) mod turn_release;
 mod unattended_command;
 pub(crate) use unattended_command::{
-    CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
+    CommandEnding, CommandPlace, UnattendedCommand, handed_on_at, run_unattended_command,
 };
 mod workspace;
 pub(crate) use workspace::expand_require_approval_entries;
 
+pub(crate) use access::program::{ProgramAction, Reviewed, resolved, unconfined};
+pub(crate) use access::{
+    NamingCall, RecordedCall, TurnAccess, answered, home_folder, may_write_here,
+};
 pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, select_context_assembly};
@@ -98,6 +104,7 @@ pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
 pub(crate) use entry_points::*;
+pub(crate) use handed_on::{HandedOn, HandedWork, Limits};
 pub(crate) use inbound_hooks::*;
 pub(crate) use operator_guidance::*;
 use projection::{ProjectedTurn, TurnProjection, project_agent_events};
@@ -757,18 +764,39 @@ async fn coordinate_turn(
             return Err(GatewayError::ConversationNotFound { id: dispatching_id });
         }
         let work = crate::work_behind::of_workers_run(state, run_id).await?;
-        let preset =
+        let choice =
             heap_future::build(|| crate::permission_preset::limit_in(state, &session, &work))
                 .await?;
-        if let Some(preset) = preset
-            && session.permission_preset != Some(preset)
+        if let Some(choice) = choice
+            && session.permission_choice() != Some(choice)
         {
             session = state
                 .storage
-                .set_session_permission_preset(session_id, preset)
+                .set_session_permission_preset(session_id, choice)
                 .await?;
         }
     }
+
+    // The limits belong to the work and not to the conversation: they come
+    // with the turn, or with the workflow run that makes it.
+    let limits = match (existing_turn_id, workflow_run_id) {
+        (Some(turn_id), _) => Limits::from_stored(
+            existing_turns
+                .iter()
+                .find(|turn| turn.id == turn_id)
+                .and_then(|turn| turn.attribution.limits_handed_on.as_ref()),
+        )?,
+        (None, Some(run_id)) => Limits::from_stored(
+            state
+                .storage
+                .get_workflow_run(run_id)
+                .await?
+                .and_then(|run| run.limits_handed_on)
+                .as_ref(),
+        )?,
+        (None, None) => Limits::NONE,
+    };
+    let limits_handed_on = limits.stored();
 
     // Step 3: Resolve the topic for this session so we can load per-topic config
     // and build the ToolContext passed to each tool invocation.
@@ -781,12 +809,17 @@ async fn coordinate_turn(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
     let scope = topic.location();
 
-    // What an agent set this turn going for, kept before the turn began.
-    let behind = match existing_turn_id {
-        Some(turn_id) => crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?,
-        None => None,
+    // What an agent set this turn going for, kept before the turn began or,
+    // for a workflow's, with its run.
+    let behind = match (existing_turn_id, workflow_run_id) {
+        (Some(turn_id), _) => {
+            crate::work_behind::kept(state, crate::work_behind::TURN, turn_id).await?
+        }
+        (None, Some(run_id)) => Some(crate::work_behind::of_workers_run(state, run_id).await?),
+        (None, None) => None,
     }
     .unwrap_or(crate::work_behind::Behind::NOTHING);
+    let work = HandedWork { limits, behind };
 
     // Placement identity is durable, but filesystem authority is not. Check
     // the recorded authority root against today's attachment/location grants
@@ -800,17 +833,18 @@ async fn coordinate_turn(
         task_defines_output_retries,
         browser,
         pin_default_model,
+        handed_on,
     ) = match Box::pin(async {
         let _settings = state.config_updates.lock().await;
         if on_configured_model {
             without_own_model(&mut session);
         }
-        let (mut config, output_retries) = resolve_turn_admission_config(
+        let (mut config, output_retries, handed_on) = turn_input::resolve_turn_config_within(
             state,
             &scope,
             &session,
             instructions.as_deref(),
-            &behind,
+            &work,
         )
         .await?;
         // The person's choice of model, sent with this message, becomes the
@@ -883,14 +917,15 @@ async fn coordinate_turn(
             output_retries,
             Arc::new(browser),
             pin_default_model,
+            handed_on,
         ))
     })
     .await
     {
         Ok(admitted) => admitted,
         Err(error) => {
-            // A change to the session's authority, a switch to Read-only for
-            // one, stops the work admitted to it. A turn it stopped while
+            // A change to the session's authority, one to ask before changes
+            // for one, stops the work admitted to it. A turn it stopped while
             // admission ran ends stopped, whatever admission met after.
             if admission.is_stopped_by_transition()
                 && let Some(turn_id) = existing_turn_id
@@ -944,6 +979,7 @@ async fn coordinate_turn(
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
+                        limits_handed_on,
                         ..Default::default()
                     },
                 )
@@ -963,15 +999,13 @@ async fn coordinate_turn(
 
     // A session settles its preset at its first turn, which this one is
     // where the copy read above has none.
-    if let Some(own) = session.permission_preset
-        && own != config.permission_preset
-    {
+    if let Some(own) = session.permission_choice() {
         heap_future::build(|| {
             crate::permission_preset::record_held(
                 state,
                 BuildAuditOwner::turn(Some(session_id), prepared_turn_id),
                 own,
-                config.permission_preset,
+                config.permission_choice(),
             )
         })
         .await?;
@@ -1111,13 +1145,21 @@ async fn coordinate_turn(
     // The workspace root doubles as the session's working directory in the
     // orientation baseline and as the working directory a plugin's slot or
     // hook sees, so it is resolved before the first hook runs.
-    let workspace_policy = load_trusted_workspace_policy(
-        &state.storage,
-        topic_id,
-        session.active_workspace_attachment_id,
-    )
-    .await;
-    let worker_placement = worker_placement_path(session.metadata.as_ref());
+    let worker_placement = worker_placement_within(session.metadata.as_mut(), handed_on.as_ref());
+    let workspace_policy = if worker_placement.is_none()
+        && worker_placement_metadata_present(session.metadata.as_ref())
+    {
+        // The topic's folders are not a placed worker's to fall back on.
+        TrustedWorkspacePolicy::default()
+    } else {
+        load_trusted_workspace_policy(
+            &state.storage,
+            topic_id,
+            session.active_workspace_attachment_id,
+        )
+        .await
+        .within(handed_on.as_ref())
+    };
     let has_deliberate_tool_root = worker_placement.is_some()
         || workspace_policy.active_workspace.is_some()
         || state.config_root.is_absolute();
@@ -1631,8 +1673,9 @@ async fn coordinate_turn(
 
     // The agent's configuration is settled before context is assembled: the
     // standing text (orientation, memory) asks which tools this turn will offer.
-    let remembered_answers =
-        crate::question::SessionAnswers::load(state, Some(session_id), None).await;
+    let remembered_answers = crate::question::SessionAnswers::load(state, Some(session_id), None)
+        .await
+        .within(handed_on.as_ref());
     append_remembered_write_locations(
         &mut allowed_paths,
         &remembered_answers,
@@ -1779,6 +1822,7 @@ async fn coordinate_turn(
                 attendance,
                 cancel_token: &cancel_token,
                 call_hook,
+                handed_on,
             },
         )
     })
@@ -1794,6 +1838,7 @@ async fn coordinate_turn(
     };
     let sandbox_guard = dispatcher_build.sandbox_guard;
     let reach = dispatcher_build.reach;
+    let access = dispatcher_build.access;
     let mut environment =
         build_session_environment(&topic, &tool_root, &session, &workspace_policy);
     environment.sandboxed_ssh =
@@ -2074,6 +2119,7 @@ async fn coordinate_turn(
                 agent_call_scope,
                 sandbox_guard: &sandbox_guard,
                 reach,
+                access,
                 report_json: &mut report_json,
                 ws_tx: &ws_tx,
                 user_message: before_inbound.canonical_content.clone(),
@@ -2690,10 +2736,11 @@ async fn summariser_for(
                 context,
                 topic_id,
                 session_id,
+                turn_id,
             );
             (summariser, join_reasons(draw.refusal, reason))
         }
-        other => summariser_named(state, other, context, topic_id, session_id),
+        other => summariser_named(state, other, context, topic_id, session_id, turn_id),
     }
 }
 
@@ -2706,6 +2753,7 @@ fn summariser_named(
     context: &swage_plugin::InvocationContext,
     topic_id: Option<Uuid>,
     session_id: Uuid,
+    turn_id: Option<Uuid>,
 ) -> (succession::Summariser, Option<String>) {
     use swage_protocol::client::turn_graph::StepFiller;
     match filler {
@@ -2722,6 +2770,7 @@ fn summariser_named(
                 state: Box::new(state.clone()),
                 topic_id,
                 session_id: Some(session_id),
+                turn_id,
             },
             None,
         ),
@@ -2806,7 +2855,15 @@ async fn succession_shadows(
             });
         shadows.push(succession::Shadow {
             branch: branch.id.clone(),
-            summariser: summariser_named(state, &step.filler, context, topic_id, session_id).0,
+            summariser: summariser_named(
+                state,
+                &step.filler,
+                context,
+                topic_id,
+                session_id,
+                Some(turn_id),
+            )
+            .0,
             record,
         });
     }

@@ -22,6 +22,7 @@ use swage_protocol::client::question::{
     AnswerScope, AskingWork, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
     RememberedAnswer, RememberedAnswerEntry, RememberedAnswerListResponse, RememberedFor,
 };
+use swage_protocol::client::resource::Standing;
 use swage_storage::model::ApprovalRequest;
 use uuid::Uuid;
 
@@ -90,7 +91,7 @@ pub(crate) async fn remember_answer(
         .remember_answer(answer.leaving_out(leaves_out.to_vec()), Some(approval.id))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    // A remembered location is a grant the turn's sandbox is derived from.
+    // What is remembered is what the turn's sandbox is derived from.
     state.sandbox_grants.changed();
     Ok(())
 }
@@ -102,13 +103,15 @@ pub(crate) async fn remember_answer(
 /// place holding the path, does not open it (`FilesystemAuthority`); the
 /// call's tool still checks each attachment's write limit itself. A placed
 /// worker's directory is its whole filesystem authority, so its session
-/// opens nothing this way. A store that cannot be read opens nothing.
+/// opens nothing this way. Work handed on is opened nothing past the limits
+/// it came with. A store that cannot be read opens nothing.
 pub(crate) async fn remembered_location_root(
     state: &AppState,
     session_id: Uuid,
     path: &Path,
     access: LocationAccess,
     within_private: Option<&Path>,
+    handed_on: Option<&crate::turn::HandedOn>,
 ) -> Option<PathBuf> {
     match state.storage.get_session(session_id).await {
         Ok(Some(session))
@@ -121,6 +124,7 @@ pub(crate) async fn remembered_location_root(
     }
     let remembered = SessionAnswers::load(state, Some(session_id), None)
         .await
+        .within(handed_on)
         .locations();
     let masked_paths: Vec<PathBuf> = within_private.map(Path::to_path_buf).into_iter().collect();
     let authority = swage_tool::filesystem_authority::FilesystemAuthority {
@@ -202,14 +206,18 @@ pub(crate) async fn forget_remembered_answer(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::not_found("remembered answer", id))?;
 
+    // The running turns' sandboxes are derived from what is remembered, so
+    // each looks again before its next command, as it does when an answer is
+    // kept.
+    state.sandbox_grants.changed();
     match answer.subject {
-        QuestionSubject::Location { .. } => {
-            state.sandbox_grants.changed();
+        // A plugin's process keeps the reach it was started with.
+        QuestionSubject::Location { .. }
+        | QuestionSubject::Unsandboxed
+        | QuestionSubject::Resource { .. } => {
             limits_changed(&state, answer.remembered_for.into()).await;
         }
-        QuestionSubject::Unsandboxed => {
-            limits_changed(&state, answer.remembered_for.into()).await;
-        }
+        // The browser keeps the sites it has decided.
         QuestionSubject::Site { host } => {
             if let Some(browser) = state.browser_runtime.host().await {
                 let session = match answer.remembered_for {
@@ -244,6 +252,9 @@ impl SessionAnswers {
     /// every session of `topic_id` and for every session everywhere, and
     /// nothing allowed for one particular session. A store that cannot be
     /// read remembers nothing, so the person is asked again.
+    ///
+    /// A site whose page the person handed the session's agent is among what
+    /// they allowed it.
     ///
     /// An answer that leaves work out is weighed against the session's
     /// lineage, read only where such an answer is among those kept for the
@@ -292,13 +303,24 @@ impl SessionAnswers {
             }
             _ => None,
         };
-        Self::applying(
+        let mut answers = Self::applying(
             stored.into_iter().map(|stored| stored.answer),
             &place,
             lineage
                 .as_deref()
                 .map_or(AskingWork::Unread, AskingWork::Lineage),
-        )
+        );
+        if let Some(session_id) = session_id
+            && let Some(browser) = state.browser_runtime.host().await
+        {
+            answers.allowed.extend(
+                browser
+                    .given_sites(&session_id.to_string())
+                    .into_iter()
+                    .map(|host| QuestionSubject::Site { host }),
+            );
+        }
+        answers
     }
 
     /// The answers among `answers` that apply to a question asked at
@@ -315,6 +337,15 @@ impl SessionAnswers {
                 .map(|answer| answer.subject)
                 .collect(),
         }
+    }
+
+    /// These answers less those that would open to a turn something the run
+    /// that handed on its work did not have.
+    pub(crate) fn within(mut self, handed_on: Option<&crate::turn::HandedOn>) -> Self {
+        if let Some(handed_on) = handed_on {
+            self.allowed.retain(|subject| handed_on.leaves(subject));
+        }
+        self
     }
 
     /// Whether the person has already allowed what `asked` asks about.
@@ -365,6 +396,7 @@ impl SessionAnswers {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
+                | QuestionSubject::Resource { .. }
                 | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,
@@ -374,64 +406,37 @@ impl SessionAnswers {
     }
 }
 
-/// Reach a session's preset allowed with nobody asked: a location or a site
-/// beyond the session's answers, reached by `tool` under an unrestricted
-/// session or one that skips questions.
-pub(crate) struct UnansweredReach<'a> {
-    pub(crate) session_id: Option<Uuid>,
-    pub(crate) owner: QuestionOwner,
-    pub(crate) tool: &'a str,
-    /// The call that made this one — a Python program's — where it was
-    /// made by another call.
-    pub(crate) parent_call_id: Option<&'a str>,
-    pub(crate) subject: &'a QuestionSubject,
-    /// What was reached, in the summary's words: "write /srv/notes",
-    /// "open example.org".
-    pub(crate) reached: String,
-    pub(crate) policy: &'a swage_tool::session_policy::SessionPolicy,
-}
-
-/// Record `reach` in the audit trail before it happens. A record that
-/// cannot be written allows nothing: `false` says the reach is refused.
+/// Record, before it happens, that `tool` had what `subject` names only
+/// because of how the session runs, with nobody asked. A record that cannot
+/// be written allows nothing: `false` says the reach is refused.
 pub(crate) async fn record_unanswered_reach(
     storage: &dyn swage_storage::Storage,
-    reach: UnansweredReach<'_>,
+    session_id: Option<Uuid>,
+    owner: QuestionOwner,
+    (tool, call_id): (&str, Option<&str>),
+    subject: &QuestionSubject,
+    permission: swage_protocol::client::permission::PermissionChoice,
 ) -> bool {
-    let (entity_kind, entity_id) = match reach.owner {
-        QuestionOwner::Turn(id) => ("turn", id),
-        QuestionOwner::ReplyAction(action) => ("reply_action", action.invocation_id),
-        QuestionOwner::Session(id) => ("session", id),
-    };
     let recorded = storage
-        .create_audit_event(swage_storage::NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: reach.session_id,
-            entity_kind: entity_kind.into(),
-            entity_id: entity_id.to_string(),
-            event_kind: "reach_allowed_unanswered".into(),
-            summary: format!(
-                "{} allowed to {} without a question, under the {} preset",
-                reach.tool,
-                reach.reached,
-                reach.policy.preset.describe()
-            ),
-            metadata: serde_json::json!({
-                "owner": reach.owner,
-                "tool": reach.tool,
-                "parent_call_id": reach.parent_call_id,
-                "subject": reach.subject,
-                "preset": reach.policy.preset,
-                "skip_questions": reach.policy.skip_questions,
-            }),
-        })
+        .create_audit_event(
+            swage_storage::ResourceDecision {
+                session_id,
+                owner: owner.into(),
+                tool,
+                call_id,
+                resource: subject.resource().as_ref(),
+                standing: Standing::Has,
+                decision: &swage_storage::Decision::Had,
+                permission,
+                limits_handed_on: None,
+            }
+            .into(),
+        )
         .await;
-    match recorded {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
-            false
-        }
+    if let Err(error) = &recorded {
+        tracing::warn!(%error, "cannot record reach allowed without a question; refusing it");
     }
+    recorded.is_ok()
 }
 
 #[cfg(test)]

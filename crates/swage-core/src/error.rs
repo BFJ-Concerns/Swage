@@ -268,8 +268,9 @@ pub struct QuestionTimer {
 /// The reason a tool was denied by the permission resolver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionDeniedReason {
-    /// The granted call can change state outside a read-only conversation.
-    ReadOnlySession,
+    /// The granted call can change something, the person asked for such a
+    /// call to wait for their yes, and the turn has nobody to ask.
+    NobodyToAllowChange,
     /// The tool was not found in any allow entry — default-deny applies.
     NotAllowed,
     /// The tool was found in the explicit deny list.
@@ -343,6 +344,17 @@ pub enum ToolError {
         reason: Option<String>,
     },
 
+    /// The call named something the run does not have and did not get, and
+    /// none of it ran. The model reads the refusal in the form a result
+    /// carries one (`ResourceRefusal`).
+    #[error("tool {name} did not run: {}", lacked(refusal))]
+    ResourceRefused {
+        name: String,
+        /// Boxed for the same reason as [`ToolError::RequiresApproval`]'s
+        /// call.
+        refusal: Box<swage_protocol::client::resource::ResourceRefusal>,
+    },
+
     /// Tool requires human approval before it may execute.
     ///
     /// Returned by the permission check when an allowed tool also appears in
@@ -377,6 +389,15 @@ pub enum ToolError {
         /// variant does not widen every `Result<_, ToolError>` in the tree.
         request: Box<DelegationRequest>,
     },
+}
+
+fn lacked(refusal: &swage_protocol::client::resource::ResourceRefusal) -> String {
+    let names: Vec<_> = refusal
+        .lacks
+        .iter()
+        .map(|lacked| lacked.name.as_str())
+        .collect();
+    format!("it was not given {}", names.join(", "))
 }
 
 /// A call the dispatcher's approval gate paused, whole: what a person is
@@ -471,8 +492,11 @@ pub struct DelegationRequest {
 impl std::fmt::Display for PermissionDeniedReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PermissionDeniedReason::ReadOnlySession => {
-                write!(f, "this action is unavailable in a read-only session")
+            PermissionDeniedReason::NobodyToAllowChange => {
+                write!(
+                    f,
+                    "it would change something, which here waits for the person's yes, and nobody attends this turn to give it"
+                )
             }
             PermissionDeniedReason::NotAllowed => {
                 write!(f, "not in any allow entry")
@@ -493,6 +517,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -511,6 +536,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -526,6 +552,7 @@ impl ToolError {
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
             | Self::Refused { .. }
+            | Self::ResourceRefused { .. }
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),

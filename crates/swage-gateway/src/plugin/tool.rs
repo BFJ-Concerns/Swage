@@ -20,7 +20,7 @@ use swage_core::ToolError;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, ToolDeclaration};
 use swage_protocol::plugin::ConversationPosition;
 use swage_python::NestedToolHost;
-use swage_tool::context::{ToolContext, serialise_tool_context};
+use swage_tool::context::ToolContext;
 use uuid::Uuid;
 
 use super::call_interruption;
@@ -179,19 +179,12 @@ impl Tool for PluginTool {
                         .to_owned(),
                 )
             })?;
-            Some(
-                NestedToolRuntime::new(
-                    Arc::clone(dispatcher),
-                    gateway_ctx.ws_tx().clone(),
-                    Arc::clone(gateway_ctx.storage()),
-                    turn_id,
-                    call_id.clone(),
-                    serialise_tool_context(ctx),
-                )
-                .with_app_state(gateway_ctx.app_state().cloned())
-                .with_questions(ctx.questions())
-                .with_call_progress(ctx.call_progress().cloned()),
-            )
+            Some(NestedToolRuntime::for_call(
+                gateway_ctx,
+                Arc::clone(dispatcher),
+                turn_id,
+                call_id.clone(),
+            ))
         } else {
             None
         };
@@ -513,7 +506,7 @@ mod tests {
             Arc::clone(&storage) as Arc<dyn Storage>,
             turn_id,
             "call-plugin".into(),
-            serialise_tool_context(&ctx),
+            swage_tool::context::serialise_tool_context(&ctx),
         )
         .with_call_progress(Some(parent.clone()));
         let lifetime = Arc::new(
@@ -720,6 +713,7 @@ mod tests {
             .with_call_policy(TurnCallPolicy {
                 session: SessionPolicy {
                     preset: PermissionPreset::Workspace,
+                    ask_before_changes: false,
                     sandbox_enabled: false,
                     skip_questions: false,
                     allow_unanswered_unattended: false,

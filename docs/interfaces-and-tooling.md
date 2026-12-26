@@ -1371,41 +1371,53 @@ conversation and the session's tools. The session's permissions cover both:
   from commands. It sees less than they do in one way: a file or folder they
   may only read inside a hidden place, such as `~/.ssh/config` or the files of
   the skills Swage ships, is hidden from Codex's own commands. It can read one
-  with the session's `shell` tool, which it is offered beside its own. Its
-  commands have no network and are not given Swage's own
-  environment variables. When it asks to run a command outside that sandbox,
-  an approval card is raised and the turn goes on by your answer. No card is
-  raised where the session asks nothing, because its preset is unrestricted
-  or its questions are skipped. Nor is one raised where its sandbox is turned
-  off, unless `shell` is on its `require_approval` list.
+  with the session's `shell` tool, which it is offered beside its own.
+- Codex's commands are not given Swage's own environment variables, and have no
+  network unless the session runs with **No limits**.
+- When Codex needs a folder outside the session's own, it names that folder
+  and has it for the rest of the turn, or you are asked, just as for the
+  session's own `shell`. It gets the one folder and nothing more. A folder
+  with something in it that stays closed, such as your home folder with the
+  folders you keep your own things in, it can have for the rest of the turn
+  and not for one command alone, for which you are not asked.
+- When it asks to run a command outside its sandbox, or with the network, an
+  approval card is raised for that command, even if you have allowed `shell`
+  for the whole session. A session that asks nothing raises none: it runs with
+  **No limits** or its questions are skipped. Nor is one raised where the
+  session's sandbox is turned off, unless `shell` is on its `require_approval`
+  list.
+- A private folder stays closed to Codex's own commands until its next turn,
+  even once you have allowed it. The session's `shell` can use it at once.
 - Codex's commands need the `shell` tool, its edits to existing files
   `file_edit`, and its creating, deleting or moving a file `file_write`. Each
   is granted for itself. Without `shell`, Codex has no commands. With `shell`
   but not both of the others, a file change is made only where its own tool is
   granted, and the sandbox is read-only unless each command is checked with
-  you first (see the next point), so a command that has to write asks to leave
-  it. Codex makes a change to several files whole or not at all, so one that
-  edits a file and also creates, deletes or moves one needs both tools, and
-  may raise a card for each.
+  you first (see the next point), so a command that has to write names the
+  folder it writes in. Codex makes a change to several files whole or not at
+  all, so one that edits a file and also creates, deletes or moves one needs
+  both tools, and may raise a card for each.
 - With `shell`, `file_write` or `file_edit` on the session's
   `require_approval` list, every command and file change Codex wants to make
   is checked against the list first, and one that needs a review raises a
-  card. While any of the three is listed, each command raises one too,
-  because Codex may run a command it was allowed outside its sandbox. A
-  session that asks nothing raises no card for any of these.
+  card. A session that asks nothing raises no card for any of these.
 - An answer you chose to have remembered covers later requests, and Codex's
   requests are put to you one at a time.
 - A plugin or hook that checks the session's tool calls also checks what
   Codex asks to do, and one that would change a request declines it. It does
   not see the commands and edits Codex makes inside its sandbox without
   asking.
-- A file change that reaches outside the workspace, or into a folder attached
-  for reading only, is declined without asking, and so is a request for
-  network access or a wider sandbox.
+- A file change outside the workspace is settled like a command that names the
+  folder. One into a folder attached for reading only is declined without
+  asking, and so is a request to have the network, or everything, for the rest
+  of the turn.
 - A single file you allowed to be written, rather than its folder, can only be
   read by Codex's commands, or is hidden from them where it lies inside a
   hidden place. Codex asks before it changes one.
-- Under the read-only preset, Codex runs no commands and changes no files.
+- When a command or a request of Codex's is stopped by a limit, its model is
+  told what was missing and what is open, and the turn's record says so.
+- In a session that asks before changes, Codex asks you about each command and
+  each file change. Its commands can write nowhere until they name a folder.
 - A turn with nobody to ask, such as a scheduled one, runs commands and edits
   inside Codex's sandbox as its grants allow. A request to run a command
   outside that sandbox is declined unless the session's preset is
@@ -1420,10 +1432,9 @@ conversation and the session's tools. The session's permissions cover both:
 When a turn ends or you stop it, the commands and agents Codex still has
 running for it are stopped too. If you take away access that Codex's commands
 could use while it is working, its turn is stopped, and the next one works
-within the access that is left. Access you add reaches Codex's sandbox at its
-next turn; a file change it asks to make is checked against the grants as they
-stand at that moment. If Swage says the installed Codex did not take the
-session's permissions, update Codex.
+within the access that is left. Access you add is Codex's as soon as it names
+the folder, and without naming it from its next turn. If Swage says the
+installed Codex did not take the session's permissions, update Codex.
 
 Swage runs one Codex, on one sign-in. A second Codex provider that names
 another program or sign-in folder in the configuration file is refused.
@@ -1496,18 +1507,26 @@ to a message is refused.
   session's, and asks before using one. A command is checked as `shell`, a
   read as `file_read`, a new or rewritten file as `file_write` and a change to
   one as `file_edit`: what the session's permissions allow goes ahead, what
-  they ask about raises an approval card, and the rest is declined. A command
-  that Antigravity's sandbox would let reach further than the session may is
-  asked about too, or declined where nobody can be asked, such as in a
-  scheduled turn. It goes ahead unasked where the session asks nothing or its
-  sandbox is turned off, as a command Codex wants to run outside its sandbox
-  does. A file outside the workspace, or in a part of it the
-  session may not touch, is declined without asking, and so is anything no
-  tool of the session does, such as Antigravity's own web access. In a session
-  whose commands run on another device, all of Antigravity's own actions are
-  declined and it works through the session's tools. The one exception, in any
-  session, is the program's own files on Swage's computer: its notes on the
-  conversation, and the descriptions it keeps of the session's tools.
+  they ask about raises an approval card, and the rest is declined. A file
+  outside the workspace is had or asked about as it would be for those tools.
+  A command that asks to leave Antigravity's sandbox, or that its sandbox
+  would let reach further than the session may, waits for your yes each time,
+  and is declined where nobody can be asked, such as in a scheduled turn. It
+  goes ahead unasked where a command Codex wants to run outside its sandbox
+  does.
+  A file in a folder attached for reading only is declined without asking, and
+  so is anything no tool of the session does, such as Antigravity's own web
+  access. In a session whose commands run on another device, all of
+  Antigravity's own actions are declined and it works through the session's
+  tools. The one exception, in any session, is the program's own files on
+  Swage's computer: its notes on the conversation, and the descriptions it
+  keeps of the session's tools.
+- Swage tells Antigravity's sandbox which folders its commands may change, and
+  no more than that. Whether those commands can read your private files or use
+  the network is up to Antigravity, not to Swage, and the conversation's
+  **Permissions** menu says so when you point at it. Without a way to name one
+  more folder, its own commands cannot be given one; the session's `shell`
+  can.
 - Antigravity loads the skills, rules and tool servers you have set up for it,
   as it does in a terminal. Its calls to those servers are declined.
 
@@ -1731,9 +1750,11 @@ it too.
 
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.
-A website on the gateway's own network is the exception: the agent is refused
-it, handed back or not, unless you have listed it among the browser's allowed
-hosts (`allow_hosts` under `[tools.browser]`).
+That holds for a website on the gateway's own network too. It is for your own
+work in the session: work [another agent hands
+on](agents-and-permissions.md#work-an-agent-hands-on) to it has the website
+only where that agent was allowed it, or where you handed the page back during
+that work.
 
 A page you leave open closes after thirty minutes without your looking at it.
 Its agent is not given it, and is told that the step was not taken. If you
@@ -1966,8 +1987,9 @@ A script that ends with an exit status other than 0, runs out of time or
 cannot be run fails its run, and no agent is woken. It is never taken for
 nothing to do. The schedule's card shows the failure and what the script
 wrote, the **Activity** page names the schedule, and a message goes where
-the schedule delivers. While the script goes on failing no further message
-is sent until it has worked again.
+the schedule delivers. Where the sandbox kept the script from writing in a
+folder, the failure names the folder and says how to allow it. While the
+script goes on failing no further message is sent until it has worked again.
 
 **Stop the script** ends a script that is running. It stands beside the
 script on the schedule's card and beside the run in **Show its runs**. The run
@@ -1982,6 +2004,15 @@ Swage](#secret-manager-and-backends) is refused when you save it, because
 Swage would blank the value out and leave a script that can only fail. Have
 the script read the value as it runs, for instance from a file its agent can
 read.
+
+List what the script uses that its agent was not given under **What it
+needs**, one to a line: `folder:~/notes` for a folder to write in,
+`site:example.org` for a website, `service:` and the path of a local service's
+socket, or `unconfined` where it has to run outside the sandbox. An agent that
+writes the script lists them for it. Each run gets them as the agent itself
+would, before the script starts. Nobody is there to give a yes, so where one
+of them waits for yours, or the agent may not have it, none of the script runs
+and the run fails, naming it.
 
 The script runs with `sh` as a command of the schedule's own agent: in the
 same workspace, under the same permissions and in the same sandbox. Where an
@@ -2413,7 +2444,8 @@ in memory, until it restarts, so download one you want to keep. An agent granted
 
 An export holds your topics and their attached folders, your sessions, stored
 secrets, linked chats, devices and schedules. A session is carried with its
-agent and its topic but not its messages. Memory, the knowledge base,
+agent, its topic and its permissions but not its messages. A schedule an agent
+left keeps that agent's limits. Memory, the knowledge base,
 `config.toml` and the audit trail are not in it.
 
 > [!WARNING]
@@ -2757,7 +2789,10 @@ stopped.
 
 **External** — `url_fetch` and `web_search`. Set `page` to ask the search
 service for a later page. `max_results` limits the number shown from that
-page and defaults to ten.
+page and defaults to ten. `url_fetch` opens a page on this machine or a private
+network where the conversation may have that site (see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something)),
+and never Swage's own address.
 
 **Documentation** — `docs_read` lists or reads the gateway's hosted
 documentation (see [Hosted documentation](#hosted-documentation)).
@@ -2771,6 +2806,11 @@ or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
 `config.toml` to change it there. An agent can
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
+
+A command that needs something outside the conversation's own, such as another
+folder to write in, names it, as Python programs and the tools that write files
+do: see
+[When an agent lacks something](agents-and-permissions.md#when-an-agent-lacks-something).
 
 Open a failed call to see how the command ended and what it printed.
 At the deadline Swage stops the command’s process group and keeps the

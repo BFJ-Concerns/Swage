@@ -75,6 +75,9 @@ const provider = start(process.execPath, [join(frontendDir, "e2e/mock-provider.m
 const [{ port: providerPort }] = await once(provider, "message");
 
 await writeFile(join(swageRoot, "config.toml"), `
+# Named, so that no journey is met by the question a new install asks.
+permission_preset = "workspace"
+
 [server]
 host = "127.0.0.1"
 

@@ -898,6 +898,17 @@ pub enum SandboxNetwork {
     Proxy,
 }
 
+impl SandboxNetwork {
+    /// The one of the two that lets a command reach less.
+    pub fn narrower(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, _) | (_, Self::None) => Self::None,
+            (Self::Proxy, _) | (_, Self::Proxy) => Self::Proxy,
+            (Self::Open, Self::Open) => Self::Open,
+        }
+    }
+}
+
 /// Every turn is sandboxed unless configuration turns it off, running
 /// without isolation after a failed sandbox setup needs its own opt-in, and
 /// a sandboxed command reaches the network as the host does.

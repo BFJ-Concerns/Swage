@@ -71,14 +71,8 @@ async fn next_admission(
             .ok_or(GatewayError::TopicNotFound {
                 id: session.topic_id,
             })?;
-    let (config, _) = turn::resolve_turn_admission_config(
-        state,
-        &topic.location(),
-        &session,
-        None,
-        &crate::work_behind::Behind::NOTHING,
-    )
-    .await?;
+    let (config, _) =
+        turn::resolve_turn_admission_config(state, &topic.location(), &session, None).await?;
     Ok((session, config))
 }
 
@@ -198,6 +192,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            access: None,
         }
         .into();
         let config = swage_config::ResolvedConfig::default();

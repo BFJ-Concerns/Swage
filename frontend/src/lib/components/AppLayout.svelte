@@ -44,6 +44,7 @@
   import type { SurfacesStore } from "../stores/surfaces";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { WorkflowRunDetailResponse } from "../protocol/WorkflowRunDetailResponse";
+  import type { ChosenPermissions } from "../types";
 
   type PlaceId = "sessions" | "activity" | "schedules" | "settings";
 
@@ -55,7 +56,10 @@
     // A session is about to start in this scope: the composer is open and
     // the first message creates it. Null when no start is pending.
     pendingStart?: { topicId: string | null; agentId: string | null } | null;
-    onStartSession?: (choice: { topicId: string | null; agentId: string | null }) => void;
+    /** How the person chose the pending session will run, where they have. */
+    draftPermissions?: ChosenPermissions | null;
+    onChooseDraftPermissions?: (chosen: ChosenPermissions) => void;
+    onStartSession?: (choice: { topicId: string | null; agentId: string | null; permissions?: ChosenPermissions }) => void;
     // Creates a topic and returns its id.
     onCreateTopic?: (name: string) => Promise<string>;
     // Deletes a topic, and tells the person what went with it or was kept.
@@ -93,6 +97,8 @@
     streamingStore,
     topicStore,
     pendingStart = null,
+    draftPermissions = null,
+    onChooseDraftPermissions,
     onStartSession,
     onCreateTopic,
     onDeleteTopic,
@@ -286,9 +292,10 @@
     if (scope) onNavigate?.(`/settings/topic/${encodeURIComponent(scope.slug)}/overview`);
   }
 
-  /** Starts a new session in the topic the person chose for it. */
+  /** Starts a new session in the topic the person chose for it, keeping
+   *  how they chose it will run. */
   function chooseDraftTopic(topicId: string | null): void {
-    onStartSession?.({ topicId, agentId: null });
+    onStartSession?.({ topicId, agentId: null, permissions: draftPermissions ?? undefined });
   }
 
   async function createTopicForDraft(name: string): Promise<void> {
@@ -485,6 +492,8 @@
             {currentTopic}
             {general}
             onChooseDraftTopic={chooseDraftTopic}
+            {draftPermissions}
+            {onChooseDraftPermissions}
             onCreateTopic={onCreateTopic ? createTopicForDraft : undefined}
             onOpenTopicSettings={openTopicSettings}
             {surfacesOpen}

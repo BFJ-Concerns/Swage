@@ -21,6 +21,7 @@
   import AppLayout from "./lib/components/AppLayout.svelte";
   import BackgroundField from "./lib/components/BackgroundField.svelte";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
+  import SetupDialog from "./lib/components/SetupDialog.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
@@ -32,7 +33,8 @@
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
   import type { EffortChoices } from "./lib/protocol/EffortChoices";
   import type { ConversationStore } from "./lib/stores/conversations";
-  import type { ConversationDetail, MessageView } from "./lib/types";
+  import { savedInstallSecurity, topicSecuritySaves } from "./lib/stores/install-security";
+  import type { ChosenPermissions, ConversationDetail, MessageView } from "./lib/types";
   import { ApiError } from "./lib/api/error";
   import { createConversationStore } from "./lib/stores/conversations";
   import { createConnectionStore } from "./lib/stores/connection";
@@ -458,6 +460,7 @@
         agentId,
         effort,
         () => generation === scopeGeneration,
+        draftPermissions,
       );
       if (generation !== scopeGeneration) return { status: "superseded" };
       const id = conversationStore.activeConversation?.id;
@@ -690,6 +693,7 @@
     // scope stays there with the composer ready, so the next message starts
     // afresh where they were; with no scope in view, a draft is started.
     if (route.notFound && scopeLoadedFor !== undefined && !pendingStart) {
+      draftPermissions = null;
       pendingStart = { topicId: scopeLoadedFor, agentId: null };
     }
     ensureDraft();
@@ -763,6 +767,8 @@
   // A session about to start: the scope and agent chosen on the front door.
   // The composer is open; the first message creates the conversation.
   let pendingStart = $state<{ topicId: string | null; agentId: string | null } | null>(null);
+  // How the person chose that session will run; null while it follows its topic.
+  let draftPermissions = $state<ChosenPermissions | null>(null);
   const desktopRuntime = getDesktopRuntime();
 
   let catalogueRequest = 0;
@@ -890,7 +896,7 @@
   // open, and the first message creates the conversation there. Nothing is
   // created until then, so an abandoned start leaves no empty session behind.
   async function startSession(
-    choice: { topicId: string | null; agentId: string | null },
+    choice: { topicId: string | null; agentId: string | null; permissions?: ChosenPermissions },
   ): Promise<void> {
     try {
       scopeGeneration += 1;
@@ -899,6 +905,7 @@
       // Set before the address changes: the route change looks for a pending
       // start and would otherwise begin one of its own.
       pendingStart = choice;
+      draftPermissions = choice.permissions ?? null;
       // Already at the address a draft lives at: nothing to navigate to, and
       // a notice the route carries (a session that no longer exists) stays.
       if (currentRoute.path !== "/") router.navigate("/");
@@ -938,6 +945,16 @@
       refreshUnseenRecoveries();
     });
     return () => channel.close();
+  });
+
+  // The definitions say how a session started here would run, so they are
+  // read again once the security settings saved on this page decide it.
+  onMount(() => {
+    let subscribed = false;
+    const reread = () => { if (subscribed) void refreshScopeModels(); };
+    const unsubscribes = [savedInstallSecurity.subscribe(reread), topicSecuritySaves.subscribe(reread)];
+    subscribed = true;
+    return () => { for (const unsubscribe of unsubscribes) unsubscribe(); };
   });
 
   // Creates a topic and returns its id. Creating a topic is not opening it:
@@ -1023,6 +1040,8 @@
     streamingStore={composerStreamingStore}
     {topicStore}
     {pendingStart}
+    {draftPermissions}
+    onChooseDraftPermissions={(chosen) => (draftPermissions = chosen)}
     onStartSession={(choice) => {
       notFound = false;
       void startSession(choice);
@@ -1051,6 +1070,8 @@
     {settingsRevision}
     onSettingsSaved={refreshModelCatalogueAfterSave}
     />
+
+  <SetupDialog onAnswered={() => void refreshScopeModels()} />
 
   <div class="toasts" aria-live="assertive">
     {#if actionError}

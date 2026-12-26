@@ -68,6 +68,7 @@
     location: "Folder access",
     site: "Website",
     secret: "Secret",
+    resource: "Access",
     unsandboxed: "Outside the sandbox",
     sign_in: "For you to do",
     unrestricted: "Permissions",

@@ -151,7 +151,7 @@ async fn assert_delegation_to_fails_before_child_creation(
         .await
         .expect("list child sessions before delegation failure")
         .len();
-    let error = match GatewayDelegationHandler::new(state.clone())
+    let error = match GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             target_agent_id,
             "This must not start",
@@ -249,7 +249,7 @@ async fn delegated_setup_refusal_is_recorded_under_the_sender_session() {
     );
     state.fail_next_dispatcher_builds(1);
 
-    let result = GatewayDelegationHandler::new(state.clone())
+    let result = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "agent-b",
             "This must not start",
@@ -796,13 +796,13 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         .expect("list delegated tool calls");
     assert_eq!(child_tool_calls.len(), 1);
     assert_eq!(child_tool_calls[0].tool, "shell");
-    assert_eq!(child_tool_calls[0].status.as_deref(), Some("error"));
+    assert_eq!(child_tool_calls[0].status.as_deref(), Some("refused"));
     assert!(
         child_tool_calls[0]
             .result
             .as_deref()
-            .is_some_and(|result| result.contains("not permitted")),
-        "the inherited-bound tool call should leave a denied audit record: {child_tool_calls:?}"
+            .is_some_and(|result| result.contains("tool:shell")),
+        "a tool its inherited bounds leave out is refused by name: {child_tool_calls:?}"
     );
 
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -1413,7 +1413,7 @@ async fn workflow_call_tool_bound_survives_delegation_and_child_continuation() {
         None,
     );
 
-    let outcome = GatewayDelegationHandler::new(state.clone())
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "agent-b",
             "complete the delegated work",
@@ -1553,7 +1553,7 @@ async fn delegated_skill_selection_is_carried_by_the_composition_once() {
         swage_home.path().to_path_buf(),
     );
 
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "agent-b",
             "carry the composition",
@@ -1596,7 +1596,7 @@ async fn delegated_skill_selection_is_carried_by_the_composition_once() {
 #[tokio::test]
 async fn delegation_rejects_missing_sender_turn_lineage() {
     let (state, _) = make_state_with_session(vec![]).await;
-    let handler = GatewayDelegationHandler::new(state);
+    let handler = GatewayDelegationHandler::unlimited_for_tests(state);
     let missing_turn_id = Uuid::new_v4();
 
     let error = handler
@@ -1707,6 +1707,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         None,
         None,
         crate::work_behind::Behind::NOTHING,
+        None,
     );
 
     let thread = ThreadStore::create(
@@ -1940,7 +1941,7 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
     );
 
     let delegate = |call_id: &'static str| {
-        let handler = GatewayDelegationHandler::new(state.clone());
+        let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
         async move {
             let outcome = handler
                 .handle_delegation(
@@ -2085,7 +2086,7 @@ async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
         .await
         .unwrap();
 
-    GatewayDelegationHandler::new(fixture.state.clone())
+    GatewayDelegationHandler::unlimited_for_tests(fixture.state.clone())
         .handle_delegation(
             "a",
             "Report the open channels",

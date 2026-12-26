@@ -76,7 +76,8 @@ export function scriptTrouble(schedule: Schedule): string | null {
   const unchanged =
     last.script.command === script.command &&
     last.script.then === script.then &&
-    (last.script.timeout_secs ?? null) === (script.timeout_secs ?? null);
+    (last.script.timeout_secs ?? null) === (script.timeout_secs ?? null) &&
+    (last.script.needs ?? []).join("\n") === (script.needs ?? []).join("\n");
   return unchanged ? (last.problem ?? "It recorded no reason.") : null;
 }
 

@@ -407,6 +407,7 @@ async fn operator_skill_workflow_runs_by_name_and_authored_source_shadows_it() {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("authored shadow");
@@ -463,6 +464,7 @@ async fn an_agent_lists_and_reads_the_script_its_own_skill_carries() {
         agent_id: AGENT_ID.into(),
         policy: None,
         turn_id: None,
+        access: None,
     });
 
     let mut read = Vec::new();

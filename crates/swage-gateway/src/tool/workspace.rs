@@ -379,6 +379,20 @@ fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
+/// The question whether a turn may use a location, as the person reads it:
+/// what it holds that they should know is said beneath.
+pub(crate) fn location_question(
+    ctx: &dyn ToolContext,
+    path: &Path,
+    access: LocationAccess,
+) -> String {
+    let question = format!("Approval required to {access} location: {}", path.display());
+    match private_place_note(path, &private_places(ctx)) {
+        Some(holds) => format!("{question}\n\n{holds}"),
+        None => question,
+    }
+}
+
 pub fn location_approval_error(
     tool_name: &str,
     ctx: &dyn ToolContext,
@@ -434,8 +448,25 @@ pub fn resolve_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
+    resolve_existing_path(ctx, requested, LocationAccess::Read)
+}
+
+/// As [`resolve_context_path`], for a file about to be changed: a folder the
+/// run took for reading alone does not reach it.
+pub(crate) fn resolve_context_path_to_change(
+    ctx: &dyn ToolContext,
+    requested: &str,
+) -> Result<ResolvedToolPath, String> {
+    resolve_existing_path(ctx, requested, LocationAccess::Write)
+}
+
+fn resolve_existing_path(
+    ctx: &dyn ToolContext,
+    requested: &str,
+    access: LocationAccess,
+) -> Result<ResolvedToolPath, String> {
     let working_directory = granted_root(ctx, ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, access)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -446,7 +477,10 @@ pub fn resolve_context_path(
     let mut last_error = None;
     for root in allowed_roots {
         match validate_path(&root, &candidate) {
-            Ok(path) if !hidden_from(&root, &path, &private) => {
+            Ok(path)
+                if !hidden_from(&root, &path, &private)
+                    && !beyond_programs_files(ctx, &root, &path, access) =>
+            {
                 return Ok(ResolvedToolPath { root, path });
             }
             Ok(path) => {
@@ -464,8 +498,9 @@ pub fn resolve_new_context_path(
     ctx: &dyn ToolContext,
     requested: &str,
 ) -> Result<ResolvedToolPath, String> {
+    let access = LocationAccess::Write;
     let working_directory = granted_root(ctx, ctx.working_directory())?;
-    let allowed_roots = context_roots(ctx)?;
+    let allowed_roots = context_roots(ctx, access)?;
 
     let candidate = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
@@ -476,7 +511,10 @@ pub fn resolve_new_context_path(
     let mut last_error = None;
     for root in allowed_roots {
         match validate_new_path(&root, &candidate) {
-            Ok(path) if !hidden_from(&root, &path, &private) => {
+            Ok(path)
+                if !hidden_from(&root, &path, &private)
+                    && !beyond_programs_files(ctx, &root, &path, access) =>
+            {
                 return Ok(ResolvedToolPath { root, path });
             }
             Ok(path) => {
@@ -622,6 +660,54 @@ fn require_attachment_write_access(
     Ok(())
 }
 
+/// The paths a native file tool's call would write to, as it names them.
+fn native_write_paths<'a>(tool_name: &str, params: &'a Value) -> Result<Vec<&'a str>, ToolError> {
+    match tool_name {
+        "file_write" => Ok(params["path"].as_str().into_iter().collect()),
+        "file_edit" => params["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| super::file_edit::parse_change_path(change, tool_name))
+            .collect(),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Refuses a native file mutation in a folder `held`, the account of a run
+/// whose work came with limits, does not have for writing, as one outside
+/// every folder the call may work in is refused: by asking for it. `opened`
+/// are the folders opened to this call since the run began.
+pub(crate) fn require_open_for_writing(
+    held: &swage_tool::run_access::RunAccess,
+    opened: &[PathBuf],
+    tool_name: &str,
+    params: &Value,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    use swage_protocol::client::resource::{Resource, Standing};
+    for requested in native_write_paths(tool_name, params)? {
+        let Some(path) = resolve_request(ctx, requested) else {
+            // The tool says itself what is wrong with the path.
+            continue;
+        };
+        let open = opened.iter().any(|folder| path.starts_with(folder))
+            || path.to_str().is_some_and(|path| {
+                held.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+            });
+        if !open {
+            return Err(location_approval_error(
+                tool_name,
+                ctx,
+                requested,
+                LocationAccess::Write,
+                false,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks attachment access before native file mutations leave the gateway.
 /// Device paths outside gateway attachments remain governed by the device.
 /// A refusal says that the call did not run, as
@@ -643,16 +729,7 @@ async fn native_file_write_access(
     ctx: &dyn ToolContext,
     device_owned: bool,
 ) -> Result<(), ToolError> {
-    let paths: Vec<&str> = match tool_name {
-        "file_write" => params["path"].as_str().into_iter().collect(),
-        "file_edit" => params["changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|change| super::file_edit::parse_change_path(change, tool_name))
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Ok(()),
-    };
+    let paths = native_write_paths(tool_name, params)?;
     if paths.is_empty() {
         return Ok(());
     }
@@ -961,9 +1038,47 @@ fn normalise_path(path: &Path) -> PathBuf {
     stack.iter().collect()
 }
 
-fn context_roots(ctx: &dyn ToolContext) -> Result<Vec<PathBuf>, String> {
+/// What the turn took or was allowed since it began, where the context is a
+/// gateway's.
+fn taken_places(ctx: &dyn ToolContext) -> &[(PathBuf, LocationAccess)] {
+    ctx.as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .map_or(&[], |gateway| gateway.taken_places.as_slice())
+}
+
+/// Whether `path` is one of the person's own files, and `root` the home
+/// folder the run was given: that opens what programs keep there
+/// (`run_access::programs_keep`), a file directly in it among them. The home
+/// folder is an allowed path, which is open whole, only where the person
+/// attached it.
+fn beyond_programs_files(
+    ctx: &dyn ToolContext,
+    root: &Path,
+    path: &Path,
+    access: LocationAccess,
+) -> bool {
+    access == LocationAccess::Write
+        && !ctx.allowed_paths().iter().any(|allowed| allowed == root)
+        && ctx.working_directory() != root
+        && crate::turn::home_folder().is_some_and(|home| {
+            root == home
+                && path.parent() != Some(root)
+                && !swage_tool::run_access::programs_keep(&home, path)
+        })
+}
+
+/// The path `path` comes to where the end of it does not exist yet.
+pub(crate) fn resolve_missing(path: &Path) -> Option<PathBuf> {
+    resolve_existing_prefix(&normalise_path(path), &path.to_string_lossy()).ok()
+}
+
+fn context_roots(ctx: &dyn ToolContext, access: LocationAccess) -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![granted_root(ctx, ctx.working_directory())?];
-    for path in ctx.allowed_paths() {
+    let taken = taken_places(ctx)
+        .iter()
+        .filter(|(_, taken)| taken.includes(access))
+        .map(|(path, _)| path);
+    for path in ctx.allowed_paths().iter().chain(taken) {
         if leads_away(ctx, path).is_some() {
             continue;
         }

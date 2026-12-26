@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use swage_protocol::client::{permission::PermissionPreset, question::LocationAccess};
+
+use serde::{Deserialize, Serialize};
+use swage_protocol::client::question::LocationAccess;
 
 /// An attachment's declared access. Trust controls its grants. A read-only
 /// attachment also limits writes reached through another grant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspacePathAccess {
     pub path: PathBuf,
     pub is_trusted: bool,
@@ -49,7 +51,7 @@ impl<'a> FilesystemAuthority<'a> {
     /// Resolve both levels at every change of authority. A read answer below
     /// a writable root keeps the write. A read-only attachment can restrict
     /// that root, a child within it, or an independent mount deeper inside it.
-    pub fn sandbox_mounts(&self, preset: PermissionPreset) -> BTreeMap<&'a Path, LocationAccess> {
+    pub fn sandbox_mounts(&self) -> BTreeMap<&'a Path, LocationAccess> {
         let roots = self
             .attachments
             .iter()
@@ -58,17 +60,14 @@ impl<'a> FilesystemAuthority<'a> {
             .chain(self.remembered.iter().map(|(path, _)| path.as_path()))
             .chain(self.writable_roots.iter().map(PathBuf::as_path));
         roots
-            .filter_map(|path| {
-                self.sandbox_access(path, preset)
-                    .map(|access| (path, access))
-            })
+            .filter_map(|path| self.sandbox_access(path).map(|access| (path, access)))
             .collect()
     }
 
     /// Access at one mount point, including the command's working directory.
-    pub fn sandbox_access(&self, path: &Path, preset: PermissionPreset) -> Option<LocationAccess> {
+    pub fn sandbox_access(&self, path: &Path) -> Option<LocationAccess> {
         let granted = |access| matches!(self.resolve(path, access), LocationDecision::Granted(_));
-        if preset.allows_changes() && granted(LocationAccess::Write) {
+        if granted(LocationAccess::Write) {
             Some(LocationAccess::Write)
         } else if granted(LocationAccess::Read) {
             Some(LocationAccess::Read)
@@ -151,16 +150,10 @@ mod tests {
             masked_paths: &[],
         };
 
-        let mounts = authority.sandbox_mounts(PermissionPreset::Workspace);
+        let mounts = authority.sandbox_mounts();
         assert_eq!(mounts[packages.as_path()], Write);
         assert_eq!(mounts[reference.as_path()], Read);
         assert_eq!(mounts[output.as_path()], Read);
-        assert!(
-            authority
-                .sandbox_mounts(PermissionPreset::ReadOnly)
-                .values()
-                .all(|access| *access == Read)
-        );
     }
 
     #[test]

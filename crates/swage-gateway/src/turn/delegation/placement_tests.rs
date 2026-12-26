@@ -123,7 +123,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
     )
     .await;
 
-    let outcome = GatewayDelegationHandler::new(state.clone())
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "agent-b",
             "Exercise read-only placement",
@@ -301,7 +301,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
 
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "agent-b",
             "Delegate once more",
@@ -360,7 +360,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .expect("list nested tool calls");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].tool, "file_write");
-    assert_eq!(calls[0].status.as_deref(), Some("error"));
+    assert_eq!(calls[0].status.as_deref(), Some("refused"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -479,7 +479,7 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
 
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "agent-b",
             "Delegate once more",
@@ -644,7 +644,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     let wait_worktree = worktree_root
         .join(wait_owner_id.to_string())
         .join("worker-0");
-    let wait_outcome = GatewayDelegationHandler::new(state.clone())
+    let wait_outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Write only in an isolated worktree and wait",
@@ -689,7 +689,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
 
     storage.require_result_working_directory();
-    let outcome = GatewayDelegationHandler::new(state.clone())
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Write only in an isolated worktree",
@@ -797,7 +797,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         !repo.join("delegated-marker").exists(),
         "delegate writes must not touch the source repository"
     );
-    let failed_outcome = GatewayDelegationHandler::new(state.clone())
+    let failed_outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Fail after isolated worktree placement",
@@ -939,7 +939,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
         None,
         root.path().to_path_buf(),
     );
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "delegate",
             "work in the selected workspace",
@@ -1061,7 +1061,7 @@ async fn a_placement_replaced_by_a_link_is_not_handed_to_another_worker() {
         |call: &'static str,
          cwd: Option<String>,
          isolation: Option<swage_protocol::client::workflow::WorkerIsolation>| {
-            let handler = GatewayDelegationHandler::new(state.clone());
+            let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
             async move {
                 handler
                     .handle_delegation(

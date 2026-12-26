@@ -4,6 +4,7 @@
 // All functions throw on HTTP errors so callers can handle failures uniformly.
 
 import type {
+  ChosenPermissions,
   ConversationSummary,
   ConversationDetail,
   ConversationResponse,
@@ -46,11 +47,15 @@ export async function createConversation(
   selectedModelId?: string | null,
   agentId?: string | null,
   effort?: Effort | null,
+  permissions?: ChosenPermissions | null,
 ): Promise<ConversationResponse> {
   const body: CreateConversationRequest = {
     ...(selectedModelId ? { selected_model_id: selectedModelId } : {}),
     ...(agentId ? { agent_id: agentId } : {}),
     ...(effort ? { effort } : {}),
+    ...(permissions ? { permission_preset: permissions.preset } : {}),
+    ...(permissions?.ask_before_changes ? { ask_before_changes: true } : {}),
+    ...(permissions?.confirmed ? { permission_preset_confirmed: true } : {}),
   };
   const payload = Object.keys(body).length > 0 ? body : undefined;
   return topicId

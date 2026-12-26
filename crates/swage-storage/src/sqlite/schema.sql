@@ -18,6 +18,10 @@ CREATE TABLE turn_queue (
     requested_model TEXT,
     turn_options TEXT,
     skill_names TEXT NOT NULL DEFAULT '[]',
+    -- What the run that handed on this work could use, as a `RunAccess`.
+    -- NULL where a person sent it. Every table that keeps work for a later
+    -- turn has this column, and the turn that does the work takes it.
+    limits_handed_on_json TEXT,
     UNIQUE (session_id, seq)
 );
 
@@ -102,6 +106,9 @@ CREATE TABLE sessions (
     origin_source_id TEXT,
     archived_at TEXT,
     permission_preset TEXT,
+    -- Whether what the session's agent would change waits for the person's
+    -- yes. Taken with the preset, and says nothing while there is none.
+    ask_before_changes INTEGER NOT NULL DEFAULT 0 CHECK (ask_before_changes IN (0, 1)),
     -- A model chosen for the session by a name that was no one model's:
     -- an alias no offered model had, or one that several had. It is kept as
     -- it was given, for the person to read, and is never looked up in the
@@ -161,6 +168,7 @@ CREATE TABLE schedules (
     gate_model     TEXT,
     gate_criteria  TEXT,
     gate_observations TEXT,
+    limits_handed_on_json TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
     next_run_at    TEXT,
@@ -255,7 +263,8 @@ CREATE TABLE turns (
     -- Provider refusals and truncated replies have their own transcript accounts.
     provider_ending_reason TEXT,
     branch_source_turn_id TEXT,
-    step_failure_notices TEXT NOT NULL DEFAULT '[]'
+    step_failure_notices TEXT NOT NULL DEFAULT '[]',
+    limits_handed_on_json TEXT
 );
 
 CREATE INDEX idx_turns_thread_id ON turns(thread_id);
@@ -508,6 +517,7 @@ CREATE TABLE workflow_scripts (
     delivery_grant_json TEXT,
     captured_sources_grant INTEGER NOT NULL DEFAULT 0,
     authoring_session_id TEXT,
+    limits_handed_on_json TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     UNIQUE (topic_id, name)
@@ -1367,7 +1377,8 @@ CREATE TABLE "workflow_runs" (
     -- of { detected_at, run_state } entries written by the boot that
     -- found it running or parked with no gateway alive to serve it.
     interruptions_json   TEXT NOT NULL DEFAULT '[]',
-    dispatching_session_id TEXT
+    dispatching_session_id TEXT,
+    limits_handed_on_json TEXT
 );
 
 CREATE INDEX idx_workflow_runs_topic_created

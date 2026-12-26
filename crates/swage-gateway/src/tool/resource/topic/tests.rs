@@ -7,7 +7,7 @@ use swage_protocol::client::permission::PermissionPreset;
 use swage_tool::session_policy::{CallEffect, SessionPolicy, TurnAttendance, TurnCallPolicy};
 
 use super::super::tests::{
-    asked_about_and_refused_when_read_only, context, resource_tool, sqlite_state_with_session,
+    asked_about_and_explained_unasked, context, resource_tool, sqlite_state_with_session,
     told_to_read_settings_again,
 };
 
@@ -45,8 +45,8 @@ fn an_operation_that_goes_past_the_sandbox_admits() {
 }
 
 #[test]
-fn listing_folders_is_asked_about_and_refused_in_a_read_only_session() {
-    asked_about_and_refused_when_read_only("topic", "list_directories");
+fn listing_folders_is_asked_about_and_explained_unasked() {
+    asked_about_and_explained_unasked("topic", "list_directories");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -482,6 +482,7 @@ async fn a_place_a_folder_leads_to_waits_for_somebody_to_accept_it() {
         let context = context(&state, session_id).with_call_policy(Some(TurnCallPolicy {
             session: SessionPolicy {
                 preset: PermissionPreset::Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,

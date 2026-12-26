@@ -6,6 +6,7 @@
 import { fromStore, get, writable } from "svelte/store";
 
 import type {
+  ChosenPermissions,
   ConversationBranch,
   ConversationSummary,
   ConversationDetail,
@@ -71,6 +72,7 @@ export interface ConversationStore {
     agentId?: string | null,
     effort?: Effort | null,
     shouldInstall?: () => boolean,
+    permissions?: ChosenPermissions | null,
   ): Promise<void>;
   /**
    * Deletes the conversation, resolving once it is gone. What the gateway
@@ -759,10 +761,10 @@ export function createConversationStore(
       }
     },
 
-    async createConversation(topicId, selectedModelId, agentId, effort, shouldInstall) {
+    async createConversation(topicId, selectedModelId, agentId, effort, shouldInstall, permissions) {
       // No topic means the general scope: the gateway creates the session
       // there and reports no topic on it.
-      const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort);
+      const resp = await api.createConversation(topicId ?? null, selectedModelId, agentId, effort, permissions);
       askSessionEffort(resp.id)(resp.effort ?? null);
       if (shouldInstall && !shouldInstall()) return;
 

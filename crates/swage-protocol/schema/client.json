@@ -74,6 +74,24 @@
         }
       ]
     },
+    "AnswerSetupRequest": {
+      "additionalProperties": false,
+      "description": "The person's answer to what a new install asks.",
+      "properties": {
+        "permission_preset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionPreset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How agents run in new sessions from now on. Absent where the person\nskipped the question, which writes what was offered first."
+        }
+      },
+      "type": "object"
+    },
     "AnswerWorkflowRunHoldRequest": {
       "properties": {
         "hold_id": {
@@ -2369,6 +2387,10 @@
           "description": "The agent definition the session runs under.",
           "type": "string"
         },
+        "ask_before_changes": {
+          "description": "Whether what the session's agent would change waits for the person's\nyes.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -2446,6 +2468,7 @@
         "agent_id",
         "agent_display_name",
         "permission_preset",
+        "ask_before_changes",
         "created_at",
         "last_activity",
         "root_thread_id",
@@ -2549,6 +2572,10 @@
           "description": "The agent definition the session runs under.",
           "type": "string"
         },
+        "ask_before_changes": {
+          "description": "Whether what the session's agent would change waits for the person's\nyes.",
+          "type": "boolean"
+        },
         "created_at": {
           "format": "date-time",
           "type": "string"
@@ -2596,6 +2623,7 @@
         "agent_id",
         "agent_display_name",
         "permission_preset",
+        "ask_before_changes",
         "created_at",
         "last_activity"
       ],
@@ -2824,11 +2852,18 @@
     },
     "CreateConversationRequest": {
       "additionalProperties": false,
-      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.",
+      "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.\n\nAn absent `permission_preset` starts the session under the one its topic,\nor the install, gives, and so does an absent `ask_before_changes`, save\nthat a preset named without it starts the session with nothing waiting. An\nagent may name nothing freer than the conversation it calls from.",
       "properties": {
         "agent_id": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "ask_before_changes": {
+          "description": "Whether each change the session's agent would make waits for the\nperson's yes, from its first turn. In a turn nobody attends, such a\nchange is refused.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -2841,6 +2876,21 @@
               "type": "null"
             }
           ]
+        },
+        "permission_preset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionPreset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How freely the session's agent runs, from its first turn. From the\nleast free: `workspace`, `takes_what_it_needs`,\n`unrestricted_but_asks`, `unrestricted`."
+        },
+        "permission_preset_confirmed": {
+          "description": "Whether the person has confirmed a `permission_preset` that a switch\nwould ask them to confirm. Without it the session starts under its\ntopic's or the install's, and the change waits on the question a\nswitch asks. An agent leaves it out: it can name no preset that the\nperson would have to confirm.",
+          "type": "boolean"
         },
         "selected_model_id": {
           "type": [
@@ -3863,6 +3913,17 @@
           "description": "Whether the picker offers it for a new session; a platform agent that\nruns only where the platform runs it is listed but not offered.",
           "type": "boolean"
         },
+        "session_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How a session started as this agent here runs. Absent where its\nconfiguration cannot be read."
+        },
         "skills": {
           "items": {
             "type": "string"
@@ -3934,6 +3995,17 @@
           "$ref": "#/$defs/AccessGateMode",
           "description": "How a binding beyond loopback gates requests; loopback is never gated."
         },
+        "ask_before_changes": {
+          "description": "Whether what an agent would change in a new session in the scope\nwaits for the person's yes.",
+          "type": "boolean"
+        },
+        "browser_hosts": {
+          "description": "The sites an agent's browser opens without the person being asked,\neach a host exactly as an address names it, on a private network or\nthis machine included. The gateway's own address is refused whatever\nis listed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "egress_hosts": {
           "description": "The hosts a sandboxed command reaches without the request judge being\nasked, each an exact host or `*.suffix`. Read only while\n`sandbox_network` is `proxy`.",
           "items": {
@@ -3960,7 +4032,7 @@
           "description": "The preset a new session in the scope starts under."
         },
         "questions_skipped": {
-          "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, while the grants still decide every\ncall.",
+          "description": "Whether `dangerously_skip_permissions` is set for the scope or the\ngateway: questions are skipped, and what waited for a yes is had\nwithout one. A tool denied by name stays denied.",
           "type": "boolean"
         },
         "require_approval": {
@@ -3984,9 +4056,11 @@
         "require_approval",
         "access_gate",
         "permission_preset",
+        "ask_before_changes",
         "questions_skipped",
         "local_sockets",
         "egress_hosts",
+        "browser_hosts",
         "environment_passthrough"
       ],
       "type": "object"
@@ -5132,6 +5206,33 @@
         "version",
         "retrieved_at",
         "passage"
+      ],
+      "type": "object"
+    },
+    "LackedResource": {
+      "description": "One resource a call lacked.",
+      "properties": {
+        "because": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefusedBecause"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The resource's name, as a call names it.",
+          "type": "string"
+        },
+        "standing": {
+          "$ref": "#/$defs/Standing"
+        }
+      },
+      "required": [
+        "name",
+        "standing"
       ],
       "type": "object"
     },
@@ -6852,16 +6953,21 @@
       ]
     },
     "PermissionPreset": {
-      "description": "How much a session asks before it acts, and how it is confined.",
+      "description": "How freely an agent runs.\n\n`Workspace` is the default for ever, because it is what a setting nobody\nwrote has always meant: a release that starts new installs on another way\nwrites that way into their configuration, so an install that upgrades\nkeeps what it had.",
       "oneOf": [
         {
           "const": "workspace",
-          "description": "Works inside its granted locations without asking, sandboxed; asks\nat the boundary.",
+          "description": "Only what the person gave it. It cannot take more; it can ask.",
           "type": "string"
         },
         {
-          "const": "read_only",
-          "description": "Reads, searches and browses; refuses to act, and asks nothing.",
+          "const": "takes_what_it_needs",
+          "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted_but_asks",
+          "description": "Everything, with nobody asked but for what waits for a yes.",
           "type": "string"
         },
         {
@@ -6877,8 +6983,23 @@
         {
           "description": "The preset the session now runs under.",
           "properties": {
+            "ask_before_changes": {
+              "description": "Whether what the agent would change waits for the person's yes.",
+              "type": "boolean"
+            },
             "preset": {
               "$ref": "#/$defs/PermissionPreset"
+            },
+            "program": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SelfConfiningProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The program the session's model runs in, where that one confines\ncommands of its own."
             },
             "status": {
               "const": "current",
@@ -6887,7 +7008,8 @@
           },
           "required": [
             "status",
-            "preset"
+            "preset",
+            "ask_before_changes"
           ],
           "type": "object"
         },
@@ -6897,6 +7019,14 @@
             "approval_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "ask_before_changes": {
+              "description": "What `ask_before_changes` is then.",
+              "type": "boolean"
+            },
+            "current_ask_before_changes": {
+              "description": "Whether what the agent would change waits for a yes meanwhile.",
+              "type": "boolean"
             },
             "current_preset": {
               "$ref": "#/$defs/PermissionPreset",
@@ -6926,7 +7056,9 @@
           "required": [
             "status",
             "current_preset",
+            "current_ask_before_changes",
             "preset",
+            "ask_before_changes",
             "approval_id",
             "subject",
             "offered",
@@ -8708,6 +8840,23 @@
           "type": "object"
         },
         {
+          "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+          "properties": {
+            "kind": {
+              "const": "resource",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
           "properties": {
             "kind": {
@@ -9174,6 +9323,36 @@
       ],
       "type": "object"
     },
+    "RefusedBecause": {
+      "description": "Why a resource that was named is not open, where the standing alone does\nnot say.",
+      "oneOf": [
+        {
+          "const": "declined",
+          "description": "The person was asked and said no.",
+          "type": "string"
+        },
+        {
+          "const": "unanswered",
+          "description": "The person was asked and the question ended with no answer.",
+          "type": "string"
+        },
+        {
+          "const": "nobody_to_ask",
+          "description": "It waits for a yes and this run has nobody to put the question to.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "There is no such thing on that machine.",
+          "type": "string"
+        },
+        {
+          "const": "not_offered",
+          "description": "Nothing opens this kind of thing to a run by its name, or not on the\nmachine named.",
+          "type": "string"
+        }
+      ]
+    },
     "RelaxedCheck": {
       "description": "One check standing below the shipped default, and where it was relaxed.",
       "properties": {
@@ -9505,6 +9684,193 @@
       ],
       "type": "object"
     },
+    "Resource": {
+      "description": "One thing an agent could use, on the machine that has it.",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ResourceItem"
+        },
+        "machine": {
+          "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "ResourceItem": {
+      "description": "The kinds of thing an agent could use.",
+      "oneOf": [
+        {
+          "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "folder",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool, by the name it is registered under.",
+          "properties": {
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stored login, by the name the person gave it.",
+          "properties": {
+            "kind": {
+              "const": "login",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something a person can change in Swage.",
+          "properties": {
+            "kind": {
+              "const": "setting",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+          "properties": {
+            "kind": {
+              "const": "local_service",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Administrator rights.",
+          "properties": {
+            "kind": {
+              "const": "administrator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running something where Swage's limits do not hold it.",
+          "properties": {
+            "kind": {
+              "const": "unconfined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ResourceRefusal": {
+      "description": "What a call was refused, in the one form a refusal takes whichever tool\nran into it: the whole of a call's error where nothing ran, and the\n`refused` field of a result where a command ran and was stopped at\nsomething.",
+      "properties": {
+        "lacks": {
+          "description": "What the call lacked. Empty where a command was stopped by a limit of\nSwage's and its own complaint does not say at what.",
+          "items": {
+            "$ref": "#/$defs/LackedResource"
+          },
+          "type": "array"
+        },
+        "name_in": {
+          "description": "The call parameter that names more, where the tool takes one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open": {
+          "description": "The names of what is open to the run now, of the kinds it lacked.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "lacks",
+        "open"
+      ],
+      "type": "object"
+    },
     "RestartStatusResponse": {
       "properties": {
         "can_restart": {
@@ -9766,6 +10132,21 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "ask_before_changes": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "browser_hosts": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "egress_hosts": {
           "items": {
@@ -10393,6 +10774,13 @@
           "description": "The script, as `sh` reads it.",
           "type": "string"
         },
+        "needs": {
+          "description": "What the script needs that its agent does not have, each thing by its\nname, such as `folder:/srv/notes`. A script has no model behind it to\nname what it lacks, so it is named here once, and each run asks for it\nbefore the script starts. A run that cannot have one of them fails\nwith none of the script run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "then": {
           "$ref": "#/$defs/ScriptFollowUp",
           "description": "What a script that ends well leads to."
@@ -10854,7 +11242,7 @@
         },
         {
           "const": "session_preset",
-          "description": "The preset a new session starts under: workspace asks at the\nboundary and runs sandboxed.",
+          "description": "The preset a new session starts under, relaxed where it is freer than\nthe one a new install starts on.",
           "type": "string"
         },
         {
@@ -10883,6 +11271,23 @@
             }
           ],
           "description": "Install scope only; a topic's request carrying it is refused."
+        },
+        "ask_before_changes": {
+          "description": "Where this is absent and `permission_preset` is not, the scope's\npreset stands alone and nothing waits.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "browser_hosts": {
+          "description": "Replaces the list the scope beneath gives.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "egress_hosts": {
           "description": "Replaces the list the scope beneath gives.",
@@ -10976,6 +11381,21 @@
         "relaxed"
       ],
       "type": "object"
+    },
+    "SelfConfiningProgram": {
+      "description": "A program installed on Swage's computer that runs the session's model and\ncarries out commands of its own, which its sandbox confines and not\nSwage's.",
+      "oneOf": [
+        {
+          "const": "codex",
+          "description": "Told every limit of the session's, and holds its commands to them.\nThey have no network unless the session has no limits.",
+          "type": "string"
+        },
+        {
+          "const": "antigravity",
+          "description": "Told which folders its commands may change, and nothing of the\nprivate places or the network.",
+          "type": "string"
+        }
+      ]
     },
     "SendMessageRequest": {
       "properties": {
@@ -12668,6 +13088,29 @@
         }
       ]
     },
+    "SessionStart": {
+      "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
+      "properties": {
+        "ask_before_changes": {
+          "description": "Whether what its agent would change then waits for the person's yes.",
+          "type": "boolean"
+        },
+        "permission_preset": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "The preset it starts under where the request names none."
+        },
+        "sandbox_enabled": {
+          "description": "Whether its commands are to run in the sandbox. A preset holds\ncommands to no limit where they do not.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "permission_preset",
+        "ask_before_changes",
+        "sandbox_enabled"
+      ],
+      "type": "object"
+    },
     "SessionsConfig": {
       "additionalProperties": false,
       "description": "Session list housekeeping and delegation bounds.",
@@ -13048,6 +13491,24 @@
         }
       ]
     },
+    "SetupResponse": {
+      "description": "Whether a new install still waits for the person to say how its agents\nrun, and what is offered them first.",
+      "properties": {
+        "offered_first": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "Offered first and already chosen, and what skipping the question\nwrites ([`PermissionPreset::NEW_INSTALL`])."
+        },
+        "waiting": {
+          "description": "Whether nobody has answered yet. Never so for an install that was in\nuse before it was upgraded, or whose configuration already says.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "waiting",
+        "offered_first"
+      ],
+      "type": "object"
+    },
     "SignInMethod": {
       "enum": [
         "browser",
@@ -13215,6 +13676,31 @@
         "comfortable"
       ],
       "type": "string"
+    },
+    "Standing": {
+      "description": "How a run stands towards one resource, freest first.",
+      "oneOf": [
+        {
+          "const": "has",
+          "description": "The run has it.",
+          "type": "string"
+        },
+        {
+          "const": "can_take",
+          "description": "The run has it as soon as it names it, with nobody asked.",
+          "type": "string"
+        },
+        {
+          "const": "must_ask",
+          "description": "It waits for the person's yes.",
+          "type": "string"
+        },
+        {
+          "const": "cannot_have",
+          "description": "The run cannot have it, and nobody is asked.",
+          "type": "string"
+        }
+      ]
     },
     "StartInlineWorkflowRunRequest": {
       "properties": {
@@ -13881,6 +14367,13 @@
     "SwitchPermissionPresetRequest": {
       "description": "Switch a session's preset. A switch to unrestricted that no remembered\nanswer covers is not made here: the response names the question that\nconfirms it, answered like any other through `/api/approvals`, and the\nswitch is made when the person allows it.",
       "properties": {
+        "ask_before_changes": {
+          "description": "Whether what the agent would change waits for the person's yes after\nthe switch. Absent means it does not.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "preset": {
           "$ref": "#/$defs/PermissionPreset"
         }
@@ -19182,6 +19675,9 @@
     "answer_pending_question": {
       "$ref": "#/$defs/ApprovalDecisionRequest"
     },
+    "answer_setup": {
+      "$ref": "#/$defs/AnswerSetupRequest"
+    },
     "answer_workflow_run_hold_request": {
       "$ref": "#/$defs/AnswerWorkflowRunHoldRequest"
     },
@@ -19476,6 +19972,9 @@
     "reply_control_outcome": {
       "$ref": "#/$defs/ReplyControlOutcome"
     },
+    "resource_refusal": {
+      "$ref": "#/$defs/ResourceRefusal"
+    },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
     },
@@ -19544,6 +20043,9 @@
     },
     "settings_change": {
       "$ref": "#/$defs/SettingsChangeRequest"
+    },
+    "setup": {
+      "$ref": "#/$defs/SetupResponse"
     },
     "skill_list_query": {
       "$ref": "#/$defs/SkillListQuery"
@@ -19831,6 +20333,9 @@
     "set_conversation_effort",
     "conversation_effort",
     "permission_preset",
+    "setup",
+    "answer_setup",
+    "resource_refusal",
     "access_status",
     "host_sandbox",
     "pairing_code",

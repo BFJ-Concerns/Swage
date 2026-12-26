@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
 use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::resource::{RefusedBecause, Resource, ResourceItem, Standing};
+use swage_storage::Decision;
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
-use swage_tool::question::{QuestionError, ToolQuestion};
-use swage_tool::session_policy::{CallEffect, TurnAttendance};
+use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+use swage_tool::session_policy::{CallEffect, TurnAttendance, TurnCallPolicy};
 use swage_tool::tool::SecretDestination;
 
 use crate::browser::{
@@ -23,6 +25,7 @@ use crate::tool::workspace::{
     PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
 };
 use crate::tool_executor::GatewayToolContext;
+use crate::turn::{RecordedCall, TurnAccess, answered};
 
 mod act_definition;
 mod audit;
@@ -82,7 +85,10 @@ impl Tool for BrowserNavigateTool {
          act on it. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
-         so a site the operator has signed in to opens signed in. A snapshot says only what \
+         so a site the operator has signed in to opens signed in. Opening an address asks for its \
+         site: a page on this machine or the person's network, such as a development server, is \
+         opened like any other, and where a site waits for the person's yes, the call asks them \
+         and waits. Swage's own address is never opened. A snapshot says only what \
          an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
          `browser_act` can also return a screenshot of the page under `images`, naming the \
          file it is saved in. For a page that needs no login, script or \
@@ -116,103 +122,72 @@ impl Tool for BrowserNavigateTool {
     }
 }
 
-/// Decide the site a navigation opens under the turn's call policy, as a
-/// location is decided: a site the configuration or an answer the
-/// session keeps allows opens; otherwise the preset decides — an
-/// attended workspace session asks once, through the running call, and
-/// keeps the answer at the scope the person gives it; an unrestricted
-/// session, or one that skips questions, opens it and records that; a
-/// read-only or unattended one refuses. Outside a turn there is no
-/// policy, and only the address's own checks apply. A refusal is an error;
-/// a question to ask is returned for the caller to put.
+/// Decide whether the run opens the site `url` is on. Opening an address is
+/// naming its site, so a run that can take the site has it now, and one that
+/// has to ask puts the question through the running call. Outside a turn
+/// nothing says what may be opened, and only the address's own checks apply.
+/// A refusal is an error; a question to ask is returned for the caller to
+/// put.
 async fn reach_site(
-    browser: &BrowserTurn,
     tool_name: &str,
     url: &str,
     reported_url: &str,
     reported_host: Option<&str>,
+    browser: &BrowserTurn,
     ctx: &dyn ToolContext,
 ) -> Result<SiteReach, ToolError> {
-    use swage_tool::session_policy::Reach;
     let parsed = crate::browser::parse_browser_url(url)?;
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return Ok(SiteReach::Decided);
     };
-    let Some(gateway) = ctx
-        .as_any()
-        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-    else {
+    let Some((access, policy)) = turn_access(ctx) else {
         return Ok(SiteReach::Decided);
     };
-    let Some(policy) = gateway.call_policy() else {
-        return Ok(SiteReach::Decided);
-    };
-    let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
-    let subject = swage_protocol::client::question::QuestionSubject::Site { host: host.clone() };
-    let answered = browser.host_configured(&host)
-        || match (gateway.app_state(), session_id) {
-            (Some(state), Some(session_id)) => {
-                crate::question::SessionAnswers::load(state, Some(session_id), None)
-                    .await
-                    .cover(&subject)
-            }
-            _ => false,
-        };
     let secrets = browser.registered_values();
     let mut reported_host = reported_host.unwrap_or(&host).to_owned();
     let mut reported_url = reported_url.to_owned();
     mask_record_text(&mut reported_host, &secrets);
     mask_record_text(&mut reported_url, &secrets);
-    match policy.session.site(&host, policy.attendance, |_| answered) {
-        Reach::Granted(()) => Ok(SiteReach::Decided),
-        Reach::AllowAndRecord((), _) => {
-            let subject = swage_protocol::client::question::QuestionSubject::Site {
-                host: reported_host.clone(),
-            };
-            use crate::tool_executor::ToolInvocation;
-            use swage_protocol::client::question::QuestionOwner;
-            let owner = match gateway.invocation() {
-                Some(ToolInvocation::Turn(turn_id)) => Some(QuestionOwner::Turn(*turn_id)),
-                Some(ToolInvocation::ReplyAction(action)) => {
-                    Some(QuestionOwner::ReplyAction(action.reference))
-                }
-                None => None,
-            };
-            let recorded = if let Some(owner) = owner {
-                crate::question::record_unanswered_reach(
-                    gateway.storage().as_ref(),
-                    crate::question::UnansweredReach {
-                        session_id,
-                        owner,
-                        tool: tool_name,
-                        parent_call_id: None,
-                        subject: &subject,
-                        reached: format!("open {reported_host}"),
-                        policy: &policy.session,
-                    },
-                )
-                .await
-            } else {
-                false
-            };
-            if recorded {
-                Ok(SiteReach::Decided)
-            } else {
-                Err(ToolError::ExecutionFailed {
-                    name: tool_name.into(),
-                    message: format!(
-                        "opening {reported_host} could not be recorded, so it was not opened"
-                    ),
-                })
-            }
-        }
-        Reach::Ask(_) if reported_host != host => Err(ToolError::ExecutionFailed {
+    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
+    let call = RecordedCall::new(tool_name, ctx);
+    let account = access.now().await;
+    let standing = account.standing(&site(&host));
+    let reported = site(&reported_host);
+    let refuse = async |because, reason: &str| {
+        access
+            .record(&reported, standing, &Decision::Refused(because), &call)
+            .await?;
+        Err(ToolError::ExecutionFailed {
             name: tool_name.into(),
-            message: "The site address contains a secret and cannot be shown for approval".into(),
-        }),
-        Reach::Ask(subject) => Ok(SiteReach::Ask(Box::new(
-            swage_tool::question::ToolQuestion {
-                subject,
+            message: format!("the browser may not open {reported_host}: {reason}"),
+        })
+    };
+    match standing {
+        Standing::Has => {
+            access.note_had(&account, &reported, &call).await?;
+            Ok(SiteReach::Decided)
+        }
+        Standing::MustAsk if !policy.session.skip_questions => {
+            if policy.attendance == TurnAttendance::Unattended {
+                return refuse(
+                    Some(RefusedBecause::NobodyToAsk),
+                    "this site waits for the person's yes, and nobody attends this turn to give it, \
+                     so do what does not need it and say in your reply that it was needed",
+                )
+                .await;
+            }
+            if reported_host != host {
+                return Err(ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: "The site address contains a secret and cannot be shown for approval"
+                        .into(),
+                });
+            }
+            access
+                .record(&reported, standing, &Decision::Asked, &call)
+                .await?;
+            Ok(SiteReach::Ask(Box::new(ToolQuestion {
+                subject: QuestionSubject::Site { host: host.clone() },
                 tool_name: tool_name.into(),
                 arguments: json!({ "url": reported_url }),
                 prompt: format!("Allow the browser to open {host}?"),
@@ -220,13 +195,92 @@ async fn reach_site(
                 timeout_secs: None,
                 timeout_policy: None,
                 under_way: None,
-            },
-        ))),
-        Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
-            name: tool_name.into(),
-            message: format!("{reason}: the browser may not open {reported_host}"),
-        }),
+            })))
+        }
+        Standing::CanTake | Standing::MustAsk => {
+            access
+                .record(&reported, standing, &Decision::Taken, &call)
+                .await?;
+            access.keep(site(&host)).await;
+            Ok(SiteReach::Decided)
+        }
+        Standing::CannotHave => {
+            refuse(
+                None,
+                "the person's settings keep this site from you, and no call opens it",
+            )
+            .await
+        }
     }
+}
+
+/// What the turn that makes a call may use, and the policy its calls are
+/// decided under.
+fn turn_access(ctx: &dyn ToolContext) -> Option<(Arc<TurnAccess>, TurnCallPolicy)> {
+    let gateway = ctx.as_any().downcast_ref::<GatewayToolContext>()?;
+    Some((gateway.access.clone()?, gateway.call_policy()?))
+}
+
+/// Put `question` about a site to the person, and keep what they said: the
+/// record of it, and the site for the rest of the turn where they allowed it.
+async fn ask_for_site(
+    question: ToolQuestion,
+    person: Arc<dyn AskQuestion>,
+    access: Arc<TurnAccess>,
+    call: RecordedCall,
+) -> Result<(), QuestionError> {
+    let site = question.subject.resource();
+    let answer = person.ask(question).await;
+    // The turn ended with the question open, which is what the record says.
+    if matches!(answer, Err(QuestionError::Unavailable)) {
+        return answer.map(drop);
+    }
+    let decision = answered(&answer);
+    if let Some(site) = site {
+        let recorded = access
+            .record(&site, Standing::MustAsk, &decision, &call)
+            .await;
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "an answer about a site could not be recorded, so it opens nothing");
+            return Err(QuestionError::Unavailable);
+        }
+        if answer.is_ok() {
+            access.keep(site).await;
+        }
+    }
+    answer.map(drop)
+}
+
+/// Have `host`, whose page the person just handed back, for the rest of the
+/// turn. Their own work in the conversation has it already, by having been
+/// handed the page; work another agent sent there has it because the page was
+/// handed to that work.
+async fn have_site_handed_back(
+    browser: &BrowserTurn,
+    host: &str,
+    tool_name: &str,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    let Some((access, _)) = turn_access(ctx) else {
+        return Ok(());
+    };
+    let site = |host: &str| Resource::here(ResourceItem::Site { host: host.into() });
+    let standing = access.now().await.standing(&site(host));
+    if matches!(standing, Standing::Has | Standing::CannotHave) {
+        return Ok(());
+    }
+    let mut reported = host.to_owned();
+    mask_record_text(&mut reported, &browser.registered_values());
+    access
+        .record(
+            &site(&reported),
+            standing,
+            &Decision::Allowed(swage_protocol::client::question::AnswerScope::Once),
+            &RecordedCall::new(tool_name, ctx),
+        )
+        .await?;
+    access.keep(site(host)).await;
+    Ok(())
 }
 
 /// Decide a site as a browser action's held request is decided, asking in
@@ -238,9 +292,18 @@ pub(crate) async fn decide_site(
     url: &str,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    match reach_site(browser, tool_name, url, url, None, ctx).await? {
+    match reach_site(tool_name, url, url, None, browser, ctx).await? {
         SiteReach::Decided => Ok(()),
-        SiteReach::Ask(question) => ctx.ask(*question).await.map(drop),
+        SiteReach::Ask(question) => {
+            let (access, _) = turn_access(ctx).expect("a question is a turn's");
+            let person = ctx.questions().expect("somebody to ask");
+            ask_for_site(*question, person, access, RecordedCall::new(tool_name, ctx))
+                .await
+                .map_err(|error| ToolError::ExecutionFailed {
+                    name: tool_name.into(),
+                    message: error.to_string(),
+                })
+        }
     }
 }
 
@@ -248,7 +311,7 @@ pub(crate) async fn decide_site(
 /// before it opens.
 enum SiteReach {
     Decided,
-    Ask(Box<swage_tool::question::ToolQuestion>),
+    Ask(Box<ToolQuestion>),
 }
 
 /// The words a refused site's page is failed with.
@@ -270,11 +333,7 @@ async fn with_site_decisions<T>(
     fresh: bool,
     action: impl AsyncFnOnce(SiteDecisions) -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
-    let policy = ctx
-        .as_any()
-        .downcast_ref::<GatewayToolContext>()
-        .and_then(GatewayToolContext::call_policy);
-    let Some(policy) = policy else {
+    let Some((access, policy)) = turn_access(ctx) else {
         return action(SiteDecisions::Open).await;
     };
     let (asker, mut requests) =
@@ -282,11 +341,11 @@ async fn with_site_decisions<T>(
     let decisions = async {
         while let Some(request) = requests.recv().await {
             let question = match reach_site(
-                browser,
                 tool_name,
                 &request.url,
                 &request.reported_url,
                 Some(&request.reported_host),
+                browser,
                 ctx,
             )
             .await
@@ -309,9 +368,15 @@ async fn with_site_decisions<T>(
             // timer ends the turn, and with it this call, still tells the
             // page that nobody answered, where a dropped request would read
             // as cancelled.
+            let asked = ask_for_site(
+                *question,
+                person,
+                Arc::clone(&access),
+                RecordedCall::new(tool_name, ctx),
+            );
             let answering = tokio::spawn(async move {
-                match person.ask(*question).await {
-                    Ok(_) => request.answer(Ok(())),
+                match asked.await {
+                    Ok(()) => request.answer(Ok(())),
                     Err(QuestionError::Expired) => request.unanswered(),
                     // Nothing is left to answer: the turn was stopped.
                     Err(QuestionError::Unavailable) => drop(request),
@@ -622,6 +687,9 @@ impl Tool for BrowserHandOverTool {
             })
         })?;
         drop(page);
+        if let Some(host) = browser.site_handed_back().await {
+            have_site_handed_back(&browser, &host, self.name(), ctx).await?;
+        }
         let mut record = BrowserAudit::new(self.name(), None, ctx);
         let observation = with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
             browser
@@ -917,6 +985,7 @@ mod tests {
         };
         let policy = SessionPolicy {
             preset: PermissionPreset::Workspace,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -1060,12 +1129,14 @@ mod tests {
             .create_session(swage_storage::fixtures::new_session(general.id))
             .await
             .unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser.allow_hosts = vec!["configured.example".into()];
         let state = crate::state::AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
             Arc::new(crate::test_support::MockProvider::new(vec![]))
                 as Arc<dyn swage_provider::LlmProvider>,
-            swage_config::ResolvedConfig::default(),
+            config,
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),
@@ -1100,19 +1171,30 @@ mod tests {
             let mut base = MockToolContext::new("agent", self.session_id.to_string());
             base.turn_id = Some(uuid::Uuid::new_v4());
             let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
-            GatewayToolContext::new(&base, ws_tx, Arc::clone(&self.storage) as Arc<dyn Storage>)
-                .with_app_state(Some(self.state.clone()))
-                .with_questions(Some(person))
-                .with_call_policy(Some(TurnCallPolicy {
-                    session: SessionPolicy {
-                        preset,
-                        sandbox_enabled: true,
-                        skip_questions: false,
-                        allow_unanswered_unattended: false,
-                    },
-                    attendance,
-                    sandboxed: true,
-                }))
+            let mut context = GatewayToolContext::new(
+                &base,
+                ws_tx,
+                Arc::clone(&self.storage) as Arc<dyn Storage>,
+            )
+            .with_app_state(Some(self.state.clone()))
+            .with_questions(Some(person))
+            .with_call_policy(Some(TurnCallPolicy {
+                session: SessionPolicy {
+                    preset,
+                    ask_before_changes: false,
+                    sandbox_enabled: true,
+                    skip_questions: false,
+                    allow_unanswered_unattended: false,
+                },
+                attendance,
+                sandboxed: true,
+            }));
+            context.access = Some(Arc::new(TurnAccess::for_tests(
+                &self.state,
+                self.session_id,
+                preset,
+            )));
+            context
         }
 
         /// Decide `url` for a call of a turn under `preset`, answering any
@@ -1287,6 +1369,77 @@ mod tests {
         );
     }
 
+    /// Handing the agent a page allows the conversation the site it is on, for
+    /// the person's own work there, whatever the preset. Work another agent
+    /// sent there is asked about it, unless the page was handed to that work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_site_handed_back_opens_unasked_for_the_work_it_was_handed_to() {
+        let fixture = fixture().await;
+        let browser = fixture.tool.browser.as_deref().unwrap();
+        let strict = PermissionPreset::Workspace;
+        let page = fixture.session_id.to_string();
+        let pages = fixture.state.browser_runtime.host().await.unwrap();
+        // The second is on the person's own network.
+        let handed_back = ["example.org", "192.168.1.1"];
+        pages.give_site("elsewhere", handed_back[0].into());
+        let ask = |host: &'static str, limits: crate::turn::Limits| {
+            let person = Arc::new(Person {
+                answer: Err(()),
+                asked: Mutex::new(Vec::new()),
+            });
+            let mut ctx = fixture.call_context(
+                Arc::clone(&person) as Arc<dyn AskQuestion>,
+                strict,
+                TurnAttendance::Attended,
+            );
+            ctx.access = Some(Arc::new(
+                TurnAccess::for_tests(&fixture.state, fixture.session_id, strict).under(limits),
+            ));
+            (ctx, person, format!("https://{host}/a"), host)
+        };
+        let opens = async |(ctx, person, url, host): &(
+            GatewayToolContext,
+            Arc<Person>,
+            String,
+            &'static str,
+        )| {
+            let result = decide_site(browser, "browser_navigate", url, ctx).await;
+            let asked = std::mem::take(&mut *person.asked.lock().unwrap());
+            assert_eq!(
+                asked,
+                if result.is_ok() {
+                    vec![]
+                } else {
+                    vec![site(host)]
+                }
+            );
+            result.is_ok()
+        };
+        let sender = || {
+            crate::turn::Limits::of(swage_tool::run_access::RunAccess {
+                preset: PermissionPreset::Workspace,
+                ..Default::default()
+            })
+        };
+        for host in handed_back {
+            let own = ask(host, crate::turn::Limits::NONE);
+            assert!(!opens(&own).await, "only another conversation has {host}");
+            pages.give_site(&page, host.into());
+            assert!(opens(&own).await, "{host} is the conversation's");
+
+            let sent = ask(host, sender());
+            assert!(!opens(&sent).await, "{host} is not the sender's");
+            have_site_handed_back(browser, host, "browser_hand_over", &sent.0)
+                .await
+                .unwrap();
+            assert!(opens(&sent).await, "{host} was handed to this work");
+            assert!(!opens(&ask(host, sender())).await, "and to no other");
+
+            pages.forget_site(host, Some(&page));
+            assert!(!opens(&own).await, "{host} was forgotten");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_secret_host_is_shown_only_to_site_policy() {
         let fixture = fixture().await;
@@ -1341,7 +1494,7 @@ mod tests {
             .unwrap();
         let event = records
             .iter()
-            .find(|event| event.event_kind == "reach_allowed_unanswered")
+            .find(|event| event.event_kind == "resource_decided")
             .unwrap();
         let recorded = serde_json::to_string(&event.metadata).unwrap();
         assert!(recorded.contains(REDACTED_SECRET), "{recorded}");
@@ -1406,16 +1559,6 @@ mod tests {
         let (result, asked) = fixture
             .decide(
                 "https://news.example/",
-                PermissionPreset::ReadOnly,
-                TurnAttendance::Attended,
-                Ok(AnswerScope::Once),
-            )
-            .await;
-        assert!(result.is_err() && asked.is_empty(), "read-only refuses");
-
-        let (result, asked) = fixture
-            .decide(
-                "https://news.example/",
                 PermissionPreset::Unrestricted,
                 TurnAttendance::Attended,
                 Err(()),
@@ -1431,9 +1574,9 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|event| event.event_kind == "reach_allowed_unanswered")
+            .filter(|event| event.metadata["decision"] == "had")
             .collect::<Vec<_>>();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].metadata["subject"]["host"], "news.example");
+        assert_eq!(recorded[0].metadata["resource"], "site:news.example");
     }
 }

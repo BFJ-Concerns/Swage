@@ -22,11 +22,13 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::Value;
 use swage_core::GatewayError;
+use swage_protocol::client::resource::{Resource, ResourceItem, ResourceRefusal};
 use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_storage::{
     NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScriptFollowUp,
     ScriptResult, ScriptRun, SessionPolicy,
 };
+use swage_tool::run_access::REFUSED;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -35,9 +37,8 @@ use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool::program_output::split_streams;
 use crate::turn::{
-    BuildAuditSubject, CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
+    CommandEnding, CommandPlace, HandedWork, UnattendedCommand, run_unattended_command,
 };
-use crate::work_behind::Behind;
 
 /// The longest script kept. The shell takes a command as one argument, which
 /// Linux holds to 128 KiB.
@@ -97,6 +98,11 @@ pub(super) fn validate_script(script: &ScheduleScript) -> Result<(), GatewayErro
             "the schedule's script can be given from 1 to {MAX_SCRIPT_TIMEOUT_SECS} seconds to \
              run, not {seconds}"
         ));
+    }
+    for name in &script.needs {
+        name.parse::<Resource>().map_err(|error| {
+            GatewayError::ValidationError(format!("what the schedule's script needs: {error}"))
+        })?;
     }
     Ok(())
 }
@@ -188,15 +194,15 @@ impl RunningScripts {
     }
 }
 
-/// Run the schedule's script for `run_id`, record it, and say what it came
-/// to. An error here is a record that could not be written: a script that
-/// went wrong is an outcome.
+/// Run the schedule's script for `run_id`, held to the limits of the run's
+/// `work`, record it, and say what it came to. An error here is a record that could not be
+/// written: a script that went wrong is an outcome.
 pub(super) async fn run_script(
     state: &AppState,
     schedule: &Schedule,
     script: &ScheduleScript,
     run_id: Uuid,
-    behind: &Behind,
+    work: &HandedWork,
 ) -> Result<ScriptOutcome, GatewayError> {
     let mut record = ScriptRun {
         script: script.clone(),
@@ -221,7 +227,7 @@ pub(super) async fn run_script(
     keep(state, run_id, &record).await?;
     super::notify_schedules_changed(state);
 
-    let ending = run_to_its_end(state, schedule, script, &running, behind).await;
+    let ending = run_to_its_end(state, schedule, script, &running, work).await;
     drop(entered);
     let mut judged = judge(script.then, ending);
     // Whoever stopped it was told so, and it may have ended that same moment.
@@ -296,6 +302,18 @@ async fn keep(state: &AppState, run_id: Uuid, record: &ScriptRun) -> Result<(), 
     Ok(())
 }
 
+/// Where what a schedule does with no model involved runs.
+pub(super) fn command_place(schedule: &Schedule) -> CommandPlace {
+    match &schedule.session_policy {
+        SessionPolicy::Fresh { topic_id, agent_id } => CommandPlace::Topic {
+            topic_id: topic_id.expect("stored fresh policy has a scope id"),
+            agent_id: agent_id.clone(),
+            folder: schedule.id,
+        },
+        SessionPolicy::Continuation { session_id } => CommandPlace::Session(*session_id),
+    }
+}
+
 /// Run the script until it ends, is stopped, or its run is gone with the
 /// schedule it belonged to.
 async fn run_to_its_end(
@@ -303,17 +321,10 @@ async fn run_to_its_end(
     schedule: &Schedule,
     script: &ScheduleScript,
     running: &RunningScript,
-    behind: &Behind,
+    work: &HandedWork,
 ) -> Result<CommandEnding, GatewayError> {
     let RunningScript { run_id, stop, .. } = running;
-    let place = match &schedule.session_policy {
-        SessionPolicy::Fresh { topic_id, agent_id } => CommandPlace::Topic {
-            topic_id: topic_id.expect("stored fresh policy has a scope id"),
-            agent_id: agent_id.clone(),
-            folder: schedule.id,
-        },
-        SessionPolicy::Continuation { session_id } => CommandPlace::Session(*session_id),
-    };
+    let place = command_place(schedule);
     let mut command = crate::heap_future::build(|| {
         run_unattended_command(
             state,
@@ -321,8 +332,9 @@ async fn run_to_its_end(
             UnattendedCommand {
                 command: &script.command,
                 timeout_secs: script.timeout_secs,
-                asked_for_by: BuildAuditSubject::ScheduleRun(*run_id),
-                behind,
+                needs: &script.needs,
+                schedule_run: *run_id,
+                work,
                 called: "scheduled script",
             },
             stop,
@@ -390,7 +402,14 @@ fn judge(then: ScriptFollowUp, ending: Result<CommandEnding, GatewayError>) -> J
         exit_code,
         output: output.to_owned(),
         errors: errors.to_owned(),
-        problem: (result == ScriptResult::Failed).then(|| problem_words(&ran, exit_code)),
+        problem: (result == ScriptResult::Failed).then(|| {
+            let mut words = problem_words(&ran, exit_code);
+            if let Some(kept) = kept_from_words(&ran) {
+                words.push(' ');
+                words.push_str(&kept);
+            }
+            words
+        }),
     }
 }
 
@@ -423,6 +442,36 @@ fn problem_words(ran: &Value, exit_code: Option<i32>) -> String {
             .unwrap_or("How it ended is not known.")
             .to_owned(),
     }
+}
+
+/// What Swage kept a script from, and how a person opens a folder to it.
+/// Without this its own errors blame the machine. Saving the schedule is what
+/// lifts the limits of an agent that made it.
+fn kept_from_words(ran: &Value) -> Option<String> {
+    let refusal: ResourceRefusal = serde_json::from_value(ran.get(REFUSED)?.clone()).ok()?;
+    let (mut folders, mut others) = (Vec::new(), Vec::new());
+    for lacked in refusal.lacks {
+        match lacked.name.parse::<Resource>().map(|lacked| lacked.item) {
+            Ok(ResourceItem::Folder { path, .. }) => folders.push(path),
+            _ => others.push(lacked.name),
+        }
+    }
+    let mut said = Vec::new();
+    if !folders.is_empty() || others.is_empty() {
+        let (at, it) = match folders.len() {
+            0 => ("a folder its output does not name".to_owned(), "it"),
+            1 => (folders.remove(0), "it"),
+            _ => (folders.join(" and "), "them"),
+        };
+        said.push(format!(
+            "Swage kept it from writing in {at}. To allow {it}, attach {it} to the schedule's \
+             topic so that agents may change files there, then save the schedule again."
+        ));
+    }
+    if !others.is_empty() {
+        said.push(format!("Swage kept it from {}.", others.join(" and ")));
+    }
+    Some(said.join(" "))
 }
 
 /// What a script says on its last line about waking the agent, and what it

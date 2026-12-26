@@ -223,6 +223,7 @@ async fn an_agent_cannot_allow_another_conversations_switch_to_unrestricted() {
         other,
         SwitchPermissionPresetRequest {
             preset: PermissionPreset::Unrestricted,
+            ask_before_changes: None,
         },
     )
     .await

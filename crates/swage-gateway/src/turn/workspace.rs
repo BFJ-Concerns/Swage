@@ -29,6 +29,10 @@ pub(crate) struct TrustedWorkspacePolicy {
     /// a read answer holds nothing read-only.
     pub(crate) read_only_limits: Vec<PathBuf>,
     pub(crate) remembered_locations: Vec<(PathBuf, LocationAccess)>,
+    /// Whether what the turn would change waits for the person's yes, so
+    /// that nothing opens for writing but its own folders and those a yes
+    /// opened.
+    pub(crate) changes_wait: bool,
 }
 
 /// A trusted attachment whose folder is not at its path.
@@ -186,6 +190,21 @@ pub(crate) async fn refresh_attachment_roots(
 }
 
 impl TrustedWorkspacePolicy {
+    /// This policy less the folders that the run which handed on the work, held
+    /// by `handed_on`, could not read: the work is neither done in one nor
+    /// begun with what is in it.
+    pub(crate) fn within(mut self, handed_on: Option<&super::HandedOn>) -> Self {
+        if let Some(handed_on) = handed_on {
+            self.active_workspace
+                .take_if(|grant| !handed_on.reads(&grant.path));
+            self.attachments
+                .retain(|grant| handed_on.reads(&grant.path));
+            self.missing
+                .retain(|missing| handed_on.reads(&missing.path));
+        }
+        self
+    }
+
     pub(super) fn from_attachments(
         attachments: Vec<WorkspaceAttachmentAccess>,
         active_workspace_attachment_id: Option<Uuid>,
@@ -541,18 +560,43 @@ pub(crate) async fn reauthorise_worker_placement_for_turn(
     Ok(())
 }
 
+/// The directory the placed worker whose `metadata` this is works in, or none
+/// where the run that handed on its work, held by `handed_on`, could not read
+/// that directory. The work is then done in the folder Swage makes for the
+/// session, which `metadata`, the turn's own copy, says may be written in. A
+/// worktree made for the worker is its own whoever hands it work.
+pub(super) fn worker_placement_within(
+    metadata: Option<&mut serde_json::Value>,
+    handed_on: Option<&super::HandedOn>,
+) -> Option<PathBuf> {
+    let metadata = metadata?;
+    let path = super::worker_placement_path(Some(metadata))?;
+    let is_worktree = recorded_placement(Some(metadata))
+        .ok()
+        .flatten()
+        .is_some_and(|placement| !path.starts_with(placement.authority_path));
+    if is_worktree || handed_on.is_none_or(|handed_on| handed_on.reads(&path)) {
+        return Some(path);
+    }
+    metadata[super::WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY] = true.into();
+    None
+}
+
 /// The session's preset and the settings that relax its questions, as a
 /// turn under `config` applies them. Skipping permissions, in the turn's
-/// configuration or the gateway's, skips questions and nothing else: the
-/// grants still decide every call.
+/// configuration or the gateway's, skips questions and nothing else: what
+/// the person ruled out stays ruled out. A session that asks before changes was
+/// chosen to ask, so nothing is skipped in it.
 pub(crate) fn session_policy(
     config: &swage_config::ResolvedConfig,
     startup_config: &swage_config::ResolvedConfig,
 ) -> swage_tool::session_policy::SessionPolicy {
-    let skip_questions =
-        config.dangerously_skip_permissions || startup_config.dangerously_skip_permissions;
+    let skip_questions = (config.dangerously_skip_permissions
+        || startup_config.dangerously_skip_permissions)
+        && !config.ask_before_changes;
     swage_tool::session_policy::SessionPolicy {
         preset: config.permission_preset,
+        ask_before_changes: config.ask_before_changes,
         sandbox_enabled: config.sandbox.enabled,
         skip_questions,
         allow_unanswered_unattended: skip_questions,

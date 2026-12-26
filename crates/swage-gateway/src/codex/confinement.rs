@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
 use swage_agent::{AgentError, HostedTurn};
@@ -18,6 +19,9 @@ use swage_sandbox::{CommandPlacement, SandboxConfig, constructed_environment};
 use swage_tool::dispatch::ToolDispatcher;
 
 use super::requests::{COMMAND_TOOL, EDIT_TOOL, WRITE_TOOL};
+use super::whole_machine;
+#[cfg(doc)]
+use crate::turn::TurnAccess;
 
 /// Requests for leave come to the turn, which asks the person. Codex's own
 /// default for some accounts has a model of its choosing answer them.
@@ -36,11 +40,14 @@ enum Stance {
 }
 
 impl Stance {
-    fn on(tool: &str, dispatcher: &ToolDispatcher) -> Self {
+    /// `waits` says whether the tool waits for a yes though the session was
+    /// given it ([`TurnAccess::granted_tool_waits`]).
+    fn on(tool: &str, dispatcher: &ToolDispatcher, waits: impl Fn(&str) -> bool) -> Self {
         if !dispatcher.offered_tools().contains(tool) {
             return Self::Refused;
         }
         match dispatcher.standing_of_action(tool, &json!({}), true) {
+            Ok(()) if waits(tool) => Self::Asks,
             Ok(()) => Self::Allowed,
             Err(ToolError::RequiresApproval { .. }) => Self::Asks,
             Err(_) => Self::Refused,
@@ -61,17 +68,30 @@ pub(super) struct Confinement {
     runs_commands: bool,
     /// How far each place is open to it at most: `config` says less of some.
     places: BTreeMap<PathBuf, Access>,
+    /// How far each place is open to the session, whose own judgement gives
+    /// Codex more than `places` does.
+    session: BTreeMap<PathBuf, Access>,
+    /// The folders Codex was given to write in since it started, which it
+    /// keeps, and what was open less far inside them then.
+    given: Mutex<BTreeMap<PathBuf, Access>>,
 }
 
 impl Confinement {
     /// `reach` is what the session's commands may reach on this machine, or
     /// none where they run on another: Codex works on this one alone, so
-    /// none of its own actions is then the session's to allow.
-    pub(super) fn of(turn: &HostedTurn, reach: Option<&SandboxConfig>) -> Result<Self, AgentError> {
+    /// none of its own actions is then the session's to allow. `waits` is as
+    /// for [`Stance::on`].
+    pub(super) fn of(
+        turn: &HostedTurn,
+        reach: Option<&SandboxConfig>,
+        waits: impl Fn(&str) -> bool,
+    ) -> Result<Self, AgentError> {
         let stance = |tool| {
             turn.dispatcher()
                 .filter(|_| reach.is_some())
-                .map_or(Stance::Refused, |dispatcher| Stance::on(tool, dispatcher))
+                .map_or(Stance::Refused, |dispatcher| {
+                    Stance::on(tool, dispatcher, &waits)
+                })
         };
         let command = stance(COMMAND_TOOL);
         let patches = [stance(EDIT_TOOL), stance(WRITE_TOOL)];
@@ -89,11 +109,17 @@ impl Confinement {
             && (asks_first || patches.iter().all(|patch| *patch == Stance::Allowed));
         let runs_commands = command != Stance::Refused;
         let places = places_open(reach, writes);
+        // Codex cannot keep a command with the network from one address on
+        // it, and the gateway takes a request from this machine as the
+        // person's. So its commands have the network only where the session's
+        // may reach the gateway too.
+        let network =
+            reach.is_some_and(|reach| reach.host_network && reach.refused_ports.is_empty());
         let config = json!({
             "default_permissions": PROFILE,
             "permissions": { PROFILE: {
                 "filesystem": filesystem(&places)?,
-                "network": { "enabled": false },
+                "network": { "enabled": network },
             }},
             "features": {
                 "shell_tool": runs_commands,
@@ -104,7 +130,13 @@ impl Confinement {
                 // the session's grants say nothing about.
                 "apps": false,
                 "plugins": false,
+                // How its model names a folder that it lacks, for one command
+                // and for the rest of the turn (`requests`).
+                "exec_permission_approvals": runs_commands,
+                "request_permissions_tool": runs_commands,
             },
+            // Codex would warn of the last two in every conversation.
+            "suppress_unstable_features_warning": true,
             // The session's own search tool answers to its grants.
             "web_search": "disabled",
             "shell_environment_policy": {
@@ -122,17 +154,95 @@ impl Confinement {
             config,
             runs_commands,
             places,
+            session: reach.map(places_of).unwrap_or_default(),
+            given: Mutex::default(),
         })
     }
 
-    /// Whether `now` closes to Codex any place that this leaves open to it.
+    /// Whether a command may write in `path` as Codex's sandbox started.
+    pub(super) fn may_write(&self, path: &Path) -> bool {
+        access(&self.places, path) == Access::Write
+    }
+
+    /// Whether `path` is hidden from commands, which nothing Codex is given
+    /// while its turn runs can undo.
+    pub(super) fn hides(&self, path: &Path) -> bool {
+        access(&self.places, path) == Access::Hidden
+    }
+
+    /// Whether `now` closes to Codex any place that this leaves open to it,
+    /// or that it was given since.
     pub(super) fn opens_more_than(&self, now: &Self) -> bool {
         self.runs_commands
-            && self
+            && (self
                 .places
                 .keys()
                 .chain(now.places.keys())
                 .any(|place| access(&self.places, place) > access(&now.places, place))
+                || self.gave_more_than(&now.session))
+    }
+
+    /// Note that Codex is given `folders` to write in, of which the session
+    /// may write by `reach` in some. The others are open to one action alone,
+    /// on the person's yes to it, and are not Codex's to keep.
+    pub(super) fn give(&self, folders: &[PathBuf], reach: &SandboxConfig) {
+        let session = places_of(reach);
+        let mut more = BTreeMap::new();
+        for folder in folders {
+            if access(&session, folder) != Access::Write {
+                continue;
+            }
+            more.insert(folder.to_owned(), Access::Write);
+            more.extend(
+                session
+                    .iter()
+                    .filter(|(place, _)| place.starts_with(folder))
+                    .map(|(place, access)| (place.clone(), *access)),
+            );
+        }
+        self.given().extend(more);
+    }
+
+    /// The places in `folder` that `reach` opens less far than writing, of
+    /// which Codex knows nothing: given the folder alone, it would write there.
+    pub(super) fn untold_in(&self, folder: &Path, reach: &SandboxConfig) -> Vec<(PathBuf, Access)> {
+        // Of two things Codex is told of one place, hiding it stands before
+        // writing there, and that before reading alone.
+        let mut told = self.places.clone();
+        let given = self.given().clone();
+        for (place, access) in given.into_iter().chain([(folder.into(), Access::Write)]) {
+            let said = told.entry(place).or_insert(access);
+            if *said != Access::Hidden {
+                *said = if access == Access::Hidden {
+                    access
+                } else {
+                    access.max(*said)
+                };
+            }
+        }
+        places_of(reach)
+            .into_iter()
+            .filter(|(place, _)| place != folder && place.starts_with(folder))
+            .filter(|(place, open)| access(&told, place) > *open)
+            .collect()
+    }
+
+    /// Whether `reach` closes any place that Codex was given since it started.
+    pub(super) fn gave_more_than_opens(&self, reach: &SandboxConfig) -> bool {
+        self.gave_more_than(&places_of(reach))
+    }
+
+    fn gave_more_than(&self, session: &BTreeMap<PathBuf, Access>) -> bool {
+        let given = self.given();
+        let inside = |place: &&PathBuf| place.ancestors().any(|around| given.contains_key(around));
+        given
+            .keys()
+            .chain(session.keys().filter(inside))
+            .any(|place| access(&given, place) > access(session, place))
+    }
+
+    fn given(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Access>> {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -148,17 +258,28 @@ fn command_variables() -> Vec<String> {
 
 /// How far a place is open, from the least.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Access {
+pub(super) enum Access {
     Hidden,
     Read,
     Write,
+}
+
+impl Access {
+    /// As a profile says it.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Hidden => "deny",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
 }
 
 /// The places `reach` says something about, each with its access. The
 /// deepest place holding a path decides for it, and at one place a write
 /// grant wins over a mask and a read-only grant over both, as in the
 /// session's own sandbox.
-fn places(reach: &SandboxConfig) -> BTreeMap<PathBuf, Access> {
+fn places_of(reach: &SandboxConfig) -> BTreeMap<PathBuf, Access> {
     let paths = |paths| <[PathBuf]>::iter(paths).cloned();
     let mut places = BTreeMap::new();
     places.extend(paths(&reach.masked_paths).map(|path| (path, Access::Hidden)));
@@ -185,14 +306,14 @@ fn access(places: &BTreeMap<PathBuf, Access>, path: &Path) -> Access {
 
 /// Whether the session may write `path`, with its links resolved.
 pub(super) fn may_write(reach: &SandboxConfig, path: &Path) -> bool {
-    access(&places(reach), path) == Access::Write
+    access(&places_of(reach), path) == Access::Write
 }
 
 /// The places `reach` says something about, writable only where `writes`
 /// allows it too.
 fn places_open(reach: Option<&SandboxConfig>, writes: bool) -> BTreeMap<PathBuf, Access> {
     let most = if writes { Access::Write } else { Access::Read };
-    let mut places = reach.map(places).unwrap_or_default();
+    let mut places = reach.map(places_of).unwrap_or_default();
     for access in places.values_mut() {
         *access = (*access).min(most);
     }
@@ -223,20 +344,16 @@ fn places_told(places: &BTreeMap<PathBuf, Access>) -> impl Iterator<Item = (&Pat
 
 /// The profile's filesystem: everything readable, but for what `places` says.
 fn filesystem(places: &BTreeMap<PathBuf, Access>) -> Result<Value, AgentError> {
-    let mut filesystem = Map::from_iter([(":root".to_owned(), json!("read"))]);
-    for (path, access) in places_told(places) {
-        let access = match access {
-            Access::Hidden => "deny",
-            Access::Read => "read",
-            Access::Write => "write",
-        };
+    let (root, places) = whole_machine::told(places);
+    let mut filesystem = Map::from_iter([(":root".to_owned(), json!(root.name()))]);
+    for (path, access) in places_told(&places) {
         let path = path.to_str().ok_or_else(|| {
             AgentError::InvalidConfig(format!(
                 "Codex cannot be told what the session may do in {}, whose name is not valid text",
                 path.display()
             ))
         })?;
-        filesystem.insert(path.to_owned(), json!(access));
+        filesystem.insert(path.to_owned(), json!(access.name()));
     }
     Ok(filesystem.into())
 }
@@ -256,6 +373,8 @@ mod tests {
                 .iter()
                 .map(|(place, access)| (PathBuf::from(place), *access))
                 .collect(),
+            session: BTreeMap::new(),
+            given: Mutex::default(),
         };
         let started = [
             ("/work", Write),
@@ -281,6 +400,69 @@ mod tests {
                 closes
             );
             assert!(!under(&started, false).opens_more_than(&under(now, false)));
+        }
+    }
+
+    /// What Codex is given on the way is held to what the session has, since
+    /// a command that has to ask is told of no place it may write.
+    #[test]
+    fn a_folder_given_since_and_closed_again_is_told_from_one_still_open() {
+        let reach = |writes: &[&str], reads: &[&str]| SandboxConfig {
+            write_paths: writes.iter().map(PathBuf::from).collect(),
+            read_only_paths: reads.iter().map(PathBuf::from).collect(),
+            ..SandboxConfig::builder()
+                .working_directory("/work")
+                .build()
+                .unwrap()
+        };
+        let under = |reach: &SandboxConfig| Confinement {
+            approval_policy: "untrusted",
+            config: Value::Null,
+            runs_commands: true,
+            places: places_open(Some(reach), false),
+            session: places_of(reach),
+            given: Mutex::default(),
+        };
+        let started = under(&reach(&["/work"], &[]));
+        let notes = [PathBuf::from("/notes")];
+        let untold = |reach: &SandboxConfig| {
+            let untold = started.untold_in(&notes[0], reach);
+            assert!(untold.iter().all(|(_, access)| *access == Access::Read));
+            untold
+                .into_iter()
+                .map(|(place, _)| place)
+                .collect::<Vec<_>>()
+        };
+        let whole = reach(&["/work", "/notes"], &["/work/kept"]);
+        assert!(untold(&whole).is_empty());
+        let but_one = reach(&["/work", "/notes"], &["/notes/kept"]);
+        assert_eq!(untold(&but_one), [PathBuf::from("/notes/kept")]);
+        started.give(&notes, &reach(&["/work"], &["/notes"]));
+        assert!(!started.gave_more_than_opens(&reach(&["/work"], &["/notes"])));
+        started.give(&notes, &but_one);
+        assert!(
+            untold(&but_one).is_empty(),
+            "it was told as it was given it"
+        );
+        for (writes, reads, closes) in [
+            (&["/work", "/notes"][..], &["/notes/kept"][..], false),
+            (
+                &["/work", "/notes", "/more"],
+                &["/notes/kept", "/etc/x"],
+                false,
+            ),
+            (&["/work", "/notes"], &[], false),
+            (&["/work"], &["/notes/kept"], true),
+            (&["/work", "/notes"], &["/notes"], true),
+            (&["/work", "/notes"], &["/notes/kept", "/notes/new"], true),
+        ] {
+            let now = reach(writes, reads);
+            assert_eq!(
+                started.gave_more_than_opens(&now),
+                closes,
+                "{writes:?} {reads:?}"
+            );
+            assert_eq!(started.opens_more_than(&under(&now)), closes);
         }
     }
 }

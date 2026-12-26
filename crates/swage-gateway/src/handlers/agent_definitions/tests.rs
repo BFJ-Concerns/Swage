@@ -1,8 +1,9 @@
+use swage_protocol::client::permission::PermissionPreset;
 use swage_storage::fixtures::new_session;
 use uuid::Uuid;
 
 use super::{
-    EffectiveAgentDefinitionSourceScope, Json, effective_agent_definition_response,
+    EffectiveAgentDefinitionSourceScope, Json, SessionStart, effective_agent_definition_response,
     effective_agent_definitions_for_scope,
 };
 
@@ -32,16 +33,22 @@ fn effective_agent_response_maps_each_source_scope() {
     }
 
     assert_eq!(
-        effective_agent_definition_response(effective(None, true), vec![], None).source_scope,
+        effective_agent_definition_response(effective(None, true), vec![], None, None).source_scope,
         EffectiveAgentDefinitionSourceScope::BuiltIn
     );
     assert_eq!(
-        effective_agent_definition_response(effective(None, false), vec![], None).source_scope,
+        effective_agent_definition_response(effective(None, false), vec![], None, None)
+            .source_scope,
         EffectiveAgentDefinitionSourceScope::Global
     );
     assert_eq!(
-        effective_agent_definition_response(effective(Some(Uuid::new_v4()), false), vec![], None)
-            .source_scope,
+        effective_agent_definition_response(
+            effective(Some(Uuid::new_v4()), false),
+            vec![],
+            None,
+            None
+        )
+        .source_scope,
         EffectiveAgentDefinitionSourceScope::Topic
     );
 }
@@ -75,6 +82,31 @@ async fn offers_catalogues_for_existing_workers_and_deleted_agents() {
         let catalogue = agent.model_catalogue.as_ref().unwrap();
         assert_eq!(catalogue.default_model.as_deref(), Some("codex"));
         assert!(catalogue.offered.contains_key("codex"));
+    }
+}
+
+/// A draft shows how a session opened with an agent would run before it is
+/// opened, so each definition says so as its scope's settings give it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_says_how_a_session_opened_with_it_starts() {
+    let mut config = crate::test_support::codex_turn_config();
+    config.permission_preset = PermissionPreset::TakesWhatItNeeds;
+    config.sandbox.enabled = false;
+    let (state, _) = crate::test_support::make_state_with_config(vec![], config).await;
+    let scope = state.topic_store.general_scope().await.unwrap();
+    let Json(response) = effective_agent_definitions_for_scope(&state, scope.id)
+        .await
+        .unwrap();
+    assert!(!response.definitions.is_empty());
+    for definition in response.definitions {
+        assert_eq!(
+            definition.session_start,
+            Some(SessionStart {
+                permission_preset: PermissionPreset::TakesWhatItNeeds,
+                ask_before_changes: false,
+                sandbox_enabled: false,
+            })
+        );
     }
 }
 

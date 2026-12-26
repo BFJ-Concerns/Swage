@@ -218,7 +218,13 @@ async fn serve(
         }
     };
     state.activity_tracker.record_activity();
-    let acceptance = tokio::spawn(accept_submission(state.clone(), request, id, true));
+    let acceptance = tokio::spawn(accept_submission(
+        state.clone(),
+        request,
+        id,
+        true,
+        crate::turn::Limits::NONE,
+    ));
     let (accepted, thread_id) = match acceptance.await {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => {

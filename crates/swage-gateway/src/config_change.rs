@@ -141,7 +141,7 @@ fn calling_session(name: &str, context: &dyn ToolContext) -> Result<Uuid, ToolEr
 /// The agent whose granted tool made the request a route is serving
 /// ([`crate::tool::resource`]). The tool puts it on the request it makes
 /// inside the process; nothing arriving from the network can carry one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AgentCaller {
     /// The tool the agent called, which is its resource's kind.
     pub tool: &'static str,
@@ -155,21 +155,33 @@ pub struct AgentCaller {
     pub policy: Option<TurnCallPolicy>,
     /// The turn the call was made in, where it was made in one.
     pub turn_id: Option<Uuid>,
+    /// What that turn may use, for work the call hands on.
+    pub(crate) access: Option<std::sync::Arc<crate::turn::TurnAccess>>,
 }
 
 impl AgentCaller {
     /// The agent calling `tool`, from the call's execution context.
     pub fn from_tool(tool: &'static str, context: &dyn ToolContext) -> Result<Self, ToolError> {
+        let gateway = context
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>();
         Ok(Self {
             tool,
             session_id: calling_session(tool, context)?,
             agent_id: context.agent_id().into(),
-            policy: context
-                .as_any()
-                .downcast_ref::<crate::tool_executor::GatewayToolContext>()
-                .and_then(crate::tool_executor::GatewayToolContext::call_policy),
+            policy: gateway.and_then(crate::tool_executor::GatewayToolContext::call_policy),
             turn_id: context.turn_id(),
+            access: gateway.and_then(|gateway| gateway.access().cloned()),
         })
+    }
+
+    /// The limits to keep with work this agent hands on. An agent whose call
+    /// says nothing of what it may use hands on what every run has.
+    pub(crate) async fn limits(&self) -> crate::turn::Limits {
+        match &self.access {
+            Some(access) => access.hand_on().await,
+            None => crate::turn::Limits::of(Default::default()),
+        }
     }
 
     /// This agent, as the audit record of what it does names it.
@@ -202,7 +214,7 @@ impl AgentCaller {
 /// A route that must answer an agent differently from a person, as a
 /// question the agent's own work raised must, decides that from the caller
 /// here, in the handler both reach, and never in the tool.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct RouteCaller(Option<AgentCaller>);
 
 impl RouteCaller {
@@ -228,6 +240,15 @@ impl RouteCaller {
     /// The agent the route is serving; `None` for the person at a client.
     pub fn agent(&self) -> Option<&AgentCaller> {
         self.0.as_ref()
+    }
+
+    /// The limits to keep with work the caller hands on: none from the
+    /// person.
+    pub(crate) async fn limits(&self) -> crate::turn::Limits {
+        match self.agent() {
+            Some(agent) => agent.limits().await,
+            None => crate::turn::Limits::NONE,
+        }
     }
 
     /// The agent the route is serving, as an audit record names it.
@@ -483,6 +504,7 @@ fn security_change_states(
         "require_approval",
         "access_gate",
         "permission_preset",
+        "ask_before_changes",
     ] {
         let section = if prior["overrides"][key] != new["overrides"][key] {
             "overrides"

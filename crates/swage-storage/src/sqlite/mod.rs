@@ -233,6 +233,28 @@ impl SqliteStorage {
     }
 }
 
+/// The JSON in a column that may be NULL.
+fn optional_json(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+/// A value as [`optional_json`] reads it back.
+fn json_text(value: Option<&serde_json::Value>) -> Option<String> {
+    value.map(serde_json::Value::to_string)
+}
+
 fn map_rusqlite_error(error: rusqlite::Error) -> StorageError {
     match error {
         rusqlite::Error::SqliteFailure(inner, message)
@@ -522,6 +544,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();

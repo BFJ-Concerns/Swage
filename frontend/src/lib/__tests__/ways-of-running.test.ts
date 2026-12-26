@@ -1,0 +1,30 @@
+import { expect, it } from "vitest";
+import type { HostSandboxResponse } from "../protocol/HostSandboxResponse";
+import { OFFERED_WAYS, limitWarning, meaningOf, needsConfirming } from "../ways-of-running";
+
+const holds: HostSandboxResponse = { sandbox_enabled: true, allow_degraded_execution: false };
+
+it("confirms a move to no limits and no other", () => {
+  expect(OFFERED_WAYS.filter((way) => needsConfirming("workspace", way))).toEqual(["unrestricted"]);
+  expect(needsConfirming("unrestricted", "unrestricted")).toBe(false);
+});
+
+it("does not say that a session with no limits never asks where changes wait", () => {
+  expect(meaningOf({ preset: "unrestricted", ask_before_changes: false })).toContain("never asks");
+  expect(meaningOf({ preset: "unrestricted", ask_before_changes: true })).not.toContain("never asks");
+});
+
+it("says a limit is not held where the sandbox is off or the machine cannot hold it", () => {
+  expect(limitWarning("workspace", true, holds)).toBeNull();
+  expect(limitWarning("workspace", true, null)).toBeNull();
+  expect(limitWarning("workspace", false, holds)).toContain("The sandbox is off here");
+  const cannot: HostSandboxResponse = { ...holds, problem: "missing", detail: "bwrap is not on PATH" };
+  expect(limitWarning("takes_what_it_needs", true, cannot)).toContain("You are asked before anything runs without it");
+  expect(limitWarning("takes_what_it_needs", true, { ...cannot, allow_degraded_execution: true })).toContain("you are not asked");
+  const gaps = { gaps: ["gateway_api" as const], finding: "A command can reach the gateway.", way_out: "Use a newer kernel." };
+  expect(limitWarning("unrestricted_but_asks", true, { ...holds, limits: gaps })).toContain(gaps.finding);
+});
+
+it("warns of no limit where the way claims none", () => {
+  expect(limitWarning("unrestricted", false, holds)).toBeNull();
+});

@@ -11,7 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
@@ -107,6 +107,39 @@ pub trait ToolExecutionStrategy: Send + Sync {
         ctx: &dyn ToolContext,
     ) -> Option<String> {
         tool.approval_note(params, ctx).await
+    }
+
+    /// Have `tool` for this call of it, which the grants gave `refusal` for:
+    /// `Ok` where the turn now has it. `reviewed` says that the call goes on
+    /// to a question of its own.
+    async fn have_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+        refusal: ToolError,
+    ) -> Result<(), ToolError> {
+        Err(refusal)
+    }
+
+    /// Have `tool`, which the grants allow, for this call of it: they are not
+    /// all that limits a turn whose work another agent handed on. `reviewed`
+    /// is as for [`Self::have_tool`].
+    async fn have_granted_tool(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+        _reviewed: bool,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
+    /// The tools the turn has beside its grants, for the model to be offered
+    /// from now on.
+    fn tools_taken(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Execute the tool with the given parameters and context.
@@ -514,6 +547,27 @@ impl ToolDispatcher {
         enforced_approvals(&self.permissions, self.call_policy.as_ref(), &tools)
     }
 
+    /// Whether a question about `subject`, raised by a call of `tool_name`
+    /// with `arguments`, is answered for that call alone: no answer given
+    /// before covers it, and none given to it is kept.
+    pub fn asks_each_time(
+        &self,
+        subject: &QuestionSubject,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> bool {
+        self.call_policy.is_some_and(|policy| match subject {
+            QuestionSubject::Location { access, .. } => {
+                policy.session.ask_before_changes && *access == LocationAccess::Write
+            }
+            QuestionSubject::Site { .. } => false,
+            _ => self
+                .registry
+                .get(tool_name)
+                .is_some_and(|tool| policy.session.asks_each_time(tool.as_ref(), arguments)),
+        })
+    }
+
     /// Attach a hook that sees every call before the dispatcher's gates.
     pub fn with_call_hook(mut self, hook: Arc<dyn ToolCallHook>) -> Self {
         self.call_hook = Some(hook);
@@ -587,7 +641,14 @@ impl ToolDispatcher {
     }
 
     fn offered_tool(&self, tool_name: &str) -> Option<Arc<dyn crate::tool::Tool>> {
-        check_permission(&self.permissions, tool_name).ok()?;
+        if check_permission(&self.permissions, tool_name).is_err()
+            && !self
+                .execution_strategy
+                .as_ref()
+                .is_some_and(|strategy| strategy.tools_taken().iter().any(|t| t == tool_name))
+        {
+            return None;
+        }
         let tool = self.registry.get(tool_name)?;
         self.advertisement_filter
             .as_ref()
@@ -602,10 +663,16 @@ impl ToolDispatcher {
     /// only when a direct, wildcard, or bundle-expanded allow entry grants it;
     /// execution then pauses for human approval before the tool runs.
     pub fn tool_definitions(&self) -> Vec<serde_json::Value> {
-        match &self.sent_definitions {
-            Some(sent) => sent.clone(),
-            None => self.definitions_beside(|_| false),
-        }
+        let Some(sent) = &self.sent_definitions else {
+            return self.definitions_beside(|_| false);
+        };
+        let is_sent = |name: &str| sent.iter().any(|definition| definition["name"] == name);
+        // What the turn has taken since is not in the list it opened with.
+        let taken = self
+            .definitions_beside(is_sent)
+            .into_iter()
+            .filter(|definition| !definition["name"].as_str().is_some_and(is_sent));
+        sent.iter().cloned().chain(taken).collect()
     }
 
     /// The offered tools' definitions for a request that also lists the tools
@@ -689,12 +756,38 @@ impl ToolDispatcher {
         // The agent loop owns the approval lifecycle — suspending the turn,
         // creating the approval request record, and re-dispatching once the
         // human approves. PermissionDenied short-circuits via the ? operator.
-        match review_call(
-            &self.permissions,
-            self.call_policy.as_ref(),
-            tool.as_ref(),
-            &params,
-        )? {
+        let policy = self.call_policy.as_ref();
+        let goes_on_to_a_question = |review: &Result<PermissionCheckResult, ToolError>| {
+            matches!(review, Ok(PermissionCheckResult::RequiresApproval { .. }))
+        };
+        let review = match review_call(&self.permissions, policy, tool.as_ref(), &params) {
+            // Calling a tool names it, so a run that can take one it was not
+            // given has it now, and the call is reviewed as one of a tool it
+            // was given.
+            Err(refusal @ ToolError::PermissionDenied { .. }) => {
+                let Some(strategy) = &self.execution_strategy else {
+                    return Err(refusal);
+                };
+                let mut grants = self.permissions.clone();
+                grants.allow.push(tool_name.to_owned());
+                let review = review_call(&grants, policy, tool.as_ref(), &params);
+                let reviewed = goes_on_to_a_question(&review);
+                strategy
+                    .have_tool(tool.as_ref(), &params, ctx, reviewed, refusal)
+                    .await?;
+                review
+            }
+            review => {
+                if let (Ok(_), Some(strategy)) = (&review, &self.execution_strategy) {
+                    let reviewed = goes_on_to_a_question(&review);
+                    strategy
+                        .have_granted_tool(tool.as_ref(), &params, ctx, reviewed)
+                        .await?;
+                }
+                review
+            }
+        };
+        match review? {
             PermissionCheckResult::Allowed => {}
             PermissionCheckResult::RequiresApproval {
                 timeout_secs,
@@ -1108,6 +1201,7 @@ mod tests {
     fn a_proposed_action_meets_the_review_of_its_call() {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
         use swage_protocol::client::permission::PermissionPreset;
+        use swage_protocol::client::question::{LocationAccess, QuestionSubject};
 
         #[derive(Debug, PartialEq)]
         enum Review {
@@ -1115,7 +1209,7 @@ mod tests {
             Asks,
             Refused,
         }
-        use PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+        use PermissionPreset::{Unrestricted, Workspace};
         use Review::{Asks, Goes, Refused};
         use TurnAttendance::{Attended, Unattended};
 
@@ -1132,6 +1226,7 @@ mod tests {
             let dispatcher = dispatcher.with_call_policy(TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: skip,
                     allow_unanswered_unattended: skip,
@@ -1154,7 +1249,6 @@ mod tests {
             (true, Workspace, Unattended, false, false, Refused),
             (true, Workspace, Unattended, true, false, Goes),
             (true, Unrestricted, Unattended, false, false, Goes),
-            (true, ReadOnly, Attended, false, true, Refused),
             (false, Workspace, Attended, false, true, Refused),
             (false, Unrestricted, Attended, false, true, Refused),
         ] {
@@ -1166,22 +1260,53 @@ mod tests {
         }
 
         // With nothing on the approval list, only leaving the sandbox asks.
-        let unlisted = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+        let policy = TurnCallPolicy {
             session: SessionPolicy {
                 preset: Workspace,
+                ask_before_changes: false,
                 sandbox_enabled: true,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
             },
             attendance: Attended,
             sandboxed: true,
-        });
+        };
+        let unlisted = make_dispatcher("echo", true, false).with_call_policy(policy);
         let standing = |confined| unlisted.standing_of_action("echo", &json!({}), confined);
         assert!(standing(true).is_ok());
         assert!(matches!(
             standing(false),
             Err(ToolError::RequiresApproval { .. })
         ));
+
+        // Asking before changes, a confined one asks too, and each is asked
+        // about by itself.
+        let asking = make_dispatcher("echo", true, false).with_call_policy(TurnCallPolicy {
+            session: SessionPolicy {
+                ask_before_changes: true,
+                ..policy.session
+            },
+            ..policy
+        });
+        assert!(matches!(
+            asking.standing_of_action("echo", &json!({}), true),
+            Err(ToolError::RequiresApproval { .. })
+        ));
+        let location = |access| QuestionSubject::Location {
+            path: "/srv/notes".into(),
+            access,
+        };
+        for (subject, each_time) in [
+            (unlisted.approval_subject("echo", &json!({})), true),
+            (location(LocationAccess::Write), true),
+            (location(LocationAccess::Read), false),
+        ] {
+            let asked = |dispatcher: &ToolDispatcher| {
+                dispatcher.asks_each_time(&subject, "echo", &json!({}))
+            };
+            assert_eq!(asked(&asking), each_time, "{subject:?}");
+            assert!(!asked(&unlisted), "{subject:?}");
+        }
     }
 
     #[test]
@@ -2261,10 +2386,7 @@ mod tests {
         }
     }
 
-    fn labels_dispatcher(
-        preset: swage_protocol::client::permission::PermissionPreset,
-        require_approval: bool,
-    ) -> ToolDispatcher {
+    fn labels_dispatcher(ask_before_changes: bool, require_approval: bool) -> ToolDispatcher {
         use crate::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
 
         let mut registry = crate::registry::ToolRegistry::new();
@@ -2290,7 +2412,8 @@ mod tests {
         )
         .with_call_policy(TurnCallPolicy {
             session: SessionPolicy {
-                preset,
+                preset: Default::default(),
+                ask_before_changes,
                 sandbox_enabled: false,
                 skip_questions: false,
                 allow_unanswered_unattended: false,
@@ -2305,7 +2428,6 @@ mod tests {
     #[tokio::test]
     async fn a_tool_s_normalised_arguments_are_what_every_gate_checks_and_what_runs() {
         use swage_protocol::client::conversation::ToolInvocation;
-        use swage_protocol::client::permission::PermissionPreset;
 
         let canonical = json!({ "action": "list" });
         let padded = json!({ "action": "list", "id": "", "label": "List" });
@@ -2314,12 +2436,13 @@ mod tests {
             arguments: canonical.clone(),
         });
 
-        // A read-only session reviews the normalised call, which observes,
-        // and the schema, which allows `list` no other argument, passes it.
-        // The call settles with what ran beside what was raised.
-        let read_only = labels_dispatcher(PermissionPreset::ReadOnly, false);
+        // A session that asks before changes reviews the normalised call,
+        // which only observes, and the schema, which allows `list` no other
+        // argument, passes it. The call settles with what ran beside what was
+        // raised.
+        let asking = labels_dispatcher(true, false);
         let ctx = RaisedCallContext::raised_as("call-padded");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", padded.clone(), &ctx, "agent")
             .await
             .expect("the padded list runs as the canonical one");
@@ -2331,7 +2454,7 @@ mod tests {
 
         // A canonical call is handed over as raised.
         let ctx = RaisedCallContext::raised_as("call-canonical");
-        let ran = read_only
+        let ran = asking
             .dispatch("labels", canonical.clone(), &ctx, "agent")
             .await
             .expect("the canonical list runs");
@@ -2343,15 +2466,15 @@ mod tests {
 
         // An action with nothing to discard meets the gates as raised.
         let update = json!({ "action": "update", "id": "a", "label": "" });
-        let refused = read_only
+        let held = asking
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
-            .expect_err("a read-only session refuses a change");
+            .expect_err("a change waits for a yes");
         assert!(
-            matches!(refused, ToolError::PermissionDenied { .. }),
-            "{refused:?}"
+            matches!(held, ToolError::RequiresApproval { .. }),
+            "{held:?}"
         );
-        let workspace = labels_dispatcher(PermissionPreset::Workspace, false);
+        let workspace = labels_dispatcher(false, false);
         let ran = workspace
             .dispatch("labels", update.clone(), &ctx, "agent")
             .await
@@ -2375,7 +2498,7 @@ mod tests {
 
         // An approval is asked of the normalised call, and the approved
         // dispatch runs exactly the arguments the gate reported.
-        let gated = labels_dispatcher(PermissionPreset::Workspace, true);
+        let gated = labels_dispatcher(false, true);
         let ctx = RaisedCallContext::raised_as("call-gated");
         let ToolError::RequiresApproval { call } = gated
             .dispatch("labels", padded.clone(), &ctx, "agent")

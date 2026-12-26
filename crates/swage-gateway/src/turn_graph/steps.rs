@@ -649,6 +649,7 @@ impl StepRunner {
                     input,
                     std::time::Duration::from_secs(120),
                     Some(self.session_id),
+                    Some(self.serving.turn_id),
                     Some(self.topic_id),
                     self.model_key.clone(),
                     Some(&call.step.id),

@@ -1280,7 +1280,7 @@ describe("queued input transport", () => {
 
   it("updates queue, recorded rows and stream state from raw WebSocket frames", async () => {
     vi.spyOn(conversationsApi, "createConversation").mockResolvedValue({
-      permission_preset: "workspace",
+      permission_preset: "workspace", ask_before_changes: false,
       id: "conv-1", agent_id: "gateway",
       agent_display_name: "Swage default", topic_id: "topic-1",
       created_at: "2026-10-04T10:00:00Z", last_activity: "2026-10-04T10:00:00Z",

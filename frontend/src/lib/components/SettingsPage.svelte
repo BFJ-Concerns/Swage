@@ -476,16 +476,18 @@
     }
   }
 
-  // A Security save changes the sandbox and the approval list and nothing
-  // else: take those from the server and leave every other edit as it is,
+  // A Security save changes the sandbox, the approval list and the sites the
+  // browser opens, and nothing else: take those from the server and leave every other edit as it is,
   // still unsaved where it was unsaved.
   async function securitySaved(): Promise<void> {
     const fresh = await fetchSettings();
     if (settings && saved) {
       settings.sandbox = fresh.sandbox;
       settings.tools.require_approval = fresh.tools.require_approval;
+      settings.tools.browser.allow_hosts = fresh.tools.browser.allow_hosts;
       saved.sandbox = fresh.sandbox;
       saved.tools.require_approval = fresh.tools.require_approval;
+      saved.tools.browser.allow_hosts = fresh.tools.browser.allow_hosts;
     }
     await onSettingsSaved?.();
   }

@@ -23,7 +23,8 @@ use swage_agent::{
     AgentEvent, DelegatedAssembly, DelegatedChildContinuation, DelegationContextAssembler,
     DelegationOutcome, DelegationSnapshotRecorder,
 };
-use swage_core::DelegateCompletionMode;
+use swage_core::{DelegateCompletionMode, GatewayError};
+use swage_protocol::client::permission::PermissionChoice;
 use swage_protocol::client::turn_graph::{HookPoint, TurnGraphAccount, TurnHookAccount};
 use swage_provider::attribution::CompletionAttribution;
 use swage_storage::SessionRuntime;
@@ -211,6 +212,8 @@ struct GatewayDelegatedContextAssembler {
     /// goes on after the turn that set it going where it is detached, and a
     /// named one was opened by an earlier turn than this one's.
     work: crate::work_behind::Behind,
+    /// What the child's work is held by.
+    handed_on: Option<super::HandedOn>,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -226,6 +229,7 @@ pub(crate) fn delegated_context_assembler(
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
     output_limit: Option<swage_core::ResolvedOutputLimit>,
     work: crate::work_behind::Behind,
+    handed_on: Option<super::HandedOn>,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -242,6 +246,7 @@ pub(crate) fn delegated_context_assembler(
         delegated_tools,
         output_limit,
         work,
+        handed_on,
     })
 }
 
@@ -333,14 +338,12 @@ impl GatewayDelegatedContextAssembler {
                 "the delegated turn was not run: whose work it is could not be recorded ({error})"
             ))
         })?;
-        if let Some(own) = session.permission_preset
-            && own != self.config.permission_preset
-        {
+        if let Some(own) = session.permission_choice() {
             crate::permission_preset::record_held(
                 &self.state,
                 BuildAuditOwner::turn(Some(session.id), turn_id),
                 own,
-                self.config.permission_preset,
+                self.config.permission_choice(),
             )
             .await
             .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
@@ -610,7 +613,8 @@ impl GatewayDelegatedContextAssembler {
             self.topic.id,
             session.active_workspace_attachment_id,
         )
-        .await;
+        .await
+        .within(self.handed_on.as_ref());
         let mut environment =
             build_session_environment(&self.topic, &self.tool_root, session, &workspace_policy);
         environment.sandboxed_ssh = super::SandboxedSsh::status_for(
@@ -1367,15 +1371,42 @@ async fn drain_queue_after_delegated_turn(state: &AppState, session_id: Uuid, tu
 #[derive(Clone)]
 pub(crate) struct GatewayDelegationHandler {
     state: AppState,
+    /// What the turn that hands on its work may use.
+    access: Option<Arc<super::TurnAccess>>,
     pub(super) active_delegations: swage_agent::ActiveDelegations,
     depth: u64,
     depth_limit: Option<u64>,
 }
 
 impl GatewayDelegationHandler {
-    pub(crate) fn new(state: AppState) -> Self {
+    /// What a turn hands its work on through. `access` is what that turn may
+    /// use, and so the most any child of it has.
+    pub(crate) fn new(state: AppState, access: Arc<super::TurnAccess>) -> Self {
+        Self {
+            access: Some(access),
+            ..Self::unlimited(state)
+        }
+    }
+
+    /// One that hands on no limits, for a test whose sending turn is only a
+    /// row.
+    #[cfg(test)]
+    pub(crate) fn unlimited_for_tests(state: AppState) -> Self {
+        Self::unlimited(state)
+    }
+
+    /// The limits work handed on now keeps.
+    async fn limits(&self) -> super::Limits {
+        match &self.access {
+            Some(access) => access.hand_on().await,
+            None => super::Limits::NONE,
+        }
+    }
+
+    fn unlimited(state: AppState) -> Self {
         Self {
             state,
+            access: None,
             active_delegations: swage_agent::active_delegations(),
             depth: 0,
             depth_limit: None,
@@ -1428,13 +1459,14 @@ pub(crate) fn default_delegated_effort(
     ))
 }
 
-/// Admit a child's turn that is to run under the preset its executor names,
-/// which the child's session and `work`, that of its sender, must still give.
+/// Admit a child's turn whose session runs as its executor says of its own
+/// choice, while the work of its sender still leaves it `limit`.
 pub(crate) fn admit_delegation(
     state: AppState,
     work: crate::work_behind::Behind,
+    limit: Option<PermissionChoice>,
 ) -> swage_agent::delegation::AdmitDelegation {
-    Arc::new(move |session_id, preset, stop| {
+    Arc::new(move |session_id, choice, stop| {
         let state = state.clone();
         let work = work.clone();
         Box::pin(async move {
@@ -1444,15 +1476,10 @@ pub(crate) fn admit_delegation(
                 .get_session(session_id)
                 .await?
                 .ok_or(AgentError::SessionNotFound(session_id))?;
-            let given = match session.permission_preset {
-                Some(own) => Some(
-                    crate::permission_preset::held_to(&state, &session, own, &work)
-                        .await
-                        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
-                ),
-                None => None,
-            };
-            if given != Some(preset) {
+            let still = crate::permission_preset::limit_in(&state, &session, &work)
+                .await
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+            if session.permission_choice() != Some(choice) || still != limit {
                 return Err(AgentError::InvalidConfig(
                     "the delegated session's permission preset changed while starting its turn"
                         .into(),
@@ -1522,12 +1549,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             .depth_limit
             .unwrap_or(sender_config.runtime.sessions.max_delegation_depth);
         let child_depth = self.depth + 1;
-        let child_handler = Self {
-            state: self.state.clone(),
-            active_delegations: self.active_delegations.clone(),
-            depth: child_depth,
-            depth_limit: Some(depth_limit),
-        };
         let existing_named_child = match child {
             Some(name) => {
                 resolve_named_child(&self.state, sender_session_id, name, target_agent_id).await?
@@ -1682,35 +1703,48 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
-        let work = crate::work_behind::of_session(&self.state, sender_session_id)
-            .await
-            .map_err(work_unread)?;
-        // A child is held to the preset its sender runs under. A continued
-        // one keeps its own session's within that, or whatever that says
-        // where the person has switched it since. Its configuration and its
-        // dispatcher both follow.
-        target_resolved.permission_preset = match existing_named_child.as_ref() {
-            Some(existing) => {
-                let session = &existing.session;
-                let own = crate::permission_preset::settle(
-                    self.state.storage.as_ref(),
-                    session,
-                    target_resolved.permission_preset,
-                )
+        // A continued child runs as its own session does: as it started, or
+        // as it was switched to since. A new one starts no freer than its
+        // sender runs. This turn of either is then held to what the turn
+        // delegating to it could use. Its configuration and its dispatcher
+        // both follow.
+        let work = super::HandedWork {
+            limits: self.limits().await,
+            behind: crate::work_behind::of_session(&self.state, sender_session_id)
                 .await
-                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                crate::permission_preset::held_to(&self.state, session, own, &work).await
+                .map_err(work_unread)?,
+        };
+        let unsettled = |error: GatewayError| AgentError::InvalidConfig(error.to_string());
+        let continued = existing_named_child.as_ref().map(|child| &child.session);
+        let default = target_resolved.permission_choice();
+        let session_preset = match continued {
+            Some(session) => {
+                crate::permission_preset::settle(self.state.storage.as_ref(), session, default)
+                    .await
             }
             None => {
-                crate::permission_preset::for_session_opened_by(
-                    &self.state,
-                    target_resolved.permission_preset,
-                    &work,
-                )
-                .await
+                crate::permission_preset::for_session_opened_by(&self.state, default, &work.behind)
+                    .await
             }
         }
-        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        .map_err(unsettled)?;
+        target_resolved.set_permission_choice(session_preset);
+        let held_to = match continued {
+            Some(session) => {
+                crate::permission_preset::limit_in(&self.state, session, &work.behind).await
+            }
+            None => crate::permission_preset::limit_of(&self.state, &work.behind).await,
+        }
+        .map_err(unsettled)?;
+        let handed_on = work
+            .take_up(&self.state, continued, &mut target_resolved)
+            .await
+            .map_err(unsettled)?;
+        let super::HandedWork {
+            limits,
+            behind: work,
+        } = work;
+        let limits_handed_on = limits.stored();
         let retain_effort = fixed_selection.is_some();
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
@@ -1891,6 +1925,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             &topic,
             sender_turn_id,
             active_workspace_attachment_id,
+            handed_on.as_ref(),
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
@@ -1939,7 +1974,14 @@ impl DelegationHandler for GatewayDelegationHandler {
                         .await
                         .map_err(AgentError::InvalidConfig)?,
                     ),
-                    None => sender_filesystem_authority.placement.clone(),
+                    // A sender kept out of its own directory has none to give.
+                    None => sender_filesystem_authority
+                        .placement
+                        .clone()
+                        .filter(|placement| {
+                            (handed_on.as_ref())
+                                .is_none_or(|handed_on| handed_on.reads(&placement.path))
+                        }),
                 },
                 Some(swage_protocol::client::workflow::WorkerIsolation::Worktree) => {
                     let repo = cwd.as_deref().ok_or_else(|| {
@@ -2027,6 +2069,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 turn_id: Some(sender_turn_id),
                 call_hook: None,
                 conversation_position: None,
+                handed_on: handed_on.clone(),
             },
             "delegated turn",
             // The child executes without a session; its build's audit belongs
@@ -2095,7 +2138,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             .stopped_with(sender_turn_id)
             .await;
         let executor = DelegationExecutor {
-            admission: Some(admit_delegation(self.state.clone(), work.clone())),
+            admission: Some(admit_delegation(self.state.clone(), work.clone(), held_to)),
             execution_isolation: Some(super::turn_isolation(&target_dispatcher_build.isolation)),
             storage: self.state.storage.clone(),
             provider: child_provider,
@@ -2105,7 +2148,13 @@ impl DelegationHandler for GatewayDelegationHandler {
             request_judge: Some(Arc::new(crate::request_judge::GatewayRequestJudge::new(
                 self.state.clone(),
             ))),
-            delegation_handler: Some(Arc::new(child_handler)),
+            delegation_handler: Some(Arc::new(Self {
+                state: self.state.clone(),
+                access: Some(target_dispatcher_build.access),
+                active_delegations: self.active_delegations.clone(),
+                depth: child_depth,
+                depth_limit: Some(depth_limit),
+            })),
             router: router.clone(),
             active_delegations: self.active_delegations.clone(),
             context_assembler: delegated_context_assembler(
@@ -2127,6 +2176,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 target_dispatcher_build.delegated_tools,
                 output_limit,
                 work,
+                handed_on,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
             interruption: Some(Arc::clone(&self.state.turn_interruption)),
@@ -2134,6 +2184,8 @@ impl DelegationHandler for GatewayDelegationHandler {
             // A waiting parent has the Result as its tool call's answer.
             result_written: matches!(completion_mode, DelegateCompletionMode::Detach)
                 .then(|| deliver_written_result(self.state.clone())),
+            session_preset,
+            limits_handed_on,
         };
 
         let mut payload = delegate_message_payload(composition, task, task_definition.as_deref())?;

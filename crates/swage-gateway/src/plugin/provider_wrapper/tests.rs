@@ -859,6 +859,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         session_id: session.id,
         policy: None,
         turn_id: None,
+        access: None,
         agent_id: "assistant".into(),
     });
     let both = [sealed.clone(), attested.clone()];

@@ -1208,6 +1208,7 @@ async fn memory_curation_is_unavailable_to_new_and_stored_schedules() {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap();

@@ -1072,6 +1072,17 @@
           "description": "Whether the picker offers it for a new session; a platform agent that\nruns only where the platform runs it is listed but not offered.",
           "type": "boolean"
         },
+        "session_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How a session started as this agent here runs. Absent where its\nconfiguration cannot be read."
+        },
         "skills": {
           "items": {
             "type": "string"
@@ -2229,6 +2240,31 @@
       ],
       "type": "object"
     },
+    "PermissionPreset": {
+      "description": "How freely an agent runs.\n\n`Workspace` is the default for ever, because it is what a setting nobody\nwrote has always meant: a release that starts new installs on another way\nwrites that way into their configuration, so an install that upgrades\nkeeps what it had.",
+      "oneOf": [
+        {
+          "const": "workspace",
+          "description": "Only what the person gave it. It cannot take more; it can ask.",
+          "type": "string"
+        },
+        {
+          "const": "takes_what_it_needs",
+          "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted_but_asks",
+          "description": "Everything, with nobody asked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted",
+          "description": "Asks nothing and runs without the sandbox, within its grants.",
+          "type": "string"
+        }
+      ]
+    },
     "PresenceGatewayResponse": {
       "properties": {
         "active_connection_count": {
@@ -2760,6 +2796,23 @@
           "type": "object"
         },
         {
+          "description": "Using a named thing of a kind with no subject of its own above\n([`QuestionSubject::for_resource`]).",
+          "properties": {
+            "kind": {
+              "const": "resource",
+              "type": "string"
+            },
+            "resource": {
+              "$ref": "#/$defs/Resource"
+            }
+          },
+          "required": [
+            "kind",
+            "resource"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
           "properties": {
             "kind": {
@@ -2868,6 +2921,162 @@
         "tool"
       ],
       "type": "object"
+    },
+    "Resource": {
+      "description": "One thing an agent could use, on the machine that has it.",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ResourceItem"
+        },
+        "machine": {
+          "description": "The device that has it, by its registered id. Absent for the machine\nthe run works on, which is what an agent means when it names none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "ResourceItem": {
+      "description": "The kinds of thing an agent could use.",
+      "oneOf": [
+        {
+          "description": "A folder and everything in it, except the private places inside it,\neach of which is a folder of its own to ask for.",
+          "properties": {
+            "access": {
+              "$ref": "#/$defs/LocationAccess"
+            },
+            "kind": {
+              "const": "folder",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path",
+            "access"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool, by the name it is registered under.",
+          "properties": {
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A stored login, by the name the person gave it.",
+          "properties": {
+            "kind": {
+              "const": "login",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something a person can change in Swage.",
+          "properties": {
+            "kind": {
+              "const": "setting",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "site",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A service listening on this machine, by the path of its socket or of\na folder of sockets.",
+          "properties": {
+            "kind": {
+              "const": "local_service",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Administrator rights.",
+          "properties": {
+            "kind": {
+              "const": "administrator",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Running something where Swage's limits do not hold it.",
+          "properties": {
+            "kind": {
+              "const": "unconfined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "RotateSecretRequest": {
       "properties": {
@@ -3530,6 +3739,13 @@
           "description": "The script, as `sh` reads it.",
           "type": "string"
         },
+        "needs": {
+          "description": "What the script needs that its agent does not have, each thing by its\nname, such as `folder:/srv/notes`. A script has no model behind it to\nname what it lacks, so it is named here once, and each run asks for it\nbefore the script starts. A run that cannot have one of them fails\nwith none of the script run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "then": {
           "$ref": "#/$defs/ScriptFollowUp",
           "description": "What a script that ends well leads to."
@@ -4053,6 +4269,29 @@
           "type": "object"
         }
       ]
+    },
+    "SessionStart": {
+      "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
+      "properties": {
+        "ask_before_changes": {
+          "description": "Whether what its agent would change then waits for the person's yes.",
+          "type": "boolean"
+        },
+        "permission_preset": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "The preset it starts under where the request names none."
+        },
+        "sandbox_enabled": {
+          "description": "Whether its commands are to run in the sandbox. A preset holds\ncommands to no limit where they do not.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "permission_preset",
+        "ask_before_changes",
+        "sandbox_enabled"
+      ],
+      "type": "object"
     },
     "SettingChange": {
       "description": "One setting a configuration change altered: what the settings surface\ncalls it, and its value before and after.",

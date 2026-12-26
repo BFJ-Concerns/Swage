@@ -6,7 +6,7 @@ export const CHECK_LABELS: Record<SecurityCheck, string> = {
   sandbox: "Sandbox",
   approval_prompts: "Approval prompts",
   access_gate: "Access gate",
-  session_preset: "Session preset",
+  session_preset: "How agents run",
   local_sockets: "Local sockets",
   command_environment: "Command environment",
 };

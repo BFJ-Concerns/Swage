@@ -1126,11 +1126,26 @@ fn refuse_what_an_agent_may_not_reach(
                 .cloned()
         };
         if held_in(document) != held_in(changed) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. The person sets it in the gateway's `config.toml`.",
-                path.join(".")
-            )));
+            let setting = path.join(".");
+            return Err(ApiError::validation(
+                if setting == "tools.browser.allow_hosts" {
+                    // A security check, so the grant that changes it is the one
+                    // that changes the others.
+                    format!(
+                        "Nothing was saved, because this change would alter `{setting}`, the sites \
+                         the browser opens without asking. That list is changed with the \
+                         `security_settings` tool, as `browser_hosts`. If you do not have that \
+                         tool, tell the person which site they want added or removed: they can do \
+                         it in Settings, under Security, or give you the tool."
+                    )
+                } else {
+                    format!(
+                        "An agent cannot change `{setting}`: it lets the gateway act on its own host \
+                     past what holds a turn back. The person sets it in the gateway's \
+                     `config.toml`."
+                    )
+                },
+            ));
         }
     }
     refuse_credentials_an_agent_does_not_hold(document, change)

@@ -25,7 +25,7 @@ use super::{
 
 use crate::error::{Json, Path};
 use crate::state::AppState;
-use crate::test_support::NamedTool;
+use crate::test_support::{ASKS_BEFORE_CHANGES, NamedTool};
 use crate::workflow::cancellation::cancel_run;
 use crate::workflow::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands};
 use crate::workflow::engine_supervision::launch_existing_run;
@@ -77,7 +77,7 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
         .await
         .unwrap();
     storage
-        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted.into())
         .await
         .unwrap();
     let run = storage
@@ -100,12 +100,12 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::Unrestricted),
+            .permission_choice(),
+        Some(PermissionPreset::Unrestricted.into()),
     );
 
     storage
-        .set_session_permission_preset(parent.id, PermissionPreset::ReadOnly)
+        .set_session_permission_preset(parent.id, ASKS_BEFORE_CHANGES)
         .await
         .unwrap();
     let second = send_worker_call(
@@ -128,8 +128,8 @@ async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() 
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::ReadOnly),
+            .permission_choice(),
+        Some(ASKS_BEFORE_CHANGES),
     );
     drop(tx);
     task.await.unwrap();
@@ -155,7 +155,7 @@ async fn a_worker_the_person_switched_keeps_their_choice() {
         .await
         .unwrap();
     storage
-        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted.into())
         .await
         .unwrap();
     let run = storage
@@ -175,7 +175,8 @@ async fn a_worker_the_person_switched_keeps_their_choice() {
         &state,
         session_id,
         SwitchPermissionPresetRequest {
-            preset: PermissionPreset::ReadOnly,
+            preset: PermissionPreset::Workspace,
+            ask_before_changes: Some(true),
         },
     )
     .await
@@ -200,8 +201,8 @@ async fn a_worker_the_person_switched_keeps_their_choice() {
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::ReadOnly),
+            .permission_choice(),
+        Some(ASKS_BEFORE_CHANGES),
     );
     drop(tx);
     task.await.unwrap();
@@ -219,13 +220,13 @@ async fn a_worker_is_held_to_what_the_dispatching_turn_was_held_to() {
     let topic = storage.general_scope().await.unwrap();
     let (state, _) = scripted_state(&storage, vec![scripted_text_output("first")]);
     let mut sessions = Vec::new();
-    for preset in [PermissionPreset::ReadOnly, PermissionPreset::Unrestricted] {
+    for choice in [ASKS_BEFORE_CHANGES, PermissionPreset::Unrestricted.into()] {
         let session = storage
             .create_session(swage_storage::fixtures::new_session(topic.id))
             .await
             .unwrap();
         storage
-            .set_session_permission_preset(session.id, preset)
+            .set_session_permission_preset(session.id, choice)
             .await
             .unwrap();
         sessions.push(session);
@@ -283,8 +284,8 @@ async fn a_worker_is_held_to_what_the_dispatching_turn_was_held_to() {
             .await
             .unwrap()
             .unwrap()
-            .permission_preset,
-        Some(PermissionPreset::ReadOnly),
+            .permission_choice(),
+        Some(ASKS_BEFORE_CHANGES),
     );
     drop(tx);
     task.await.unwrap();

@@ -56,6 +56,11 @@ const THE_PERSONS_ALONE: &[(&str, &str)] = &[
          would check nothing.",
     ),
     (
+        "answer_setup",
+        "A new install asks the person how its agents run, and an agent's \
+         answer would leave them unasked.",
+    ),
+    (
         "open_browser_page",
         "The person takes the browser to do what is theirs alone, such as signing in. \
          An agent has its own browser tools.",

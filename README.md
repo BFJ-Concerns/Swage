@@ -238,7 +238,7 @@ Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
 bubblewrap, with Landlock restrictions on kernels that support it. Tools
 that need live gateway state run in the gateway process for local sessions.
 Sessions targeting a remote device use that device's execution path. If
-sandbox setup fails, an attended turn under the Workspace preset asks
+sandbox setup fails, an attended turn with any limits asks
 whether to continue without the sandbox. Any other turn fails and reports
 the cause. `sandbox.allow_degraded_execution = true`
 skips that approval.
@@ -252,10 +252,13 @@ ran unconfined by choice rather than degraded:
 enabled = false
 ```
 
-Each session runs under a permission preset, switched from the conversation:
-**Workspace** (the default) works inside the sandbox and asks before
-reaching beyond the workspace, **Read-only** refuses every change, and
-**Unrestricted** asks nothing and runs without the sandbox. The default
+You choose how agents run: as a new install is set up, for the install or a
+topic in Settings, and for each session from its **Permissions** menu.
+**Only what you gave it** (the default) works inside the sandbox and asks
+before reaching beyond the folders you gave it. **Gets what it needs** takes
+anything else it names, for that run, and asks only about a short list. **No
+limits, but asks about the short list** can do what you can and asks about the
+same list. **No limits** asks nothing and runs as you. The default
 `require_approval` list is empty. Add tools to that list to review their
 calls in attended turns. Unattended turns pass tool and hook review
 automatically, and requests beyond their location grants go to the request

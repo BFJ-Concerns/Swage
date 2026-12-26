@@ -343,6 +343,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -391,6 +392,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
             None,
+            crate::turn::Limits::NONE,
         )
         .await
         .expect("queued");

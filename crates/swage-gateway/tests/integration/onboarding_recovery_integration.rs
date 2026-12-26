@@ -13,6 +13,7 @@ use swage_core::{StreamChunk, ToolError};
 use swage_device::DeviceConnection;
 use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::{secret::CreateSecretRequest, server::build_router, state::AppState};
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
 use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
@@ -328,6 +329,38 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         "{general_schedule}"
     );
 
+    // The conversation asks before changes, and an agent held to what it was
+    // given left the sweep.
+    let asks = PermissionChoice {
+        preset: PermissionPreset::TakesWhatItNeeds,
+        ask_before_changes: true,
+    };
+    origin_state
+        .storage
+        .set_session_permission_preset(session_id.parse().unwrap(), asks)
+        .await
+        .unwrap();
+    let limits = json!({ "preset": "workspace", "asks_before_changes": true });
+    let sweep = origin_state
+        .storage
+        .list_schedules()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|schedule| schedule.message == "Nightly sweep")
+        .unwrap();
+    origin_state
+        .storage
+        .update_schedule(
+            sweep.id,
+            swage_storage::UpdateSchedule {
+                limits_handed_on: Some(Some(limits.clone())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
     let (export_status, mut export_body) = capture_export(origin_addr).await;
     assert_eq!(export_status, StatusCode::OK);
     // Whoever edits a bundle can write any owner in it.
@@ -414,6 +447,27 @@ async fn recovery_bundle_exports_and_imports_operator_state_into_fresh_instance(
         schedules_body["schedules"][0]["session"]["policy"],
         "continuation"
     );
+    // Neither comes back freer than it was.
+    let restored = destination_state.storage.list_schedules().await.unwrap();
+    let limits_of = |message: &str| {
+        restored
+            .iter()
+            .find(|schedule| schedule.message == message)
+            .unwrap()
+            .limits_handed_on
+            .clone()
+    };
+    assert_eq!(limits_of("Nightly sweep"), Some(limits));
+    assert_eq!(limits_of("General morning check"), None);
+    let linked = links_body["links"][0]["session_id"].as_str().unwrap();
+    let linked = destination_state
+        .storage
+        .get_session(linked.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(linked.permission_choice(), Some(asks));
+
     let restored_general = schedules_body["schedules"]
         .as_array()
         .unwrap()

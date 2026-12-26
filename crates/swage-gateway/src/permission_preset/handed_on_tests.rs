@@ -20,10 +20,11 @@ use swage_storage::{
 use swage_tool::tool::Tool;
 use tokio_util::sync::CancellationToken;
 
-use super::PermissionPreset::{ReadOnly, Unrestricted, Workspace};
+use super::PermissionPreset::{Unrestricted, Workspace};
 use super::*;
 use crate::config_change::AgentCaller;
-use crate::test_support::CapturingMultiRoundProvider;
+use crate::test_support::{ASKS_BEFORE_CHANGES, CapturingMultiRoundProvider};
+use crate::turn::TurnAccess;
 
 /// The conversations in which a tool that acts has run.
 type Acted = Arc<Mutex<Vec<Uuid>>>;
@@ -102,6 +103,7 @@ impl Gateway {
         let mut config = swage_config::ResolvedConfig::default();
         config.sandbox.enabled = false;
         config.permission_preset = Unrestricted;
+        config.runtime.tools.permissions.allow = vec!["act".into(), "delegate".into()];
         for id in ["gateway", "helper", "deeper"] {
             storage
                 .upsert_agent_definition(swage_storage::NewAgentDefinition {
@@ -145,7 +147,7 @@ impl Gateway {
         }
     }
 
-    async fn conversation(&self, preset: PermissionPreset) -> Uuid {
+    async fn conversation(&self, choice: impl Into<PermissionChoice>) -> Uuid {
         let session = self
             .storage
             .create_session(NewSession {
@@ -164,24 +166,46 @@ impl Gateway {
         )
         .await
         .unwrap();
-        self.set(session, preset).await;
+        self.set(session, choice).await;
         session
     }
 
-    async fn set(&self, session: Uuid, preset: PermissionPreset) {
+    async fn set(&self, session: Uuid, choice: impl Into<PermissionChoice>) {
         self.storage
-            .set_session_permission_preset(session, preset)
+            .set_session_permission_preset(session, choice.into())
             .await
             .unwrap();
     }
 
-    async fn stored(&self, session: Uuid) -> Option<PermissionPreset> {
+    async fn stored(&self, session: Uuid) -> Option<PermissionChoice> {
         self.storage
             .get_session(session)
             .await
             .unwrap()
             .unwrap()
-            .permission_preset
+            .permission_choice()
+    }
+
+    /// What the turn `session` is running may use.
+    async fn access(&self, session: Uuid) -> Arc<TurnAccess> {
+        let work = crate::work_behind::of_session(&self.state, session)
+            .await
+            .unwrap();
+        let choice = limit_of(&self.state, &work).await.unwrap().unwrap();
+        Arc::new(TurnAccess::for_tests(&self.state, session, choice))
+    }
+
+    /// The agent at work in `session`.
+    async fn agent_in(&self, session_id: Uuid) -> RouteCaller {
+        AgentCaller {
+            tool: "conversation_turn",
+            session_id,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+            access: Some(self.access(session_id).await),
+        }
+        .into()
     }
 
     /// A turn of `session` that is running, for an agent to act from.
@@ -200,10 +224,20 @@ impl Gateway {
             .id
     }
 
+    async fn session_of(&self, turn: Uuid) -> Uuid {
+        let turn = self.storage.get_turn(turn).await.unwrap().unwrap();
+        ThreadStore::get(&*self.storage, turn.thread_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_id
+    }
+
     /// The agent running `turn` hands work to `agent`, under a name where it
     /// is to be continued, and waits for it.
     async fn delegates(&self, turn: Uuid, agent: &str, named: Option<&str>) {
-        crate::turn::GatewayDelegationHandler::new(self.state.clone())
+        let session = self.session_of(turn).await;
+        crate::turn::GatewayDelegationHandler::new(self.state.clone(), self.access(session).await)
             .handle_delegation(
                 agent,
                 "see to it",
@@ -298,6 +332,7 @@ impl Gateway {
             },
             "schedule",
             Some(author),
+            self.agent_in(author).await.limits().await,
         )
         .await
         .map_err(GatewayError::from)
@@ -335,11 +370,15 @@ impl Gateway {
     }
 
     /// The person switches the conversation, confirming it where asked.
-    async fn person_switches(&self, session: Uuid, preset: PermissionPreset) {
+    async fn person_switches(&self, session: Uuid, choice: impl Into<PermissionChoice>) {
+        let choice = choice.into();
         let response = switch(
             &self.state,
             session,
-            SwitchPermissionPresetRequest { preset },
+            SwitchPermissionPresetRequest {
+                preset: choice.preset,
+                ask_before_changes: Some(choice.ask_before_changes),
+            },
         )
         .await
         .unwrap();
@@ -364,7 +403,7 @@ impl Gateway {
             .await
             .unwrap();
         }
-        assert_eq!(self.stored(session).await, Some(preset));
+        assert_eq!(self.stored(session).await, Some(choice));
     }
 
     async fn held_turns(&self, session: Uuid) -> Vec<serde_json::Value> {
@@ -380,35 +419,28 @@ impl Gateway {
     }
 }
 
-fn agent_in(session_id: Uuid) -> RouteCaller {
-    AgentCaller {
-        tool: "conversation_turn",
-        session_id,
-        agent_id: "gateway".into(),
-        policy: None,
-        turn_id: None,
-    }
-    .into()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_helper_starts_under_the_preset_of_the_conversation_that_started_it() {
     let on = Gateway::new(acting_turns(1)).await;
-    let conversation = on.conversation(ReadOnly).await;
+    let conversation = on.conversation(ASKS_BEFORE_CHANGES).await;
     let turn = on.turn_runs(conversation).await;
 
     on.delegates(turn, "helper", None).await;
 
     let helper = on.only_session_of("helper").await;
     assert_eq!(on.acted_in(helper), 0);
-    assert_eq!(on.stored(helper).await, Some(ReadOnly));
+    assert_eq!(on.stored(helper).await, Some(ASKS_BEFORE_CHANGES));
 }
 
 /// A helper has its scope's default where that is the narrower.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_helper_is_given_no_more_than_its_scopes_default() {
     let on = Gateway::new(acting_turns(1)).await;
-    on.state.runtime_config.write().unwrap().permission_preset = ReadOnly;
+    on.state
+        .runtime_config
+        .write()
+        .unwrap()
+        .set_permission_choice(ASKS_BEFORE_CHANGES);
     let conversation = on.conversation(Unrestricted).await;
     let turn = on.turn_runs(conversation).await;
 
@@ -416,7 +448,7 @@ async fn a_helper_is_given_no_more_than_its_scopes_default() {
 
     let helper = on.only_session_of("helper").await;
     assert_eq!(on.acted_in(helper), 0);
-    assert_eq!(on.stored(helper).await, Some(ReadOnly));
+    assert_eq!(on.stored(helper).await, Some(ASKS_BEFORE_CHANGES));
 }
 
 /// A helper continued after the person tightened the conversation that
@@ -431,13 +463,22 @@ async fn a_continued_helper_follows_its_starter_until_the_person_switches_it() {
     let helper = on.only_session_of("helper").await;
     assert_eq!(on.acted_in(helper), 1);
 
-    on.person_switches(conversation, ReadOnly).await;
+    on.person_switches(conversation, ASKS_BEFORE_CHANGES).await;
     on.delegates(turn, "helper", Some("kept")).await;
     assert_eq!(on.acted_in(helper), 1, "held to the tightened conversation");
-    assert_eq!(on.stored(helper).await, Some(Unrestricted), "its own stays");
+    assert_eq!(
+        on.stored(helper).await,
+        Some(Unrestricted.into()),
+        "its own stays"
+    );
     assert_eq!(
         on.held_turns(helper).await,
-        [serde_json::json!({ "session_preset": "unrestricted", "preset": "read_only" })],
+        [serde_json::json!({
+            "session_preset": "unrestricted",
+            "session_asks_before_changes": false,
+            "preset": "workspace",
+            "asks_before_changes": true,
+        })],
         "the record says what the turn ran under"
     );
 
@@ -469,13 +510,13 @@ async fn a_helpers_helper_is_held_at_every_depth() {
     on.delegates(turn, "helper", None).await;
     let helper = on.only_session_of("helper").await;
     let deeper = on.only_session_of("deeper").await;
-    assert_eq!(on.stored(helper).await, Some(Workspace));
-    assert_eq!(on.stored(deeper).await, Some(Workspace));
+    assert_eq!(on.stored(helper).await, Some(Workspace.into()));
+    assert_eq!(on.stored(deeper).await, Some(Workspace.into()));
 
     // The helper is freer than what its own turn is held to, and hands on
     // only what it is held to.
     on.set(helper, Unrestricted).await;
-    on.set(conversation, ReadOnly).await;
+    on.set(conversation, ASKS_BEFORE_CHANGES).await;
     let turn = on.turn_runs(helper).await;
     let work = crate::work_behind::of_session(&on.state, conversation)
         .await
@@ -493,14 +534,14 @@ async fn a_helpers_helper_is_held_at_every_depth() {
     on.delegates(turn, "deeper", None).await;
     let deeper = on.only_session_of("deeper").await;
     assert_eq!(on.acted_in(deeper), 0);
-    assert_eq!(on.stored(deeper).await, Some(ReadOnly));
+    assert_eq!(on.stored(deeper).await, Some(ASKS_BEFORE_CHANGES));
 }
 
 /// Work handed over the API from a running turn is a helper's like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_that_delegates_is_held_to_its_senders_conversation() {
     let on = Gateway::new(acting_turns(1)).await;
-    let conversation = on.conversation(ReadOnly).await;
+    let conversation = on.conversation(ASKS_BEFORE_CHANGES).await;
     let turn = on.turn_runs(conversation).await;
 
     let sent = crate::handlers::agent_messages::send_agent_message(
@@ -535,17 +576,17 @@ async fn a_message_that_delegates_is_held_to_its_senders_conversation() {
     on.finishes(helper, 1).await;
 
     assert_eq!(on.acted_in(helper), 0);
-    assert_eq!(on.stored(helper).await, Some(ReadOnly));
+    assert_eq!(on.stored(helper).await, Some(ASKS_BEFORE_CHANGES));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     let on = Gateway::new(vec![]).await;
-    let conversation = on.conversation(ReadOnly).await;
+    let conversation = on.conversation(ASKS_BEFORE_CHANGES).await;
     let before: Vec<Uuid> = on.sessions().await;
     crate::handlers::conversations::create_conversation(
         State(on.state.clone()),
-        agent_in(conversation),
+        on.agent_in(conversation).await,
         None,
     )
     .await
@@ -553,7 +594,7 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     .expect("opened");
     crate::handlers::conversations::create_topic_session(
         State(on.state.clone()),
-        agent_in(conversation),
+        on.agent_in(conversation).await,
         crate::error::Path(on.topic),
         None,
     )
@@ -564,7 +605,7 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     opened.retain(|session| !before.contains(session));
     assert_eq!(opened.len(), 2);
     for session in opened {
-        assert_eq!(on.stored(session).await, Some(ReadOnly));
+        assert_eq!(on.stored(session).await, Some(ASKS_BEFORE_CHANGES));
     }
 
     let before = on.sessions().await;
@@ -580,7 +621,7 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
     opened.retain(|session| !before.contains(session));
     assert_eq!(
         on.stored(opened[0]).await,
-        Some(Unrestricted),
+        Some(Unrestricted.into()),
         "one the person opens has the default"
     );
 }
@@ -591,14 +632,14 @@ async fn a_conversation_an_agent_opens_starts_under_that_agents_preset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_a_freer_conversation_brings_its_senders_preset() {
     let on = Gateway::new(acting_turns(2)).await;
-    let conversation = on.conversation(ReadOnly).await;
+    let conversation = on.conversation(ASKS_BEFORE_CHANGES).await;
     let freer = on.conversation(Workspace).await;
     on.person_switches(freer, Unrestricted).await;
 
-    on.sends(agent_in(conversation), freer).await;
+    on.sends(on.agent_in(conversation).await, freer).await;
     on.finishes(freer, 1).await;
     assert_eq!(on.acted_in(freer), 0);
-    assert_eq!(on.stored(freer).await, Some(Unrestricted));
+    assert_eq!(on.stored(freer).await, Some(Unrestricted.into()));
 
     on.sends(RouteCaller::default(), freer).await;
     on.finishes(freer, 2).await;
@@ -631,11 +672,11 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
     on.finishes(opened, 1).await;
     assert_eq!(on.acted_in(opened), 1);
 
-    on.person_switches(conversation, ReadOnly).await;
+    on.person_switches(conversation, ASKS_BEFORE_CHANGES).await;
     let opened = on.fires(fresh).await;
     on.finishes(opened, 1).await;
     assert_eq!(on.acted_in(opened), 0);
-    assert_eq!(on.stored(opened).await, Some(ReadOnly));
+    assert_eq!(on.stored(opened).await, Some(ASKS_BEFORE_CHANGES));
 
     on.fires(continuing).await;
     on.finishes(freer, 1).await;
@@ -648,30 +689,39 @@ async fn a_schedule_follows_the_conversation_that_made_it() {
 }
 
 /// Work outlives the conversation that started it: once that is deleted, the
-/// preset recorded with the work is the limit. Work 0.1.0 recorded says only
-/// whose it is, and is held to that conversation while there is one.
+/// preset recorded with the work is the limit. A record from 0.2.0 or before
+/// says only whose the work is, and holds it to that conversation while there
+/// is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_limit_outlives_the_conversation_it_came_from() {
     let on = Gateway::new(vec![]).await;
-    let starter = on.conversation(ReadOnly).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
     let before = on.conversation(Unrestricted).await;
     let work = crate::work_behind::of_session(&on.state, starter)
         .await
         .unwrap();
-    let as_0_1_0_recorded: Behind = serde_json::from_value(serde_json::json!({
+    let as_0_2_0_recorded: Behind = serde_json::from_value(serde_json::json!({
         "sessions": [starter, before], "runs": [], "whole": true,
     }))
     .unwrap();
     let limit = async |work: &Behind| limit_of(&on.state, work).await.unwrap();
-    assert_eq!(limit(&work).await, Some(ReadOnly));
-    assert_eq!(limit(&as_0_1_0_recorded).await, Some(ReadOnly));
+    assert_eq!(limit(&work).await, Some(ASKS_BEFORE_CHANGES));
+    assert_eq!(limit(&as_0_2_0_recorded).await, Some(ASKS_BEFORE_CHANGES));
 
     on.set(starter, Workspace).await;
-    assert_eq!(limit(&work).await, Some(Workspace), "as it stands now");
+    assert_eq!(
+        limit(&work).await,
+        Some(Workspace.into()),
+        "as it stands now"
+    );
 
     on.storage.delete_session(starter).await.unwrap();
-    assert_eq!(limit(&work).await, Some(ReadOnly), "as it was recorded");
-    assert_eq!(limit(&as_0_1_0_recorded).await, None);
+    assert_eq!(
+        limit(&work).await,
+        Some(ASKS_BEFORE_CHANGES),
+        "as it was recorded"
+    );
+    assert_eq!(limit(&as_0_2_0_recorded).await, None);
     assert_eq!(limit(&Behind::NOTHING).await, None, "the person's own");
 }
 
@@ -680,11 +730,12 @@ async fn a_limit_outlives_the_conversation_it_came_from() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_carried_from_0_2_0_is_held_once_its_conversation_is_deleted() {
     let on = Gateway::new(vec![]).await;
-    let starter = on.conversation(ReadOnly).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
     let schedule = Uuid::new_v4();
     let recorded = serde_json::json!({ "sessions": [starter], "runs": [], "whole": true });
     let mut added = recorded.clone();
-    added["held_by"] = serde_json::json!([{ "session": starter, "preset": "read_only" }]);
+    added["held_by"] = serde_json::json!([{ "session": starter, "preset": "workspace",
+                                              "ask_before_changes": true }]);
     added["carried_from"] = "0.2.0".into();
     for metadata in [recorded, added] {
         on.state
@@ -706,7 +757,10 @@ async fn work_carried_from_0_2_0_is_held_once_its_conversation_is_deleted() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(limit_of(&on.state, &work).await.unwrap(), Some(ReadOnly));
+    assert_eq!(
+        limit_of(&on.state, &work).await.unwrap(),
+        Some(ASKS_BEFORE_CHANGES)
+    );
 }
 
 /// A schedule an agent made on 0.0.8 has the record of that change and,
@@ -715,7 +769,7 @@ async fn work_carried_from_0_2_0_is_held_once_its_conversation_is_deleted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_schedule_carried_from_0_0_8_is_held_once_its_conversation_is_deleted() {
     let on = Gateway::new(vec![]).await;
-    let starter = on.conversation(ReadOnly).await;
+    let starter = on.conversation(ASKS_BEFORE_CHANGES).await;
     let schedule = on
         .schedule(
             on.conversation(Workspace).await,
@@ -745,7 +799,8 @@ async fn a_schedule_carried_from_0_0_8_is_held_once_its_conversation_is_deleted(
             crate::work_behind::EVENT_KIND,
             serde_json::json!({
                 "sessions": [], "runs": [], "whole": true, "carried_from": "0.2.0",
-                "held_by": [{ "session": starter, "preset": "read_only" }],
+                "held_by": [{ "session": starter, "preset": "workspace",
+                              "ask_before_changes": true }],
             }),
         ),
     ] {
@@ -767,12 +822,12 @@ async fn a_schedule_carried_from_0_0_8_is_held_once_its_conversation_is_deleted(
     assert!(standing.sessions.contains(&starter));
     assert_eq!(
         limit_of(&on.state, &standing).await.unwrap(),
-        Some(ReadOnly)
+        Some(ASKS_BEFORE_CHANGES)
     );
     on.storage.delete_session(starter).await.unwrap();
     assert_eq!(
         limit_of(&on.state, &work().await).await.unwrap(),
-        Some(ReadOnly)
+        Some(ASKS_BEFORE_CHANGES)
     );
 }
 
@@ -814,19 +869,14 @@ impl Gateway {
     }
 
     /// What `session` would do the work of `agent` under.
-    async fn held(&self, session: Uuid, agent: Uuid) -> PermissionPreset {
+    async fn held(&self, session: Uuid, agent: Uuid) -> PermissionChoice {
         let session = read_session(&self.state, session).await.unwrap();
         let work = crate::work_behind::of_session(&self.state, agent)
             .await
             .unwrap();
-        held_to(
-            &self.state,
-            &session,
-            session.permission_preset.unwrap(),
-            &work,
-        )
-        .await
-        .unwrap()
+        let own = session.permission_choice();
+        let limit = limit_in(&self.state, &session, &work).await.unwrap();
+        narrowest(own, limit).unwrap()
     }
 }
 
@@ -836,18 +886,18 @@ impl Gateway {
 async fn a_switched_helper_is_still_held_for_another_agents_work() {
     let on = Gateway::new(acting_turns(2)).await;
     let starter = on.conversation(Workspace).await;
-    let stranger = on.conversation(ReadOnly).await;
+    let stranger = on.conversation(ASKS_BEFORE_CHANGES).await;
     for dispatching in [Some(starter), None] {
         let worker = on.worker(dispatching).await;
         on.person_switches(worker, Unrestricted).await;
-        on.sends(agent_in(stranger), worker).await;
+        on.sends(on.agent_in(stranger).await, worker).await;
         on.finishes(worker, 1).await;
         assert_eq!(on.acted_in(worker), 0);
         assert_eq!(on.held(worker, starter).await, {
             if dispatching.is_some() {
-                Unrestricted
+                PermissionChoice::from(Unrestricted)
             } else {
-                Workspace
+                Workspace.into()
             }
         });
     }
@@ -865,10 +915,10 @@ async fn a_switched_helper_is_still_held_for_its_siblings_work() {
     let freed = on.only_session_of("helper").await;
     let tightened = on.only_session_of("deeper").await;
     on.person_switches(freed, Unrestricted).await;
-    assert_eq!(on.held(freed, starter).await, Unrestricted);
-    assert_eq!(on.held(freed, tightened).await, Workspace);
-    on.person_switches(tightened, ReadOnly).await;
-    assert_eq!(on.held(freed, tightened).await, ReadOnly);
+    assert_eq!(on.held(freed, starter).await, Unrestricted.into());
+    assert_eq!(on.held(freed, tightened).await, Workspace.into());
+    on.person_switches(tightened, ASKS_BEFORE_CHANGES).await;
+    assert_eq!(on.held(freed, tightened).await, ASKS_BEFORE_CHANGES);
 }
 
 /// What a worker starts while it does another agent's work is held to that
@@ -878,7 +928,7 @@ async fn a_switched_helper_is_still_held_for_its_siblings_work() {
 async fn a_worker_hands_on_the_limit_of_the_turn_it_is_running() {
     let on = Gateway::new(acting_turns(4)).await;
     let starter = on.conversation(Workspace).await;
-    let stranger = on.conversation(ReadOnly).await;
+    let stranger = on.conversation(ASKS_BEFORE_CHANGES).await;
     let work = crate::work_behind::of_session(&on.state, stranger)
         .await
         .unwrap();
@@ -901,7 +951,7 @@ async fn a_worker_hands_on_the_limit_of_the_turn_it_is_running() {
             on.delegates(turn, "helper", None).await;
             let helper = on.only_session_of("helper").await;
             assert_eq!(on.acted_in(helper), 0, "{dispatching:?} {switched}");
-            assert_eq!(on.stored(helper).await, Some(ReadOnly));
+            assert_eq!(on.stored(helper).await, Some(ASKS_BEFORE_CHANGES));
             on.storage.delete_session(helper).await.unwrap();
         }
     }

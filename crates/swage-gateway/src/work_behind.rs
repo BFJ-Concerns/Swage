@@ -18,17 +18,21 @@
 //!
 //! Two rules read it: that an agent never acts for the person in its own
 //! work ([`crate::stand_in`]), and that nothing an agent sets going runs
-//! under a freer permission preset than the agent does
-//! ([`crate::permission_preset::held_to`]). For the first, work whose beginnings could not be read
-//! when it was recorded is marked so ([`Behind::whole`]), and counts as
-//! anyone's own: nothing shows it is a stranger's.
+//! more freely than the agent may ([`crate::permission_preset::limit_in`]).
+//! For the first, work whose beginnings could not be read when it was
+//! recorded is marked so ([`Behind::whole`]), and counts as anyone's own:
+//! nothing shows it is a stranger's.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use swage_core::GatewayError;
-use swage_protocol::client::{permission::PermissionPreset, schedule::ScheduleCreator};
+use swage_protocol::client::{
+    permission::{PermissionChoice, PermissionPreset},
+    schedule::ScheduleCreator,
+};
 use swage_storage::{
-    AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin, WorkflowRunRecord,
+    AuditEvent, AuditEventFilter, NewAuditEvent, Schedule, Session, SessionOrigin,
+    WorkflowRunRecord,
 };
 use uuid::Uuid;
 
@@ -51,14 +55,35 @@ pub(crate) const REPLY_CONTROL: &str = "reply_control";
 /// walk short.
 const MAX_SESSIONS: usize = 64;
 
-/// A session whose permission preset holds what its work sets going.
+/// A session that what its work sets going runs no more freely than.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HeldBy {
     pub session: Uuid,
-    /// The preset it had as the work was recorded, which counts once the
-    /// session is deleted. `None` where 0.2.0 or an earlier release
-    /// recorded the work.
-    pub preset: Option<PermissionPreset>,
+    /// The preset it had as the work was recorded. `None` where
+    /// 0.2.0 or an earlier release recorded the work.
+    preset: Option<PermissionPreset>,
+    /// Whether it asked before changes then.
+    #[serde(default)]
+    ask_before_changes: bool,
+}
+
+impl HeldBy {
+    pub(crate) fn now(session: Uuid, choice: PermissionChoice) -> Self {
+        Self {
+            session,
+            preset: Some(choice.preset),
+            ask_before_changes: choice.ask_before_changes,
+        }
+    }
+
+    /// How freely the session ran as the work was recorded, which counts
+    /// once the session is deleted.
+    pub(crate) fn recorded(&self) -> Option<PermissionChoice> {
+        self.preset.map(|preset| PermissionChoice {
+            preset,
+            ask_before_changes: self.ask_before_changes,
+        })
+    }
 }
 
 /// The work behind something.
@@ -71,10 +96,11 @@ pub(crate) struct Behind {
     pub runs: Vec<Uuid>,
     /// Whether everything that led to it could be read.
     pub whole: bool,
-    /// The sessions whose presets hold it: the one that set it going, and
-    /// those that held that one's own turn. Read through [`Self::held_by`].
+    /// The sessions that hold it: the one that set it going, and those that
+    /// held that one's own turn. `None` where nothing says which they are.
+    /// Read through [`Self::held_by`].
     #[serde(default)]
-    held_by: Vec<HeldBy>,
+    held_by: Option<Vec<HeldBy>>,
 }
 
 impl Behind {
@@ -83,10 +109,10 @@ impl Behind {
         sessions: Vec::new(),
         runs: Vec::new(),
         whole: true,
-        held_by: Vec::new(),
+        held_by: None,
     };
 
-    /// The work of `session_id` alone, held by that session's preset.
+    /// The work of `session_id` alone, held by that session.
     pub(crate) fn of_one(session_id: Uuid) -> Self {
         Self {
             sessions: vec![session_id],
@@ -94,16 +120,30 @@ impl Behind {
         }
     }
 
-    /// The sessions whose presets hold this work. 0.2.0 and the
-    /// releases before it recorded none, and what they recorded is held by
-    /// the session nearest to it.
+    /// The sessions that hold this work. 0.2.0 and the releases before it
+    /// recorded none, and what they recorded is held by the session nearest to it.
     pub(crate) fn held_by(&self) -> Vec<HeldBy> {
-        match self.sessions.first() {
-            Some(session) if self.held_by.is_empty() => vec![HeldBy {
-                session: *session,
-                preset: None,
-            }],
-            _ => self.held_by.clone(),
+        match &self.held_by {
+            Some(holders) => holders.clone(),
+            None => self
+                .sessions
+                .first()
+                .map(|session| HeldBy {
+                    session: *session,
+                    preset: None,
+                    ask_before_changes: false,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// This work with no session holding it, for what a person made their
+    /// own. Who led to it stays.
+    fn held_by_nobody(self) -> Self {
+        Self {
+            held_by: Some(Vec::new()),
+            ..self
         }
     }
 
@@ -111,13 +151,15 @@ impl Behind {
     pub(crate) fn add(&mut self, other: Self) {
         // Read before the sessions are joined, while each side's nearest
         // session is its own.
-        let mut held_by = self.held_by();
-        for holder in other.held_by() {
-            if !held_by.contains(&holder) {
-                held_by.push(holder);
+        if self.held_by.is_some() || !self.sessions.is_empty() || other != Self::NOTHING {
+            let mut held_by = self.held_by();
+            for holder in other.held_by() {
+                if !held_by.contains(&holder) {
+                    held_by.push(holder);
+                }
             }
+            self.held_by = Some(held_by);
         }
-        self.held_by = held_by;
         for session in other.sessions {
             if !self.sessions.contains(&session) {
                 self.sessions.push(session);
@@ -167,22 +209,22 @@ pub(crate) async fn of_caller(
 pub(crate) async fn of_session(state: &AppState, session_id: Uuid) -> Result<Behind, GatewayError> {
     Box::pin(async {
         let mut behind = follow(state, session_id).await?;
-        behind.held_by = holders(state, session_id).await?;
+        behind.held_by = Some(holders(state, session_id).await?);
         Ok(behind)
     })
     .await
 }
 
-/// The sessions whose presets hold what `session_id` sets going now: itself,
+/// The sessions that hold what `session_id` sets going now: itself,
 /// and those that hold the work it is doing.
 async fn holders(state: &AppState, session_id: Uuid) -> Result<Vec<HeldBy>, GatewayError> {
     let Some(session) = state.storage.get_session(session_id).await? else {
         return Ok(Vec::new());
     };
-    let mut holders = vec![HeldBy {
-        session: session_id,
-        preset: Some(crate::permission_preset::session_preset(state, &session).await?),
-    }];
+    let mut holders = vec![HeldBy::now(
+        session_id,
+        crate::permission_preset::session_choice(state, &session).await?,
+    )];
     let held_turn = state.turn_ownership.session(session_id).holder().await;
     let mut running = of_running(state, session_id, &[Utc::now()], held_turn).await?;
     // A worker's calls keep no work of their own: the run's is theirs. A
@@ -190,7 +232,8 @@ async fn holders(state: &AppState, session_id: Uuid) -> Result<Vec<HeldBy>, Gate
     if let SessionOrigin::WorkflowWorker { run_id } = session.origin {
         running.add(of_workers_run(state, run_id).await?);
     }
-    holders.extend(crate::permission_preset::holding(state, &session, &running).await?);
+    let held = crate::permission_preset::holding(state, &session, &running).await?;
+    holders.extend(held.by);
     Ok(holders)
 }
 
@@ -422,15 +465,13 @@ pub(crate) async fn of_scheduled_session(
 
 /// The work behind a schedule: that of each agent that made it, changed it
 /// or set it going again.
+///
+/// A person who changes what it does makes it their own: whoever led to it
+/// before still did, and holds its runs to nothing.
 pub(crate) async fn of_schedule(
     state: &AppState,
     schedule: &Schedule,
 ) -> Result<Behind, GatewayError> {
-    let mut behind = kept(state, "schedule", schedule.id)
-        .await?
-        .unwrap_or(Behind::NOTHING);
-    // A schedule from 0.0.8 has only the record of its changes, each filed
-    // under the session that made it.
     let changes = state
         .storage
         .list_audit_events_filtered(AuditEventFilter {
@@ -441,16 +482,35 @@ pub(crate) async fn of_schedule(
             ..Default::default()
         })
         .await?;
+    let action = |change: &AuditEvent| change.metadata["action"].as_str().map(str::to_owned);
+    let made_theirs = changes
+        .iter()
+        .filter(|change| {
+            change.session_id.is_none() && action(change).as_deref() == Some("update_schedule")
+        })
+        .map(|change| change.created_at)
+        .max();
+    let as_held = |behind: Behind, since: DateTime<Utc>| match made_theirs {
+        Some(changed) if since <= changed => behind.held_by_nobody(),
+        _ => behind,
+    };
+
+    let mut behind = Behind::NOTHING;
+    for event in kept_events(state, "schedule", schedule.id).await? {
+        behind.add(as_held(read(event.metadata), event.created_at));
+    }
+    // A schedule from 0.0.8 has only the record of its changes, each filed
+    // under the session that made it.
     for change in changes {
         let sets_going = matches!(
-            change.metadata["action"].as_str(),
+            action(&change).as_deref(),
             Some("create_schedule" | "update_schedule" | "resume_schedule")
         );
         if let Some(author) = change.session_id
             && sets_going
             && !behind.sessions.contains(&author)
         {
-            behind.add(of_session(state, author).await?);
+            behind.add(as_held(of_session(state, author).await?, change.created_at));
         }
     }
     if behind.sessions.is_empty() && matches!(schedule.creator, ScheduleCreator::Agent { .. }) {
@@ -564,7 +624,7 @@ async fn kept_events(
     state: &AppState,
     entity_kind: &str,
     entity_id: Uuid,
-) -> Result<Vec<swage_storage::AuditEvent>, GatewayError> {
+) -> Result<Vec<AuditEvent>, GatewayError> {
     Ok(state
         .storage
         .list_audit_events_filtered(AuditEventFilter {

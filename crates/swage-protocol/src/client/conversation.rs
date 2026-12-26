@@ -1,5 +1,6 @@
 //! Conversation HTTP request and response bodies.
 
+use crate::client::permission::PermissionPreset;
 use crate::client::settings::Effort;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -131,6 +132,11 @@ pub struct ToolInvocation {
 /// `selected_model_id` leaves the session's model unselected. A named
 /// `agent_id` must be `"gateway"` or an agent definition visible to the
 /// target topic; the gateway rejects anything else with a validation error.
+///
+/// An absent `permission_preset` starts the session under the one its topic,
+/// or the install, gives, and so does an absent `ask_before_changes`, save
+/// that a preset named without it starts the session with nothing waiting. An
+/// agent may name nothing freer than the conversation it calls from.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
@@ -144,6 +150,26 @@ pub struct CreateConversationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub effort: Option<Effort>,
+    /// How freely the session's agent runs, from its first turn. From the
+    /// least free: `workspace`, `takes_what_it_needs`,
+    /// `unrestricted_but_asks`, `unrestricted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub permission_preset: Option<PermissionPreset>,
+    /// Whether each change the session's agent would make waits for the
+    /// person's yes, from its first turn. In a turn nobody attends, such a
+    /// change is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub ask_before_changes: Option<bool>,
+    /// Whether the person has confirmed a `permission_preset` that a switch
+    /// would ask them to confirm. Without it the session starts under its
+    /// topic's or the install's, and the change waits on the question a
+    /// switch asks. An agent leaves it out: it can name no preset that the
+    /// person would have to confirm.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub permission_preset_confirmed: bool,
 }
 
 /// Request body for `PUT /api/conversations/{id}/model`: the model the
@@ -236,6 +262,9 @@ pub struct ConversationResponse {
     pub selected_model_id: Option<String>,
     /// How much the session asks before it acts.
     pub permission_preset: super::permission::PermissionPreset,
+    /// Whether what the session's agent would change waits for the person's
+    /// yes.
+    pub ask_before_changes: bool,
     /// The effort chosen for the session, which its turns ask for; absent,
     /// each turn takes its model's default effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +314,9 @@ pub struct ConversationDetail {
     pub unmatched_model_choice: Option<String>,
     /// How much the session asks before it acts.
     pub permission_preset: super::permission::PermissionPreset,
+    /// Whether what the session's agent would change waits for the person's
+    /// yes.
+    pub ask_before_changes: bool,
     /// The effort chosen for the conversation, which its next turn asks
     /// for; absent, each turn takes its model's default effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]

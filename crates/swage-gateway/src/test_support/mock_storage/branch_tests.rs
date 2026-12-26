@@ -678,6 +678,7 @@ async fn attributed_source_turn(
                 attended: true,
                 automation_owned: parent_turn_id.is_some(),
                 delivery_targets: vec![serde_json::json!({"channel": "example"})],
+                limits_handed_on: None,
             },
         )
         .await

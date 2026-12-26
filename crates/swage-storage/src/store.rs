@@ -293,19 +293,21 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<Session, StorageError>;
-    /// Keep the preset the session runs under: the default it started with,
-    /// or the one the person switched it to.
+    /// Keep the preset the session runs under, and whether it asks before
+    /// changes: the default it started with, or what the person switched it
+    /// to.
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
-    /// Give the session `preset` only where it has none yet, in one write,
-    /// and return the session as stored: a preset set meanwhile stands.
+    /// Give the session `choice` only where it has no preset yet, in one
+    /// write, and return the session as stored: a preset set meanwhile
+    /// stands.
     async fn initialise_session_permission_preset(
         &self,
         id: Uuid,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
     ) -> Result<Session, StorageError>;
     async fn set_session_selected_model(
         &self,
@@ -2148,7 +2150,8 @@ pub trait WorkflowStore: Send + Sync {
     /// leaves its column alone. Setting `authoring_session_id` marks the row
     /// as a conversation's own work, which
     /// [`WorkflowScriptRecord::effective_delivery_grant`] reads as "this
-    /// script never delivers".
+    /// script never delivers". `Some(None)` for `limits_handed_on` lifts the
+    /// limits its runs are held to.
     async fn update_workflow_script(
         &self,
         id: Uuid,
@@ -2156,6 +2159,7 @@ pub trait WorkflowStore: Send + Sync {
         delivery_grant: Option<serde_json::Value>,
         captured_sources_grant: Option<bool>,
         authoring_session_id: Option<Uuid>,
+        limits_handed_on: Option<Option<serde_json::Value>>,
     ) -> Result<WorkflowScriptRecord, StorageError>;
     async fn list_workflow_scripts(
         &self,
@@ -2877,14 +2881,14 @@ mod tests {
         async fn set_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
         async fn initialise_session_permission_preset(
             &self,
             _: Uuid,
-            _: swage_protocol::client::permission::PermissionPreset,
+            _: swage_protocol::client::permission::PermissionChoice,
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
@@ -4516,6 +4520,7 @@ mod tests {
             _: Option<serde_json::Value>,
             _: Option<bool>,
             _: Option<Uuid>,
+            _: Option<Option<serde_json::Value>>,
         ) -> Result<WorkflowScriptRecord, StorageError> {
             unimplemented!()
         }

@@ -455,7 +455,7 @@ describe("createConversation", () => {
     await store.refreshConversations!();
     expect(store.conversations).toEqual([recorded]);
 
-    finishCreation({ permission_preset: "workspace",  ...makeDetail(recorded.id), topic_id: "proj-1" });
+    finishCreation({ permission_preset: "workspace", ask_before_changes: false,  ...makeDetail(recorded.id), topic_id: "proj-1" });
     await creating;
     expect(store.conversations).toEqual([recorded]);
     expect(store.activeConversation?.id).toBe(recorded.id);
@@ -469,6 +469,7 @@ describe("createConversation", () => {
       agent_display_name: "Swage default",
       topic_id: "default",
       permission_preset: "workspace" as const,
+      ask_before_changes: false,
       created_at: "2026-01-05T00:00:00Z",
       last_activity: "2026-01-05T00:00:00Z",
     };
@@ -478,6 +479,7 @@ describe("createConversation", () => {
 
     expect(api.createConversation).toHaveBeenCalledWith(
       "proj-1",
+      undefined,
       undefined,
       undefined,
       undefined,
@@ -495,7 +497,7 @@ describe("createConversation", () => {
 
   it("keeps the effort the gateway stored with a new conversation in its detail", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -514,7 +516,7 @@ describe("createConversation", () => {
   it("keeps the created session and offers recovery if its first read fails", async () => {
     const store = createConversationStore();
     vi.mocked(api.createConversation).mockResolvedValueOnce({
-      ...makeSummary("new"), agent_display_name: "Swage default", permission_preset: "workspace",
+      ...makeSummary("new"), agent_display_name: "Swage default", permission_preset: "workspace", ask_before_changes: false,
     });
     vi.mocked(api.getConversation).mockRejectedValueOnce(new Error("offline"));
     await store.createConversation("default");
@@ -542,7 +544,7 @@ describe("createConversation", () => {
     ]);
     await store.loadConversations("proj-1");
 
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -558,7 +560,7 @@ describe("createConversation", () => {
 
   it("threads the selected agent and effort to the creation API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -574,6 +576,7 @@ describe("createConversation", () => {
       "small-model",
       "researcher",
       "high",
+      undefined,
     );
   });
 });
@@ -1093,7 +1096,7 @@ describe("loadConversations (topic-scoped)", () => {
 describe("createConversation (topic-scoped)", () => {
   it("passes the topicId through to the API", async () => {
     const store = createConversationStore();
-    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
+    vi.mocked(api.createConversation).mockResolvedValueOnce({ permission_preset: "workspace", ask_before_changes: false,
       id: "new-conv",
       agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1106,6 +1109,7 @@ describe("createConversation (topic-scoped)", () => {
 
     expect(api.createConversation).toHaveBeenCalledWith(
       "proj-1",
+      undefined,
       undefined,
       undefined,
       undefined,
@@ -1355,7 +1359,7 @@ describe("threads and branches", () => {
     const store = createConversationStore();
     const root = makeRootDetail("conv-1");
     const branch = makeBranch("branch-1");
-    vi.mocked(api.createConversation).mockResolvedValue({ ...makeDetail(root.id), permission_preset: "workspace" });
+    vi.mocked(api.createConversation).mockResolvedValue({ ...makeDetail(root.id), permission_preset: "workspace", ask_before_changes: false });
     vi.mocked(api.getConversation).mockResolvedValue(root);
     vi.mocked(api.createBranch).mockResolvedValue(branch);
     vi.mocked(api.getThread).mockResolvedValue({

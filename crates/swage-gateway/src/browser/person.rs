@@ -286,6 +286,32 @@ impl BrowserTurn {
             _open: page,
         })
     }
+
+    /// The host the session's page is on, where the person handed the
+    /// session's agent a page there.
+    pub(crate) async fn site_handed_back(&self) -> Option<String> {
+        let page = self
+            .host
+            .lifecycle
+            .lock()
+            .await
+            .sessions
+            .running(&self.session_id)?;
+        let host = page
+            .run(self.page_idle, async |slot| {
+                let Some(page) = slot.as_ref() else {
+                    return Ok(None);
+                };
+                Ok(super::host_of(&current_url(&page.page).await?))
+            })
+            .await
+            .ok()
+            .flatten()?;
+        self.host
+            .given_sites(&self.session_id)
+            .contains(&host)
+            .then_some(host)
+    }
 }
 
 /// Record that the person took a page, by its site alone: what they do on it
