@@ -527,6 +527,7 @@ impl LlmProvider for TranscriptSummarisingProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
     async fn complete_with_tools(

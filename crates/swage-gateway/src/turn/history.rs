@@ -660,7 +660,7 @@ pub(crate) fn keep_reasoning_sent_back(
 ) -> Vec<ChatMessage> {
     let sent = config.models.default_model().and_then(|model| {
         let provider = config.providers.entries.get(&model.provider_id)?;
-        let format = reasoning_format(&provider.protocol)?;
+        let format = reasoning_format(&model.served_over(&provider.protocol))?;
         (reach == swage_core::ReasoningReplay::EveryRequest).then_some((model, format))
     });
     messages

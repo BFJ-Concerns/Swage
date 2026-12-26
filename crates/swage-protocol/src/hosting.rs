@@ -566,6 +566,8 @@ pub enum ModelCallPurpose {
     /// A workflow run's check of whether its pending events are worth
     /// waking its lead for.
     WorkflowWakeCheck,
+    /// A small request to find out what a model on its provider does.
+    ModelCheck,
     /// A call a plugin made for itself.
     Plugin,
 }
@@ -582,6 +584,7 @@ impl ModelCallPurpose {
             Self::Judge => "judge",
             Self::ScheduleCheck => "schedule_check",
             Self::WorkflowWakeCheck => "workflow_wake_check",
+            Self::ModelCheck => "model_check",
             Self::Plugin => "plugin",
         }
     }
@@ -598,6 +601,7 @@ impl ModelCallPurpose {
             Self::Judge,
             Self::ScheduleCheck,
             Self::WorkflowWakeCheck,
+            Self::ModelCheck,
             Self::Plugin,
         ]
         .into_iter()
@@ -615,6 +619,7 @@ impl ModelCallPurpose {
             Self::Judge => "the judge answering for a request",
             Self::ScheduleCheck => "a schedule's check before its run",
             Self::WorkflowWakeCheck => "a workflow run's wake check",
+            Self::ModelCheck => "finding out what the model does",
             Self::Plugin => "a plugin's own call",
         }
     }

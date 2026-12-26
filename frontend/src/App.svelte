@@ -27,6 +27,7 @@
   import { openShelf, type Shelf } from "./lib/kept-in-browser";
   import { discardDraft, keepDrafts, moveDraft, UNSTARTED_SESSION } from "./lib/stores/drafts";
   import { fetchSettings } from "./lib/api/settings";
+  import { modelNames as namesOfModels } from "./lib/model-names";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
   import { listEffectiveAgentDefinitions } from "./lib/api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "./lib/protocol/EffectiveAgentDefinitionResponse";
@@ -744,7 +745,7 @@
   let surfacesOpen = $state(false);
   let currentRoute = $state<Route>(router.currentRoute);
   let globalModelOptions = $state<string[]>([]);
-  // The name each offered model's listing gives it, by catalogue key.
+  // What each offered model is called in place of its catalogue key.
   let modelNames = $state<Record<string, string>>({});
   // What each model offers someone choosing its effort, by catalogue key.
   let modelEffortChoices = $state<Record<string, EffortChoices>>({});
@@ -773,10 +774,7 @@
     // The settings catalogue marks the keys switched off globally.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
     switchedOffModels = Object.keys(settings.models).filter((id) => settings.models[id].offered === false);
-    modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
-      const name = settings.models[id].listed?.name;
-      return name ? [[id, name]] : [];
-    }));
+    modelNames = namesOfModels(Object.fromEntries(globalModelOptions.map((id) => [id, settings.models[id]])));
     modelEffortChoices = settings.model_effort_choices;
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;

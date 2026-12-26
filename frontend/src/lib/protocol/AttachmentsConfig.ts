@@ -5,6 +5,6 @@
  */
 export type AttachmentsConfig = {
 /**
- * Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
+ * The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
  */
 accepted_schemes: Array<string>, };

@@ -1219,6 +1219,7 @@ mod tests {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         }
     }
 
@@ -1291,6 +1292,7 @@ mod tests {
                     cost: None,
                     tool_calls: vec![],
                     model: None,
+                    upstream: None,
                 })
             }
         }

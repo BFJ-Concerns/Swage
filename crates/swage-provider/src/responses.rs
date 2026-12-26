@@ -581,7 +581,7 @@ impl ResponsesProvider {
                 Some("auto".to_string())
             },
             tools,
-            parallel_tool_calls: false,
+            parallel_tool_calls: self.config.several_tool_calls,
             store: false,
             include: self.reasoning_include(&model, reasoning.is_some()),
             text: self.text_options(),
@@ -615,7 +615,7 @@ impl ResponsesProvider {
                 Some("auto".to_string())
             },
             tools,
-            parallel_tool_calls: false,
+            parallel_tool_calls: self.config.several_tool_calls,
             store: false,
             include: self.reasoning_include(&model, false),
             text: self.text_options(),
@@ -1005,6 +1005,7 @@ impl LlmProvider for ResponsesProvider {
             provider_stop_reason: None,
             cost: None,
             model: response.model,
+            upstream: None,
         })
     }
 
@@ -1048,6 +1049,7 @@ impl LlmProvider for ResponsesProvider {
             content: output.text,
             tool_calls: output.calls,
             model: response.model,
+            upstream: None,
         })
     }
 

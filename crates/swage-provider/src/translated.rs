@@ -397,6 +397,7 @@ impl LlmProvider for TranslatedProvider {
             provider_stop_reason: reply.provider_stop_reason,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -440,6 +441,7 @@ impl LlmProvider for TranslatedProvider {
             cost: None,
             tool_calls,
             model: None,
+            upstream: None,
         })
     }
 

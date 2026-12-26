@@ -201,6 +201,7 @@ vi.mock("../lib/api/settings", () => ({
   })),
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(),
   fetchProviderSecrets: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   restartGateway: vi.fn(),
@@ -312,6 +313,7 @@ function makeSettings(
     memory: { curator: true, curator_idle_minutes: 10 },
     judge: { model: "" },
     attachments: { accepted_schemes: ["https", "data"] },
+    connections: { old_servers: [] },
     voice: {},
     restart_required: false,
     can_restart: false,
@@ -535,6 +537,7 @@ describe("App", () => {
       secrets: [],
       problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [] });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),
     );

@@ -71,14 +71,15 @@ with [rustup](https://rustup.rs/) (the version is pinned by
 `rust-toolchain.toml`) and **Node 24 with npm**. The frontend dependencies
 support Node 22 from **22.13.0**, or **24 and later**; Node 24 is recommended.
 
-Building needs a C toolchain and `pkg-config`.
+Building needs a C toolchain, `pkg-config`, and Perl and make, which compile
+the OpenSSL that Swage speaks to older servers with.
 The per-turn sandbox needs
 [bubblewrap](https://github.com/containers/bubblewrap). On Debian/Ubuntu,
 install these packages, plus Git for cloning the repository and curl for fetching V8:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config bubblewrap git curl ca-certificates
+sudo apt-get install -y build-essential perl pkg-config bubblewrap git curl ca-certificates
 ```
 
 Clone the repository, build the binary, and add its directory to this
@@ -133,17 +134,22 @@ already running, also give it its own port, as in
 
 Open `http://localhost:5173`, then **Settings → Providers**:
 
-1. Choose **Add provider** and the kind for your endpoint. For GPT-family
-   models over the Responses API, choose **OpenAI Responses**
-   (`protocol = "openai-responses"`). **OpenAI** and **OpenAI compatible**
-   use Chat Completions (`protocol = "openai"`). For an OpenAI-family proxy,
-   fill in its **Base URL**, including its API prefix such as `/v1`;
-   other protocols use different paths (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
+1. Choose **Add provider** and the kind for your endpoint: **OpenAI** for
+   OpenAI's own models, **OpenAI compatible** for a proxy or local server that
+   offers an OpenAI-style API. Swage finds out which of OpenAI's APIs each
+   model answers. For an OpenAI-family proxy, fill in its **Base URL**,
+   including its API prefix such as `/v1`; other protocols use different paths
+   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
    For **OpenAI compatible**, enter a provider name and URL, then choose
    **Connect** to open its fields.
-2. Paste the provider key into **API key** and wait for the saved notice
-   and stored credential indicator. Settings stores an encrypted governed
-   secret and writes `api_key_secret_ref`; no key export is needed.
+2. The provider you added is open, with its **Base URL** first and its
+   **API key** below. Paste the provider key into **API key** and wait for
+   the saved notice: the field then says the key is stored, under a name
+   taken from the provider such as “OpenAI API key”. Settings stores an
+   encrypted governed secret and writes `api_key_secret_ref`; no key export
+   is needed. If the provider refuses the key, the field says so, and a new
+   key goes in the same field. On a later visit each provider is a closed
+   heading that opens when you choose it.
 3. Once the provider is saved, Swage reads its model listing and offers
    every chat model it names, each on a row that opens with a switch: on,
    the model is offered wherever a model is chosen. Until you choose a

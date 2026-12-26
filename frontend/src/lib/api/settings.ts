@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import type { ProviderCapabilitiesRequest } from "../protocol/ProviderCapabilitiesRequest";
 import type { ProviderCapabilitiesResponse } from "../protocol/ProviderCapabilitiesResponse";
+import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
 import type { ProviderSignInState } from "../protocol/ProviderSignInState";
 import type { SignInMethod } from "../protocol/SignInMethod";
 import type { StartProviderSignInResponse } from "../protocol/StartProviderSignInResponse";
@@ -16,11 +17,18 @@ import type { SaveSecuritySettingsRequest } from "../protocol/SaveSecuritySettin
 import type { SecuritySettingsResponse } from "../protocol/SecuritySettingsResponse";
 import type { ProviderWrapperChoice } from "../protocol/ProviderWrapperChoice";
 import type { ProviderWrapperSettings } from "../protocol/ProviderWrapperSettings";
+import type { SettingsChoicesResponse } from "../protocol/SettingsChoicesResponse";
 import * as generated from "../protocol/client";
 import { savedInstallSecurity, securityRequestOrder, topicSecuritySaves } from "../stores/install-security";
 
 export async function fetchSettings(): Promise<SettingsResponse> {
   return generated.getSettings();
+}
+
+// What the installation offers for each setting that names one of its own
+// things: its tools, models, context assemblies and the rest.
+export async function fetchSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return generated.getSettingsChoices();
 }
 
 export async function saveSettings(payload: SettingsPayload): Promise<SettingsResponse> {
@@ -53,6 +61,12 @@ export async function describeProviderCapabilities(
   request: ProviderCapabilitiesRequest,
 ): Promise<ProviderCapabilitiesResponse> {
   return generated.describeProviderCapabilities(request);
+}
+
+// Ask one of a saved provider's models what it does. What it finds arrives
+// with the settings, which the gateway announces as changed.
+export async function checkProviderModel(providerId: string, modelId: string): Promise<ModelCheckResponse> {
+  return generated.checkProviderModel(providerId, { model_id: modelId });
 }
 
 export async function fetchRestartStatus(): Promise<RestartStatusResponse> {
