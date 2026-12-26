@@ -993,3 +993,45 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         );
     }
 }
+
+#[test]
+fn absent_cache_counts_do_not_establish_a_turn_price() {
+    let mut pricing = swage_config::PricingConfig::default();
+    pricing.models.insert(
+        "model".into(),
+        swage_config::ModelPricing {
+            input_price_per_mtok: 10_000_000,
+            cache_read_price_per_mtok: Some(1_000_000),
+            cache_write_long_price_per_mtok: Some(20_000_000),
+            ..Default::default()
+        },
+    );
+    let cost = |report| {
+        super::compute_turn_cost(
+            &report,
+            &pricing,
+            Some("model"),
+            Some(100),
+            Some(0),
+            Default::default(),
+        )
+    };
+    assert_eq!(cost(serde_json::json!({})), None);
+    let attempt = |usage| {
+        serde_json::json!({"provider_attempts": [{
+            "model_id":"model",
+            "outcome":swage_protocol::client::context::ProviderAttemptOutcome::Succeeded,
+            "usage":usage
+        }]})
+    };
+    let usage = swage_core::TokenUsage::new(100, 0);
+    assert_eq!(cost(attempt(usage.clone())), None);
+    assert_eq!(
+        cost(attempt(usage.clone().with_cache(Some(0), Some(10), None))),
+        None
+    );
+    assert_eq!(
+        cost(attempt(usage.with_cache(Some(0), Some(10), Some(0)))),
+        Some(1000)
+    );
+}

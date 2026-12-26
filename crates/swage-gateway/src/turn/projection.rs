@@ -121,25 +121,22 @@ pub(super) fn compute_turn_cost(
             }
             // A partial sum would present an unreported attempt as free.
             let usage = swage_core::TokenUsage::deserialize(record.get("usage")?).ok()?;
-            let cost = pricing_config.compute_cost_with_cache(
-                record.get("model_id")?.as_str()?,
-                usage.input_tokens?,
-                usage.output_tokens?,
-                swage_protocol::client::runtime_settings::CachedInput {
-                    read: usage.cache_read_input_tokens.unwrap_or(0),
-                    written: usage.cache_write_input_tokens.unwrap_or(0),
-                    written_for_longer: usage.cache_write_long_input_tokens.unwrap_or(0),
-                },
-            )?;
+            let cost = pricing_config.reported_cost(record.get("model_id")?.as_str()?, &usage)?;
             total = Some(cost.checked_add(total.unwrap_or(0))?);
         }
     }
     if total.is_some() {
         return total;
     }
-    input_tokens.zip(output_tokens).and_then(|(input, output)| {
-        pricing_config.compute_cost_with_cache(fallback_model?, input, output, cached_input)
-    })
+    // Legacy aggregate counts cannot distinguish an omitted cache
+    // count from zero. Only rely on the counts we can establish.
+    let reported = |count| (count != 0).then_some(count);
+    let usage = swage_core::TokenUsage::reported(input_tokens, output_tokens).with_cache(
+        reported(cached_input.read),
+        reported(cached_input.written),
+        reported(cached_input.written_for_longer),
+    );
+    pricing_config.reported_cost(fallback_model?, &usage)
 }
 
 /// What the loop learned that the coordinator acts on after the agent

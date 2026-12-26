@@ -32,7 +32,7 @@
 //! whole of what the session caused.
 
 use swage_core::GatewayError;
-use swage_protocol::client::runtime_settings::CachedInput;
+use swage_core::TokenUsage;
 use swage_protocol::hosting::{
     ModelCallCursor, ModelCallListResponse, ModelCallPurpose, ModelCallQuery, ModelCallSession,
     ModelCallTotals, ModelCallView, ProgramTurnCalls,
@@ -245,26 +245,27 @@ fn view(recorded: ModelCallRecord, pricing: &swage_config::PricingConfig) -> Mod
 /// rates. `None` where the provider reported no usage or the model has no
 /// price.
 fn cost_microcents(call: &NewModelCall, pricing: &swage_config::PricingConfig) -> Option<i64> {
-    if let Some(reported) = call
-        .cost_usd
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    {
-        // Rounded to the microcent; a figure too large to hold is no figure.
+    let tokens = |count: Option<u64>| count.and_then(|value| u32::try_from(value).ok());
+    let usage = TokenUsage::reported(tokens(call.input_tokens), tokens(call.output_tokens))
+        .with_cache(
+            tokens(call.cache_read_tokens),
+            tokens(call.cache_write_tokens),
+            tokens(call.cache_write_long_tokens),
+        );
+    price(pricing, &call.model, &usage, call.cost_usd)
+}
+
+pub(crate) fn price(
+    pricing: &swage_config::PricingConfig,
+    model: &str,
+    usage: &TokenUsage,
+    cost_usd: Option<f64>,
+) -> Option<i64> {
+    if let Some(reported) = cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0) {
         let microcents = (reported * MICROCENTS_PER_DOLLAR).round();
-        return (microcents <= i64::MAX as f64).then_some(microcents as i64);
+        return (microcents < i64::MAX as f64).then_some(microcents as i64);
     }
-    let tokens = |count: Option<u64>| count.map(|count| u32::try_from(count).unwrap_or(u32::MAX));
-    let (input, output) = tokens(call.input_tokens).zip(tokens(call.output_tokens))?;
-    pricing.compute_cost_with_cache(
-        &call.model,
-        input,
-        output,
-        CachedInput {
-            read: tokens(call.cache_read_tokens).unwrap_or(0),
-            written: tokens(call.cache_write_tokens).unwrap_or(0),
-            written_for_longer: tokens(call.cache_write_long_tokens).unwrap_or(0),
-        },
-    )
+    pricing.reported_cost(model, usage)
 }
 
 #[cfg(test)]
@@ -540,6 +541,13 @@ mod tests {
         )
         .await;
 
+        record(
+            &storage,
+            "unknown-cache",
+            Some(conversation),
+            sized(1_000_000, 0, call("priced-model", None, "finished")),
+        )
+        .await;
         let listed = list(&state, of_session(conversation)).await.expect("list");
         let cost = |id: &str| {
             listed
@@ -550,6 +558,7 @@ mod tests {
                 .cost_microcents
         };
 
+        assert_eq!(cost("unknown-cache"), None);
         assert_eq!(cost("reported"), Some(50_000_000));
         // 100_000 uncached at 1_000_000, 900_000 read at 100_000, and
         // 500_000 out at 2_000_000 a million.
