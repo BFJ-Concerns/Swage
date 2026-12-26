@@ -140,6 +140,16 @@ describe("a turn's parts, built from its frames", () => {
     expect(second.sub_calls![0].sub_calls?.map((made) => made.call_id)).toEqual(["deep"]);
   });
 
+  it("counts a call's time from when it began, where its frame says how long ago that was", () => {
+    const now = 1_000_000;
+
+    const [asItBegan] = callsOf(startCall([], start("a"), now));
+    const [sentAgain] = callsOf(startCall([], { ...start("a"), began_ms_ago: 30_000 }, now));
+
+    expect(asItBegan.started_at_ms).toBe(now);
+    expect(sentAgain.started_at_ms).toBe(now - 30_000);
+  });
+
   it("changes each call and leaves the passages", () => {
     const parts = startCall(appendText([], "Text."), start("a"));
 

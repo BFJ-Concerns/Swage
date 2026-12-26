@@ -62,13 +62,18 @@
     ? (hasReasoning ? reasoningLabel : "")
     : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`].filter(Boolean).join(". "));
 
-  // The running call's time so far, counted here while it runs.
+  // The running call's time so far, counted from when it began: a run found
+  // already at work, on coming back to its conversation, shows the call's
+  // own time and not the time since the page drew it.
   const runningId = $derived(summary.running?.call_id);
+  const runningSince = $derived(summary.running?.started_at_ms);
   let elapsedSeconds = $state(0);
   $effect(() => {
     if (runningId === undefined) return;
-    elapsedSeconds = 0;
-    const timer = setInterval(() => { elapsedSeconds += 1; }, 1_000);
+    const began = runningSince ?? Date.now();
+    const count = () => { elapsedSeconds = Math.max(0, Math.floor((Date.now() - began) / 1_000)); };
+    count();
+    const timer = setInterval(count, 1_000);
     return () => clearInterval(timer);
   });
 </script>

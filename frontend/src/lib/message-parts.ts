@@ -70,9 +70,10 @@ export function appendText(
 /**
  * A call has begun. A call another call made joins the latest call of its
  * parent's id, at whatever depth that call is held; one whose parent is not
- * among the parts is not drawn.
+ * among the parts is not drawn. `now` is this page's clock as the frame is
+ * read: a frame sent again says how long ago its call began.
  */
-export function startCall(parts: readonly MessagePart[], start: ToolStart): MessagePart[] {
+export function startCall(parts: readonly MessagePart[], start: ToolStart, now: number = Date.now()): MessagePart[] {
   const call: ToolCallView = {
     call_id: start.call_id,
     tool: start.tool,
@@ -84,6 +85,7 @@ export function startCall(parts: readonly MessagePart[], start: ToolStart): Mess
     total_bytes: null,
     parent_call_id: start.parent_call_id ?? null,
     summary: start.summary ?? null,
+    started_at_ms: now - (start.began_ms_ago ?? 0),
   };
   if (!start.parent_call_id) return [...parts, { type: "tool_call", call }];
   return inLatestCall(parts, start.parent_call_id, (parent) =>

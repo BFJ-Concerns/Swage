@@ -201,20 +201,24 @@
 
   // ---- Elapsed timer --------------------------------------------------------
 
+  // When the call began, where the page knows: a call found already
+  // running, on coming back to its conversation, shows its own time.
+  const beganAt = $derived(toolCall.started_at_ms);
+
   $effect(() => {
-    if (isInProgress) {
-      // Reset and start counting when a new in-progress call arrives.
-      elapsedSeconds = 0;
-      timer = setInterval(() => {
-        elapsedSeconds += 1;
-      }, 1_000);
-    } else {
-      // Stop counting once the call completes or is no longer live.
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
+    // One count at a time: an earlier one ends when the call does, or when
+    // the page learns a different start for it.
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
     }
+    if (!isInProgress) return;
+    const began = beganAt ?? Date.now();
+    const count = () => {
+      elapsedSeconds = Math.max(0, Math.floor((Date.now() - began) / 1_000));
+    };
+    count();
+    timer = setInterval(count, 1_000);
   });
 
   onDestroy(() => {

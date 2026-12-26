@@ -244,3 +244,24 @@ describe("a run whose turn was stopped", () => {
     expect(call).not.toHaveClass("error");
   });
 });
+
+describe("a running call's time", () => {
+  it("is counted from when the call began, not from when the run was drawn", () => {
+    vi.useFakeTimers();
+    const header = renderGroup([
+      makeCall({
+        call_id: "shell-1", tool: "shell", status: null, result: null, duration_ms: null,
+        started_at_ms: Date.now() - 30_000,
+      }),
+    ], { live: true });
+    flushSync();
+
+    expect(header).toHaveTextContent(/Running shell.*30s/);
+
+    flushSync(() => vi.advanceTimersByTime(2_000));
+
+    expect(header).toHaveTextContent(/Running shell.*32s/);
+    flushSync(() => header.click());
+    expect(controlledPanel(header)!.querySelector(".elapsed")).toHaveTextContent("32s");
+  });
+});
