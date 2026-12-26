@@ -63,6 +63,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1247,7 +1248,19 @@ async fn polling_does_not_expose_a_success_while_its_audit_is_pending() {
         })
         .await
         .unwrap();
-    let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn.id).await;
+    let events = crate::turn_queue::deliver_turn_to_session(
+        &state,
+        session_id,
+        turn.id,
+        crate::websocket::ServerEvent::TurnStarted {
+            turn_id: turn.id,
+            thread_id: turn.thread_id,
+            client_id: None,
+            began_ms_ago: None,
+        },
+        None,
+    )
+    .await;
     state
         .storage
         .update_turn_state(turn.id, TurnState::Completed)

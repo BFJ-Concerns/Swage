@@ -246,18 +246,7 @@ pub struct SessionModel {
     pub supports_tools: ModelAnswer,
 }
 
-/// One answer about a model, with where it comes from and why it is so.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-pub struct ModelAnswer {
-    pub answer: bool,
-    /// The model's own settings, its provider's model listing, or the
-    /// default for its provider's protocol.
-    pub source: crate::client::settings::CapabilitySource,
-    /// Why, in a sentence a plugin may show a person: the model's own
-    /// setting, the provider's listing, or what the default for its
-    /// provider's protocol rests on.
-    pub why: String,
-}
+pub use crate::client::settings::ModelAnswer;
 
 /// The messages one round of a turn is about to send the model: what a step
 /// before the model call receives, and what it returns for the round to

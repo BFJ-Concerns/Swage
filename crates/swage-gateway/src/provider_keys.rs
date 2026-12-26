@@ -609,6 +609,7 @@ mod tests {
 
     fn provider(secret_ref: &str) -> swage_config::ProviderEndpointConfig {
         swage_config::ProviderEndpointConfig {
+            api: None,
             adapter: None,
             display_name: None,
             worker_staleness_threshold_ms: None,

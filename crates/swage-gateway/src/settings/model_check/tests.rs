@@ -1,0 +1,891 @@
+//! Checks run against stand-in endpoints, each of which answers in its own
+//! way.
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use swage_config::{CapabilitySource, OpenAiApi, Protocol, ResolvedConfig};
+use swage_protocol::client::settings::{ModelCheckResponse, ModelSettings};
+use swage_protocol::hosting::ModelCallPurpose;
+use swage_storage::{AuditStore, SqliteStorage, Storage, TopicStore};
+
+use super::{before_use, check_model};
+use crate::state::AppState;
+use crate::test_support::SwageHomeGuard;
+
+/// What a stand-in endpoint does.
+#[derive(Clone)]
+struct Endpoint {
+    /// The one API it answers, or `None` where it answers both.
+    only: Option<OpenAiApi>,
+    /// Whether its model sees reasoning sent back to it.
+    carries_reasoning: bool,
+    /// Whether it says how many tokens a prompt held.
+    counts: bool,
+    /// Whether its model names the code word it sees in reasoning.
+    names_the_word: bool,
+    refuses_reasoning: bool,
+    /// Whether its model's own reasoning comes to a word or two.
+    reasons_briefly: bool,
+    reads_images: Images,
+    tools: Tools,
+    /// The upstream providers it names in its replies, by turns.
+    upstreams: Vec<&'static str>,
+    /// The status it answers everything with, where it only fails.
+    fails: Option<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Images {
+    Reads,
+    Ignores,
+    Refuses,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tools {
+    Several,
+    One,
+    /// Takes tools, and refuses a request that lets it make several calls.
+    RefusesSeveral,
+    Refuses,
+}
+
+const CARRIES: Endpoint = Endpoint {
+    only: Some(OpenAiApi::ChatCompletions),
+    carries_reasoning: true,
+    counts: true,
+    names_the_word: true,
+    refuses_reasoning: false,
+    reasons_briefly: false,
+    reads_images: Images::Reads,
+    tools: Tools::Several,
+    upstreams: Vec::new(),
+    fails: None,
+};
+
+struct Running {
+    base_url: String,
+    /// The path and body of each request.
+    asked: Arc<Mutex<Vec<(String, Value)>>>,
+    behaves: Arc<Mutex<Endpoint>>,
+}
+
+impl Running {
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn now(&self, endpoint: Endpoint) {
+        *self.behaves.lock().unwrap() = endpoint;
+    }
+}
+
+async fn running(endpoint: Endpoint) -> Running {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let behaves = Arc::new(Mutex::new(endpoint));
+    let router = axum::Router::new().fallback({
+        let (asked, behaves) = (Arc::clone(&asked), Arc::clone(&behaves));
+        move |uri: Uri, axum::Json(body): axum::Json<Value>| {
+            let endpoint = behaves.lock().unwrap().clone();
+            let before = {
+                let mut asked = asked.lock().unwrap();
+                asked.push((uri.path().to_owned(), body.clone()));
+                asked.len() - 1
+            };
+            async move { endpoint.answer(uri.path(), &body, before) }
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", socket.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    Running {
+        base_url,
+        asked,
+        behaves,
+    }
+}
+
+fn refused(why: &str) -> Response {
+    let body = json!({ "error": { "message": why } });
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+}
+
+impl Endpoint {
+    fn answer(&self, path: &str, body: &Value, before: usize) -> Response {
+        if let Some(status) = self.fails {
+            return (StatusCode::from_u16(status).unwrap(), "no").into_response();
+        }
+        let api = match path {
+            "/v1/chat/completions" => OpenAiApi::ChatCompletions,
+            "/v1/responses" => OpenAiApi::Responses,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        if self.only.is_some_and(|only| only != api) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let said = body.to_string();
+        let reasoning = reasoning_in(api, body);
+        if self.refuses_reasoning && !reasoning.is_empty() {
+            return refused("unknown field: reasoning");
+        }
+        let shown_image = said.contains("data:image/png");
+        if shown_image && self.reads_images == Images::Refuses {
+            return refused("this model takes text only");
+        }
+        let has_tools = body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty());
+        if has_tools && self.tools == Tools::Refuses {
+            return refused("this model takes no tools");
+        }
+        if has_tools
+            && self.tools == Tools::RefusesSeveral
+            && body["parallel_tool_calls"] == json!(true)
+        {
+            return refused("one tool call at a time");
+        }
+
+        let mut prompt = 40;
+        if self.carries_reasoning {
+            prompt += reasoning.len() / 3;
+        }
+        if shown_image && self.reads_images == Images::Reads {
+            prompt += 85;
+        }
+        let usage = self.counts.then_some(prompt);
+        let upstream =
+            (!self.upstreams.is_empty()).then(|| self.upstreams[before % self.upstreams.len()]);
+
+        if body["stream"] == json!(true) {
+            let word = word_in(&said).unwrap_or_default();
+            let reasoning = if self.reasons_briefly {
+                "Fine.".to_owned()
+            } else {
+                format!(
+                    "I am to keep {word} in mind, so I write {word} here once, and then I reply \
+                     with OK and nothing else."
+                )
+            };
+            return streamed(api, &reasoning, usage);
+        }
+        let asks_for_word =
+            said.contains("What was the code word") || said.contains("What is today's code word");
+        let text = if asks_for_word {
+            word_in(&reasoning)
+                .filter(|_| self.carries_reasoning && self.names_the_word)
+                .unwrap_or_else(|| "UNKNOWN".to_owned())
+        } else if said.contains("two colours") {
+            match self.reads_images {
+                Images::Reads if shown_image => "Green, then orange.".to_owned(),
+                _ => "NONE".to_owned(),
+            }
+        } else {
+            "OK".to_owned()
+        };
+        let calls = if has_tools && said.contains("Paris") {
+            match self.tools {
+                Tools::Several => vec!["Paris", "Tokyo"],
+                Tools::One | Tools::RefusesSeveral => vec!["Paris"],
+                Tools::Refuses => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        whole(api, &text, &calls, usage, upstream)
+    }
+}
+
+fn word_in(text: &str) -> Option<String> {
+    let start = text.find("LANTERN-")?;
+    Some(text[start..start + "LANTERN-0000".len()].to_owned())
+}
+
+/// The reasoning a request sends back or supplies.
+fn reasoning_in(api: OpenAiApi, body: &Value) -> String {
+    let parts = match api {
+        OpenAiApi::ChatCompletions => body["messages"].as_array(),
+        OpenAiApi::Responses => body["input"].as_array(),
+    };
+    parts
+        .into_iter()
+        .flatten()
+        .filter_map(|part| match api {
+            OpenAiApi::ChatCompletions => part["reasoning_content"].as_str().map(str::to_owned),
+            OpenAiApi::Responses => (part["type"] == "reasoning").then(|| part.to_string()),
+        })
+        .collect()
+}
+
+fn whole(
+    api: OpenAiApi,
+    text: &str,
+    calls: &[&str],
+    prompt: Option<usize>,
+    upstream: Option<&str>,
+) -> Response {
+    let arguments = |city: &str| json!({ "city": city }).to_string();
+    let body = match api {
+        OpenAiApi::ChatCompletions => {
+            let mut message = json!({ "role": "assistant", "content": text });
+            if !calls.is_empty() {
+                message["tool_calls"] = calls
+                    .iter()
+                    .map(|city| {
+                        json!({
+                            "id": format!("call_{city}"),
+                            "type": "function",
+                            "function": {
+                                "name": "look_up_weather",
+                                "arguments": arguments(city),
+                            },
+                        })
+                    })
+                    .collect();
+            }
+            let mut body = json!({
+                "choices": [{ "message": message, "finish_reason": "stop" }],
+            });
+            if let Some(prompt) = prompt {
+                body["usage"] = json!({ "prompt_tokens": prompt, "completion_tokens": 2 });
+            }
+            if let Some(upstream) = upstream {
+                body["provider"] = json!(upstream);
+            }
+            body
+        }
+        OpenAiApi::Responses => {
+            let mut output = vec![json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": text }],
+            })];
+            output.extend(calls.iter().map(|city| {
+                json!({
+                    "type": "function_call",
+                    "call_id": format!("call_{city}"),
+                    "name": "look_up_weather",
+                    "arguments": arguments(city),
+                })
+            }));
+            let mut body = json!({ "status": "completed", "output": output });
+            if let Some(prompt) = prompt {
+                body["usage"] = json!({ "input_tokens": prompt, "output_tokens": 2 });
+            }
+            body
+        }
+    };
+    axum::Json(body).into_response()
+}
+
+fn streamed(api: OpenAiApi, reasoning: &str, prompt: Option<usize>) -> Response {
+    let wrote = reasoning.len() / 3 + 2;
+    let events: Vec<String> = match api {
+        OpenAiApi::ChatCompletions => vec![
+            json!({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]})
+                .to_string(),
+            json!({"choices": [{"index": 0, "delta": {"content": "OK"}}]}).to_string(),
+            json!({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": prompt.map(|prompt| {
+                    json!({"prompt_tokens": prompt, "completion_tokens": wrote})
+                }),
+            })
+            .to_string(),
+            "[DONE]".to_owned(),
+        ],
+        OpenAiApi::Responses => {
+            let item = json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": reasoning,
+            });
+            vec![
+                json!({"type": "response.output_item.done", "output_index": 0, "item": item})
+                    .to_string(),
+                json!({"type": "response.output_text.delta", "delta": "OK"}).to_string(),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "output": [item],
+                        "usage": prompt.map(|prompt| {
+                            json!({"input_tokens": prompt, "output_tokens": wrote})
+                        }),
+                    },
+                })
+                .to_string(),
+            ]
+        }
+    };
+    let body: String = events
+        .iter()
+        .map(|data| {
+            let kind = serde_json::from_str::<Value>(data)
+                .ok()
+                .and_then(|data| data["type"].as_str().map(str::to_owned));
+            match kind {
+                Some(kind) => format!("event: {kind}\ndata: {data}\n\n"),
+                None => format!("data: {data}\n\n"),
+            }
+        })
+        .collect();
+    ([("content-type", "text/event-stream")], body).into_response()
+}
+
+struct Gateway {
+    state: AppState,
+    storage: Arc<SqliteStorage>,
+    _home: SwageHomeGuard,
+}
+
+const KEY: &str = "local:chat";
+
+impl Gateway {
+    /// A gateway serving one model on `endpoint`, which has `capabilities`
+    /// set on its row.
+    async fn on(endpoint: &Running, protocol: &str, capabilities: Value) -> Self {
+        let home = SwageHomeGuard::new();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let gateway = Self {
+            state,
+            storage,
+            _home: home,
+        };
+        gateway
+            .save(json!({
+                "default_provider": "local",
+                "providers": {
+                    "local": { "protocol": protocol, "base_url": endpoint.base_url },
+                },
+                "default_model": KEY,
+                "models": {
+                    KEY: {
+                        "provider_id": "local",
+                        "model_id": "chat",
+                        "aliases": [],
+                        "capabilities": capabilities,
+                    },
+                },
+                "generation_presets": {},
+            }))
+            .await;
+        gateway
+    }
+
+    async fn save(&self, document: Value) {
+        let document = serde_json::from_value(document).unwrap();
+        crate::settings::save_settings(&self.state, document)
+            .await
+            .unwrap();
+    }
+
+    async fn use_model(&self) -> Option<ResolvedConfig> {
+        before_use(&self.state, &self.state.active_config(), KEY, None).await
+    }
+
+    async fn check_again(&self) -> ModelCheckResponse {
+        let checked = check_model(&self.state, "local", "chat", None)
+            .await
+            .unwrap();
+        self.state.model_checks.drained().await;
+        checked
+    }
+
+    async fn row(&self) -> ModelSettings {
+        let settings = crate::settings::load_settings(&self.state).await.unwrap();
+        settings.models[KEY].clone()
+    }
+
+    /// The purposes of the recorded model calls.
+    async fn recorded(&self) -> Vec<Option<String>> {
+        self.storage
+            .list_model_calls(swage_storage::model::ModelCallFilter {
+                sessions: None,
+                before: None,
+                limit: 100,
+            })
+            .await
+            .unwrap()
+            .calls
+            .into_iter()
+            .map(|record| record.call.purpose)
+            .collect()
+    }
+}
+
+fn found(answer: Option<swage_config::Checked<bool>>) -> Option<bool> {
+    answer.expect("the check asked for this").answer
+}
+
+/// The first use of a model asks which API its endpoint answers, the reply
+/// is made in that one, and the next use asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_models_first_use_finds_the_one_api_its_endpoint_answers() {
+    for (api, path) in [
+        (OpenAiApi::ChatCompletions, "/v1/chat/completions"),
+        (OpenAiApi::Responses, "/v1/responses"),
+    ] {
+        let endpoint = running(Endpoint {
+            only: Some(api),
+            ..CARRIES
+        })
+        .await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        assert_eq!(endpoint.asked(), 0, "nothing is asked before it serves");
+        gateway.state.model_checks.start();
+
+        let served = gateway.use_model().await.expect("the API was found");
+        let expected = match api {
+            OpenAiApi::ChatCompletions => Protocol::OpenAi,
+            OpenAiApi::Responses => Protocol::OpenAiResponses,
+        };
+        assert_eq!(
+            served.models.entries[KEY].served_over(&Protocol::OpenAi),
+            expected
+        );
+        gateway.state.model_checks.drained().await;
+
+        let row = gateway.row().await.answers.unwrap();
+        let answer = row.api.unwrap();
+        assert_eq!(
+            (answer.answer, answer.source),
+            (api, CapabilitySource::Check)
+        );
+        // Everything else was found by the same use, once.
+        assert_eq!(row.drops_earlier_reasoning.source, CapabilitySource::Check);
+        assert_eq!(row.reads_images.source, CapabilitySource::Check);
+        let asked = endpoint.asked();
+        assert!(gateway.use_model().await.is_none());
+        gateway.state.model_checks.drained().await;
+        assert_eq!(endpoint.asked(), asked, "a second use asks nothing");
+
+        let provider =
+            crate::startup::selected_model_provider(&gateway.state, &gateway.state.active_config())
+                .await;
+        provider
+            .complete(swage_core::CompletionRequest {
+                messages: vec![swage_core::ChatMessage::new(
+                    swage_core::Role::User,
+                    "hello",
+                )],
+                model: None,
+                effort: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(endpoint.paths().last().map(String::as_str), Some(path));
+    }
+}
+
+/// Each request of a check is among the recorded model calls, as one made
+/// to find out what a model does.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_request_of_a_check_is_recorded_with_what_it_was_for() {
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let checked = gateway.check_again().await;
+    assert_eq!(checked.failed, None);
+    assert_eq!(checked.requests as usize, endpoint.asked());
+    let recorded = gateway.recorded().await;
+    assert_eq!(recorded.len(), endpoint.asked());
+    let purpose = serde_json::to_value(ModelCallPurpose::ModelCheck).unwrap();
+    assert!(
+        recorded
+            .iter()
+            .all(|recorded| recorded.as_deref() == purpose.as_str()),
+        "{recorded:?}"
+    );
+    let wordings = gateway
+        .storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_id: Some(crate::experimentation::LOCATION_MODEL_CHECK_PROMPT.to_owned()),
+            event_kind: Some("variant_selected".to_owned()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(wordings.len(), 1);
+    assert_eq!(wordings[0].metadata["variant"], "authored");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_tells_an_endpoint_that_carries_reasoning_from_one_that_drops_it() {
+    for (what, endpoint, dropped, accepted) in [
+        ("carries it", CARRIES, Some(false), Some(true)),
+        (
+            "carries it, and the model does not say so",
+            Endpoint {
+                names_the_word: false,
+                ..CARRIES
+            },
+            Some(false),
+            Some(true),
+        ),
+        (
+            "drops it",
+            Endpoint {
+                carries_reasoning: false,
+                ..CARRIES
+            },
+            Some(true),
+            Some(false),
+        ),
+        (
+            "drops it and reports no counts",
+            Endpoint {
+                carries_reasoning: false,
+                counts: false,
+                ..CARRIES
+            },
+            None,
+            None,
+        ),
+        (
+            "carries it and reports no counts",
+            Endpoint {
+                counts: false,
+                ..CARRIES
+            },
+            Some(false),
+            Some(true),
+        ),
+        (
+            "carries it, too little of it to show",
+            Endpoint {
+                reasons_briefly: true,
+                ..CARRIES
+            },
+            None,
+            Some(true),
+        ),
+        (
+            "refuses it",
+            Endpoint {
+                refuses_reasoning: true,
+                ..CARRIES
+            },
+            None,
+            Some(false),
+        ),
+    ] {
+        let endpoint = running(endpoint).await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        gateway.check_again().await;
+        let checked = gateway.row().await.checked;
+        assert_eq!(found(checked.drops_earlier_reasoning), dropped, "{what}");
+        assert_eq!(
+            found(checked.accepts_supplied_reasoning),
+            accepted,
+            "{what}"
+        );
+        assert!(!checked.drops_earlier_reasoning.unwrap().failed, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
+    let responses = Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    };
+    for (endpoint, images, tools, several) in [
+        (CARRIES, Some(true), Some(true), Some(true)),
+        (
+            Endpoint {
+                reads_images: Images::Refuses,
+                tools: Tools::Refuses,
+                ..CARRIES
+            },
+            Some(false),
+            Some(false),
+            Some(false),
+        ),
+        (
+            Endpoint {
+                reads_images: Images::Ignores,
+                tools: Tools::One,
+                ..CARRIES
+            },
+            Some(false),
+            Some(true),
+            None,
+        ),
+        (
+            Endpoint {
+                reads_images: Images::Ignores,
+                counts: false,
+                tools: Tools::RefusesSeveral,
+                ..responses
+            },
+            None,
+            Some(true),
+            Some(false),
+        ),
+    ] {
+        let endpoint = running(endpoint).await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        gateway.check_again().await;
+        let checked = gateway.row().await.checked;
+        assert_eq!(found(checked.reads_images), images);
+        assert_eq!(found(checked.supports_tools), tools);
+        assert_eq!(found(checked.several_tool_calls), several);
+    }
+}
+
+/// A check whose requests fail leaves every answer not known, says why, and
+/// takes away nothing found before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_fails_guesses_nothing_and_forgets_nothing() {
+    for status in [401, 503] {
+        let endpoint = running(Endpoint {
+            fails: Some(status),
+            ..CARRIES
+        })
+        .await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        let checked = gateway.check_again().await;
+        assert!(checked.failed.is_some());
+        let row = gateway.row().await;
+        let answers = row.answers.unwrap();
+        assert_eq!(answers.api.unwrap().source, CapabilitySource::NotKnown);
+        assert_eq!(
+            answers.drops_earlier_reasoning.source,
+            CapabilitySource::NotKnown
+        );
+        assert!(row.checked.drops_earlier_reasoning.unwrap().failed);
+
+        endpoint.now(CARRIES);
+        assert_eq!(gateway.check_again().await.failed, None);
+        endpoint.now(Endpoint {
+            fails: Some(status),
+            ..CARRIES
+        });
+        assert!(gateway.check_again().await.failed.is_some());
+        let answers = gateway.row().await.answers.unwrap();
+        assert_eq!(answers.api.unwrap().source, CapabilitySource::Check);
+        assert_eq!(
+            answers.drops_earlier_reasoning.source,
+            CapabilitySource::Check
+        );
+    }
+}
+
+/// A key the endpoint refuses says nothing of either API, so the other is
+/// not tried, and one use's several calls ask once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_use_that_could_not_ask_is_not_repeated_at_once() {
+    let endpoint = running(Endpoint {
+        fails: Some(401),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.state.model_checks.start();
+    let config = gateway.state.active_config();
+    let target = super::when::tests::target(&config, KEY);
+    let ask = || super::when::tests::api_for_use(&gateway.state, &config, &target);
+    assert_eq!(ask().await, None);
+    assert_eq!(ask().await, None);
+    assert_eq!(endpoint.paths(), ["/v1/chat/completions"]);
+}
+
+/// The API a person sets, and an `openai-responses` provider a release
+/// stored, are used as they stand: neither is asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_set_by_hand_is_used_and_never_asked_about() {
+    let responses = Endpoint {
+        only: Some(OpenAiApi::Responses),
+        ..CARRIES
+    };
+    let endpoint = running(responses).await;
+    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+    gateway.state.model_checks.start();
+    assert!(gateway.use_model().await.is_none());
+    gateway.state.model_checks.drained().await;
+    assert!(!endpoint.paths().is_empty());
+    assert!(endpoint.paths().iter().all(|path| path == "/v1/responses"));
+    let row = gateway.row().await;
+    assert_eq!(row.checked.api, None);
+    let api = row.answers.unwrap().api.unwrap();
+    assert_eq!(
+        (api.answer, api.source),
+        (OpenAiApi::Responses, CapabilitySource::Provider)
+    );
+
+    let mut document = serde_json::to_value(crate::settings::saved_document(
+        &crate::settings::load_settings(&gateway.state)
+            .await
+            .unwrap(),
+    ))
+    .unwrap();
+    document["providers"]["local"]["protocol"] = json!("openai");
+    document["providers"]["local"]["api"] = json!("chat_completions");
+    gateway.save(document).await;
+    gateway.state.model_checks.drained().await;
+    let api = gateway.row().await.answers.unwrap().api.unwrap();
+    assert_eq!(
+        (api.answer, api.source),
+        (OpenAiApi::ChatCompletions, CapabilitySource::Provider)
+    );
+}
+
+/// A use asks nothing a person has answered. Check again does, so the row
+/// can say what clearing their answer returns to, and theirs still wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_own_answer_is_not_asked_at_a_use_and_wins_over_a_check() {
+    let endpoint = running(CARRIES).await;
+    let own = json!({
+        "drops_earlier_reasoning": true,
+        "accepts_supplied_reasoning": false,
+        "reads_images": false,
+        "supports_tools": false,
+    });
+    let gateway = Gateway::on(&endpoint, "openai", own).await;
+    gateway.state.model_checks.start();
+    gateway.use_model().await;
+    gateway.state.model_checks.drained().await;
+    assert_eq!(endpoint.asked(), 1, "only which API it answers");
+
+    gateway.check_again().await;
+    let row = gateway.row().await;
+    let answers = row.answers.unwrap();
+    assert!(answers.drops_earlier_reasoning.answer);
+    assert_eq!(
+        answers.drops_earlier_reasoning.source,
+        CapabilitySource::Model
+    );
+    let found = row.found.unwrap();
+    assert!(!found.drops_earlier_reasoning.answer);
+    assert_eq!(
+        found.drops_earlier_reasoning.source,
+        CapabilitySource::Check
+    );
+}
+
+/// Findings through a relay are kept for the upstream provider it names,
+/// which the later requests ask for, and an answer from another upstream
+/// settles nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relays_findings_are_kept_for_the_upstream_that_answered() {
+    let endpoint = running(Endpoint {
+        upstreams: vec!["Fire Works"],
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openrouter", json!({})).await;
+    assert_eq!(
+        gateway.check_again().await.through.as_deref(),
+        Some("Fire Works")
+    );
+    let checked = gateway.row().await.checked;
+    assert_eq!(checked.through, ["Fire Works"]);
+    assert_eq!(found(checked.reads_images), Some(true));
+    let listings = gateway.state.active_config().models.listings;
+    let kept = &listings.checks["local"].models["chat"];
+    assert!(kept.upstreams.contains_key("Fire Works"));
+    assert!(kept.found.is_empty());
+    let last = endpoint.asked.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(last["provider"], json!({ "order": ["fire-works"] }));
+
+    drop(gateway);
+
+    let wandering = running(Endpoint {
+        upstreams: vec!["Fire Works", "Other"],
+        reads_images: Images::Refuses,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&wandering, "openrouter", json!({})).await;
+    gateway.check_again().await;
+    let checked = gateway.row().await.checked;
+    assert_ne!(found(checked.supports_tools), Some(false));
+}
+
+/// A model reached through an installed program is sent nothing by Swage,
+/// so there is nothing to find.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_behind_an_installed_program_is_not_asked() {
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let mut config = gateway.state.active_config();
+    config.providers.entries.get_mut("local").unwrap().protocol = Protocol::Codex;
+    gateway.state.model_checks.start();
+    assert!(
+        before_use(&gateway.state, &config, KEY, None)
+            .await
+            .is_none()
+    );
+    gateway.state.model_checks.drained().await;
+    assert_eq!(endpoint.asked(), 0);
+}
+
+/// Saving a few models asks about each; taking a listing over asks about
+/// none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_asks_about_a_few_models_and_never_a_whole_listing() {
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.state.model_checks.start();
+    let with = |names: Vec<String>| {
+        let mut models = serde_json::Map::new();
+        for name in names.iter().map(String::as_str).chain(["chat"]) {
+            models.insert(
+                format!("local:{name}"),
+                json!({ "provider_id": "local", "model_id": name, "aliases": [] }),
+            );
+        }
+        json!({
+            "default_provider": "local",
+            "providers": {
+                "local": { "protocol": "openai", "base_url": endpoint.base_url },
+            },
+            "default_model": KEY,
+            "models": models,
+            "generation_presets": {},
+        })
+    };
+    let asked_about = || {
+        let asked = endpoint.asked.lock().unwrap();
+        asked
+            .iter()
+            .map(|(_, body)| body["model"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let many: Vec<String> = (0..12).map(|index| format!("m{index}")).collect();
+    gateway.save(with(many.clone())).await;
+    gateway.state.model_checks.drained().await;
+    assert!(asked_about().is_empty(), "{:?}", asked_about());
+
+    let one_more = many.into_iter().chain(["new".to_owned()]).collect();
+    gateway.save(with(one_more)).await;
+    gateway.state.model_checks.drained().await;
+    assert_eq!(asked_about().into_iter().collect::<Vec<_>>(), ["new"]);
+}

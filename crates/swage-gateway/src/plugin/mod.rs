@@ -1389,6 +1389,7 @@ mod tests {
                 "main",
                 None,
                 &swage_config::ResolvedConfig::default(),
+                &Default::default(),
                 Values {
                     revision: 1,
                     values: Set(values(Value::Integer(3), Value::Boolean(true))),
@@ -1404,6 +1405,7 @@ mod tests {
                 "main",
                 None,
                 &swage_config::ResolvedConfig::default(),
+                &Default::default(),
                 Values {
                     revision: 1,
                     values: Set(BTreeMap::from([("loud".to_owned(), Value::Boolean(true))])),
@@ -1420,6 +1422,7 @@ mod tests {
                     "main",
                     None,
                     &swage_config::ResolvedConfig::default(),
+                    &Default::default(),
                     Values {
                         revision: 2,
                         values: Set(values(Value::Text("b.md".into()), Value::Boolean(true)))
@@ -1444,6 +1447,7 @@ mod tests {
                 "main",
                 None,
                 &swage_config::ResolvedConfig::default(),
+                &Default::default(),
                 Values {
                     revision: 1,
                     values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
@@ -1755,6 +1759,7 @@ mod tests {
                     "settings",
                     None,
                     &swage_config::ResolvedConfig::default(),
+                    &Default::default(),
                     swage_protocol::client::plugin::SavePluginSettingsSection {
                         revision: 1,
                         values: swage_protocol::client::plugin::PluginSettingsEdit::Set(

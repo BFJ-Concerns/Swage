@@ -106,7 +106,8 @@ impl super::Tool for PluginSettingsTool {
 }
 
 async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
-    let mut needs_completion_models = false;
+    // The catalogues some listed field is chosen from.
+    let mut chosen_from = std::collections::BTreeSet::new();
     let plugins: Vec<_> = state
         .plugins
         .list()
@@ -125,6 +126,7 @@ async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
                     for (name, field) in section.fields {
                         if let Some(selector) = field.selector {
                             selectors.insert(name.clone(), json!(selector));
+                            chosen_from.insert(selector);
                         }
                         fields.insert(name, field.label);
                     }
@@ -132,7 +134,6 @@ async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
                         json!({ "name": section.name, "label": section.label, "fields": fields });
                     if !selectors.is_empty() {
                         entry["selectors"] = Value::Object(selectors);
-                        needs_completion_models = true;
                     }
                     if let Some(dimension) = section.varies_by {
                         entry["varies_by"] = json!(dimension);
@@ -147,9 +148,23 @@ async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
     let mut models: Vec<_> = config.models.entries.keys().collect();
     models.sort();
     let mut keys = json!({ "model": models });
-    if needs_completion_models {
-        models.retain(|key| settings::is_completion_model(&config, key));
-        keys["completion_model"] = json!(models);
+    if !chosen_from.is_empty() {
+        let offered = crate::settings::choices::read(state)
+            .await
+            .map_err(|error| ToolError::ExecutionFailed {
+                name: PLUGIN_SETTINGS.into(),
+                message: format!(
+                    "What these plugins' settings may be chosen from could not be read: {error}"
+                ),
+            })?;
+        for catalogue in chosen_from {
+            let values: Vec<_> = offered
+                .of(catalogue)
+                .iter()
+                .map(|choice| &choice.value)
+                .collect();
+            keys[catalogue.as_str()] = json!(values);
+        }
     }
     Ok(json!({ "plugins": plugins, "keys": keys }))
 }

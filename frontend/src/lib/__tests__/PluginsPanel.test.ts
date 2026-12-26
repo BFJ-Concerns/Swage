@@ -703,7 +703,7 @@ describe("PluginsPanel", () => {
     expect(document.querySelector<HTMLInputElement>('form[aria-label="Reply notes"] input')?.value).toBe("journal.md");
     expect(settingsReads).toBe(1);
   });
-  it("chooses a completion model by catalogue key and can return to the conversation model", async () => {
+  it("chooses a completion model from the ones offered and can return to the conversation model", async () => {
     const writer = plugin("writer", {
       grants: ["model"],
       provides: { tools: [], settings_sections: [{
@@ -718,6 +718,15 @@ describe("PluginsPanel", () => {
     let values = { writer: "local/off", note: "keep" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
+      if (input === "/api/settings/choices") {
+        return jsonResponse({ catalogues: [{
+          catalogue: "completion_model",
+          choices: [
+            { value: "local/other", description: "upstream on local", group: "local" },
+            { value: "local/writer", description: "upstream on local", group: "local" },
+          ],
+        }] });
+      }
       expect(input).toBe("/api/plugins/writer/settings/writing");
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
@@ -726,44 +735,90 @@ describe("PluginsPanel", () => {
       }
       return jsonResponse({ revision: 1, values });
     });
-    const model = { provider_id: "local", model_id: "upstream", aliases: ["alias"] };
-    component = mount(PluginsPanel, {
-      target: document.body,
-      props: {
-        topicId: null,
-        providers: {
-          local: { protocol: "openai", has_credential: false },
-          app: { protocol: "codex", has_credential: false },
-        },
-        models: {
-          "local/off": { ...model, offered: false },
-          "local/writer": model,
-          "local/other": { ...model, offered: true },
-          "app/turns": { ...model, provider_id: "app" },
-        },
-      },
-    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
-    await vi.waitFor(() => expect(form()?.querySelector("select")).toBeInstanceOf(HTMLSelectElement));
-    const select = form().querySelector("select")!;
-    expect(select.value).toBe("local/off");
-    expect(select.selectedOptions[0].disabled).toBe(true);
-    expect(select.selectedOptions[0].textContent).toContain("unavailable");
-    expect([...select.options].filter((o) => !o.disabled).map((o) => o.value))
-      .toEqual(["", "local/other", "local/writer"]);
-    expect(form().querySelector('input[type="text"]')).toBeInstanceOf(HTMLInputElement);
-    for (const key of ["local/writer", ""]) {
-      select.value = key;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-      await tick();
+    const field = () => form()?.querySelector<HTMLInputElement>('[role="combobox"]');
+    const save = async (key: string) => {
       form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-      await vi.waitFor(() => expect(saves.at(-1)).toEqual({
-        revision: 1, values: { writer: key, note: "keep" },
-      }));
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, values: { writer: key, note: "keep" } }));
       await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
-      expect(select.value).toBe(key);
-    }
-    expect(select.selectedOptions[0].textContent).toBe("Conversation model");
+    };
+    await vi.waitFor(() => expect(field()).toBeInstanceOf(HTMLInputElement));
+    expect(field()).toBe(form().querySelector("label")!.control);
+    expect(field()!.getAttribute("aria-label")).toBe("Writer model");
+
+    // The one saved is no longer offered: the field says so, and says what to do.
+    expect(field()!.value).toBe("local/off");
+    await vi.waitFor(() => expect(form().textContent).toContain("“local/off” is no longer offered here. Choose another, or clear it."));
+
+    // The list holds what the installation offers and nothing else.
+    field()!.focus();
+    field()!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await tick();
+    const offered = () => [...form().querySelectorAll('[role="option"]')];
+    expect(offered().map((option) => option.querySelector("strong")?.textContent)).toEqual(["local/other", "local/writer"]);
+
+    // A name the installation does not offer is not taken.
+    field()!.value = "local/unheard-of";
+    field()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    expect(offered()).toEqual([]);
+    expect(form().textContent).toContain("Nothing offered here matches.");
+    field()!.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(field()!.value).toBe("local/off");
+
+    field()!.value = "writer";
+    field()!.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    (offered()[0] as HTMLElement).click();
+    await tick();
+    expect(field()!.value).toBe("local/writer");
+    expect(form().textContent).not.toContain("no longer offered");
+    await save("local/writer");
+    expect(field()!.value).toBe("local/writer");
+
+    form().querySelector<HTMLButtonElement>('button[aria-label="Clear Writer model"]')!.click();
+    await tick();
+    await save("");
+    expect(field()!.value).toBe("");
+    expect(field()!.placeholder).toBe("Conversation model");
+    expect(form().querySelector('button[aria-label="Clear Writer model"]')).toBeNull();
+  });
+
+  it("says when what the installation offers could not be read, and reads it again when asked", async () => {
+    const writer = plugin("writer", {
+      provides: { tools: [], settings_sections: [{
+        name: "writing", label: "Writing",
+        fields: { helper: { label: "Helper tool", default: "", selector: "tool" } },
+      }] },
+    });
+    let answering = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
+      if (input === "/api/settings/choices") {
+        if (!answering) {
+          return new Response(JSON.stringify({ code: "internal", message: "The gateway is restarting." }), {
+            status: 500, headers: { "Content-Type": "application/json" },
+          });
+        }
+        return jsonResponse({ catalogues: [{ catalogue: "tool", choices: [{ value: "web_search", description: "Searches the web." }] }] });
+      }
+      return jsonResponse({ revision: 1, values: { helper: "web_search" } });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("could not be read"));
+    await vi.waitFor(() => expect(notice()).toBeDefined());
+    expect(notice()!.textContent).toContain("The gateway is restarting.");
+    // Until the offer is read, nothing is said against the choice already saved.
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector<HTMLInputElement>('[role="combobox"]')?.value).toBe("web_search"));
+    expect(form().textContent).not.toContain("no longer offered");
+
+    answering = true;
+    notice()!.querySelector("button")!.click();
+    await vi.waitFor(() => expect(notice()).toBeUndefined());
+    await vi.waitFor(() => expect(form().textContent).toContain("Searches the web."));
   });
 
   it("shows catalogue overrides, updates inherited values and can return a model to the default", async () => {

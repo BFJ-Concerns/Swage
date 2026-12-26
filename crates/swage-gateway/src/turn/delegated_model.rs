@@ -7,6 +7,9 @@
 //! set the work going, at that conversation's effort. Only work that belongs
 //! to no conversation, such as a message sent through the messages API with
 //! no sender turn, falls to the Default.
+//!
+//! A turn the platform makes over what a conversation said takes that
+//! conversation's model by the same reading ([`ModelFrom`]).
 
 use swage_config::{
     GenerationPresetConfig, ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig,
@@ -382,6 +385,77 @@ pub(crate) fn settle_child_model(
         source: DelegatedModelSource::Conversation,
         effort: conversation.effort,
         provider_scope: Some(conversation.provider_scope),
+    }
+}
+
+/// Where a turn's model comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelFrom {
+    /// The session: the model chosen for it, else the one its agent's
+    /// configuration names.
+    Session,
+    /// The agent's configuration, whatever model the session holds, which
+    /// keeps its own. For a turn the platform makes on its own account.
+    AgentConfiguration,
+    /// This other conversation: the model its own next turn would run on,
+    /// whatever model the session holds, which keeps its own. For a turn the
+    /// platform makes over what was said there.
+    Conversation(Uuid),
+}
+
+impl ModelFrom {
+    /// Leave the model `session` holds out of this reading of it, where the
+    /// turn's comes from elsewhere. The stored session keeps its own.
+    pub(crate) fn leave_out_own_model(self, session: &mut Session) {
+        if self != Self::Session {
+            session.selected_model_id = None;
+            session.unmatched_model_choice = None;
+        }
+    }
+
+    /// Where the turn follows another conversation, make that
+    /// conversation's model the one this reading of `session` runs on under
+    /// `config`, with the entry, endpoint and generation settings that serve
+    /// it there. A model the conversation's own turn would be refused for is
+    /// refused here for the same reason, never replaced by another.
+    pub(crate) async fn put_in_place(
+        self,
+        state: &AppState,
+        config: &mut ResolvedConfig,
+        session: &mut Session,
+    ) -> Result<(), GatewayError> {
+        let Self::Conversation(id) = self else {
+            return Ok(());
+        };
+        let conversation = state
+            .storage
+            .get_session(id)
+            .await?
+            .ok_or(GatewayError::ConversationNotFound { id })?;
+        if let Some(model) = conversation_model(state, &conversation).await? {
+            put_model_in_place(config, &model.key, model.standing);
+            session.selected_model_id = Some(model.key);
+            return Ok(());
+        }
+        // With no model of its own to name, the conversation's turn is
+        // decided by its catalogue as a whole: refused where every model in
+        // it is switched off, and otherwise served by the provider the
+        // gateway started with.
+        let topic = state.topic_store.get(conversation.topic_id).await?.ok_or(
+            GatewayError::TopicNotFound {
+                id: conversation.topic_id,
+            },
+        )?;
+        let followed = super::load_agent_config(
+            state,
+            &topic.location(),
+            &conversation.agent_id,
+            topic.id,
+            None,
+        )
+        .await?;
+        super::WorkflowModelCatalogue::capture(&followed).apply(config);
+        Ok(())
     }
 }
 

@@ -243,10 +243,27 @@ impl FunctionBinding {
     }
 }
 
+/// A tool a serving plugin provides, as a list of tools names it.
+pub(crate) struct ServingTool {
+    pub plugin: String,
+    pub name: String,
+    pub description: String,
+}
+
 impl PluginService {
     /// Stable names available to the operator's approval picker, including
     /// tools enabled only for a topic.
     pub(crate) fn serving_tool_names(&self) -> Vec<String> {
+        self.serving_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect()
+    }
+
+    /// Every tool a serving plugin provides, with the plugin it comes from
+    /// and what the plugin says it does, including tools enabled only for a
+    /// topic.
+    pub(crate) fn serving_tools(&self) -> Vec<ServingTool> {
         self.read()
             .values()
             .filter_map(|plugin| plugin.active.as_ref())
@@ -257,7 +274,11 @@ impl PluginService {
                     .provides
                     .tools
                     .iter()
-                    .map(|tool| tool.name.clone())
+                    .map(|tool| ServingTool {
+                        plugin: active.manifest.name.clone(),
+                        name: tool.name.clone(),
+                        description: tool.description.clone(),
+                    })
             })
             .collect()
     }

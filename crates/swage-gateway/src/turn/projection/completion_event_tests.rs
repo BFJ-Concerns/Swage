@@ -1,12 +1,15 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use swage_agent::fixtures::TraceRecorder;
 use swage_core::StreamChunk;
 use swage_provider::LlmProvider;
 use swage_storage::store::SessionStore;
+use tokio::sync::Mutex;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     CapturingProvider, MockStorage, SwageHomeGuard, make_state_with_config,
     make_state_with_config_and_storage, make_state_with_provider_and_root, make_state_with_session,
@@ -41,7 +44,6 @@ async fn a_stalled_activity_stamp_cannot_hold_a_completed_reply_or_its_session()
             session_id,
             None,
             TurnInput::text("go"),
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
         )),
     )
     .await

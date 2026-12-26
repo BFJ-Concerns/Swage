@@ -1870,6 +1870,7 @@ impl LlmProvider for AnthropicProvider {
             provider_stop_reason: None,
             cost: None,
             model: response.model,
+            upstream: None,
         })
     }
 
@@ -1917,6 +1918,7 @@ impl LlmProvider for AnthropicProvider {
             cost: None,
             tool_calls,
             model: response.model,
+            upstream: None,
         })
     }
 

@@ -10,8 +10,9 @@
   import "./settings/catalogue.css";
   import { offeredModelKeys } from "./settings/offered-models";
   import { ApiError } from "../api/error";
-  import { installedProgram } from "../installed-programs";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
+  import { fetchSettingsChoices } from "../api/settings";
+  import type { SettingsChoicesResponse } from "../settings-choices";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
   import type { PluginPlacement } from "../protocol/PluginPlacement";
   import type { SettingsResponse } from "../protocol/SettingsResponse";
@@ -24,10 +25,9 @@
   interface Props {
     topicId: string | null;
     models?: SettingsResponse["models"];
-    providers?: SettingsResponse["providers"];
   }
 
-  let { topicId, models = {}, providers = {} }: Props = $props();
+  let { topicId, models = {} }: Props = $props();
   let plugins = $state<PluginSummary[]>([]);
   let selectedName = $state("");
   let loading = $state(false);
@@ -43,10 +43,29 @@
   let loadGeneration = 0;
 
   const modelKeys = $derived(offeredModelKeys(models));
-  const completionModels = $derived(modelKeys.filter((key) => {
-    const provider = providers[models[key].provider_id];
-    return provider && !installedProgram(provider.protocol);
-  }));
+  // What the installation offers for a settings field chosen from one of
+  // its catalogues. It is read each time the plugin list is, since a plugin
+  // installed or enabled brings tools of its own, and only while some plugin
+  // has such a field. A reading that fails leaves the fields offering what
+  // the last one held, and they say so.
+  let choices = $state<SettingsChoicesResponse | null>(null);
+  let choicesProblem = $state<string | null>(null);
+  let choicesReading = 0;
+  function readChoices(): void {
+    const reading = ++choicesReading;
+    void fetchSettingsChoices().then((offered) => {
+      if (reading !== choicesReading) return;
+      choices = offered;
+      choicesProblem = null;
+    }).catch((err: unknown) => {
+      if (reading !== choicesReading) return;
+      choicesProblem = err instanceof Error ? err.message : "The gateway did not answer.";
+    });
+  }
+  /** Whether a plugin has a settings field chosen from what the installation offers. */
+  function choosesFromCatalogue(plugin: PluginSummary): boolean {
+    return plugin.provides.settings_sections?.some((section) => Object.values(section.fields).some((field) => field.selector)) ?? false;
+  }
   const selected = $derived(plugins.find((plugin) => plugin.name === selectedName) ?? null);
 
   $effect(() => {
@@ -80,6 +99,7 @@
   /** Show a list read from the gateway, keeping the selection on a plugin it holds. */
   function show(loaded: PluginSummary[]) {
     plugins = loaded;
+    if (loaded.some(choosesFromCatalogue)) readChoices();
     if (!loaded.some((plugin) => plugin.name === selectedName)) {
       selectedName = loaded[0]?.name ?? "";
     }
@@ -324,11 +344,14 @@
           </div>
 
           {/if}
+          {#if choicesProblem && choosesFromCatalogue(selected)}
+            <p class="notice warning" role="status"><span>What this installation offers could not be read, so the settings chosen from it list {choices ? "what they last held" : "nothing"}. {choicesProblem}</span><button type="button" class="btn small" onclick={readChoices}>Try again</button></p>
+          {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
-              <ScopedPluginSettings plugin={selected.name} {section} {completionModels} keys={modelKeys} />
+              <ScopedPluginSettings plugin={selected.name} {section} {choices} keys={modelKeys} />
             {:else}
-              <PluginSettingsSectionForm plugin={selected.name} {section} {completionModels} />
+              <PluginSettingsSectionForm plugin={selected.name} {section} {choices} />
             {/if}
           {/each}
 

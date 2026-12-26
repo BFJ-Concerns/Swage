@@ -94,6 +94,7 @@ impl LlmProvider for MockProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -142,9 +143,11 @@ fn config_with_gate_model() -> swage_config::ResolvedConfig {
             default_effort: None,
             capabilities: Default::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         },
     );
     config
@@ -2876,6 +2879,7 @@ impl LlmProvider for HeldGateProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 

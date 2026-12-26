@@ -140,8 +140,7 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let first = async {
-        let event = rx
-            .recv()
+        let event = crate::test_support::next_after_the_request(&mut rx)
             .await
             .expect("the sandbox's failure is emitted live");
         let thread = state
@@ -232,7 +231,10 @@ async fn approved_sandbox_fallback_build_failure_clears_active_turn() {
         .await
     });
 
-    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+    let approval_id = match crate::test_support::next_after_the_request(&mut rx)
+        .await
+        .expect("approval event should be sent")
+    {
         ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
         other => panic!("expected ApprovalRequired, got: {other:?}"),
     };
@@ -486,7 +488,10 @@ async fn declined_unsandboxed_start_records_its_failure_without_claiming_executi
         .await
     });
 
-    let approval_id = match rx.recv().await.expect("approval event should be sent") {
+    let approval_id = match crate::test_support::next_after_the_request(&mut rx)
+        .await
+        .expect("approval event should be sent")
+    {
         ServerEvent::ApprovalRequired { approval_id, .. } => approval_id,
         other => panic!("expected ApprovalRequired, got: {other:?}"),
     };
@@ -614,8 +619,10 @@ async fn unattended_sandbox_failure_records_unattended_attendance() {
         session_id,
         None,
         "message".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -677,15 +684,9 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
     let client_id = Uuid::new_v4();
     let mut input = TurnInput::text("wait for sandbox approval");
     input.client_id = Some(client_id);
-    process_person_turn(
-        &state,
-        session_id,
-        None,
-        input,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-    )
-    .await
-    .unwrap();
+    process_person_turn(&state, session_id, None, input)
+        .await
+        .unwrap();
 
     let mut ending = None;
     let mut request = None;
@@ -754,7 +755,6 @@ async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
             session_id,
             None,
             TurnInput::text("wait for sandbox approval"),
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
         )
         .await
     });

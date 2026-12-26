@@ -206,8 +206,8 @@ async fn a_wrapper_is_told_the_tls_session_its_request_then_leaves_on() {
     let saw = saw.lock().unwrap();
     assert_eq!(session.version, TlsVersion::Tls13);
     assert_eq!(
-        Some(session.group.as_str()),
-        saw.group.map(super::tls::group_name).as_deref(),
+        session.group,
+        saw.group.map(super::tls::group_name),
         "the group the peer negotiated"
     );
     assert_eq!(session.cipher_suite, "TLS_AES_256_GCM_SHA384");
@@ -348,6 +348,67 @@ async fn a_tls_1_2_session_is_described_without_a_channel_binding() {
         session.cipher_suite,
         "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
     );
+}
+
+/// A server that exchanges keys with RSA and has no newer way is described as
+/// far as there is anything to describe: it chose no group.
+#[tokio::test]
+async fn an_older_session_is_described_with_no_group_where_it_has_none() {
+    let peer = test_peer::old::serve(test_peer::old::OldPeer {
+        suites: "AES256-SHA",
+        ..Default::default()
+    })
+    .await;
+    let checking = Checking::trusting(test_peer::trusting(&[&peer.root]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+
+    let reply = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(peer.port),
+    )
+    .await
+    .expect("sent")
+    .text()
+    .await
+    .expect("read");
+    assert_eq!(reply, "ok");
+
+    let told = checking.told.lock().unwrap();
+    let session = told[0].0.tls.as_ref().expect("a TLS session");
+    assert_eq!(session.version, TlsVersion::Tls12);
+    assert_eq!(session.group, None);
+    assert_eq!(session.cipher_suite, "TLS_RSA_WITH_AES_256_CBC_SHA");
+    assert_eq!(session.certificates.len(), 1);
+    assert_eq!(session.public_key_sha384.len(), 96);
+    assert_eq!(session.exporter, None);
+}
+
+#[tokio::test]
+async fn a_server_too_old_to_connect_to_is_refused_before_any_wrapper_is_asked() {
+    let peer = test_peer::old::serve(test_peer::old::OldPeer::tls10()).await;
+    let checking = Checking::trusting(test_peer::trusting(&[&peer.root]));
+    let wrapper: Arc<dyn CallWrapper> = checking.clone();
+    let error = send(
+        ProviderCallPurpose::Round,
+        Some(&wrapper),
+        "hosted",
+        "",
+        request(peer.port),
+    )
+    .await
+    .expect_err("refused");
+    let SendError::Connection(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.stage, ConnectionStage::Opening);
+    assert!(
+        error.message.contains("the best it offers is TLS 1.0"),
+        "{error}"
+    );
+    assert!(checking.told.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

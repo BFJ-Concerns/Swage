@@ -149,8 +149,22 @@ pub struct OperatorSessionSummary {
     pub parent_session_id: Option<Uuid>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
-    pub workflow_run_id: Option<Uuid>,
+    /// The workflow run this session is a worker of, when it is one.
+    pub workflow_worker: Option<OperatorWorkflowWorker>,
     pub activity: String,
+}
+
+/// The workflow run a session works for, and what the run has it do.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorWorkflowWorker {
+    pub run_id: Uuid,
+    pub run_name: String,
+    /// What the run was started with, as its own summary gives it.
+    pub run_given: Option<String>,
+    /// What the workflow calls the piece of work the session is doing, or
+    /// did last. Absent where the workflow gave it no name.
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -177,6 +191,10 @@ pub struct OperatorWorkflowRunSummary {
     pub parent_session_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
     pub activity: String,
+    pub started_at: DateTime<Utc>,
+    /// What the run was started with, in a line. Absent where it was started
+    /// with nothing.
+    pub given: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -566,6 +584,8 @@ pub enum ModelCallPurpose {
     /// A workflow run's check of whether its pending events are worth
     /// waking its lead for.
     WorkflowWakeCheck,
+    /// A small request to find out what a model on its provider does.
+    ModelCheck,
     /// A call a plugin made for itself.
     Plugin,
 }
@@ -582,6 +602,7 @@ impl ModelCallPurpose {
             Self::Judge => "judge",
             Self::ScheduleCheck => "schedule_check",
             Self::WorkflowWakeCheck => "workflow_wake_check",
+            Self::ModelCheck => "model_check",
             Self::Plugin => "plugin",
         }
     }
@@ -598,6 +619,7 @@ impl ModelCallPurpose {
             Self::Judge,
             Self::ScheduleCheck,
             Self::WorkflowWakeCheck,
+            Self::ModelCheck,
             Self::Plugin,
         ]
         .into_iter()
@@ -615,6 +637,7 @@ impl ModelCallPurpose {
             Self::Judge => "the judge answering for a request",
             Self::ScheduleCheck => "a schedule's check before its run",
             Self::WorkflowWakeCheck => "a workflow run's wake check",
+            Self::ModelCheck => "finding out what the model does",
             Self::Plugin => "a plugin's own call",
         }
     }

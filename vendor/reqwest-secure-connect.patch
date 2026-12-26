@@ -1,0 +1,538 @@
+--- a/vendor/reqwest/src/async_impl/client.rs
++++ b/vendor/reqwest/src/async_impl/client.rs
+@@ -201,6 +201,8 @@
+     tls_info: bool,
+     #[cfg(feature = "__tls")]
+     tls: TlsBackend,
++    #[cfg(feature = "__rustls")]
++    secure_connect: Option<Arc<dyn crate::secure_connect::SecureConnect>>,
+     connector_layers: Vec<BoxedConnectorLayer>,
+     http_version_pref: HttpVersionPref,
+     http09_responses: bool,
+@@ -329,6 +331,8 @@
+                 tls_info: false,
+                 #[cfg(feature = "__tls")]
+                 tls: TlsBackend::default(),
++                #[cfg(feature = "__rustls")]
++                secure_connect: None,
+                 connector_layers: Vec::new(),
+                 http_version_pref: HttpVersionPref::All,
+                 http09_responses: false,
+@@ -921,6 +925,8 @@
+ 
+         connector_builder.set_timeout(config.connect_timeout);
+         connector_builder.set_verbose(config.connection_verbose);
++        #[cfg(feature = "__rustls")]
++        connector_builder.set_secure_connect(config.secure_connect);
+         connector_builder.set_keepalive(config.tcp_keepalive);
+         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
+         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
+@@ -2240,6 +2246,19 @@
+         self.tls_backend_preconfigured(tls)
+     }
+ 
++    /// Secure every `https` connection with `connect`, in place of the TLS
++    /// backend. A client on a Unix socket or behind a SOCKS proxy still
++    /// uses the backend, and no `TlsInfo` is given for a connection
++    /// `connect` secured.
++    #[cfg(feature = "__rustls")]
++    pub fn secure_connect(
++        mut self,
++        connect: impl crate::secure_connect::SecureConnect,
++    ) -> ClientBuilder {
++        self.config.secure_connect = Some(Arc::new(connect));
++        self
++    }
++
+     /// Add TLS information as `TlsInfo` extension to responses.
+     ///
+     /// # Optional
+--- a/vendor/reqwest/src/connect.rs
++++ b/vendor/reqwest/src/connect.rs
+@@ -29,6 +29,8 @@
+ use crate::dns::DynResolver;
+ use crate::error::{cast_to_internal_error, BoxError};
+ use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
++#[cfg(feature = "__rustls")]
++use crate::secure_connect::{Dialler, Dialling, SecureConnect};
+ use sealed::{Conn, Unnameable};
+ 
+ pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
+@@ -78,6 +80,8 @@
+     tls_info: bool,
+     #[cfg(feature = "__tls")]
+     user_agent: Option<HeaderValue>,
++    #[cfg(feature = "__rustls")]
++    secure_connect: Option<Arc<dyn SecureConnect>>,
+     #[cfg(feature = "socks")]
+     resolver: Option<DynResolver>,
+     #[cfg(unix)]
+@@ -100,6 +104,8 @@
+             tls_info: self.tls_info,
+             #[cfg(feature = "__tls")]
+             user_agent: self.user_agent,
++            #[cfg(feature = "__rustls")]
++            secure_connect: self.secure_connect,
+             simple_timeout: None,
+             #[cfg(feature = "socks")]
+             resolver: self.resolver.unwrap_or_else(DynResolver::gai),
+@@ -325,6 +331,8 @@
+             nodelay,
+             tls_info,
+             user_agent,
++            #[cfg(feature = "__rustls")]
++            secure_connect: None,
+             timeout: None,
+             #[cfg(feature = "socks")]
+             resolver: None,
+@@ -400,6 +408,8 @@
+             nodelay,
+             tls_info,
+             user_agent,
++            #[cfg(feature = "__rustls")]
++            secure_connect: None,
+             timeout: None,
+             #[cfg(feature = "socks")]
+             resolver: None,
+@@ -414,6 +424,11 @@
+         self.timeout = timeout;
+     }
+ 
++    #[cfg(feature = "__rustls")]
++    pub(crate) fn set_secure_connect(&mut self, connect: Option<Arc<dyn SecureConnect>>) {
++        self.secure_connect = connect;
++    }
++
+     pub(crate) fn set_verbose(&mut self, enabled: bool) {
+         self.verbose.0 = enabled;
+     }
+@@ -496,6 +511,8 @@
+     tls_info: bool,
+     #[cfg(feature = "__tls")]
+     user_agent: Option<HeaderValue>,
++    #[cfg(feature = "__rustls")]
++    secure_connect: Option<Arc<dyn SecureConnect>>,
+     #[cfg(feature = "socks")]
+     resolver: DynResolver,
+     /// If set, this always takes priority over TCP.
+@@ -610,7 +627,64 @@
+             .map_err(Into::into)
+     }
+ 
++    /// Secure a connection to `dst` as [`SecureConnect`] does, each of its
++    /// dials made by `open`.
++    #[cfg(feature = "__rustls")]
++    async fn secured_by(
++        &self,
++        connect: &dyn SecureConnect,
++        dst: Uri,
++        http2: bool,
++        is_proxy: bool,
++        open: impl Fn() -> Dialling + Send + Sync + 'static,
++    ) -> Result<Conn, BoxError> {
++        let dialler = Dialler::new(open);
++        let opened = dialler.opened();
++        let secured = connect.secure_connect(dst, http2, dialler).await?;
++        Ok(Conn {
++            inner: self.verbose.wrap(secured.opened_as(&opened)),
++            is_proxy,
++            tls_info: false,
++        })
++    }
++
++    /// Connect to `dst` over TCP, secured by the client's
++    /// [`SecureConnect`]; `None` where it has none or `dst` is not `https`.
++    #[cfg(feature = "__rustls")]
++    async fn connect_secured(
++        &self,
++        dst: &Uri,
++        http2: bool,
++        is_proxy: bool,
++    ) -> Option<Result<Conn, BoxError>> {
++        let connect = self.secure_connect.as_ref()?;
++        if dst.scheme() != Some(&Scheme::HTTPS) {
++            return None;
++        }
++        #[allow(irrefutable_let_patterns)]
++        let Inner::RustlsTls { http, .. } = &self.inner
++        else {
++            return None;
++        };
++        let mut http = http.clone();
++        http.set_nodelay(true);
++        let server = dst.clone();
++        let open = move || -> Dialling {
++            let connecting = http.clone().call(server.clone());
++            Box::pin(async move { Ok(Box::new(connecting.await?) as BoxConn) })
++        };
++        Some(
++            self.secured_by(connect.as_ref(), dst.clone(), http2, is_proxy, open)
++                .await,
++        )
++    }
++
+     async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
++        #[cfg(feature = "__rustls")]
++        if let Some(connected) = self.connect_secured(&dst, true, is_proxy).await {
++            return connected;
++        }
++
+         match self.inner {
+             #[cfg(not(feature = "__tls"))]
+             Inner::Http(mut http) => {
+@@ -843,6 +917,42 @@
+                 tls,
+                 tls_proxy,
+             } => {
++                if let (Some(connect), true) =
++                    (&self.secure_connect, dst.scheme() == Some(&Scheme::HTTPS))
++                {
++                    log::trace!("tunneling HTTPS over proxy");
++                    let mut headers = misc.cloned().unwrap_or_default();
++                    if let Some(ua) = &self.user_agent {
++                        headers.insert(http::header::USER_AGENT, ua.clone());
++                    }
++                    let server = dst.clone();
++                    let service = self.clone();
++                    let open = move || -> Dialling {
++                        let service = service.clone();
++                        let to_proxy = tower::service_fn(move |proxy: Uri| {
++                            let service = service.clone();
++                            async move {
++                                match service.connect_secured(&proxy, false, false).await {
++                                    Some(connected) => connected,
++                                    None => service.connect_with_maybe_proxy(proxy, false).await,
++                                }
++                            }
++                        });
++                        let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
++                            proxy_dst.clone(),
++                            to_proxy,
++                        )
++                        .with_headers(headers.clone());
++                        if let Some(auth) = auth.clone() {
++                            tunnel = tunnel.with_auth(auth);
++                        }
++                        let tunnelling = tunnel.call(server.clone());
++                        Box::pin(async move { Ok(Box::new(tunnelling.await?) as BoxConn) })
++                    };
++                    return self
++                        .secured_by(connect.as_ref(), dst, true, false, open)
++                        .await;
++                }
+                 if dst.scheme() == Some(&Scheme::HTTPS) {
+                     use rustls_pki_types::ServerName;
+                     use std::convert::TryFrom;
+@@ -955,7 +1065,7 @@
+ }
+ 
+ #[cfg(feature = "__tls")]
+-trait TlsInfoFactory {
++pub(crate) trait TlsInfoFactory {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo>;
+ }
+ 
+@@ -966,6 +1076,20 @@
+     }
+ }
+ 
++#[cfg(feature = "__rustls")]
++impl TlsInfoFactory for crate::secure_connect::SecuredConnection {
++    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
++        None
++    }
++}
++
++#[cfg(feature = "__rustls")]
++impl TlsInfoFactory for Conn {
++    fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
++        self.inner.tls_info()
++    }
++}
++
+ // ===== TcpStream =====
+ 
+ #[cfg(feature = "__tls")]
+@@ -1321,16 +1445,16 @@
+ impl<T: Read + Write + Connection + Send + Sync + Unpin + 'static> AsyncConn for T {}
+ 
+ #[cfg(feature = "__tls")]
+-trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
++pub(crate) trait AsyncConnWithInfo: AsyncConn + TlsInfoFactory {}
+ #[cfg(not(feature = "__tls"))]
+-trait AsyncConnWithInfo: AsyncConn {}
++pub(crate) trait AsyncConnWithInfo: AsyncConn {}
+ 
+ #[cfg(feature = "__tls")]
+ impl<T: AsyncConn + TlsInfoFactory> AsyncConnWithInfo for T {}
+ #[cfg(not(feature = "__tls"))]
+ impl<T: AsyncConn> AsyncConnWithInfo for T {}
+ 
+-type BoxConn = Box<dyn AsyncConnWithInfo>;
++pub(crate) type BoxConn = Box<dyn AsyncConnWithInfo>;
+ 
+ pub(crate) mod sealed {
+     use super::*;
+--- a/vendor/reqwest/src/error.rs
++++ b/vendor/reqwest/src/error.rs
+@@ -301,6 +301,11 @@
+             write!(f, " for url ({url})")?;
+         }
+ 
++        #[cfg(feature = "__rustls")]
++        if let Some(refused) = crate::secure_connect::Explained::beneath(self) {
++            write!(f, ": {refused}")?;
++        }
++
+         Ok(())
+     }
+ }
+--- a/vendor/reqwest/src/lib.rs
++++ b/vendor/reqwest/src/lib.rs
+@@ -379,6 +379,8 @@
+     mod proxy;
+     pub mod redirect;
+     pub mod retry;
++    #[cfg(feature = "__rustls")]
++    pub mod secure_connect;
+     #[cfg(feature = "__tls")]
+     pub mod tls;
+     mod util;
+--- a/vendor/reqwest/src/secure_connect.rs
++++ b/vendor/reqwest/src/secure_connect.rs
+@@ -0,0 +1,235 @@
++//! Securing `https` connections with a TLS implementation of the caller's.
++//!
++//! Not part of upstream reqwest: this file and the lines that call it are
++//! what `vendor/reqwest-secure-connect.patch` adds.
++
++use std::fmt;
++use std::future::Future;
++use std::io;
++use std::pin::Pin;
++use std::sync::{Arc, Mutex, PoisonError};
++use std::task::{Context, Poll};
++
++use http::Uri;
++use hyper::rt::{Read, ReadBufCursor, Write};
++use hyper_util::client::legacy::connect::{Connected, Connection, HttpInfo};
++use hyper_util::rt::TokioIo;
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++use crate::connect::BoxConn;
++use crate::error::BoxError;
++
++pub(crate) type Opened = Arc<Mutex<Option<HttpInfo>>>;
++
++pub(crate) type Dialling =
++    Pin<Box<dyn Future<Output = Result<BoxConn, BoxError>> + Send + 'static>>;
++
++/// Opens and secures every `https` connection a client makes over TCP,
++/// directly or through an HTTP proxy, in place of its TLS backend
++/// ([`ClientBuilder::secure_connect`](crate::ClientBuilder::secure_connect)).
++///
++/// It is handed a [`Dialler`] rather than an open connection, so it may dial
++/// the server more than once before it has one to give back.
++pub trait SecureConnect: Send + Sync + 'static {
++    /// Secure a connection to `server`, whose host is the name its peer is
++    /// to be verified for. HTTP/2 may be agreed only where `http2` says so:
++    /// a connection to a proxy carries a request for a tunnel in HTTP/1.1.
++    fn secure_connect(&self, server: Uri, http2: bool, dialler: Dialler) -> SecureConnecting;
++}
++
++/// An error of a [`SecureConnect`] that the person who made the request can
++/// act on. The [`Error`](crate::Error) of a request it fails gives its words
++/// after its own, where it leaves every other cause to its
++/// [`source`](std::error::Error::source).
++#[derive(Debug)]
++pub struct Explained(BoxError);
++
++impl Explained {
++    /// `error`, told in the words of the request it fails.
++    pub fn new(error: impl Into<BoxError>) -> Self {
++        Self(error.into())
++    }
++
++    pub(crate) fn beneath(error: &crate::Error) -> Option<&Self> {
++        let mut next = std::error::Error::source(error);
++        while let Some(error) = next {
++            if let Some(explained) = error.downcast_ref() {
++                return Some(explained);
++            }
++            next = error.source();
++        }
++        None
++    }
++}
++
++impl fmt::Display for Explained {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        self.0.fmt(f)
++    }
++}
++
++impl std::error::Error for Explained {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        Some(&*self.0)
++    }
++}
++
++/// The future of one [`SecureConnect::secure_connect`].
++pub type SecureConnecting =
++    Pin<Box<dyn Future<Output = Result<SecuredConnection, BoxError>> + Send + 'static>>;
++
++/// Opens connections to one server as the client is set to: its resolver,
++/// timeouts, proxy and socket options are all in force.
++pub struct Dialler {
++    open: Box<dyn Fn() -> Dialling + Send + Sync>,
++    /// The addresses of the connection last opened, for a reply to name.
++    opened: Opened,
++}
++
++impl Dialler {
++    pub(crate) fn new(open: impl Fn() -> Dialling + Send + Sync + 'static) -> Self {
++        Self {
++            open: Box::new(open),
++            opened: Opened::default(),
++        }
++    }
++
++    pub(crate) fn opened(&self) -> Opened {
++        Arc::clone(&self.opened)
++    }
++
++    /// Open a new connection to the server, with nothing yet sent on it.
++    pub async fn dial(&self) -> Result<Dialled, BoxError> {
++        let connection = (self.open)().await?;
++        let mut described = http::Extensions::new();
++        connection.connected().get_extras(&mut described);
++        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) = described.remove();
++        Ok(Dialled(TokioIo::new(connection)))
++    }
++}
++
++impl fmt::Debug for Dialler {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Dialler").finish_non_exhaustive()
++    }
++}
++
++/// An open connection to a server, not yet secured.
++pub struct Dialled(TokioIo<BoxConn>);
++
++impl fmt::Debug for Dialled {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Dialled").finish_non_exhaustive()
++    }
++}
++
++impl AsyncRead for Dialled {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.0).poll_read(cx, buf)
++    }
++}
++
++impl AsyncWrite for Dialled {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.0).poll_write(cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.0).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.0).poll_shutdown(cx)
++    }
++}
++
++trait Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
++impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Stream for T {}
++
++/// A connection a [`SecureConnect`] has secured and verified.
++pub struct SecuredConnection {
++    stream: TokioIo<Box<dyn Stream>>,
++    http2: bool,
++    opened: Option<HttpInfo>,
++}
++
++impl SecuredConnection {
++    /// `stream`, carrying HTTP/2 where the server chose it (`http2`) and
++    /// HTTP/1.1 otherwise.
++    pub fn new(
++        stream: impl AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
++        http2: bool,
++    ) -> Self {
++        Self {
++            stream: TokioIo::new(Box::new(stream)),
++            http2,
++            opened: None,
++        }
++    }
++
++    pub(crate) fn opened_as(mut self, opened: &Opened) -> Self {
++        self.opened = opened
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .take();
++        self
++    }
++}
++
++impl fmt::Debug for SecuredConnection {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("SecuredConnection")
++            .field("http2", &self.http2)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Connection for SecuredConnection {
++    fn connected(&self) -> Connected {
++        let connected = match &self.opened {
++            Some(opened) => Connected::new().extra(opened.clone()),
++            None => Connected::new(),
++        };
++        if self.http2 {
++            connected.negotiated_h2()
++        } else {
++            connected
++        }
++    }
++}
++
++impl Read for SecuredConnection {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: ReadBufCursor<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.stream).poll_read(cx, buf)
++    }
++}
++
++impl Write for SecuredConnection {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.stream).poll_write(cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.stream).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.stream).poll_shutdown(cx)
++    }
++}

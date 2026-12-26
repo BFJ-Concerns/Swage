@@ -2,14 +2,17 @@
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import type { RuntimeRefusals } from "../../runtime-settings";
   import type { SettingsResponse } from "../../types";
+  import type { SettingsChoicesResponse } from "../../settings-choices";
   import { checkSpeechModel } from "../../api/workflows";
   interface Props {
     settings: SettingsResponse;
     onsave: () => Promise<boolean>;
     saving: boolean;
     refusals: RuntimeRefusals;
+    /** What the installation offers for the voice provider and its models; null until it has been read. */
+    choices?: SettingsChoicesResponse | null;
   }
-  let { settings = $bindable(), onsave, saving, refusals }: Props = $props();
+  let { settings = $bindable(), onsave, saving, refusals, choices = null }: Props = $props();
   let checking = $state(false);
   let result = $state<{ model: string; error: boolean; message: string } | null>(null);
   async function checkSpeech(): Promise<void> {
@@ -33,7 +36,7 @@
 </script>
 
 <p class="settings-group-lead">Voice uses the voice provider named here, which must speak the OpenAI protocol and serve the audio models named here. Leave it empty while only one of your providers speaks that protocol, and that one is used. Leave a model empty to switch that ability off.</p>
-<RuntimeSettingsFields panel="voice" bind:settings {refusals} disabled={checking || saving} />
+<RuntimeSettingsFields panel="voice" bind:settings {refusals} {choices} disabled={checking || saving} />
 <div class="setting"><div class="setting-text">Check the speech model<small>Saves these settings, then asks the speech model for a short audio sample. The provider may charge for it.</small></div><div class="setting-control stack">
   <button type="button" class="btn" disabled={checking || saving || !settings.voice.speech_model} onclick={checkSpeech}>{checking ? "Checking speech…" : "Check speech model"}</button>
   {#if result && result.model === settings.voice.speech_model}

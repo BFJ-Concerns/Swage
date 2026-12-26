@@ -407,6 +407,17 @@ describe("TopicSettingsPage", () => {
     expect(overviewValue("Model")).toBe("local:topic-model");
   });
 
+  it("calls the topic's default model by the name its owner gave it, with its key a pointer away", async () => {
+    component = mount(TopicSettingsPage, { target: document.body, props: {
+      topic: { ...topic, effective_default_model: "local:topic-model" }, tab: "overview",
+      modelNames: { "local:topic-model": "Homelab fast one" },
+    } });
+    await flushUi();
+    expect(overviewValue("Model")).toBe("Homelab fast one");
+    const value = [...document.querySelectorAll("dd")].find((entry) => entry.textContent === "Homelab fast one")!;
+    expect(value.title).toBe("local:topic-model");
+  });
+
   it("loads topic-scoped data for the overview", async () => {
     component = mount(TopicSettingsPage, {
       target: document.body,
@@ -884,6 +895,22 @@ describe("TopicSettingsPage", () => {
     answer({ entries: [] });
     await vi.waitFor(() => expect(defaults()).toContain("Standup"));
     expect(surfacesApi.listTopicDefaultSurfaces).toHaveBeenCalledTimes(2);
+  });
+
+  it("withdraws empty library and defaults notices after a refresh fails", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("The library is empty.");
+    vi.mocked(surfacesApi.listLibrary).mockRejectedValueOnce(new Error("Library unavailable"));
+    onSessionSignal?.({ type: "library_updated", entry_id: "entry-1" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Library unavailable"));
+    expect(document.body.textContent).not.toContain("The library is empty.");
+    expect(document.body.textContent).not.toContain("start with no surfaces");
+    onSessionSignal?.({ type: "settings_changed" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("The library is empty."));
+    expect(document.body.textContent).not.toContain("Library unavailable");
   });
 
   it("tries the tab's first read again at the gateway's next signal when it failed", async () => {

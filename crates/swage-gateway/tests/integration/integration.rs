@@ -380,6 +380,7 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 

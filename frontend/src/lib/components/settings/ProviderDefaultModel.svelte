@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
+  import { modelLabels, modelNames, nameOrKey } from "../../model-names";
   interface Props {
     models: Record<string, import("../../types").ModelSettings>;
     providerName: (id: string) => string;
@@ -22,12 +23,18 @@
 
   let { models, providerName, modelIds, defaultModel, automatic, onselect, lightModel, onlightselect }: Props = $props();
 
+  // A choice shows its model's name: the person's own for it, else its
+  // listing's with the provider's id for the model beside it, else that id.
+  const shown = $derived(modelLabels(modelIds, modelNames(models)));
   function optionLabel(id: string): string {
-    const listedName = models[id].listed?.name;
-    return listedName && listedName !== models[id].model_id ? `${listedName} (${models[id].model_id})` : models[id].model_id;
+    const model = models[id];
+    if (model.aliases.length > 0) return shown[id];
+    const listedName = model.listed?.name;
+    return listedName && listedName !== model.model_id ? `${listedName} (${model.model_id})` : model.model_id;
   }
-  // A choice names its model and provider; where two providers share a
-  // name, the provider's id tells their choices apart.
+  // What a choice shows when pointed at: its model's key with the provider;
+  // where two providers share a name, the provider's id tells their choices
+  // apart.
   const labels = $derived.by(() => {
     const named = new Map<string, Set<string>>();
     for (const id of modelIds) {
@@ -99,7 +106,7 @@
           onchange={(event) => onlightselect(event.currentTarget.value)}
         >
           <option value="">None: use the conversation's model</option>
-          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled>{lightModel} (not offered)</option>{/if}
+          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled title={lightModel}>{nameOrKey(lightModel, modelNames(models))} (not offered)</option>{/if}
           {#each groups as group (group.providerId)}
             <optgroup label={group.name}>
               {#each group.ids as id (id)}

@@ -323,6 +323,7 @@ impl swage_provider::LlmProvider for BlockingGateProvider {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 

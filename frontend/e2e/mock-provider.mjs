@@ -209,6 +209,13 @@ async function handle(request, response) {
   let raw = "";
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
+  if (!body.stream) {
+    // The gateway asks a model it has not used before what it does, once no
+    // turn is running. It is no part of a journey, so it goes unrecorded.
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "This endpoint only streams" } }));
+    return;
+  }
   if (process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
     await appendFile(
       process.env.SWAGE_E2E_PROVIDER_REQUESTS,
@@ -244,7 +251,9 @@ async function handle(request, response) {
   const askedText = JSON.stringify(body.messages[asked]?.content ?? "");
   const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
   const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
-  const thinking = /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
+  // A turn that hands the rest of its message on to a delegated agent.
+  const handedOn = /^hand on: (.+)$/s.exec(lastText ?? "")?.[1];
+  const thinking = handedOn ? null : /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
   if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
     await toolResponse(response, "read-research", "skill_activate", { name: "research" });
   } else if (hasToolResult([body.messages.at(-1)], "read-research") &&
@@ -273,6 +282,10 @@ async function handle(request, response) {
     await textResponse(response, ["Recorded refusal from the provider."], 30, "refusal");
   } else if (lastText === "wait for an incomplete child") {
     await toolResponse(response, "wait-child", "delegate", { target_agent: "gateway", task: "child reaches output limit" });
+  } else if (handedOn && hasToolResult(body.messages.slice(asked + 1), "hand-on")) {
+    await textResponse(response, ["The delegated agent has answered."]);
+  } else if (handedOn) {
+    await toolResponse(response, "hand-on", "delegate", { target_agent: "gateway", task: handedOn });
   } else if (lastText?.includes("child reaches output limit")) {
     await textResponse(response, ["Child response cut short."], 30, "max_tokens");
   } else if (definitionResult) {

@@ -1073,7 +1073,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fetch-v8"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sha2",
  "tempfile",
@@ -1108,6 +1108,21 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "foreign-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+dependencies = [
+ "foreign-types-shared",
+]
+
+[[package]]
+name = "foreign-types-shared"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
@@ -2150,10 +2165,57 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "openssl"
+version = "0.10.83"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "foreign-types",
+ "libc",
+ "openssl-macros",
+ "openssl-sys",
+]
+
+[[package]]
+name = "openssl-macros"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
+
+[[package]]
+name = "openssl-src"
+version = "400.1.0+4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
+dependencies = [
+ "cc",
+ "libc",
+ "openssl-src",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "outref"
@@ -2607,11 +2669,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reqwest"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
+version = "0.13.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "encoding_rs",
  "futures-channel",
@@ -3295,7 +3355,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3319,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "swage-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3346,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "swage-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures",
@@ -3365,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "swage-codex"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3379,8 +3439,9 @@ dependencies = [
 
 [[package]]
 name = "swage-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "chrono",
  "libc",
  "serde",
  "serde_json",
@@ -3394,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "swage-context"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3417,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "swage-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3436,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "swage-device"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3456,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "swage-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3519,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "swage-hook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -3532,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "swage-isolate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "deno_core",
@@ -3545,22 +3606,31 @@ dependencies = [
 
 [[package]]
 name = "swage-outbound-tls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
+ "foreign-types",
+ "http",
+ "openssl",
+ "openssl-src",
+ "openssl-sys",
  "reqwest",
  "rustls",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "rustls-webpki",
  "thiserror",
  "tokio",
+ "tokio-openssl",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
 name = "swage-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3581,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "swage-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "schemars",
@@ -3594,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "swage-provider"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3631,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "swage-python"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -3649,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "swage-safety"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -3658,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "swage-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3679,7 +3749,7 @@ dependencies = [
 
 [[package]]
 name = "swage-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm-siv",
  "async-trait",
@@ -3704,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "swage-tool"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3726,7 +3796,7 @@ dependencies = [
 
 [[package]]
 name = "swage-workflow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -4018,6 +4088,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-openssl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59df6849caa43bb7567f9a36f863c447d95a11d5903c9cc334ba32576a27eadd"
+dependencies = [
+ "openssl",
+ "openssl-sys",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-rustls"
 version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4047,11 +4128,7 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "tokio",
- "tokio-rustls",
  "tungstenite 0.30.0",
 ]
 
@@ -4322,8 +4399,6 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.2",
- "rustls",
- "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror",
 ]
@@ -4899,7 +4974,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "regex",
  "serde_json",

@@ -91,6 +91,7 @@ pub async fn connect(args: &ConnectArgs) -> Result<(), ClientError> {
         .canonicalize()
         .map_err(|error| failed(format!("workspace {}: {error}", workspace.display())))?;
 
+    crate::old_servers::allow_configured_on_this_machine(&args.gateway);
     let config = swage_config::ResolvedConfig::default();
     let dispatcher = crate::tool::ToolDispatcher::allow_all(crate::startup::workspace_tools(
         &config,

@@ -66,17 +66,19 @@ use super::{
     recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
-        ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
-        SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
+        CheckModelRequest, ModelCheckResponse, ModelDiscoveryQuery, ModelDiscoveryResponse,
+        ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, RestartStatusResponse,
+        SaveProviderSettings, SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
+    settings_choices::SettingsChoicesResponse,
     skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
         DeleteSurfaceModuleResponse, LibraryEntryResponse, LibraryListResponse,
         MoveSurfaceModuleRequest, RenameSurfaceRequest, SaveSurfaceToLibraryRequest,
         SurfaceAnnotationView, SurfaceListResponse, SurfaceResponse, TopicDefaultSurfaceRequest,
-        UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+        UpdateLibraryEntryRequest, UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest,
+        WriteSurfaceModuleResponse,
     },
     topic::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
@@ -1644,7 +1646,7 @@ pub fn routes() -> Vec<Route> {
                 required: false,
                 nullable: false,
             }],
-            summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
+            summary: "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`.",
             request_optional: false,
 
             request: None,
@@ -1666,6 +1668,24 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LibraryEntryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_library_entry",
+            method: Method::Put,
+            path: "/api/surface-library/{entry_id}",
+            path_parameters: vec![Parameter {
+                name: "entry_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched.",
+            request_optional: false,
+
+            request: schema::<UpdateLibraryEntryRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<LibraryEntryResponse>(),
@@ -2176,6 +2196,20 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_settings_choices",
+            method: Method::Get,
+            path: "/api/settings/choices",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SettingsChoicesResponse>(),
+            },
+        },
+        Route {
             operation_id: "access_status",
             method: Method::Get,
             path: "/api/access",
@@ -2566,6 +2600,25 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "check_provider_model",
+            method: Method::Post,
+            path: "/api/settings/providers/{id}/models/check",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Ask a configured provider's model what it does, with a few small requests, \
+                      and keep what is found.",
+            request_optional: false,
+
+            request: schema::<CheckModelRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ModelCheckResponse>(),
             },
         },
         Route {

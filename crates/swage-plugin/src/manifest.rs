@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use swage_isolate::IsolateLimits;
 use swage_protocol::client::plugin::{
-    PluginReplyControl, PluginSettingSelector, PluginSettingValue, PluginSettingsSection,
+    PluginReplyControl, PluginSettingValue, PluginSettingsSection,
 };
 use swage_protocol::client::turn_graph::{
     GraphPlacement, HookMode, HookPoint, StepPosition, TurnSlot,
@@ -590,11 +590,13 @@ impl PluginManifest {
                 )));
             }
             for (name, field) in &section.fields {
-                if field.selector == Some(PluginSettingSelector::CompletionModel)
+                // A manifest cannot know what an installation offers, so a
+                // field chosen from a catalogue starts with nothing chosen.
+                if field.selector.is_some()
                     && !matches!(&field.default, PluginSettingValue::Text(value) if value.is_empty())
                 {
                     return Err(ManifestError::Invalid(format!(
-                        "completion model setting '{}.{name}' needs an empty text default",
+                        "setting '{}.{name}' is chosen from what the installation offers, so it needs an empty text default",
                         section.name
                     )));
                 }
@@ -941,28 +943,53 @@ mod tests {
         parameters = { type = "object", properties = { text = { type = "string" } }, required = ["text"] }
     "#;
 
+    /// A field chosen from a catalogue names any catalogue the installation
+    /// keeps, and starts with nothing chosen whichever it names.
     #[test]
-    fn completion_model_selectors_default_to_the_conversation_model() {
-        let declaration = r#"
+    fn a_field_chosen_from_a_catalogue_starts_with_nothing_chosen() {
+        use swage_protocol::client::settings_choices::SettingsCatalogue;
+        for catalogue in SettingsCatalogue::ALL {
+            let declaration = format!(
+                r#"
+                [[provides.settings_sections]]
+                name = "writing"
+                label = "Writing"
+                [provides.settings_sections.fields.writer]
+                label = "Writer"
+                selector = "{}"
+            "#,
+                catalogue.as_str()
+            );
+            let parse = |default: &str| {
+                PluginManifest::parse(&format!("{ECHO}{declaration}default = {default}"))
+            };
+            let manifest = parse(r#""""#).unwrap();
+            assert_eq!(
+                manifest.provides.settings_sections[0].fields["writer"].selector,
+                Some(catalogue)
+            );
+            for default in ["false", "42", r#""some-model""#] {
+                let error = parse(default).unwrap_err();
+                assert!(error.to_string().contains("writing.writer"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_cannot_be_chosen_from_a_catalogue_nobody_keeps() {
+        let error = PluginManifest::parse(&format!(
+            r#"{ECHO}
             [[provides.settings_sections]]
             name = "writing"
             label = "Writing"
             [provides.settings_sections.fields.writer]
             label = "Writer"
-            selector = "completion_model"
-        "#;
-        let parse = |default: &str| {
-            PluginManifest::parse(&format!("{ECHO}{declaration}default = {default}"))
-        };
-        let manifest = parse(r#""""#).unwrap();
-        assert_eq!(
-            manifest.provides.settings_sections[0].fields["writer"].selector,
-            Some(PluginSettingSelector::CompletionModel)
-        );
-        for default in ["false", "42", r#""some-model""#] {
-            let error = parse(default).unwrap_err();
-            assert!(error.to_string().contains("writing.writer"), "{error}");
-        }
+            selector = "weather"
+            default = ""
+        "#
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("weather"), "{error}");
     }
 
     #[test]

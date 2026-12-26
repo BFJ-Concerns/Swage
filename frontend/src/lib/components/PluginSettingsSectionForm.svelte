@@ -1,6 +1,7 @@
 <!--
-  One settings section a plugin declares: each field drawn by its selector
-  or the type of its declared default, read from the gateway
+  One settings section a plugin declares: each field drawn by the type of
+  its declared default, or as a choice from what the installation offers
+  where it names a catalogue, read from the gateway
   for the revision serving and saved back as the whole section against that
   revision. A save the gateway refuses — a value outside the declaration, or
   a revision that no longer serves — says why and keeps the edits. An edit
@@ -14,18 +15,22 @@
   import { getPluginSettingsSection, savePluginSettingsSection } from "../api/plugins";
   import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
   import type { PluginSettingValue } from "../protocol/PluginSettingValue";
+  import ChoiceField from "./choices/ChoiceField.svelte";
+  import { choicesOf, type SettingsCatalogue, type SettingsChoicesResponse } from "../settings-choices";
 
   interface Props {
     plugin: string;
     section: PluginSettingsSection;
-    completionModels?: string[];
+    /** What the installation offers for a field chosen from one of its catalogues; null until it has been read. */
+    choices?: SettingsChoicesResponse | null;
     catalogueKey?: string;
     heading?: string;
     refresh?: number;
     onsave?: () => void;
   }
 
-  let { plugin, section, completionModels = [], catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
+  let { plugin, section, choices = null, catalogueKey, heading = section.label, refresh = 0, onsave }: Props = $props();
+  const id = $props.id();
   let revision = $state<number | null>(null);
   let storedValues = $state<Record<string, PluginSettingValue>>({});
   let overridden = $state<boolean | undefined>();
@@ -98,6 +103,11 @@
     saved = false;
   }
 
+  /** What a field chosen from `catalogue` holds nothing as: the plugin's own fallback. */
+  function nothingChosen(catalogue: SettingsCatalogue): string {
+    return catalogue === "completion_model" ? "Conversation model" : "None";
+  }
+
   /** A whole-number field's text, or null while it does not read as one. */
   function integerOf(text: string): number | null {
     return /^-?\d+$/.test(text.trim()) ? Number(text.trim()) : null;
@@ -160,24 +170,20 @@
       <p class="meta">{overridden ? "Set for this one" : "Follows the default"}</p>
     {/if}
     {#each fields as [name, field] (name)}
-      {#if field.selector === "completion_model"}
-        {@const current = String(values[name])}
-        <label class="field">
-          <span class="key">{field.label}</span>
-          <select
-            class="input"
-            value={current}
-            onchange={(event) => setValue(name, event.currentTarget.value)}
-          >
-            <option value="">Conversation model</option>
-            {#if current && !completionModels.includes(current)}
-              <option value={current} disabled>{current} (unavailable)</option>
-            {/if}
-            {#each completionModels as key (key)}
-              <option value={key}>{key}</option>
-            {/each}
-          </select>
-        </label>
+      {#if field.selector}
+        <div class="field">
+          <label class="key" for={`${id}-${name}`}>{field.label}</label>
+          <ChoiceField
+            id={`${id}-${name}`}
+            label={field.label}
+            value={String(values[name])}
+            choices={choicesOf(choices, field.selector)}
+            known={choices !== null}
+            emptyWords={nothingChosen(field.selector)}
+            disabled={saving}
+            onchange={(chosen) => setValue(name, chosen)}
+          />
+        </div>
       {:else if typeof field.default === "boolean"}
         <label class="check">
           <input

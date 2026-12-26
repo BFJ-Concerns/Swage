@@ -1,15 +1,17 @@
 <script lang="ts">
   import type { PluginSettingsSection } from "../protocol/PluginSettingsSection";
+  import type { SettingsChoicesResponse } from "../settings-choices";
   import PluginSettingsSectionForm from "./PluginSettingsSectionForm.svelte";
 
   interface Props {
     plugin: string;
     section: PluginSettingsSection;
     keys: string[];
-    completionModels: string[];
+    /** What the installation offers for a field chosen from one of its catalogues; null until it has been read. */
+    choices: SettingsChoicesResponse | null;
   }
 
-  let { plugin, section, keys, completionModels }: Props = $props();
+  let { plugin, section, keys, choices }: Props = $props();
   // Counts saves of the default, so each catalogue key re-reads the values
   // the gateway now resolves for it.
   let defaultSaves = $state(0);
@@ -17,9 +19,9 @@
 
 <fieldset>
   <legend>{section.label}</legend>
-  <PluginSettingsSectionForm {plugin} {section} {completionModels} heading="Default" onsave={() => defaultSaves += 1} />
+  <PluginSettingsSectionForm {plugin} {section} {choices} heading="Default" onsave={() => defaultSaves += 1} />
   {#each keys as key (key)}
-    <PluginSettingsSectionForm {plugin} {section} {completionModels} catalogueKey={key} heading={key} refresh={defaultSaves} />
+    <PluginSettingsSectionForm {plugin} {section} {choices} catalogueKey={key} heading={key} refresh={defaultSaves} />
   {/each}
 </fieldset>
 

@@ -746,7 +746,6 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
                 session_id,
                 None,
                 TurnInput::text("cancel this request").with_client_id(Some(client_id)),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
             )
             .await
         }
@@ -781,5 +780,132 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
         !events
             .iter()
             .any(|event| matches!(event, ServerEvent::RequestRecorded { .. }))
+    );
+}
+
+struct PausingInboundAllow {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Hook for PausingInboundAllow {
+    fn name(&self) -> &str {
+        "pause-inbound-allow"
+    }
+
+    async fn execute(&self, event: &HookEvent) -> HookOutcome {
+        if matches!(event, HookEvent::BeforeInbound { .. }) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        HookOutcome::Continue
+    }
+}
+
+#[tokio::test]
+async fn shutdown_during_inbound_hook_emits_no_request_recorded_while_admitted_request_does() {
+    let (mut state, session_id) = make_state_with_session(vec![]).await;
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut hooks = HookRegistry::new();
+    hooks.register(HookRegistration::new(Arc::new(PausingInboundAllow {
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+    })));
+    state.hook_registry = Some(Arc::new(hooks));
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            process_person_turn(
+                &state,
+                session_id,
+                None,
+                TurnInput::text("sent with picture before shutdown")
+                    .with_client_id(Some(client_id)),
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the inbound hook is waiting");
+    crate::shutdown::shutdown_active_turns(&state).await;
+    release.notify_one();
+    let _ = task.await.unwrap();
+
+    let conversation = crate::service::ConversationService::new(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.topic_store),
+    )
+    .get_conversation(session_id)
+    .await
+    .unwrap();
+    assert!(
+        conversation.messages.is_empty(),
+        "an un-admitted turn interrupted by shutdown leaves no message row"
+    );
+    let captured: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        captured.iter().any(|event| matches!(
+            event,
+            ServerEvent::TurnStarted { client_id: Some(id), .. } if *id == client_id
+        )),
+        "TurnStarted arrived before admission finished"
+    );
+    assert!(
+        !captured
+            .iter()
+            .any(|event| matches!(event, ServerEvent::RequestRecorded { .. })),
+        "RequestRecorded must not be emitted before storage records the request"
+    );
+}
+
+#[tokio::test]
+async fn admitted_person_request_emits_request_recorded_before_reply_completes() {
+    let (state, session_id) = make_state_with_session(vec![
+        swage_core::StreamChunk::Delta {
+            content: "reply".into(),
+        },
+        swage_core::StreamChunk::Done {
+            finish_reason: None,
+        },
+    ])
+    .await;
+    let state = Arc::new(state);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let client_id = Uuid::new_v4();
+    process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("admitted direct send").with_client_id(Some(client_id)),
+    )
+    .await
+    .unwrap();
+
+    let captured: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let recorded_pos = captured
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ServerEvent::RequestRecorded { message, .. } if message.client_id == Some(client_id)
+            )
+        })
+        .expect("RequestRecorded is emitted for an admitted person request");
+    let token_pos = captured
+        .iter()
+        .position(|event| matches!(event, ServerEvent::Token { .. }))
+        .expect("Token is emitted for the reply");
+    assert!(
+        recorded_pos < token_pos,
+        "RequestRecorded must precede reply streaming"
     );
 }

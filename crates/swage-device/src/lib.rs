@@ -143,22 +143,14 @@ impl DeviceConnection {
             url: url.clone(),
             message,
         };
-        let connector = swage_outbound_tls::websocket_connector(&PeerTrust::for_address(&url))
-            .map_err(|error| failed(error.to_string()))?;
+        let trust = PeerTrust::for_address(&url);
         // Dialling and the greeting give way to a shutdown as soon as it
         // fires, as serving the connection does: a gateway that accepts the
         // connection and never welcomes the device holds nothing up.
         let greeted = async {
-            // No WebSocket settings of the caller's and Nagle's algorithm
-            // left on, as `connect_async` opens one.
-            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
-                url.as_str(),
-                None,
-                false,
-                Some(connector),
-            )
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+            let (socket, _) = swage_outbound_tls::open_websocket(url.as_str(), &trust)
+                .await
+                .map_err(|error| failed(error.to_string()))?;
             let (mut sink, mut stream) = socket.split();
             send_frame(
                 &mut sink,
@@ -362,8 +354,7 @@ fn frame_kind(frame: &GatewayFrame) -> &'static str {
     }
 }
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = tokio_tungstenite::WebSocketStream<swage_outbound_tls::Socket>;
 
 async fn send_frame(
     sink: &mut futures::stream::SplitSink<Socket, Message>,

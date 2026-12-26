@@ -1,0 +1,315 @@
+//! Keeping what a check of a model found.
+//!
+//! A check sends a model on its provider a few small requests to see what
+//! it does, where neither a person nor the provider's listing says. What
+//! it found is kept with the saved listings beside the configuration
+//! ([`swage_config::model_listing`]), and [`keep_check_findings`] is the
+//! one writer of it: the findings are written through
+//! [`super::change_catalogue`], so the file, the running configuration, the
+//! providers built from it and the audit trail change together, and the
+//! next reader of the answer ([`swage_config::ModelEndpointConfig`]'s
+//! accessors, which weigh a finding against a person's own answer and the
+//! listing's) reads what the check found.
+//!
+//! A finding is one of two things for each answer the check asked for: the
+//! answer, or that the check could not tell
+//! ([`swage_protocol::client::settings::Checked`]). A check that could not
+//! tell writes that, and never the answer it would have guessed.
+//!
+//! [`asking`] sends a check's requests and reads the replies. [`when`]
+//! decides that a model is to be asked, and what.
+
+mod asking;
+mod when;
+
+use swage_config::CheckedCapabilities;
+
+pub use when::{ModelChecks, check_model};
+pub(crate) use when::{before_use, queue_newly_chosen};
+
+use super::{SettingsEdit, SettingsEntity, change_catalogue};
+use crate::config_change::ConfigChangeCaller;
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// What one check found of one model.
+pub struct CheckFindings<'a> {
+    pub provider_id: &'a str,
+    /// The provider entry the check's requests were sent to. Findings are
+    /// kept for its endpoint: where the saved provider reaches another by
+    /// the time they are written, they describe a model served elsewhere
+    /// and are dropped.
+    pub checked_on: &'a swage_config::ProviderEndpointConfig,
+    /// The provider's own id for the model.
+    pub model_id: &'a str,
+    /// The upstream provider the endpoint named as serving the requests,
+    /// where it relays the model and named one.
+    pub upstream: Option<&'a str>,
+    /// Each answer the check asked for, found or not; an answer it did not
+    /// ask for is left unset and keeps what an earlier check found.
+    pub found: CheckedCapabilities,
+}
+
+/// Keep `findings`, recording the change in the audit trail. Returns
+/// whether anything held changed: findings that match what is held, that
+/// ask for no answer, or that were made on an endpoint the provider no
+/// longer reaches, write nothing.
+pub async fn keep_check_findings(
+    state: &AppState,
+    findings: CheckFindings<'_>,
+) -> Result<bool, ApiError> {
+    let CheckFindings {
+        provider_id,
+        checked_on,
+        model_id,
+        upstream,
+        found,
+    } = findings;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    {
+        // Judged under the configuration lock, against the findings as
+        // saved, so that a check that found nothing new costs no save.
+        let _config_update = state.config_updates.lock().await;
+        let active = state.active_config();
+        if !active
+            .providers
+            .entries
+            .get(provider_id)
+            .is_some_and(|saved| super::same_endpoint(saved, checked_on))
+        {
+            return Ok(false);
+        }
+        let mut unchanged = active.models.listings;
+        if !unchanged.record_check(provider_id, checked_on, model_id, upstream, found.clone()) {
+            return Ok(false);
+        }
+    }
+    let mut superseded = false;
+    let mut changed = false;
+    let kept = change_catalogue(
+        state,
+        ConfigChangeCaller::MODEL_CHECK,
+        SettingsEntity::ModelProvider(provider_id),
+        |document, listings| {
+            let saved = document
+                .providers
+                .get(provider_id)
+                .cloned()
+                .map(super::save_provider_into_endpoint_config)
+                .transpose()?;
+            if !saved.is_some_and(|saved| super::same_endpoint(&saved, checked_on)) {
+                superseded = true;
+                return Err(ApiError::conflict(format!(
+                    "provider {provider_id} changed while its model {model_id} was checked"
+                )));
+            }
+            let summary = format!(
+                "A check of model {model_id} on provider {provider_id}{} found: {}",
+                upstream.map_or_else(String::new, |upstream| format!(" through {upstream}")),
+                describe(&found)
+            );
+            changed = listings.record_check(provider_id, checked_on, model_id, upstream, found);
+            Ok(SettingsEdit {
+                action: "keep_model_check",
+                summary,
+            })
+        },
+    )
+    .await;
+    match kept {
+        Ok(_) => Ok(changed),
+        Err(_) if superseded => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Each answer the check asked for, as the audit trail names it: the
+/// answer's own field name with what was found, or `not known`.
+fn describe(found: &CheckedCapabilities) -> String {
+    let answers = serde_json::to_value(found).expect("a check's findings serialise as JSON");
+    answers
+        .as_object()
+        .into_iter()
+        .flatten()
+        // The API the answers were asked over says how they were found.
+        .filter(|(_, checked)| checked.get("checked_at").is_some())
+        .map(|(name, checked)| match checked.get("answer") {
+            Some(answer) => format!("{name} is {answer}"),
+            None if checked.get("failed").is_some() => {
+                format!("{name} is not known, since asking failed")
+            }
+            None => format!("{name} is not known"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod asking_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use swage_config::{CapabilitySource, Checked, ModelListings};
+    use swage_storage::{SqliteStorage, Storage, TopicStore};
+
+    use super::*;
+    use crate::test_support::SwageHomeGuard;
+
+    const BASE_URL: &str = "http://127.0.0.1:9/v1";
+
+    async fn configured() -> (AppState, SwageHomeGuard) {
+        let home = SwageHomeGuard::new();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let document = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": {"protocol": "openai", "base_url": BASE_URL}},
+            "default_model": "local:chat",
+            "models": {
+                "local:chat": {"provider_id": "local", "model_id": "chat", "aliases": []}
+            },
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        (state, home)
+    }
+
+    fn drops_earlier_reasoning(answer: Option<bool>) -> CheckedCapabilities {
+        CheckedCapabilities {
+            drops_earlier_reasoning: Some(Checked {
+                answer,
+                failed: false,
+                checked_at: chrono::Utc::now(),
+            }),
+            asked_over: Some(swage_config::OpenAiApi::ChatCompletions),
+            ..CheckedCapabilities::default()
+        }
+    }
+
+    async fn keep(state: &AppState, found: CheckedCapabilities) -> bool {
+        let checked_on = state.active_config().providers.entries["local"].clone();
+        keep_check_findings(
+            state,
+            CheckFindings {
+                provider_id: "local",
+                checked_on: &checked_on,
+                model_id: "chat",
+                upstream: None,
+                found,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The pattern every checked answer follows, end to end: what a check
+    /// found is saved beside the configuration, read by the turn's own
+    /// accessor, stated on the model's row with its source, and gives way
+    /// to a person's own answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_s_finding_is_saved_and_read_by_a_turn_and_the_models_row() {
+        let (state, home) = configured().await;
+        let row = |settings: &swage_protocol::client::settings::SettingsResponse| {
+            settings.models["local:chat"]
+                .answers
+                .clone()
+                .expect("the model's provider is configured")
+                .drops_earlier_reasoning
+        };
+        let settings = crate::settings::load_settings(&state).await.unwrap();
+        assert_eq!(row(&settings).source, CapabilitySource::ProtocolDefault);
+        assert!(row(&settings).answer);
+
+        let found = drops_earlier_reasoning(Some(false));
+        assert!(keep(&state, found.clone()).await);
+        assert!(!keep(&state, found.clone()).await, "nothing new to keep");
+
+        let config = state.active_config();
+        let route =
+            swage_config::resolve_provider_route(&config.models, &config.providers, None).unwrap();
+        let read = route
+            .model
+            .drops_earlier_reasoning(&route.endpoint.protocol);
+        assert!(!read.answer);
+        assert_eq!(read.source, CapabilitySource::Check);
+
+        let settings = crate::settings::load_settings(&state).await.unwrap();
+        assert_eq!(row(&settings).source, CapabilitySource::Check);
+        assert!(!row(&settings).answer);
+        assert_eq!(settings.models["local:chat"].checked, found);
+
+        let saved = ModelListings::load(home.path()).unwrap();
+        assert_eq!(saved.checks["local"].models["chat"].found, found);
+
+        assert!(keep(&state, drops_earlier_reasoning(None)).await);
+        let settings = crate::settings::load_settings(&state).await.unwrap();
+        assert_eq!(row(&settings).source, CapabilitySource::NotKnown);
+        assert!(
+            row(&settings).answer,
+            "a turn goes by the protocol's answer until a check can tell"
+        );
+
+        crate::settings::change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                let model = document.models.get_mut("local:chat").unwrap();
+                model.capabilities.drops_earlier_reasoning = Some(false);
+                Ok(SettingsEdit {
+                    action: "save_settings",
+                    summary: "local:chat keeps earlier reasoning".to_owned(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let settings = crate::settings::load_settings(&state).await.unwrap();
+        assert_eq!(row(&settings).source, CapabilitySource::Model);
+        assert!(!row(&settings).answer);
+        let found = settings.models["local:chat"].found.clone().unwrap();
+        assert_eq!(
+            found.drops_earlier_reasoning.source,
+            CapabilitySource::NotKnown,
+            "the row still says what clearing the person's answer returns to"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn findings_made_on_an_endpoint_the_provider_no_longer_reaches_are_dropped() {
+        let (state, _home) = configured().await;
+        let mut elsewhere = state.active_config().providers.entries["local"].clone();
+        elsewhere.base_url = Some("http://127.0.0.1:9/other".to_owned());
+        let kept = keep_check_findings(
+            &state,
+            CheckFindings {
+                provider_id: "local",
+                checked_on: &elsewhere,
+                model_id: "chat",
+                upstream: None,
+                found: drops_earlier_reasoning(Some(false)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!kept);
+        assert!(state.active_config().models.listings.checks.is_empty());
+    }
+}

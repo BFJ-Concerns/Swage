@@ -46,6 +46,7 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
                 command: None,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
     }
@@ -591,6 +592,7 @@ async fn turn_against_single_provider(
             command: None,
             state_dir: None,
             plaintext_credentials: Default::default(),
+            api: None,
         },
     );
     config.providers.default = "configured-endpoint".into();

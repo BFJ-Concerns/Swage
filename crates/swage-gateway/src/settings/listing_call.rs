@@ -25,6 +25,21 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
     )
 }
 
+/// A listing `endpoint` would not give because it did not take the request
+/// as authorised (`status`), whether it refuses the key it was sent or was
+/// sent none and wants one. It is told apart from every other failure,
+/// since a key the endpoint accepts is what mends it and nothing else
+/// about the provider is wrong.
+pub(super) fn key_refused(endpoint: &str, status: impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+        format!(
+            "{endpoint} did not give its list of models: it refuses the key it was sent, or \
+             wants one and was sent none ({status})"
+        ),
+    )
+}
+
 /// Where a listing goes and what stands around it.
 pub(super) struct ListingCall {
     provider_id: String,
@@ -221,14 +236,29 @@ impl ListingCall {
         }
     }
 
-    /// A reply with a failure status. Its body is read only so that what
-    /// stands around the call reads it whole, and may stop the call there.
+    /// A reply with a failure status. Its body is read so that what stands
+    /// around the call reads it whole, and may stop the call there, and
+    /// where the status alone does not say whether the key is what the
+    /// endpoint refused ([`says_the_key_is_not_valid`]). None of it is
+    /// repeated in the error.
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
-        if swage_provider::http::reply_is_wrapped(&response)
-            && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
+        let said = if status == reqwest::StatusCode::BAD_REQUEST
+            || swage_provider::http::reply_is_wrapped(&response)
         {
-            return listing_failure(self.stopped(&stopped.reason));
+            match swage_provider::http::failure_text(response, &self.address).await {
+                Ok(said) => said,
+                Err(stopped) => return listing_failure(self.stopped(&stopped.reason)),
+            }
+        } else {
+            String::new()
+        };
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ) || (status == reqwest::StatusCode::BAD_REQUEST && says_the_key_is_not_valid(&said))
+        {
+            return key_refused(&self.endpoint, format_args!("HTTP {status}"));
         }
         listing_failure(format!(
             "model discovery at {} returned HTTP {status}",
@@ -247,6 +277,29 @@ impl ListingCall {
     fn stopped(&self, reason: &str) -> String {
         format!("model discovery at {} was stopped: {reason}", self.endpoint)
     }
+}
+
+/// Whether a reply that refused a request as malformed says the key is what
+/// is wrong with it. Most endpoints answer a key they do not know with HTTP
+/// 401; Google's answer HTTP 400, as an error in Google's form whose reason
+/// is `API_KEY_INVALID`, or, at the address where it speaks OpenAI's
+/// protocol, as an invalid argument whose message speaks of the API key.
+fn says_the_key_is_not_valid(reply: &str) -> bool {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return false;
+    };
+    // That address wraps its error in a list of one.
+    let error = &reply.get(0).unwrap_or(&reply)["error"];
+    let reason_says_so = error["details"].as_array().is_some_and(|details| {
+        details
+            .iter()
+            .any(|detail| detail["reason"] == "API_KEY_INVALID")
+    });
+    let message_says_so = error["status"] == "INVALID_ARGUMENT"
+        && error["message"]
+            .as_str()
+            .is_some_and(|message| message.to_ascii_lowercase().contains("api key"));
+    reason_says_so || message_says_so
 }
 
 /// A listing's reply cut off at the listing's deadline, saying so.

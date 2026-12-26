@@ -1,10 +1,8 @@
 //! WebSocket client for the shared Swage streaming protocol.
 
 use futures::{SinkExt, StreamExt};
-use swage_outbound_tls::PeerTrust;
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message,
-};
+use swage_outbound_tls::{PeerTrust, Socket};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use uuid::Uuid;
 
 use crate::error::ClientError;
@@ -24,7 +22,7 @@ pub use swage_protocol::client::{
 /// what it hears is the answer [`next_event`](Self::next_event) gives each of
 /// its heartbeats: a view keeps its conversation by going on reading.
 pub struct GatewayWebSocket {
-    inner: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    inner: WebSocketStream<Socket>,
     /// The address used to construct this connection — carried for error context.
     address: String,
 }
@@ -93,8 +91,6 @@ impl GatewayWebSocket {
             address: address.to_owned(),
             message,
         };
-        let connector = swage_outbound_tls::websocket_connector(trust)
-            .map_err(|error| failed(error.to_string()))?;
         let mut request = url
             .into_client_request()
             .map_err(|error| failed(error.to_string()))?;
@@ -107,16 +103,9 @@ impl GatewayWebSocket {
         }
         // Boxed: the handshake's future is kilobytes, and every way of
         // opening a socket here awaits this one.
-        // No WebSocket settings of the caller's and Nagle's algorithm left
-        // on, as `connect_async` opens one.
-        let (stream, _response) = Box::pin(connect_async_tls_with_config(
-            request,
-            None,
-            false,
-            Some(connector),
-        ))
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+        let (stream, _response) = Box::pin(swage_outbound_tls::open_websocket(request, trust))
+            .await
+            .map_err(|error| failed(error.to_string()))?;
 
         Ok(Self {
             inner: stream,

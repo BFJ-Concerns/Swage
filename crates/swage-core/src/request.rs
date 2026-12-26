@@ -463,6 +463,10 @@ pub struct CompletionResponse {
     /// failover reads the serving model here rather than the chain's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The upstream provider a relaying endpoint named as having answered;
+    /// absent where the endpoint names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 /// A completion request that includes tool definitions for function calling.
@@ -513,6 +517,10 @@ pub struct ToolCompletionResponse {
     /// failover reads the serving model here rather than the chain's first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The upstream provider a relaying endpoint named as having answered;
+    /// absent where the endpoint names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
 }
 
 /// Why a reply asked to summarise a conversation cannot stand in for it.
@@ -805,6 +813,7 @@ mod tests {
             provider_stop_reason: None,
             cost: Some(0.001),
             model: None,
+            upstream: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -828,6 +837,7 @@ mod tests {
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();
@@ -884,6 +894,7 @@ mod tests {
                 arguments: serde_json::json!({"location": "London"}),
             }],
             model: None,
+            upstream: None,
         };
 
         let json = serde_json::to_string(&response).unwrap();

@@ -132,7 +132,11 @@ pub trait SettingsSection: Sized + Default {
 /// [`runtime_settings`](crate::client::runtime_settings). A labelled field
 /// names the levels that can set it. Its optional inclusive range, or a lower
 /// bound alone (`at_least`), drives the schema and the value check. A string
-/// can instead name its accepted choices.
+/// can instead name its accepted choices. A field whose values name things
+/// the installation keeps a list of says which list (`offers`, a
+/// [`SettingsCatalogue`](crate::client::settings_choices::SettingsCatalogue)):
+/// a page then offers what that list holds and still takes any other value,
+/// since the list limits nothing.
 /// Section rules handle semantics specific to the section.
 ///
 /// Field attributes are applied to the section struct only (the partial
@@ -152,6 +156,7 @@ macro_rules! settings_section {
                         $(, range: ($min:expr, $max:expr))?
                         $(, at_least: $floor:expr)?
                         $(, choices: $choices:expr)?
+                        $(, offers: $offers:ident)?
                         $(, input_label: $input:literal)?
                         $(, quantity: $quantity:literal)?
                         $(, unit: $unit:literal)?
@@ -178,6 +183,7 @@ macro_rules! settings_section {
                     $(, "x-quantity" = $quantity)?
                     $(, "x-unit" = $unit)?
                     $(, "x-item-rule" = $item_rule)?
+                    $(, "x-settings-offers" = $crate::client::settings_choices::SettingsCatalogue::$offers)?
                 ))]
                 $(#[schemars(range(min = $min, max = $max))])?
                 $(#[schemars(range(min = $floor))])?

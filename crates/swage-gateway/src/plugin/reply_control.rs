@@ -1639,6 +1639,7 @@ mod tests {
                 "notes",
                 None,
                 &swage_config::ResolvedConfig::default(),
+                &Default::default(),
                 SavePluginSettingsSection {
                     revision: 1,
                     values: Set(BTreeMap::from([(
@@ -1771,6 +1772,7 @@ mod tests {
                 "notes",
                 None,
                 &swage_config::ResolvedConfig::default(),
+                &Default::default(),
                 SavePluginSettingsSection {
                     revision: 1,
                     values: Set(BTreeMap::from([(

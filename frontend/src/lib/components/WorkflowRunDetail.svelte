@@ -161,9 +161,9 @@
   </header>
 
   {#if loadState === "loading"}
-    <p class="status">Loading the recorded run…</p>
+    <p class="status">Loading workers…</p>
   {:else if loadState === "absent"}
-    <p class="status">No run with that id was found.</p>
+    <p class="status">Workflow run not found.</p>
   {:else if loadState === "error"}
     <p class="status error">{errorMessage}</p>
   {:else if agentCalls.length === 0}
@@ -195,7 +195,7 @@
                 <dt>Placed at</dt>
                 <dd>
                   {#if placementInAccount(call.dispatch.placement.path)}
-                    Shown in the terminal account
+                    Shown under Workers above
                   {:else}
                     {call.dispatch.placement.path}
                   {/if}
@@ -246,16 +246,16 @@
           {#if call.liveness}
             <dl class="liveness">
               <dt>Started</dt><dd>{@render recordedTime(call.liveness.started_at)}</dd>
-              <dt>First evidence</dt><dd>{#if call.liveness.first_evidence_at}{@render recordedTime(call.liveness.first_evidence_at)}{:else}Not yet recorded{/if}</dd>
+              <dt>First activity</dt><dd>{#if call.liveness.first_evidence_at}{@render recordedTime(call.liveness.first_evidence_at)}{:else}Not yet recorded{/if}</dd>
             </dl>
           {/if}
           <dl>
-            <dt>Spend</dt>
+            <dt>Usage</dt>
             <dd class="usage">{usageLabel(call.usage, termination)}</dd>
           </dl>
 
           {#if call.provider_rounds == null}
-            <p class="status">Provider rounds are not carried here.</p>
+            <p class="status">Provider rounds were not recorded.</p>
           {:else if call.provider_rounds.length === 0}
             <p class="status">No provider request was made.</p>
           {:else}

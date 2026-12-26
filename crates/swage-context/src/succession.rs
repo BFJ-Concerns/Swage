@@ -870,6 +870,7 @@ mod tests {
                 provider_stop_reason: self.stop_reason.map(str::to_owned),
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 

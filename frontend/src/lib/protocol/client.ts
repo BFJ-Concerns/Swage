@@ -17,6 +17,7 @@ import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse"
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
+import type { CheckModelRequest } from "./CheckModelRequest";
 import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
@@ -55,6 +56,7 @@ import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
+import type { ModelCheckResponse } from "./ModelCheckResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
 import type { OpenBrowserPageRequest } from "./OpenBrowserPageRequest";
@@ -99,6 +101,7 @@ import type { SetConversationModelRequest } from "./SetConversationModelRequest"
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
+import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
@@ -121,6 +124,7 @@ import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
 import type { TurnPollResponse } from "./TurnPollResponse";
+import type { UpdateLibraryEntryRequest } from "./UpdateLibraryEntryRequest";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
@@ -567,7 +571,7 @@ export async function createSurface(sessionId: string, body: CreateSurfaceReques
   return request<SurfaceResponse>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/surfaces`, body);
 }
 
-/** The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it. */
+/** List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`. */
 export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
   const query = new URLSearchParams();
   if (tag !== undefined) query.set("tag", tag);
@@ -578,6 +582,11 @@ export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
 /** Read a library entry with its module rows. */
 export async function getLibraryEntry(entryId: string): Promise<LibraryEntryResponse> {
   return request<LibraryEntryResponse>("GET", `/api/surface-library/${encodeURIComponent(entryId)}`);
+}
+
+/** Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched. */
+export async function updateLibraryEntry(entryId: string, body: UpdateLibraryEntryRequest): Promise<LibraryEntryResponse> {
+  return request<LibraryEntryResponse>("PUT", `/api/surface-library/${encodeURIComponent(entryId)}`, body);
 }
 
 /** Remove an entry from the library. Surfaces seeded from it are untouched. */
@@ -730,6 +739,11 @@ export async function changeSettings(body: SettingsChangeRequest): Promise<Setti
   return request<SettingsResponse>("POST", `/api/settings/changes`, body);
 }
 
+/** Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does. */
+export async function getSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return request<SettingsChoicesResponse>("GET", `/api/settings/choices`);
+}
+
 /** Whether the gateway gates this connection and whether it is admitted. */
 export async function accessStatus(): Promise<AccessStatusResponse> {
   return request<AccessStatusResponse>("GET", `/api/access`);
@@ -860,6 +874,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Ask a configured provider's model what it does, with a few small requests, and keep what is found. */
+export async function checkProviderModel(id: string, body: CheckModelRequest): Promise<ModelCheckResponse> {
+  return request<ModelCheckResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/check`, body);
 }
 
 /** Answer what a turn does with a provider's model rows, saved or draft. */

@@ -2,17 +2,21 @@
 import type { CapabilitySource } from "./CapabilitySource";
 
 /**
- * One answer about a model, with where it comes from and why it is so.
+ * One answer about a model as things stand, with where it comes from and
+ * why it is so. Most answers are yes or no; one that is not, such as
+ * which levels of effort a model takes, carries its own type the same
+ * way, so every answer is read with its source in one shape.
+ *
+ * The schema names each kind of answer's own type (`ModelAnswer_boolean`).
  */
-export type ModelAnswer = { answer: boolean,
+export type ModelAnswer<T = boolean> = {
 /**
- * The model's own settings, its provider's model listing, or the
- * default for its provider's protocol.
+ * The answer Swage acts on. Where `source` is `not_known` it is what
+ * Swage does until a check can tell, and not something it found.
  */
-source: CapabilitySource,
+answer: T, source: CapabilitySource,
 /**
- * Why, in a sentence a plugin may show a person: the model's own
- * setting, the provider's listing, or what the default for its
- * provider's protocol rests on.
+ * Why, in a sentence that may be shown to a person: which source
+ * decided, and for the protocol's answer what that rests on.
  */
 why: string, };

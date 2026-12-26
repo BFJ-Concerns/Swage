@@ -77,6 +77,7 @@ export function emptySettings(): SettingsResponse {
     sessions: { archive_after_days: 7, max_delegation_depth: 4 },
     memory: { curator: true, curator_idle_minutes: 10 },
     attachments: { accepted_schemes: ["https", "data"] },
+    connections: { old_servers: [] },
     judge: { model: "" },
     voice: {},
     restart_required: false,

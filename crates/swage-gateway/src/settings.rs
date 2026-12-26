@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use swage_core::ScopeLocation;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -15,9 +14,11 @@ use crate::secret::{
 use crate::state::AppState;
 
 mod anthropic_discovery;
+pub(crate) mod choices;
 mod google_discovery;
 mod listing_call;
 pub(crate) mod listing_refresh;
+pub mod model_check;
 mod model_listing;
 pub(crate) mod scope_files;
 
@@ -96,6 +97,7 @@ fn settings_from_config(
                     adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: try_wire_from_config(provider.protocol.clone())?,
+                    api: provider.api,
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -116,7 +118,17 @@ fn settings_from_config(
     let models = config
         .models
         .every_row()
-        .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
+        .map(|(id, model)| {
+            let mut row = ModelSettings::from(model.clone());
+            // The answers a turn on the model reads, and what stands
+            // without the person's own, so that the page states them and
+            // weighs no source for itself.
+            if let Some(provider) = config.providers.entries.get(&model.provider_id) {
+                row.answers = Some(model.answers(&provider.protocol));
+                row.found = Some(model.found_answers(&provider.protocol));
+            }
+            (id.clone(), row)
+        })
         .collect();
 
     let model_effort_choices = config
@@ -239,42 +251,12 @@ pub(crate) fn configured_provider_protocol(
 }
 
 /// A global save can name an assembly used only in a topic or agent scope.
-/// Accept it when any known hierarchy resolves it; turn-time resolution still
+/// Accept it when any known scope keeps it; turn-time resolution still
 /// chooses the assembly for the particular session's scope and agent.
 async fn validate_context_assembly(state: &AppState, name: &str) -> Result<(), ApiError> {
     let name = name.trim();
-    if name == "default" {
+    if choices::keeps_context_assembly(state, name).await? {
         return Ok(());
-    }
-    let resolves = |scope: &ScopeLocation, agent: Option<&str>| {
-        let hierarchy = swage_config::configuration_hierarchy(&state.config_root, scope, agent);
-        let levels = hierarchy
-            .iter()
-            .map(|(level, path)| (level.clone(), path.as_path()))
-            .collect::<Vec<_>>();
-        swage_context::js_assembly::resolve_js_assembly(name, &levels).is_some()
-    };
-    if resolves(&ScopeLocation::General, None) {
-        return Ok(());
-    }
-    for topic in state
-        .topic_store
-        .list_scopes()
-        .await
-        .map_err(swage_core::GatewayError::from)?
-    {
-        let scope = topic.location();
-        if resolves(&scope, None) {
-            return Ok(());
-        }
-        let definitions =
-            crate::service::effective_agent_definitions(state.storage.as_ref(), topic.id).await?;
-        if definitions
-            .iter()
-            .any(|definition| resolves(&scope, Some(&definition.definition.id)))
-        {
-            return Ok(());
-        }
     }
     Err(ApiError::validation(format!(
         "unknown context assembly '{name}': no assembly resolves in any known scope"
@@ -314,6 +296,15 @@ fn provider_snapshot(
         return None;
     }
     let mut view = json!({ "models": models });
+    // What is in force for a model is worked out from the settings here, so
+    // it is no setting of its own for a record to say was changed.
+    for (_, model) in view["models"].as_object_mut().into_iter().flatten() {
+        let model = model
+            .as_object_mut()
+            .expect("a model serialises as an object");
+        model.remove("answers");
+        model.remove("found");
+    }
     if let Some(count) = settings.listed_model_counts.get(id) {
         view["listed_model_count"] = json!(count);
     }
@@ -504,6 +495,7 @@ pub(crate) fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest
                     SaveProviderSettings {
                         display_name: provider.display_name.clone(),
                         protocol: provider.protocol.clone(),
+                        api: provider.api,
                         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                         base_url: provider.base_url.clone(),
                         api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -906,6 +898,10 @@ pub async fn apply_settings_change(
 /// listing. The gateway writes these, and a save ignores them.
 const LISTING_REPORTS: [&str; 3] = ["listed", "missing_from_listing", "from_listing"];
 
+/// What a model entry tells of what Swage found by asking the model, and of
+/// the answers in force for it. A save ignores these too.
+const FOUND_REPORTS: [&str; 3] = ["checked", "answers", "found"];
+
 /// Refuse a change that names something laying it over the document would
 /// not change: a name the document has no place for, such as a misspelt
 /// setting or one the reading only reports; what a model's listing says of
@@ -983,12 +979,19 @@ fn refuse_what_a_change_cannot_carry(
             }
             // What the entry already holds may be named again, as a row
             // copied from a reading names it.
-            if let Some(field) = LISTING_REPORTS.into_iter().find(|field| {
+            let names_anew = |field: &&str| {
                 value.get(*field).is_some_and(|given| {
                     held.and_then(|held| held.get(*field))
                         .map_or_else(|| !says_nothing(given), |held| held != given)
                 })
-            }) {
+            };
+            if let Some(field) = FOUND_REPORTS.into_iter().find(names_anew) {
+                return refuse(format!(
+                    "`models.{id}.{field}` is what Swage works out about the model and cannot \
+                     be set. What the model can do is set in its `capabilities`."
+                ));
+            }
+            if let Some(field) = LISTING_REPORTS.into_iter().find(names_anew) {
                 return refuse(format!(
                     "`models.{id}.{field}` is read from the provider's model listing and cannot \
                      be set. What the model can do is set in its `capabilities`, and whether it \
@@ -1453,6 +1456,7 @@ pub(super) async fn change_catalogue_on_publish(
         request.default_provider.clear();
     }
     validate_settings_request(&request, automatic)?;
+    refuse_a_name_two_models_would_share(&prior_settings.models, &request.models)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
@@ -1480,6 +1484,7 @@ pub(super) async fn change_catalogue_on_publish(
                 display_name: provider.display_name.clone(),
                 worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                 protocol: config_from_wire(provider.protocol.clone())?,
+                api: provider.api,
                 api_key_secret_ref: provider.api_key_secret_ref.clone(),
                 api_key_env: provider.api_key_env.clone(),
                 base_url: provider.base_url.clone(),
@@ -1742,7 +1747,17 @@ pub(super) async fn change_catalogue_on_publish(
     }
     let mut credentials = Vec::new();
     for (provider_id, provider) in &requested_providers {
-        let Some(write) = provider_credential_write(state, provider_id, provider).await? else {
+        let named_by_another = provider
+            .api_key_secret_ref
+            .as_deref()
+            .is_some_and(|reference| {
+                requested_providers.iter().any(|(other, named)| {
+                    other != provider_id && named.api_key_secret_ref.as_deref() == Some(reference)
+                })
+            });
+        let Some(write) =
+            provider_credential_write(state, provider_id, provider, named_by_another).await?
+        else {
             continue;
         };
         if let CredentialWrite::Create(record) = &write {
@@ -1972,6 +1987,7 @@ pub(super) async fn change_catalogue_on_publish(
                     before.chat.get(provider_id).is_some_and(|was| was != key)
                 });
             state.replace_runtime(runtime_config, provider, tool_dispatcher);
+            model_check::queue_newly_chosen(state, &previous_config, &state.active_config());
             published();
             state.note_chat_keys_built(built.chat);
             if let Some(voice_provider) = voice_provider {
@@ -2350,6 +2366,9 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
         ProviderError::InvalidConfig { .. }
         | ProviderError::ClientUnavailable { .. }
         | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        ProviderError::Auth { provider } => {
+            listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
+        }
         _ => listing_call::listing_failure(error.to_string()),
     }
 }
@@ -2481,6 +2500,7 @@ pub fn describe_provider_capabilities(
         .map(|(key, model)| {
             let choices = swage_config::ModelEndpointConfig {
                 model_id: model.model_id,
+                served_api: model.api.map(swage_config::Sourced::protocol),
                 capabilities: ModelCapabilitiesConfig {
                     effort: model.effort,
                     effort_parameters: model.effort_parameters,
@@ -2519,6 +2539,7 @@ fn save_provider_into_endpoint_config(
         display_name: provider.display_name.clone(),
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
         protocol: configured_provider_protocol(&provider.protocol)?,
+        api: provider.api,
         base_url: provider.base_url,
         api_key_secret_ref: provider.api_key_secret_ref,
         api_key_env: provider.api_key_env,
@@ -2552,6 +2573,7 @@ fn settings_response_from_saved_config(
                     adapter: provider.adapter.clone(),
                     display_name: provider.display_name.clone(),
                     protocol: wire_from_config(provider.protocol.clone()),
+                    api: provider.api,
                     worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
@@ -2631,7 +2653,10 @@ pub async fn restart_status(state: &AppState) -> Result<RestartStatusResponse, A
 /// Stop the gateway and start it again. What a start reads is checked
 /// first, so that a restart is refused, and the gateway goes on, where the
 /// fresh start would fail on it.
-pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, ApiError> {
+pub async fn restart_gateway(
+    state: &AppState,
+    caller: Option<&crate::config_change::AgentCaller>,
+) -> Result<RestartStatusResponse, ApiError> {
     let Some(fresh_start) = state.fresh_start.clone() else {
         return Err(ApiError::validation(
             "this gateway cannot start itself again; stop it and start it where it was started"
@@ -2650,6 +2675,22 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             ))
         })?;
     let answer = restart_status(state).await?;
+    // The turn that asked, where one did, for it to end as completed.
+    let requester = match caller.and_then(|agent| Some((agent.session_id, agent.turn_id?))) {
+        Some((session_id, turn_id)) => match state.storage.get_turn(turn_id).await {
+            Ok(turn) => turn.map(|turn| crate::state::RestartRequester {
+                session_id,
+                thread_id: turn.thread_id,
+                turn_id,
+                agent_id: turn.agent_id,
+            }),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read the turn that asked for a restart");
+                None
+            }
+        },
+        None => None,
+    };
     // Nothing is waited for from here on, or a stop asked for meanwhile
     // would be turned into a restart.
     if state.shutdown_signal.is_cancelled() {
@@ -2657,8 +2698,55 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
             "the gateway is already stopping".to_owned(),
         ));
     }
-    state.end_run("the gateway is restarting".to_owned(), true);
+    if let Some(requester) = requester {
+        state.set_restart_requester(requester);
+    }
+    state.begin_restart();
     Ok(answer)
+}
+
+/// Refuse a name the change gives a model where another model has it, as
+/// its catalogue key or as a name it answers to: a name two models share
+/// says which of them nowhere it is used. The models' names are their
+/// `aliases`, the first being the one shown in place of the key. A name a
+/// model already had is left alone, so a configuration written by hand with
+/// a shared name can still be saved over, and mended one model at a time.
+fn refuse_a_name_two_models_would_share(
+    prior: &std::collections::BTreeMap<String, ModelSettings>,
+    next: &HashMap<String, ModelSettings>,
+) -> Result<(), ApiError> {
+    let mut keys: Vec<&String> = next.keys().collect();
+    keys.sort_unstable();
+    for key in &keys {
+        let held = prior.get(*key).map_or(&[][..], |model| &model.aliases);
+        for name in next[*key]
+            .aliases
+            .iter()
+            .filter(|name| !held.contains(name))
+        {
+            if name.trim().is_empty() {
+                return Err(ApiError::validation(format!(
+                    "models.{key}.aliases: a model's name cannot be empty. Leave it out and the \
+                     model is called by its key."
+                )));
+            }
+            let taken_by = keys.iter().find(|other| {
+                **other != *key && (**other == name || next[**other].aliases.contains(name))
+            });
+            if let Some(other) = taken_by {
+                let how = if *other == name {
+                    "the key of another model".to_owned()
+                } else {
+                    format!("a name the model '{other}' already has")
+                };
+                return Err(ApiError::validation(format!(
+                    "models.{key}.aliases: '{name}' is {how}. Two models cannot share a name, \
+                     since the name would no longer say which is meant: give this one another."
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_settings_request(
@@ -2779,13 +2867,31 @@ impl CredentialWrite {
     }
 }
 
+/// What a key pasted for a provider is listed as wherever saved credentials
+/// are: a name a person would give it, after the provider as its page names
+/// it, and a line saying what it is.
+fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String, String) {
+    let provider = display_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(provider_id);
+    (
+        format!("{provider} API key"),
+        format!("The key Swage sends to {provider} to run its models."),
+    )
+}
+
 /// What a provider's pasted key asks to store: a rotation of the managed
-/// credential it names, or a new managed credential. A key pasted over a
-/// credential read from elsewhere is refused, naming where it is read from.
+/// credential it names, or a new managed credential. A credential another
+/// provider names too (`named_by_another`) is left as it is and the pasted
+/// key stored as this provider's own, so that a key pasted for one provider
+/// never changes the key another sends. A key pasted over a credential read
+/// from elsewhere is refused, naming where it is read from.
 async fn provider_credential_write(
     state: &AppState,
     provider_id: &str,
     provider: &SaveProviderSettings,
+    named_by_another: bool,
 ) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
@@ -2807,22 +2913,25 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
-        crate::secret::validate_resolved_material(&existing.material_kind, value)?;
-        return Ok(Some(CredentialWrite::Rotate {
-            id,
-            value: value.to_string(),
-            prior_updated_at: existing.updated_at,
-        }));
+        if !named_by_another {
+            crate::secret::validate_resolved_material(&existing.material_kind, value)?;
+            return Ok(Some(CredentialWrite::Rotate {
+                id,
+                value: value.to_string(),
+                prior_updated_at: existing.updated_at,
+            }));
+        }
     }
+    let (name, description) = provider_key_words(provider_id, provider.display_name.as_deref());
     Ok(Some(CredentialWrite::Create(Box::new(
         prepare_secret_creation(CreateSecretRequest {
-            name: format!("provider:{provider_id}:api-key"),
+            name,
             material_kind: "provider_key".into(),
             owner_kind: "provider".into(),
             backend_kind: "managed".into(),
             scope_kind: "global".into(),
             scope_id: None,
-            metadata: Some(json!({ "provider_id": provider_id })),
+            metadata: Some(json!({ "provider_id": provider_id, "description": description })),
             value: Some(value.to_string()),
             external_reference: None,
         })?,
@@ -2922,11 +3031,45 @@ async fn discover_openai_compatible_models(
         .json()
         .await
         .map_err(|error| call.unreadable(error))?;
-    model_listing::read_listing(&body).ok_or_else(|| {
+    let models = model_listing::read_listing(&body).ok_or_else(|| {
         listing_call::listing_failure(format!(
             "model discovery at {endpoint} answered without a list of models"
         ))
-    })
+    })?;
+    // OpenRouter gives its list of models to anyone, whatever key the
+    // request carries, so alone among these listings a list read says
+    // nothing of the key. Its own account of a key does.
+    if provider.protocol == swage_config::Protocol::OpenRouter
+        && let Some(api_key) = api_key
+        && let Some(refusal) = openrouter_key_refusal(provider, api_key, &call).await
+    {
+        return Err(refusal);
+    }
+    Ok(models)
+}
+
+/// The refusal of `api_key` by OpenRouter, asked at the address where it
+/// describes the key a request carries (`/key`), which answers HTTP 401 to
+/// one it does not know. Only that plain refusal counts: an address that
+/// speaks OpenRouter's protocol without that path, or does not answer, says
+/// nothing against the key, and the listing stands as read.
+async fn openrouter_key_refusal(
+    provider: &swage_config::ProviderEndpointConfig,
+    api_key: &str,
+    call: &listing_call::ListingCall,
+) -> Option<ApiError> {
+    let url = reqwest::Url::parse(&format!("{}/key", provider.request_base_url().trim())).ok()?;
+    let client = call.client(&url, reqwest::redirect::Policy::default).ok()?;
+    let response = call.send(client.get(url).bearer_auth(api_key)).await.ok()?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Some(call.failed_status(response).await);
+    }
+    // Whatever stands around the call reads the reply whole.
+    let _ = response.bytes().await;
+    None
 }
 
 /// The model listing for `provider`, at the address its turns' requests
@@ -2954,6 +3097,7 @@ pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
 mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
+    use swage_core::ScopeLocation;
     use swage_storage::store::SecretStore;
 
     /// Whatever protocol's reader gave them, models with a blank id name
@@ -3044,6 +3188,7 @@ mod tests {
         use swage_protocol::client::settings::{ModelCapabilitiesDraft, ProviderProtocol};
 
         let row = |model_id: &str, effort: Option<EffortCapability>| ModelCapabilitiesDraft {
+            api: None,
             model_id: model_id.into(),
             effort,
             effort_parameters: None,
@@ -3341,6 +3486,7 @@ mod tests {
             adapter: None,
             state_dir: None,
             plaintext_credentials: None,
+            api: None,
         };
 
         let response = discover_models(&state, "draft".into(), Some("LIVE".into()), Some(draft))
@@ -3388,17 +3534,209 @@ mod tests {
                 "protocol": protocol, "base_url": format!("{origin}/key-in-path/v1")
             }))
             .unwrap();
-            let message = discover_models(&state, "draft".into(), None, Some(draft))
+            let refusal = discover_models(&state, "draft".into(), None, Some(draft))
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
+            assert_eq!(
+                refusal.code(),
+                swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+                "a listing answered as not authorised is told apart as a refused key"
+            );
+            let message = refusal.to_string();
             assert!(
-                message.contains(&format!("model discovery at {origin} returned HTTP 401")),
+                message.contains(&format!("{origin} did not give its list of models")),
                 "{message}"
             );
+            assert!(message.contains("HTTP 401"), "{message}");
             assert!(!message.contains("key-in-path"), "{message}");
             assert!(!message.contains("secret-echo"), "{message}");
         }
+        server.abort();
+    }
+
+    /// Google answers a key it does not know with HTTP 400, at its own
+    /// address and where it speaks OpenAI's protocol, and says in the reply
+    /// that the key is what is wrong. That is told apart as a refused key;
+    /// another HTTP 400 is a listing that failed.
+    #[tokio::test]
+    async fn a_key_refused_with_http_400_is_told_apart_by_what_the_reply_says() {
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let bad_request = |body: serde_json::Value| async move {
+            (axum::http::StatusCode::BAD_REQUEST, axum::Json(body))
+        };
+        // The replies Google gave a made-up key on 2026-12-25.
+        let endpoint = axum::Router::new()
+            .route(
+                "/google/v1beta/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "API key not valid. Please pass a valid API key.",
+                        "status": "INVALID_ARGUMENT",
+                        "details": [{
+                            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                            "reason": "API_KEY_INVALID",
+                            "domain": "googleapis.com"
+                        }]
+                    }}))
+                }),
+            )
+            .route(
+                "/google-as-openai/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "Please pass a valid API key",
+                        "status": "INVALID_ARGUMENT"
+                    }}))
+                }),
+            )
+            .route(
+                "/other/models",
+                axum::routing::get(move || {
+                    bad_request(json!({"error": {
+                        "code": 400,
+                        "message": "pageSize must be positive",
+                        "status": "INVALID_ARGUMENT"
+                    }}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let code_for = async |protocol: &str, path: &str| {
+            let draft = serde_json::from_value(json!({
+                "protocol": protocol, "base_url": format!("{origin}/{path}"), "api_key": "made-up"
+            }))
+            .unwrap();
+            let refusal = discover_models(&state, "draft".into(), None, Some(draft))
+                .await
+                .unwrap_err();
+            assert!(!refusal.to_string().contains("API key"), "{refusal}");
+            assert!(refusal.to_string().contains("HTTP 400"), "{refusal}");
+            refusal.code()
+        };
+        use swage_protocol::client::error::ErrorCode;
+        assert_eq!(
+            code_for("google", "google").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        assert_eq!(
+            code_for("openai", "google-as-openai").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        assert_ne!(
+            code_for("openai", "other").await,
+            ErrorCode::ProviderRefusedKey
+        );
+        server.abort();
+    }
+
+    /// OpenRouter lists its models for any key, so the key is asked about
+    /// where OpenRouter describes one: a key refused there is a refused
+    /// key, and an address without that path leaves the listing as read.
+    #[tokio::test]
+    async fn a_key_openrouter_does_not_take_is_refused_though_its_models_are_listed() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listing = |asked: Arc<Mutex<Vec<String>>>, path: &'static str| {
+            axum::routing::get(move || {
+                asked.lock().unwrap().push(path.to_owned());
+                async { axum::Json(json!({"data": [{"id": "vendor/model"}]})) }
+            })
+        };
+        let key_asked = Arc::clone(&asked);
+        let endpoint = axum::Router::new()
+            .route(
+                "/known/models",
+                listing(Arc::clone(&asked), "/known/models"),
+            )
+            .route(
+                "/known/key",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    key_asked.lock().unwrap().push("/known/key".to_owned());
+                    let taken = headers
+                        .get("authorization")
+                        .is_some_and(|key| key == "Bearer the-right-key");
+                    async move {
+                        if taken {
+                            (axum::http::StatusCode::OK, "{\"data\":{}}")
+                        } else {
+                            (axum::http::StatusCode::UNAUTHORIZED, "secret-echo")
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/proxy/models",
+                listing(Arc::clone(&asked), "/proxy/models"),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+        let read = async |protocol: &str, path: &str, key: Option<&str>| {
+            let mut draft = json!({ "protocol": protocol, "base_url": format!("{origin}/{path}") });
+            if let Some(key) = key {
+                draft["api_key"] = json!(key);
+            }
+            asked.lock().unwrap().clear();
+            let read = discover_models(
+                &state,
+                "draft".into(),
+                None,
+                Some(serde_json::from_value(draft).unwrap()),
+            )
+            .await;
+            (read, asked.lock().unwrap().clone())
+        };
+
+        let (refused, _) = read("openrouter", "known", Some("a-wrong-key")).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+        );
+        assert!(!refused.to_string().contains("secret-echo"), "{refused}");
+
+        let (taken, _) = read("openrouter", "known", Some("the-right-key")).await;
+        assert_eq!(taken.unwrap().models.len(), 1);
+
+        // No key, nothing to ask about; and another protocol's listing is
+        // its own word on the key.
+        let (unkeyed, paths) = read("openrouter", "known", None).await;
+        assert_eq!(unkeyed.unwrap().models.len(), 1);
+        assert_eq!(paths, ["/known/models"]);
+        let (other, paths) = read("openai", "known", Some("a-wrong-key")).await;
+        assert_eq!(other.unwrap().models.len(), 1);
+        assert_eq!(paths, ["/known/models"]);
+
+        // An address that speaks the protocol without the key's path.
+        let (proxied, _) = read("openrouter", "proxy", Some("a-wrong-key")).await;
+        assert_eq!(proxied.unwrap().models.len(), 1);
         server.abort();
     }
 
@@ -3489,6 +3827,7 @@ mod tests {
             command: None,
             state_dir: None,
             plaintext_credentials: Some(policy),
+            api: None,
         };
         let events = || async {
             storage
@@ -3672,6 +4011,199 @@ mod tests {
             value["context"] = context;
         }
         serde_json::from_value(value).expect("settings request")
+    }
+
+    /// A key pasted for a provider is listed, wherever saved credentials
+    /// are, under a name a person would give it and with a line saying what
+    /// it is, both taken from the provider as its page names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pasted_key_is_stored_under_its_providers_name() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        let provider = request.providers.get_mut("local").unwrap();
+        provider.display_name = Some("Homelab proxy".into());
+        provider.api_key = Some("a-pasted-key".into());
+        let mut unnamed = provider.clone();
+        unnamed.display_name = None;
+        request.providers.insert("bare".into(), unnamed);
+
+        let saved = save_settings(&state, request).await.unwrap();
+        let listed = state.secret_manager.list_secrets().await.unwrap().secrets;
+        let key_of = |provider: &str| {
+            let reference = saved.providers[provider]
+                .api_key_secret_ref
+                .as_deref()
+                .expect("a pasted key becomes the saved key the provider names");
+            listed
+                .iter()
+                .find(|secret| secret.reference == reference)
+                .expect("the saved key is listed")
+        };
+        let named = key_of("local");
+        assert_eq!(named.name, "Homelab proxy API key");
+        assert_eq!(
+            named.metadata["description"],
+            "The key Swage sends to Homelab proxy to run its models."
+        );
+        assert_eq!(named.metadata["provider_id"], "local");
+        // A provider with no name of its own goes by its id.
+        assert_eq!(key_of("bare").name, "bare API key");
+    }
+
+    /// A key pasted for a provider replaces the stored key it names only
+    /// while no other provider names that key too: one two providers share
+    /// is left as it is for the other, and the pasted key becomes the first
+    /// provider's own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_pasted_for_one_provider_leaves_the_key_another_shares() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        // What the two providers name, and what `local` pastes, in a save.
+        let saving = |local: Option<&str>, other: Option<&str>, pasted: Option<&str>| {
+            let mut request = succession_settings_request(None);
+            let provider = request.providers.get_mut("local").unwrap();
+            provider.api_key_secret_ref = local.map(str::to_owned);
+            let mut second = provider.clone();
+            second.api_key_secret_ref = other.map(str::to_owned);
+            request.providers.insert("other".into(), second);
+            request.providers.get_mut("local").unwrap().api_key = pasted.map(str::to_owned);
+            request
+        };
+        let key_named = |saved: &SettingsResponse, provider: &str| {
+            saved.providers[provider]
+                .api_key_secret_ref
+                .clone()
+                .expect("the provider names a saved key")
+        };
+        let stored = async |reference: &str| {
+            let listed = state.secret_manager.list_secrets().await.unwrap().secrets;
+            listed
+                .into_iter()
+                .find(|secret| secret.reference == reference)
+                .expect("the saved key is listed")
+        };
+
+        let first = save_settings(&state, saving(None, None, Some("the-first-key")))
+            .await
+            .unwrap();
+        let shared = key_named(&first, "local");
+        let shared_before = stored(&shared).await.updated_at;
+
+        // Alone on its key, a provider's pasted key replaces it in place.
+        let alone = save_settings(&state, saving(Some(&shared), None, Some("the-second-key")))
+            .await
+            .unwrap();
+        assert_eq!(key_named(&alone, "local"), shared);
+        let shared_replaced = stored(&shared).await.updated_at;
+        assert_ne!(shared_replaced, shared_before);
+
+        // Shared with another provider, the key stays as it is for that
+        // one, and the pasted key is stored as the first provider's own.
+        let apart = save_settings(
+            &state,
+            saving(Some(&shared), Some(&shared), Some("the-third-key")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(key_named(&apart, "other"), shared);
+        assert_ne!(key_named(&apart, "local"), shared);
+        assert_eq!(stored(&shared).await.updated_at, shared_replaced);
+        assert_eq!(
+            stored(&key_named(&apart, "local")).await.metadata["provider_id"],
+            "local"
+        );
+    }
+
+    /// A name given to a model is refused where another model has it, as
+    /// its key or as a name it answers to, and the refusal says which. A
+    /// name of the model's own is taken, and a shared name a model already
+    /// had does not stand in the way of another change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_two_models_would_share_is_refused_as_it_is_set() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let mut request = succession_settings_request(None);
+        let mut other = request.models["kept"].clone();
+        other.model_id = "other-wire".into();
+        other.aliases = vec!["Workhorse".into()];
+        request.models.insert("other".into(), other);
+        save_settings(&state, request.clone()).await.unwrap();
+
+        let naming = |names: &[&str]| {
+            let mut request = request.clone();
+            request.models.get_mut("kept").unwrap().aliases =
+                names.iter().map(|name| (*name).to_owned()).collect();
+            request
+        };
+        let shared = save_settings(&state, naming(&["Workhorse"]))
+            .await
+            .unwrap_err();
+        assert!(
+            shared
+                .message()
+                .contains("'Workhorse' is a name the model 'other' already has"),
+            "{}",
+            shared.message()
+        );
+        let a_key = save_settings(&state, naming(&["other"])).await.unwrap_err();
+        assert!(
+            a_key
+                .message()
+                .contains("'other' is the key of another model"),
+            "{}",
+            a_key.message()
+        );
+        let empty = save_settings(&state, naming(&[" "])).await.unwrap_err();
+        assert!(
+            empty.message().contains("a model's name cannot be empty"),
+            "{}",
+            empty.message()
+        );
+        let saved = save_settings(&state, naming(&["Kept one", "k"]))
+            .await
+            .unwrap();
+        assert_eq!(saved.models["kept"].aliases, ["Kept one", "k"]);
+
+        // A configuration written by hand may already hold a shared name:
+        // it is left for its owner to mend, and refuses no other change.
+        let held: std::collections::BTreeMap<String, ModelSettings> =
+            naming(&["Workhorse"]).models.into_iter().collect();
+        let mut next: HashMap<String, ModelSettings> = held.clone().into_iter().collect();
+        next.get_mut("other").unwrap().context_window = Some(4096);
+        refuse_a_name_two_models_would_share(&held, &next)
+            .expect("a shared name already held is not this change's to answer for");
+        next.get_mut("other").unwrap().aliases.push("kept".into());
+        assert!(refuse_a_name_two_models_would_share(&held, &next).is_err());
     }
 
     /// The Light work model is saved beside the default, kept by a save
@@ -4926,6 +5458,7 @@ mod tests {
                 command: None,
                 state_dir: None,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
 
@@ -5044,9 +5577,11 @@ mod tests {
                     effort_change_costs_cache: None,
                 },
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         let state = AppState::new_with_config_root(
@@ -5078,6 +5613,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5109,6 +5645,9 @@ mod tests {
                         effort_change_costs_cache: None,
                     },
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5371,6 +5910,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5388,6 +5928,9 @@ mod tests {
                     default_effort: None,
                     capabilities: Default::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5632,6 +6175,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: Default::default(),
+                    api: None,
                 },
             );
         }
@@ -5675,6 +6219,7 @@ mod tests {
                         command: provider.command.clone(),
                         state_dir: provider.state_dir.clone(),
                         plaintext_credentials: None,
+                        api: None,
                     },
                 )
             })
@@ -5776,6 +6321,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5794,6 +6340,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -5942,6 +6491,7 @@ mod tests {
                     command: None,
                     state_dir: None,
                     plaintext_credentials: None,
+                    api: None,
                 },
             )]
             .into_iter()
@@ -5960,6 +6510,9 @@ mod tests {
                     capabilities:
                         swage_protocol::client::settings::ModelCapabilitiesConfig::default(),
                     listed: Default::default(),
+                    checked: Default::default(),
+                    answers: None,
+                    found: None,
                     missing_from_listing: false,
                     offered: true,
                     from_listing: false,
@@ -6107,6 +6660,9 @@ mod tests {
                 effort_change_costs_cache: None,
             },
             listed: Default::default(),
+            checked: Default::default(),
+            answers: None,
+            found: None,
             missing_from_listing: false,
             offered: true,
             from_listing: false,

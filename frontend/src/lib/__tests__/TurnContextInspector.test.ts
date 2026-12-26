@@ -106,7 +106,7 @@ describe("TurnContextInspector", () => {
     const text = document.querySelector(".turn-graph")!.textContent!.replace(/\s+/g, " ");
     expect(text).toContain("Revision 1");
     expect(text).toContain("succession: plugin marker-summariser; served by plugin marker-summariser");
-    expect(text).toContain("context program: the kernel's own; served by builtin");
+    expect(text).toContain("context program: built-in; served by builtin");
     expect(text).toContain("guard at tool_call (veto)");
     expect(text).toContain("hooks skipped (plugin not serving): gone at turn_end");
     expect(text).toContain("branches: trial");
@@ -231,7 +231,7 @@ describe("TurnContextInspector", () => {
     });
 
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("Declared omissions");
+      expect(document.body.textContent).toContain("Omitted from context");
     });
     expect(document.body.textContent).toContain("working_norms");
     expect(document.querySelector(".reason")?.textContent).toBe(
@@ -441,7 +441,7 @@ it("shows the tool permissions and workspace root the turn ran with", async () =
   const tools = document.querySelector('[aria-label="Tool settings"]')!.textContent!;
   expect(tools).toContain("Allowed: file_read, shell");
   expect(tools).toContain("Denied: web_fetch");
-  expect(tools).toContain("Need approval: shell, file_write");
+  expect(tools).toContain("May require approval: shell, file_write");
   expect(tools).toContain("Workspace root: /srv/topics/example");
 });
 
@@ -458,7 +458,7 @@ it("shows the tools the turn was sent, and those its agent names without being g
   const tools = document.querySelector('[aria-label="Tool settings"]')!;
   expect(tools.textContent).toContain("Sent to the model: file_read, shell");
   expect(tools.querySelector("li")?.textContent).toBe(
-    "settings: not allowed on this installation. To allow it, name it in Tool allow rules under Settings → Tools.",
+    "settings: not allowed on this installation. Add it to Tool allow rules under Settings → Tools.",
   );
 });
 
@@ -585,12 +585,15 @@ it("shows what each tool's definition adds to a request, the dearest first", asy
 });
 
 it.each([
-  ["this-turn", "tools" as const, [], "sent afresh, because a tool was added or changed"],
-  ["this-turn", "assembly" as const, [], "what composes the context leaves out different parts than before"],
-  ["this-turn", "taken_away" as const, [], "a folder or reference material they drew on is no longer the agent's to use"],
+  ["this-turn", "first" as const, [], "sent fresh because there was no earlier opening to reuse"],
+  ["this-turn", "model" as const, [], "resent because a different model was selected for this turn"],
+  ["this-turn", "tools" as const, [], "resent because a tool was added or changed"],
+  ["this-turn", "assembly" as const, [], "context assembly changed which elements were included"],
+  ["this-turn", "taken_away" as const, [], "a folder or reference file they drew on is no longer available to the agent"],
+  ["this-turn", "unrecoverable" as const, [], "could not be verified or updated in place"],
   ["this-turn", "secret" as const, ["The skill filing"], "Changes this turn told the model of: The skill filing"],
   ["earlier-turn", "first" as const, ["Where you are"], "Changes this turn told the model of: Where you are"],
-  ["earlier-turn", "first" as const, [], "are the ones an earlier turn sent, so the provider can reuse"],
+  ["earlier-turn", "first" as const, [], "reused from an earlier turn so the provider can use its prompt cache"],
 ])("says whether the turn opened as %s did", async (first_sent_by, opened_for, told, expected) => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     opening: { first_sent_by, opened_for, told },
@@ -598,4 +601,58 @@ it.each([
   component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
   expect(document.querySelector('[aria-label="Opening"]')!.textContent).toContain(expected);
+});
+
+it.each([
+  ["not_sent attempt, first", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "this-turn", "first" as const, [], "prepared fresh because there was no earlier opening to reuse"],
+  ["no attempts, model", [], "this-turn", "model" as const, ["The skill filing"], "prepared fresh because a different model was selected for this turn"],
+  ["not_sent attempt, reused", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "earlier-turn", "first" as const, ["Where you are"], "prepared from an earlier turn so the provider can use its prompt cache"],
+])("distinguishes prepared from sent openings when no request was sent (%s)", async (_label, provider_attempts, first_sent_by, opened_for, told, expected) => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
+    provider_attempts,
+    opening: { first_sent_by, opened_for, told },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Opening"]')).not.toBeNull());
+  const text = document.querySelector('[aria-label="Opening"]')!.textContent!;
+  expect(text).toContain(expected);
+  expect(text).not.toContain("sent fresh");
+  expect(text).not.toContain("resent");
+  expect(text).not.toContain("answered");
+  if (told.length) expect(text).toContain(`Changes prepared for the model: ${told.join(", ")}`);
+});
+
+it.each([
+  ["not_sent attempt", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "recorded-attempt", { kind: "level" as const, level: "high" as const }, "Prepared effort: high", "Request not sent"],
+  ["no attempts and omitted effort", [], undefined, { kind: "omitted" as const }, "Prepared effort: No effort control prepared", "Prepared request, not yet sent"],
+])("never claims anything was sent anywhere in the inspector when no request left the gateway (%s)", async (_label, provider_attempts, attempt_id, control, effortLine, requestHeading) => {
+  const base = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...base,
+    provider_attempts,
+    tool_definitions: [{ name: "file_read", token_count: 300 }],
+    opening: { first_sent_by: "this-turn", opened_for: "model", told: ["The skill filing"] },
+    provider_visible: {
+      ...base.provider_visible,
+      effort: { requested: "xhigh", clamped_to: "high", control },
+      requests: [{ ...base.provider_visible.requests![0], ...(attempt_id ? { attempt_id } : {}) }],
+    },
+    effective_tool_permissions: { sent: ["file_read"], allow: ["*"], deny: [], require_approval: [] },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
+  const whole = document.querySelector('[aria-label="Turn context"]')!.textContent!;
+  expect(whole).toContain("1 tool prepared for each request");
+  expect(whole).toContain("prepared fresh because a different model was selected for this turn");
+  expect(whole).toContain("Changes prepared for the model: The skill filing");
+  expect(whole).toContain(effortLine);
+  expect(whole).toContain(requestHeading);
+  expect(whole).toContain("Prepared for the model: file_read");
+  expect(whole).not.toContain("sent with each request");
+  expect(whole).not.toContain("Sent effort");
+  expect(whole).not.toContain("No effort control sent");
+  expect(whole).not.toContain("Sent to the model");
+  expect(whole).not.toContain("Sent request");
+  expect(whole).not.toContain("sent fresh");
+  expect(whole).not.toContain("resent");
+  expect(whole).not.toContain("Changes this turn told the model of");
 });

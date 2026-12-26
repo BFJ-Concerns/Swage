@@ -17,6 +17,28 @@ describe("the projected image scheme pattern", () => {
   });
 });
 
+// The same entries `an_old_server_is_a_host_with_its_port` (swage-protocol)
+// accepts and refuses through the gateway's rule, but for a port out of range.
+describe("the projected old server pattern", () => {
+  const control = runtimeControls.find(({ path }) => path === "connections.old_servers")!;
+  const pattern = control.schema.type === "array" ? new RegExp(control.schema.items.pattern!) : null;
+
+  it.each([
+    "printer.example", "printer.example:8443", "https://printer.example:8443/",
+    "192.168.1.9", "[fd00::9]", "[fd00::9]:8443",
+  ])("accepts %s as the gateway does", (server) => {
+    expect(pattern?.test(server)).toBe(true);
+  });
+
+  it.each([
+    "", "https://", "http://printer.example", "printer.example:", "printer.example:+80",
+    "printer.example/admin", "someone@printer.example", "printer example", "*.example",
+    "fd00::9", "[printer.example]", "[fd00::9]8443",
+  ])("refuses %j as the gateway does", (server) => {
+    expect(pattern?.test(server)).toBe(false);
+  });
+});
+
 // The Settings page's own save leaves out what it has no controls for, so
 // a display choice saved by Appearance after the page was read is kept.
 describe("the Settings page's save", () => {
