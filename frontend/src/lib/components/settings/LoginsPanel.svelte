@@ -11,12 +11,13 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { globalAgentDefinitions, listEffectiveAgentDefinitions } from "../../api/agent-definitions";
-  import { listSchedules } from "../../api/operator";
+  import { changeLogin } from "../../api/operator";
   import { listTopics } from "../../api/topics";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../../api/work-surface";
   import {
-    answer, creation, draftBeside, draftDetails, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
-    LOGIN_KINDS, removalWords, whoWords, type LoginAgent, type LoginDraft,
+    addSeparateLogin, answer, draftBeside, draftFor, draftName, draftOf, emptyDraft, endWords, fetchCommand, kindWords,
+    LOGIN_KINDS, loginChange, loginSchedules, removalWords, RESTORATION, revocationWords, whoWords,
+    type LoginAgent, type LoginDraft,
   } from "../../logins";
   import { messagePreview } from "../../message-preview";
   import * as generated from "../../protocol/client";
@@ -37,16 +38,18 @@
     /** The commands that work the person's own password store, as last saved. */
     savedStore: SettingsResponse["logins"];
     refusals: RuntimeRefusals;
+    unsavedLogins?: boolean;
     openChannel?: () => WorkSurfaceChannel;
   }
 
-  let { settings = $bindable(), savedStore, refusals, openChannel = openSharedWorkSurfaceChannel }: Props = $props();
+  let { settings = $bindable(), savedStore, refusals, unsavedLogins = $bindable(false), openChannel = openSharedWorkSurfaceChannel }: Props = $props();
 
   let kept = $state<SecretResponse[] | null>(null);
   let problems = $state<SecretProblem[]>([]);
   let waiting = $state<WaitingLoginRequest[]>([]);
   let agents = $state<LoginAgent[]>([]);
   let schedules = $state<Schedule[]>([]);
+  let scheduleError = $state(false);
   type Opened = "change" | "replace" | "remove";
   /** What is open below each login. Each stays until it is saved or put away itself. */
   let open = $state<Record<string, Opened>>({});
@@ -55,6 +58,11 @@
   let adding = $state(false);
   /** The new values being typed, by login. */
   let replacements = $state<Record<string, string>>({});
+  let editedForms = $state<Record<string, true>>({});
+  function onEdited(id: string, edited: boolean): void {
+    if (edited) editedForms[id] = true;
+    else delete editedForms[id];
+  }
   let busy = $state(false);
   let loadError = $state<string | null>(null);
   let error = $state<string | null>(null);
@@ -64,15 +72,25 @@
   const swagesOwn = $derived(kept?.filter((secret) => secret.presented_by_swage != null) ?? []);
   const ownStore = $derived(Boolean(savedStore.save_command.trim()));
 
+  $effect(() => {
+    unsavedLogins = Object.keys(editedForms).length > 0 || logins.some((login) => Boolean(replacements[login.id]));
+    return () => { unsavedLogins = false; };
+  });
+
   onMount(() => {
     void load();
     void loadNames();
+    void loadSchedules();
     // A login is stored, used and asked for elsewhere while this is open.
     const channel = openChannel();
     channel.onSignal((event) => {
       if (event.type === "session_updated" || event.type === "lagged") void load();
+      if (event.type === "schedules_changed" || event.type === "lagged") void loadSchedules();
     });
-    channel.onReconnect(() => void load());
+    channel.onReconnect(() => {
+      void load();
+      void loadSchedules();
+    });
     return () => channel.close();
   });
 
@@ -100,10 +118,25 @@
     }
   }
 
-  /** What agents and schedules are called. Without them a login shows their ids. */
+  let scheduleRead = 0;
+  async function loadSchedules(): Promise<void> {
+    const turn = ++scheduleRead;
+    try {
+      const eligible = await loginSchedules();
+      if (turn !== scheduleRead) return;
+      schedules = eligible;
+      scheduleError = false;
+    } catch {
+      if (turn !== scheduleRead) return;
+      schedules = [];
+      scheduleError = true;
+    }
+  }
+
+  /** What agents are called. Without them a login shows their ids. */
   async function loadNames(): Promise<void> {
-    const [general, everywhere, scheduled, inTopics] = await Promise.allSettled([
-      listEffectiveAgentDefinitions(null), globalAgentDefinitions(), listSchedules(), agentsOfTopics(),
+    const [general, everywhere, inTopics] = await Promise.allSettled([
+      listEffectiveAgentDefinitions(null), globalAgentDefinitions(), agentsOfTopics(),
     ]);
     const known = new Map<string, LoginAgent>();
     if (general.status === "fulfilled") for (const agent of general.value) known.set(agent.id, agent);
@@ -112,7 +145,6 @@
     }
     if (inTopics.status === "fulfilled") for (const agent of inTopics.value) if (!known.has(agent.id)) known.set(agent.id, agent);
     agents = [...known.values()];
-    if (scheduled.status === "fulfilled") schedules = scheduled.value.schedules;
   }
 
   /** The agents only some topics have, each called after its topics too. */
@@ -183,6 +215,20 @@
     await load();
   }
 
+  async function saveChange(id: string, draft: LoginDraft, initial: LoginDraft): Promise<void> {
+    const current = await generated.getSecret(id);
+    // Reopening after a conflict must show the details we compared against.
+    kept = kept?.map((login) => login.id === id ? current : login) ?? null;
+    const edit = loginChange(initial, draft, current);
+    try {
+      await saved(changeLogin(current, edit), `${edit.name} is changed.`, () => close(id));
+    } catch (err) {
+      // Another edit may have won between the read and the conditional write.
+      void load();
+      throw err;
+    }
+  }
+
   function whereKept(login: SecretResponse): string | null {
     if (login.in_own_store) return "Kept in your own password store";
     switch (login.backend_kind) {
@@ -198,12 +244,16 @@
   {secret.last_used_at ? `Last used ${momentWords(secret.last_used_at)}` : "Not used yet"}
 {/snippet}
 
-<StoredSecretProblems {problems} secrets={kept ?? []} changed={load} />
+<StoredSecretProblems {problems} secrets={kept ?? []} changed={load} {onEdited} />
+
+{#if scheduleError}
+  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={loadSchedules}>Try again</button></p>
+{/if}
 
 {#if waiting.length}
   <section class="settings-group" aria-label="Logins agents are waiting for">
     <div class="settings-group-head"><h2>Waiting for you</h2></div>
-    <p class="settings-group-lead">An agent asked for these. Once you store one, the agent that asked carries on.</p>
+    <p class="settings-group-lead">An agent asked for these. Your answer lets it carry on if the work is still waiting.</p>
     <ul class="ruled-list">
       {#each waiting as request (request.id)}
         <li>
@@ -233,7 +283,7 @@
           {:else}
             <div class="below">
               <LoginForm
-                start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} saveLabel="Store login"
+                start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} {onEdited} askedBy={request.agent_id} saveLabel="Store login"
                 save={(draft) => saved(generated.storeRequestedLogin(request.id, answer(draft)), `${draftName(draft)} is stored.`, () => delete answering[request.id])}
                 leave={() => { delete answering[request.id]; }}
               />
@@ -257,8 +307,8 @@
   </p>
   {#if adding}
     <LoginForm
-      start={emptyDraft()} {agents} {schedules} saveLabel="Store login"
-      save={(draft: LoginDraft) => saved(generated.createSecret(creation(draft)), `${draftName(draft)} is stored.`, () => { adding = false; })}
+      start={emptyDraft()} {agents} {schedules} {onEdited} saveLabel="Store login"
+      save={(draft: LoginDraft) => saved(addSeparateLogin(draft), `${draftName(draft)} is stored.`, () => { adding = false; })}
       leave={() => { adding = false; }}
     />
   {/if}
@@ -278,6 +328,7 @@
         <li>
           <div class="login">
             <strong>{login.name}{active ? "" : " (revoked: nothing can use it)"}</strong>
+            {#if !active}<small>{RESTORATION}</small>{/if}
             {#if login.details.purpose}<span>{login.details.purpose}</span>{/if}
             <small>
               {kindWords(login.material_kind)}{login.details.username ? ` for ${login.details.username}` : ""}{login.scope_kind === "global" ? "" : `, for ${login.scope_id} only`}
@@ -298,7 +349,7 @@
               {#if active}
                 <button
                   type="button" class="btn small" aria-label={`Revoke ${login.name}`} disabled={busy}
-                  onclick={() => change(() => generated.revokeSecret(login.id), `${login.name} is revoked. Nothing can use it until you restore it.`, "Nothing was changed. Try again.")}
+                  onclick={() => change(() => generated.revokeSecret(login.id), revocationWords(login.name), "Nothing was changed. Try again.")}
                 >Revoke</button>
               {:else}
                 <button
@@ -311,17 +362,13 @@
           {:else if here === "change"}
             <div class="below">
               <LoginForm
-                start={draftOf(login)} {agents} {schedules} valueWanted={false} saveLabel="Save"
-                save={(draft) => saved(
-                  generated.changeSecret(login.id, { name: draftName(draft), details: draftDetails(draft) }),
-                  `${draftName(draft)} is changed.`,
-                  () => close(login.id),
-                )}
+                start={draftOf(login)} {agents} {schedules} {onEdited} valueWanted={false} saveLabel="Save"
+                save={(draft, initial) => saveChange(login.id, draft, initial)}
                 leave={() => close(login.id)}
               />
             </div>
           {:else if here === "replace"}
-            <form class="below replace" onsubmit={(event) => {
+            <form class="below replace" inert={busy} onsubmit={(event) => {
               event.preventDefault();
               void change(() => generated.rotateSecret(login.id, { value: replacements[login.id] }), `${login.name} has its new value.`, "The value was not replaced. Try again.", () => close(login.id));
             }}>
@@ -332,11 +379,14 @@
               {/if}
               <button type="submit" class="btn small primary" disabled={busy || !replacements[login.id]}>Save</button>
               <button type="button" class="btn small" disabled={busy} onclick={() => close(login.id)}>Cancel</button>
+              {#if replacements[login.id]}<small>The new value is not saved until you choose “Save”.</small>{/if}
             </form>
           {:else}
             <div class="below">
               <p class="question">
-                {#if login.backend_kind === "managed" || login.in_own_store}
+                {#if login.in_own_store}
+                  Remove {login.name} from Swage and ask your password store to delete its value? If the store cannot confirm deletion, Swage will show you which entry to check.
+                {:else if login.backend_kind === "managed"}
                   Remove {login.name}? Its value is deleted, and whatever uses it can no longer sign in. This cannot be undone.
                 {:else}
                   Remove {login.name} from Swage? Its value stays where it is kept.
@@ -368,6 +418,7 @@
         <li>
           <div class="login">
             <strong>{secret.name}{secret.status === "active" ? "" : " (revoked)"}</strong>
+            {#if secret.status === "revoked"}<small>{RESTORATION}</small>{/if}
             <small>This is {secret.presented_by_swage}. {@render lastUse(secret)}.</small>
           </div>
         </li>
@@ -378,6 +429,7 @@
 
 <section class="settings-group">
   <h2>Keep logins in your own password store</h2>
+  <p class="settings-group-lead">These commands are saved automatically. Use the save button on each login to save its changes.</p>
   <p class="settings-group-lead">
     {ownStore ? "Logins you add are kept in your own store, and read from it each time one is used." : "Swage keeps logins itself, encrypted. A password manager with a command of its own can keep them instead."}
   </p>

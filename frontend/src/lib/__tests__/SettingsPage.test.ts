@@ -19,6 +19,10 @@ import type { Topic } from "../types";
 import type { SettingsPayload, SettingsResponse } from "../types";
 
 import * as agentDefinitionsApi from "../api/agent-definitions";
+import * as operatorApi from "../api/operator";
+import * as topicsApi from "../api/topics";
+import * as surfaceApi from "../api/work-surface";
+import * as generated from "../protocol/client";
 import * as settingsApi from "../api/settings";
 import * as skillsApi from "../api/skills";
 import * as workflowApi from "../api/workflows";
@@ -78,6 +82,7 @@ function answersOf(given: Partial<ModelAnswers>): ModelAnswers {
 
 vi.mock("../api/agent-definitions", () => ({
   agentCatalogue: vi.fn(),
+  listEffectiveAgentDefinitions: vi.fn(async () => []),
   globalAgentDefinitions: vi.fn(),
 }));
 
@@ -338,6 +343,39 @@ describe("SettingsPage", () => {
     document.body.innerHTML = "";
     vi.clearAllMocks();
     vi.useRealTimers();
+  });
+
+  it("distinguishes an unsaved login from settings saved automatically", async () => {
+    const channel = vi.spyOn(surfaceApi, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal() {}, onReconnect() {}, close() {},
+    });
+    const topics = vi.spyOn(topicsApi, "listTopics").mockResolvedValue([]);
+    const schedules = vi.spyOn(operatorApi, "listSchedules").mockResolvedValue({ schedules: [] });
+    const requests = vi.spyOn(generated, "listLoginRequests").mockResolvedValue({ requests: [] });
+    const secrets = vi.spyOn(generated, "listSecrets").mockResolvedValue({
+      secrets: [], problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
+    });
+    try {
+      component = mount(SettingsPage, { target: document.body, props: { tab: "logins" } });
+      await flushUi();
+      expect(saveState()).toBe("Settings saved");
+      flushSync(() => buttonNamed("Add a login").click());
+      const password = document.querySelector<HTMLInputElement>('input[type="password"]')!;
+      password.value = "draft";
+      password.dispatchEvent(new Event("input", { bubbles: true }));
+      await flushUi();
+      expect(saveState()).toBe("Login changes not saved");
+      expect(document.body.textContent).not.toContain("All changes saved");
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      buttonNamed("Cancel").click();
+      await flushUi();
+      expect(saveState()).toBe("Settings saved");
+    } finally {
+      for (const spy of [channel, topics, schedules, requests, secrets]) spy.mockRestore();
+    }
   });
 
   it.each(["providers", "generation", "tools", "voice"] as const)(

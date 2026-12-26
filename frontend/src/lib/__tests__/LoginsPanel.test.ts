@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, unmount } from "svelte";
 import LoginsPanel from "../components/settings/LoginsPanel.svelte";
+import { createSeparateLogin, changeLogin } from "../api/operator";
+import type { ServerEvent } from "../types";
 import * as generated from "../protocol/client";
 import { emptySettings } from "./fixtures/settings";
 
 vi.mock("../protocol/client", () => ({
-  listSecrets: vi.fn(), createSecret: vi.fn(), changeSecret: vi.fn(), rotateSecret: vi.fn(), revokeSecret: vi.fn(),
+  listSecrets: vi.fn(), getSecret: vi.fn(), rotateSecret: vi.fn(), revokeSecret: vi.fn(),
   restoreSecret: vi.fn(), removeSecret: vi.fn(), listLoginRequests: vi.fn(), storeRequestedLogin: vi.fn(),
   declineLoginRequest: vi.fn(), allowStoredLogin: vi.fn(),
 }));
@@ -21,7 +23,13 @@ vi.mock("../api/topics", () => ({
   listTopics: vi.fn(async () => [{ id: "general", name: "General", isGeneral: true }, { id: "t1", name: "Allotment" }]),
 }));
 vi.mock("../api/operator", () => ({
-  listSchedules: vi.fn(async () => ({ schedules: [{ id: "n1", message: "Back up the notes" }] })),
+  createSeparateLogin: vi.fn(),
+  changeLogin: vi.fn(),
+  listSchedules: vi.fn(async () => ({ schedules: [
+    { id: "n1", message: "Back up the notes", status: "paused" },
+    { id: "n2", message: "Finished", status: "completed" },
+  ] })),
+  fetchScheduleRuns: vi.fn(async () => ({ runs: [] })),
 }));
 
 const secret = (over: object = {}) => ({
@@ -33,7 +41,13 @@ const holds = (...secrets: object[]) => vi.mocked(generated.listSecrets).mockRes
 const asks = (...requests: object[]) => vi.mocked(generated.listLoginRequests).mockResolvedValue({ requests } as never);
 
 let component: ReturnType<typeof mount>;
-beforeEach(() => { holds(); asks(); });
+let signal: (event: ServerEvent) => void;
+beforeEach(() => {
+  holds();
+  asks();
+  vi.mocked(generated.getSecret).mockResolvedValue(secret());
+  vi.mocked(changeLogin).mockResolvedValue(secret());
+});
 afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllMocks(); });
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -43,7 +57,7 @@ async function open(settings = emptySettings(), savedStore = settings.logins) {
     target: document.body,
     props: {
       settings, savedStore, refusals: {},
-      openChannel: () => ({ onSignal: () => {}, onReconnect: () => {}, close: () => {} }),
+      openChannel: () => ({ onSignal: (handler) => { signal = handler; }, onReconnect: () => {}, close: () => {} }),
     },
   });
   await settle();
@@ -85,16 +99,16 @@ it("adds a login, and keeps what was typed where it is not stored", async () => 
   await settle();
   type(field("Name"), "Work mail");
   type(field("Password"), "hunter2");
-  vi.mocked(generated.createSecret).mockRejectedValueOnce(new Error("A login called “Work mail” is already stored."));
+  vi.mocked(createSeparateLogin).mockRejectedValueOnce(new Error("A login called “Work mail” is already stored."));
   button("Store login").click();
   await settle();
   expect(document.querySelector("[role=alert]")!.textContent).toContain("already stored");
   expect(field("Password").value).toBe("hunter2");
 
-  vi.mocked(generated.createSecret).mockResolvedValueOnce(secret() as never);
+  vi.mocked(createSeparateLogin).mockResolvedValueOnce(secret() as never);
   button("Store login").click();
   await settle();
-  expect(generated.createSecret).toHaveBeenLastCalledWith(expect.objectContaining({
+  expect(createSeparateLogin).toHaveBeenLastCalledWith(expect.objectContaining({
     name: "Work mail", material_kind: "password", owner_kind: "operator", scope_kind: "global", value: "hunter2",
     details: expect.objectContaining({ agents: null, waits_for_yes: false, kept_until: null }),
   }));
@@ -103,8 +117,9 @@ it("adds a login, and keeps what was typed where it is not stored", async () => 
 });
 
 it("changes what is kept with a login without asking for its value", async () => {
-  holds(secret({ details: { agents: ["writer"], username: "ada" } }));
-  vi.mocked(generated.changeSecret).mockResolvedValue(secret() as never);
+  const current = secret({ details: { agents: ["writer"], username: "ada" } });
+  holds(current);
+  vi.mocked(generated.getSecret).mockResolvedValue(current);
   await open();
   button("Change Library card").click();
   await settle();
@@ -112,10 +127,69 @@ it("changes what is kept with a login without asking for its value", async () =>
   type(field("What it is for"), "Renewing books");
   button("Save").click();
   await settle();
-  expect(generated.changeSecret).toHaveBeenCalledWith("l1", {
+  expect(changeLogin).toHaveBeenCalledWith(current, {
     name: "Library card",
     details: { purpose: "Renewing books", username: "ada", agents: ["writer"], waits_for_yes: false, kept_until: null },
   });
+});
+
+it("saves an edit over a rename, a new grant and limits set while the form was open", async () => {
+  holds(secret({ details: { agents: ["writer"] } }));
+  await open();
+  button("Change Library card").click();
+  await settle();
+  type(field("What it is for"), "Renewing books");
+  const details = {
+    agents: ["writer", "gardener"], waits_for_yes: true, username: "ada",
+    kept_until: { kind: "date", at: "2030-01-02T12:00:00Z" },
+  };
+  const current = secret({ name: "Books", details, updated_at: "2026-12-22T11:11:11.123456Z" });
+  holds(current);
+  signal({ type: "session_updated", session_id: "s1" });
+  await settle();
+  expect(field("Name").value).toBe("Library card");
+  expect(generated.getSecret).not.toHaveBeenCalled();
+  vi.mocked(generated.getSecret).mockResolvedValue(current);
+  button("Save").click();
+  await settle();
+  expect(generated.getSecret).toHaveBeenCalledWith("l1");
+  expect(changeLogin).toHaveBeenCalledWith(current, {
+    name: "Books", details: { ...details, purpose: "Renewing books" },
+  });
+  expect(document.body.textContent).toContain("Books is changed.");
+});
+
+it("refuses conflicting edits, keeps the draft and opens on the latest details after Cancel", async () => {
+  holds(secret());
+  await open();
+  button("Change Library card").click();
+  await settle();
+  type(field("User name"), "ada");
+  vi.mocked(generated.getSecret).mockResolvedValue(secret({ details: { username: "jo" } }));
+  button("Save").click();
+  await settle();
+  expect(changeLogin).not.toHaveBeenCalled();
+  expect(document.querySelector("[role=alert]")?.textContent).toContain("changed the user name");
+  expect(field("User name").value).toBe("ada");
+  button("Cancel").click();
+  await settle();
+  button("Change Library card").click();
+  await settle();
+  expect(field("User name").value).toBe("jo");
+});
+
+it("leaves the form open when a change races the conditional save", async () => {
+  holds(secret());
+  await open();
+  button("Change Library card").click();
+  await settle();
+  type(field("Name"), "Books");
+  vi.mocked(changeLogin).mockRejectedValueOnce(new Error("The login changed again."));
+  button("Save").click();
+  await settle();
+  expect(document.querySelector("[role=alert]")?.textContent).toContain("The login changed again.");
+  expect(field("Name").value).toBe("Books");
+  expect(changeLogin).toHaveBeenCalledTimes(1);
 });
 
 it("gives a login a new value, stops it, brings it back, and removes it once that is confirmed", async () => {
@@ -128,6 +202,7 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   await settle();
   type(document.querySelector('input[type="password"]')!, "new-value");
   await settle();
+  expect(document.body.textContent).toContain("The new value is not saved");
   button("Save").click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("l1", { value: "new-value" });
@@ -137,6 +212,9 @@ it("gives a login a new value, stops it, brings it back, and removes it once tha
   button("Revoke Library card").click();
   await settle();
   expect(document.querySelector("li")!.textContent).toContain("nothing can use it");
+  for (const selector of ["li", "[role=status]"]) {
+    expect(document.querySelector(selector)?.textContent).toContain("You or an agent allowed to use the secret tool can restore it.");
+  }
   expect(button("Replace the value of Library card")).toBeUndefined();
   holds(secret());
   button("Restore Library card").click();
@@ -166,6 +244,10 @@ it("offers what the person's own password store keeps to be replaced and removed
   expect(document.body.textContent).toContain("Read from the environment variable MAIL_PASSWORD");
   expect(button("Replace the value of Library card")).toBeDefined();
   expect(button("Replace the value of Elsewhere")).toBeUndefined();
+  button("Remove Library card").click();
+  await settle();
+  expect(document.body.textContent).toContain("ask your password store to delete its value");
+  expect(document.body.textContent).toContain("which entry to check");
 });
 
 it("takes the login an agent waits for, and tells the agent no", async () => {
@@ -181,10 +263,17 @@ it("takes the login an agent waits for, and tells the agent no", async () => {
   button("Enter mail").click();
   await settle();
   type(field("Password"), "s3cret");
+  field("Keep it").value = "schedule";
+  field("Keep it").dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  expect(field("Schedule").textContent).toContain("Back up the notes");
+  expect(field("Schedule").textContent).not.toContain("Finished");
+  field("Schedule").value = "n1";
+  field("Schedule").dispatchEvent(new Event("change", { bubbles: true }));
   button("Store login").click();
   await settle();
   expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r1", expect.objectContaining({
-    name: "mail", value: "s3cret", details: expect.objectContaining({ agents: ["writer"] }),
+    name: "mail", value: "s3cret", details: expect.objectContaining({ agents: ["writer"], kept_until: { kind: "schedule", schedule_id: "n1" } }),
   }));
   button("Don’t store bank").click();
   await settle();
@@ -221,7 +310,7 @@ it("says where the value of a removed login still is", async () => {
   button("Remove login").click();
   await settle();
   expect(document.querySelector("[role=status]")!.textContent).toBe(
-    "Library card is removed from Swage. Its value is still in your password store, where this command reads it: pass show mine",
+    "Library card is removed from Swage. Its value may still be in your password store, where this command reads it: pass show mine",
   );
 });
 
@@ -241,7 +330,6 @@ it("keeps what is typed in one form while another is saved", async () => {
   };
   holds(secret(), secret({ id: "l2", name: "Bank" }));
   asks(request);
-  vi.mocked(generated.changeSecret).mockResolvedValue(secret() as never);
   await open();
   button("Add a login").click();
   button("Enter mail").click();
@@ -255,7 +343,7 @@ it("keeps what is typed in one form while another is saved", async () => {
   const change = Array.from(document.querySelectorAll("form")).find((form) => !form.querySelector('input[type="password"]'))!;
   change.requestSubmit();
   await settle();
-  expect(generated.changeSecret).toHaveBeenCalled();
+  expect(changeLogin).toHaveBeenCalled();
   expect(Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]')).map((input) => input.value))
     .toEqual(["for-the-agent", "a-new-one", "for-the-bank"]);
 });

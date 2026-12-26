@@ -1,10 +1,15 @@
 // A stored login as the page shows it and as a person enters one, wherever
 // that is: on the Logins page of Settings, and in the box a conversation
 // shows.
+import { createSeparateLogin, fetchScheduleRuns, listSchedules } from "./api/operator";
+import { runUnsettled } from "./one-shot-runs";
+import { listLoginRequests } from "./protocol/client";
+import type { ChangeSecretRequest } from "./protocol/ChangeSecretRequest";
 import type { CreateSecretRequest } from "./protocol/CreateSecretRequest";
 import type { KeptUntil } from "./protocol/KeptUntil";
 import type { LoginDetails } from "./protocol/LoginDetails";
 import type { LoginRequest } from "./protocol/LoginRequest";
+import type { Schedule } from "./protocol/Schedule";
 import type { SecretRemovalResponse } from "./protocol/SecretRemovalResponse";
 import type { SecretResponse } from "./protocol/SecretResponse";
 import type { StoreRequestedLoginRequest } from "./protocol/StoreRequestedLoginRequest";
@@ -156,6 +161,58 @@ export function draftDetails(draft: LoginDraft): LoginDetails {
   };
 }
 
+/** Apply only the person's edits to the latest reading. A grant list and a
+ * retention choice each count as one field, however many controls set it. */
+export function loginChange(start: LoginDraft, draft: LoginDraft, current: SecretResponse): ChangeSecretRequest {
+  const before = draftDetails(start);
+  const edited = draftDetails(draft);
+  const now = draftDetails(draftOf(current));
+
+  function choose<T>(field: string, initial: T, entered: T, latest: T): T {
+    // draftDetails always writes a retention choice in the same order.
+    // The order of the agents is immaterial.
+    const key = (value: T) => JSON.stringify(Array.isArray(value) ? value.toSorted() : value);
+    if (key(entered) === key(initial) || key(entered) === key(latest)) return latest;
+    if (key(initial) === key(latest)) return entered;
+    throw new Error(`Someone else changed ${field} while this form was open. Your changes are not saved. Cancel and open Change again to see the latest details.`);
+  }
+
+  return {
+    name: choose("the name", start.name, draftName(draft), current.name),
+    details: {
+      purpose: choose("what the login is for", before.purpose, edited.purpose, now.purpose),
+      username: choose("the user name", before.username, edited.username, now.username),
+      agents: choose("who may use the login", before.agents, edited.agents, now.agents),
+      waits_for_yes: choose("when to ask you", before.waits_for_yes, edited.waits_for_yes, now.waits_for_yes),
+      kept_until: choose("how long to keep the login", before.kept_until, edited.kept_until, now.kept_until),
+    },
+  };
+}
+
+/** A schedule is marked completed when it fires for the last time. A login
+ * can still be kept for that run while it is pending or under way. */
+export async function loginSchedules(): Promise<Schedule[]> {
+  const { schedules } = await listSchedules();
+  const eligible = await Promise.all(schedules.map(async (schedule) => {
+    if (schedule.status !== "completed") return true;
+    const { runs } = await fetchScheduleRuns(schedule.id);
+    return runs.some(runUnsettled);
+  }));
+  return schedules.filter((_, index) => eligible[index]);
+}
+
+/** A matching name can settle a waiting request even on the ordinary Add
+ * route. Check across conversations, including requests made since opening. */
+export async function addSeparateLogin(draft: LoginDraft): Promise<void> {
+  const login = creation(draft);
+  const { requests } = await listLoginRequests();
+  if (requests.some((request) => request.name.trim().toLowerCase() === login.name.toLowerCase()
+    && (draft.anyAgent || draft.agents.includes(request.agent_id)))) {
+    throw new Error("An agent is waiting for a login with that name. Give this login a different name or answer the request.");
+  }
+  await createSeparateLogin(login);
+}
+
 /** The request that stores a login the person entered unasked. */
 export function creation(draft: LoginDraft): CreateSecretRequest {
   const site = websiteOf(draft.address);
@@ -195,9 +252,15 @@ export function whoWords(details: LoginDetails, agents: readonly LoginAgent[]): 
   return `${new Intl.ListFormat("en-GB").format(names)} only${asks}`;
 }
 
+export const RESTORATION = "You or an agent allowed to use the secret tool can restore it.";
+
+export function revocationWords(name: string): string {
+  return `${name} is revoked. Nothing can use it. ${RESTORATION}`;
+}
+
 /** What came of removing a login: where its value still is, when Swage could not remove that too. */
 export function removalWords({ name, value_left_in: left }: SecretRemovalResponse): string {
-  return left ? `${name} is removed from Swage. Its value is still in ${left}` : `${name} is removed.`;
+  return left ? `${name} is removed from Swage. Its value may still be in ${left}` : `${name} is removed.`;
 }
 
 /** How long a login is kept, or null for one kept until it is removed. */

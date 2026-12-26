@@ -104,6 +104,7 @@
   // the field still in focus, since closing, reloading and Back leave no
   // field.
   let untakenField = $state<HTMLInputElement | null>(null);
+  let unsavedLogins = $state(false);
   function noteFieldTyped(event: Event): void {
     const field = event.target;
     if (field instanceof HTMLInputElement && (field.type === "number" || "takenOnLeave" in field.dataset)) untakenField = field;
@@ -128,7 +129,7 @@
 
   function warnBeforeUnload(event: BeforeUnloadEvent): void {
     takeTypedField();
-    if (!editsPending && !isPersisting && !refusedEditsShown) return;
+    if (!editsPending && !isPersisting && !refusedEditsShown && !unsavedLogins) return;
     event.preventDefault();
     event.returnValue = "";
   }
@@ -489,7 +490,7 @@
       await onSettingsSaved?.();
       status = archiveDelayChanged
         ? `Archive delay saved as ${archiveDelay} ${archiveDelay === 1 ? "day" : "days"}. Changes apply to new turns.`
-        : "Saved automatically. Changes apply to new turns.";
+        : tab === "logins" ? "Settings saved automatically." : "Saved automatically. Changes apply to new turns.";
       saveSucceeded = true;
       return true;
     } catch (err) {
@@ -599,8 +600,15 @@
 
 {#snippet saveStatus()}
   {@const unsaved = editsPending || refusedEditsShown || untakenField !== null}
+  {#if unsavedLogins}
+    <span class="save-state unsaved" role="status">Login changes not saved</span>
+  {/if}
   <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
-    {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
+    {#if tab === "logins"}
+      {isPersisting ? "Saving settings…" : saveFailed ? "Settings not saved" : unsaved ? "Settings not saved yet" : "Settings saved"}
+    {:else}
+      {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
+    {/if}
   </span>
 {/snippet}
 
@@ -715,7 +723,7 @@
       {@render choicesNotice()}
       <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {onNavigate} {refusals} />
     {:else if tab === "logins" && settings}
-      <LoginsPanel bind:settings savedStore={(saved ?? settings).logins} {refusals} />
+      <LoginsPanel bind:settings bind:unsavedLogins savedStore={(saved ?? settings).logins} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

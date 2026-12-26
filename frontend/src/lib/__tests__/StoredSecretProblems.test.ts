@@ -39,11 +39,20 @@ it("names a secret Swage cannot read and takes its value again", async () => {
   input.value = "correct horse";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   await settle();
+  expect(document.body.textContent).toContain("The new value is not saved");
   button("Save")!.click();
   await settle();
   expect(generated.rotateSecret).toHaveBeenCalledWith("s1", { value: "correct horse" });
   expect(changed).toHaveBeenCalledOnce();
   expect(document.querySelector("[role=status]")!.textContent).toBe("Mail password has its new value.");
+});
+
+it("says who can restore a revoked login", async () => {
+  vi.mocked(generated.revokeSecret).mockResolvedValue({} as never);
+  await open([unreadable]);
+  button("Revoke Mail password")!.click();
+  await settle();
+  expect(document.querySelector("[role=status]")!.textContent).toContain("You or an agent allowed to use the secret tool can restore it.");
 });
 
 it("offers no new value for a secret read from elsewhere, and says why a change failed", async () => {
@@ -64,5 +73,14 @@ it("removes a login left in the person's own password store after its end, and s
   button("Remove Mail password")!.click();
   await settle();
   expect(generated.removeSecret).toHaveBeenCalledWith("s1");
-  expect(document.querySelector("[role=status]")!.textContent).toContain("Its value is still in your password store");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Its value may still be in your password store");
+});
+
+it("clears a detached entry's notice without offering to remove the login", async () => {
+  await open([{ ...unreadable, secret_id: "notice", kind: "left_in_own_store" }]);
+  expect(button("Remove Mail password")).toBeUndefined();
+  button("Clear notice for Mail password")!.click();
+  await settle();
+  expect(generated.removeSecret).toHaveBeenCalledWith("notice");
+  expect(document.querySelector("[role=status]")!.textContent).toContain("Notice cleared.");
 });

@@ -25,7 +25,8 @@
     /** Puts who may use it and how long it is kept behind a line that opens. */
     compact?: boolean;
     saveLabel: string;
-    save: (draft: LoginDraft) => Promise<void>;
+    save: (draft: LoginDraft, initial: LoginDraft) => Promise<void>;
+    onEdited?: (id: string, edited: boolean) => void;
     /** What the other button does, and what it says. */
     leaveLabel?: string;
     leave?: () => void | Promise<void>;
@@ -35,13 +36,25 @@
 
   let {
     start, agents, askedBy = null, schedules = [], valueWanted = true, compact = false,
-    saveLabel, save, leaveLabel = "Cancel", leave, takesFocus = true,
+    saveLabel, save, onEdited, leaveLabel = "Cancel", leave, takesFocus = true,
   }: Props = $props();
 
   const id = $props.id();
-  let draft = $state(untrack(() => ({ ...start, agents: [...start.agents] })));
+  // The list behind the form may refresh before the person saves.
+  const initial = untrack(() => $state.snapshot(start));
+  let draft = $state({ ...initial, agents: [...initial.agents] });
   let busy = $state(false);
   let error = $state<string | null>(null);
+  const edited = $derived((Object.keys(initial) as (keyof LoginDraft)[]).some((key) =>
+    key === "agents"
+      ? draft.agents.length !== initial.agents.length || draft.agents.some((agent) => !initial.agents.includes(agent))
+      : draft[key] !== initial[key]));
+  $effect(() => {
+    if (!edited || !onEdited) return;
+    const report = onEdited;
+    report(id, true);
+    return () => report(id, false);
+  });
 
   const kind = $derived(LOGIN_KINDS[draft.kind] ?? { label: draft.kind, value: "Value" });
   const site = $derived(websiteOf(draft.address));
@@ -49,7 +62,7 @@
   // list, so that saving never drops it unseen.
   const listed = $derived([
     ...agents,
-    ...untrack(() => start.agents)
+    ...initial.agents
       .filter((agent) => !agents.some((offered) => offered.id === agent))
       .map((agent) => ({ id: agent, display_name: agent })),
   ]);
@@ -80,7 +93,14 @@
     event.preventDefault();
     error = draftProblem(draft, valueWanted);
     if (error) return;
-    await act(() => save($state.snapshot(draft)), "The login was not saved. Try again.");
+    // Change rebases an untouched end on a fresh reading. An old schedule
+    // may have disappeared precisely because the login is kept for another.
+    if (draft.end === "schedule" && draft.scheduleId !== initial.scheduleId
+      && !schedules.some((schedule) => schedule.id === draft.scheduleId)) {
+      error = "That schedule is no longer available. Choose how long to keep the login.";
+      return;
+    }
+    await act(() => save($state.snapshot(draft), initial), "The login was not saved. Try again.");
   }
 </script>
 
@@ -110,7 +130,7 @@
       <option value="removed">Until I remove it</option>
       <option value="date">Until a date</option>
       {#if draft.sessionId}<option value="conversation">Until this conversation is archived or deleted</option>{/if}
-      {#if schedules.length || draft.scheduleId}<option value="schedule">Until a schedule has finished</option>{/if}
+      {#if schedules.length || draft.end === "schedule"}<option value="schedule">Until a schedule has finished</option>{/if}
     </select>
   </label>
   {#if draft.end === "date"}
@@ -123,6 +143,9 @@
       <span>Schedule</span>
       <select id={`${id}-schedule`} class="input" bind:value={draft.scheduleId}>
         <option value="">Choose one</option>
+        {#if draft.scheduleId && !schedules.some((schedule) => schedule.id === draft.scheduleId)}
+          <option value={draft.scheduleId} disabled>Schedule unavailable</option>
+        {/if}
         {#each schedules as schedule (schedule.id)}
           <option value={schedule.id}>{messagePreview(schedule.message)}</option>
         {/each}
@@ -131,7 +154,7 @@
   {/if}
 {/snippet}
 
-<form class="login-form" onsubmit={submit} autocomplete="off" {@attach takesFocus && focusFirst}>
+<form class="login-form" onsubmit={submit} autocomplete="off" inert={busy} {@attach takesFocus && focusFirst}>
   {#if valueWanted}
     <label class="entry" for={`${id}-kind`}>
       <span>Kind</span>
@@ -178,6 +201,7 @@
     {@render limits()}
   {/if}
   {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
+  {#if edited && !busy}<p class="hint">Login changes are not saved until you choose “{saveLabel}”.</p>{/if}
   <div class="actions">
     <button type="submit" class="btn primary" disabled={busy}>{busy ? "Saving…" : saveLabel}</button>
     {#if leave}<button type="button" class="btn" disabled={busy} onclick={() => act(leave, "That did not reach Swage. Try again.")}>{leaveLabel}</button>{/if}

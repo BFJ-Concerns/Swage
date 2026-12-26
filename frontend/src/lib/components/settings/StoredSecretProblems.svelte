@@ -5,7 +5,7 @@
   Nothing is shown while every secret is sound.
 -->
 <script lang="ts">
-  import { removalWords } from "../../logins";
+  import { removalWords, revocationWords } from "../../logins";
   import * as generated from "../../protocol/client";
   import type { SecretProblem } from "../../protocol/SecretProblem";
   import type { SecretResponse } from "../../protocol/SecretResponse";
@@ -15,12 +15,21 @@
     secrets: readonly SecretResponse[];
     /** Read the secrets again, after a change made here. */
     changed: () => Promise<void>;
+    onEdited?: (id: string, edited: boolean) => void;
   }
 
-  let { problems, secrets, changed }: Props = $props();
+  let { problems, secrets, changed, onEdited }: Props = $props();
 
   /** The new values being typed, by secret. */
   let replacements = $state<Record<string, string>>({});
+  const id = $props.id();
+  const edited = $derived(problems.some((problem) => Boolean(replacements[problem.secret_id])));
+  $effect(() => {
+    if (!edited || !onEdited) return;
+    const report = onEdited;
+    report(id, true);
+    return () => report(id, false);
+  });
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state("");
@@ -75,21 +84,27 @@
               {#if takesAValue(problem.secret_id) && !(problem.secret_id in replacements)}
                 <button type="button" class="btn small" aria-label={`Give ${problem.name} a new value`} disabled={busy} onclick={() => startReplacing(problem.secret_id)}>New value</button>
               {/if}
-              {#if problem.kind === "left_in_own_store"}
+              {#if problem.kind === "left_in_own_store" && !secrets.some((secret) => secret.id === problem.secret_id)}
+                <button
+                  type="button" class="btn small" aria-label={`Clear notice for ${problem.name}`} disabled={busy}
+                  onclick={() => change(() => generated.removeSecret(problem.secret_id), "Notice cleared. Nothing was deleted from your password store.", "Could not clear the notice. Try again.")}
+                >Clear notice</button>
+              {:else if problem.kind === "left_in_own_store"}
                 <button
                   type="button" class="btn small" aria-label={`Remove ${problem.name}`} disabled={busy}
                   onclick={() => change(() => generated.removeSecret(problem.secret_id), removalWords, "Nothing was changed. Try again.")}
                 >Remove</button>
               {:else}<button
                 type="button" class="btn small" aria-label={`Revoke ${problem.name}`} disabled={busy}
-                onclick={() => change(() => generated.revokeSecret(problem.secret_id), `${problem.name} is revoked. If it is your Telegram bot token, restart Swage to stop the bot using it.`, "Failed to revoke the secret.")}
+                onclick={() => change(() => generated.revokeSecret(problem.secret_id), revocationWords(problem.name), "Failed to revoke the secret.")}
               >Revoke</button>{/if}
             </div>
             {#if problem.secret_id in replacements}
-              <form class="actions" onsubmit={(event) => replace(event, problem)}>
+              <form class="actions" inert={busy} onsubmit={(event) => replace(event, problem)}>
                 <input class="input" type="password" autocomplete="new-password" aria-label={`New value for ${problem.name}`} bind:value={replacements[problem.secret_id]} {@attach (field) => field.focus()} />
                 <button type="submit" class="btn small primary" disabled={busy || !replacements[problem.secret_id]}>Save</button>
                 <button type="button" class="btn small" disabled={busy} onclick={() => stopReplacing(problem.secret_id)}>Cancel</button>
+                {#if replacements[problem.secret_id]}<small>The new value is not saved until you choose “Save”.</small>{/if}
               </form>
             {/if}
           </li>

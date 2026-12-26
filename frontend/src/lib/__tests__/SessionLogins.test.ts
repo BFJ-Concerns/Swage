@@ -2,12 +2,18 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import SessionLogins from "../components/SessionLogins.svelte";
+import { createSeparateLogin, fetchScheduleRuns, listSchedules } from "../api/operator";
+import { makeSchedule } from "./fixtures/schedules";
 import * as generated from "../protocol/client";
+import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
 import type { ServerEvent } from "../types";
 
 vi.mock("../protocol/client", () => ({
-  listLoginRequests: vi.fn(), storeRequestedLogin: vi.fn(), declineLoginRequest: vi.fn(), createSecret: vi.fn(),
+  listLoginRequests: vi.fn(), storeRequestedLogin: vi.fn(), declineLoginRequest: vi.fn(),
   allowStoredLogin: vi.fn(),
+}));
+vi.mock("../api/operator", () => ({
+  createSeparateLogin: vi.fn(), listSchedules: vi.fn(), fetchScheduleRuns: vi.fn(),
 }));
 
 const request = (over: object = {}) => ({
@@ -16,9 +22,13 @@ const request = (over: object = {}) => ({
 });
 const asks = (...requests: object[]) => vi.mocked(generated.listLoginRequests).mockResolvedValue({ requests } as never);
 
-let component: ReturnType<typeof mount> & { open: () => void };
+let component: ReturnType<typeof mount> & { open: () => void; reopenRequests: () => void };
 let signal: (event: ServerEvent) => void;
-beforeEach(() => { asks(); });
+beforeEach(() => {
+  asks();
+  vi.mocked(listSchedules).mockResolvedValue({ schedules: [] });
+  vi.mocked(fetchScheduleRuns).mockResolvedValue({ runs: [] });
+});
 afterEach(() => { unmount(component); document.body.innerHTML = ""; vi.clearAllMocks(); });
 async function settle() {
   for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -75,7 +85,7 @@ it("can be put away and brought back, and takes no for an answer", async () => {
   await settle();
   expect(document.querySelector("[role=dialog]")).toBeNull();
   expect(generated.declineLoginRequest).not.toHaveBeenCalled();
-  flushSync(() => component.open());
+  flushSync(() => component.reopenRequests());
   button("Don’t store it").click();
   await settle();
   expect(generated.declineLoginRequest).toHaveBeenCalledWith("r1");
@@ -118,11 +128,87 @@ it("adds a login nobody asked for, for this session's agent", async () => {
   name.value = "mail";
   name.dispatchEvent(new Event("input", { bubbles: true }));
   type("s3cret");
-  vi.mocked(generated.createSecret).mockResolvedValue({} as never);
+  vi.mocked(createSeparateLogin).mockResolvedValue({} as never);
   button("Store login").click();
   await settle();
-  expect(generated.createSecret).toHaveBeenCalledWith(expect.objectContaining({
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({
     name: "mail", value: "s3cret", details: expect.objectContaining({ agents: ["writer"] }),
   }));
   expect(document.querySelector("[role=dialog]")).toBeNull();
+});
+
+function choose(label: string, choice: string) {
+  const field = Array.from(document.querySelectorAll("label"))
+    .find((entry) => entry.querySelector("span")?.textContent === label)!.querySelector("select")!;
+  flushSync(() => {
+    field.value = choice;
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+it("adds a separate login while a request and its draft wait", async () => {
+  asks(request());
+  vi.mocked(listSchedules).mockResolvedValue({ schedules: [makeSchedule()] });
+  await show();
+  type("answer in progress");
+  flushSync(() => component.open());
+  await settle();
+  const name = document.querySelector<HTMLInputElement>('input[placeholder="Work mail"]')!;
+  name.value = " MAIL ";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  type("separate value");
+  button("Store login").click();
+  await settle();
+  expect(createSeparateLogin).not.toHaveBeenCalled();
+  expect(generated.listLoginRequests).toHaveBeenLastCalledWith();
+  expect(document.querySelector("[role=alert]")?.textContent).toContain("different name");
+  name.value = "backups";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  choose("Keep it", "schedule");
+  choose("Schedule", "schedule-1");
+  button("Store login").click();
+  await settle();
+  expect(createSeparateLogin).toHaveBeenCalledWith(expect.objectContaining({
+    name: "backups", value: "separate value",
+    details: expect.objectContaining({ agents: ["writer"], kept_until: { kind: "schedule", schedule_id: "schedule-1" } }),
+  }));
+  expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
+  expect(generated.declineLoginRequest).not.toHaveBeenCalled();
+  expect(value()?.value).toBe("answer in progress");
+});
+
+it("offers a final run until it finishes and requires a new choice if the schedule ends", async () => {
+  asks(request());
+  vi.mocked(listSchedules).mockResolvedValue({ schedules: [
+    makeSchedule({ id: "done", message: "Finished", status: "completed" }),
+    makeSchedule({ id: "last", message: "Still running", status: "completed" }),
+    makeSchedule({ id: "paused", message: "Paused", status: "paused" }),
+  ] });
+  vi.mocked(fetchScheduleRuns).mockImplementation(async (id): Promise<ScheduleRunListResponse> => ({
+    runs: [{
+      id: "run", schedule_id: id, state: id === "last" ? "running" : "completed",
+      trigger: "tick", session_deleted: false, created_at: "2026-12-01T00:00:00Z",
+    }],
+  }));
+  await show();
+  type("s3cret");
+  choose("Keep it", "schedule");
+  expect(document.body.textContent).not.toContain("Finished");
+  expect(document.body.textContent).toContain("Still running");
+  expect(document.body.textContent).toContain("Paused");
+  choose("Schedule", "last");
+  vi.mocked(fetchScheduleRuns).mockResolvedValue({ runs: [] });
+  signal({ type: "schedules_changed" });
+  await settle();
+  expect(document.body.textContent).not.toContain("Still running");
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).not.toHaveBeenCalled();
+  expect(value()?.value).toBe("s3cret");
+  choose("Schedule", "paused");
+  button("Store login").click();
+  await settle();
+  expect(generated.storeRequestedLogin).toHaveBeenCalledWith("r1", expect.objectContaining({
+    details: expect.objectContaining({ kept_until: { kind: "schedule", schedule_id: "paused" } }),
+  }));
 });

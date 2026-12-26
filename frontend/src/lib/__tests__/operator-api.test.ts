@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   approvePendingAction,
+  createSeparateLogin,
+  changeLogin,
   fetchOperatorOverview,
   fetchOperatorHistory,
   fetchScheduleRuns,
@@ -74,6 +76,33 @@ describe("fetchOperatorHistory", () => {
 });
 
 describe("operator actions", () => {
+  it("sends the exact version read before changing a login and keeps the page and JSON headers", async () => {
+    const current = {
+      id: "l1", name: "Mail", material_kind: "password", owner_kind: "operator", backend_kind: "managed",
+      scope_kind: "global", reference: "secret://managed/l1", metadata: {}, status: "active", details: {},
+      created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-22T10:10:10.123456789Z",
+    };
+    const edit = { name: "Post", details: { waits_for_yes: true } };
+    vi.mocked(fetch).mockResolvedValueOnce(mockResponse({ code: "conflict", message: "Changed elsewhere." }, 409));
+    await expect(changeLogin(current, edit)).rejects.toThrow("Changed elsewhere.");
+    const [url, init] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe("/api/secrets/l1/details");
+    expect(init?.method).toBe("PUT");
+    expect(init?.body).toBe(JSON.stringify(edit));
+    const headers = new Headers(init?.headers);
+    expect(headers.get("X-Swage-Secret-Version")).toBe(current.updated_at);
+    expect(headers.get("X-Swage-Page-Request")).toBe("1");
+    expect(headers.get("Content-Type")).toBe("application/json");
+  });
+
+  it("asks to leave waiting requests alone on a separate addition", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 201));
+    await createSeparateLogin({ name: "mail" } as never);
+    const [url, init] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe("/api/secrets");
+    expect(new Headers(init?.headers).get("X-Swage-Separate-Login")).toBe("1");
+  });
+
   it("approves a pending action", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
 

@@ -325,6 +325,7 @@
   // steps aside for a question and keeps what was typed in it.
   let logins: SessionLogins | undefined = $state();
   let loginShowing = $state(false);
+  let loginDeferred = $state(false);
   const overFoot = $derived(Boolean(waitingQuestion) || (loginShowing && Boolean(activeConversation)));
   // How tall that stands, so the conversation can be scrolled clear of it.
   let questionHeight = $state(0);
@@ -426,6 +427,9 @@
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
                 <button type="button" class="menu-item" onclick={() => { closeMenu(); logins?.open(); }}><Icon name="plus" /><span>Add a login…</span></button>
+                {#if loginDeferred}
+                  <button type="button" class="menu-item" onclick={() => { closeMenu(); logins?.reopenRequests(); }}><Icon name="plus" /><span>Answer a login request…</span></button>
+                {/if}
                 <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Open its browser</span></button>
                 {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
                 {#if onNavigate}
@@ -523,7 +527,7 @@
       {/if}
       {#if activeConversation}
         <div hidden={Boolean(waitingQuestion)}>
-          <SessionLogins bind:this={logins} bind:showing={loginShowing} sessionId={activeConversation.id} agentId={activeConversation.agent_id} agents={agentDefinitions} />
+          <SessionLogins bind:this={logins} bind:showing={loginShowing} bind:deferred={loginDeferred} sessionId={activeConversation.id} agentId={activeConversation.agent_id} agents={agentDefinitions} />
         </div>
       {/if}
     </div>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  answer, creation, dayOf, draftDetails, draftFor, draftOf, draftProblem, emptyDraft, endWords, fetchCommand, whoWords,
+  answer, creation, dayOf, draftDetails, draftFor, draftOf, draftProblem, emptyDraft, endWords, fetchCommand, loginChange, whoWords,
 } from "../logins";
 import type { LoginRequest } from "../protocol/LoginRequest";
 import type { SecretResponse } from "../protocol/SecretResponse";
@@ -59,6 +59,22 @@ describe("a login as it is entered", () => {
     expect(draftDetails(draftOf(login({ details })))).toEqual(details);
     const conversation = { ...details, kept_until: { kind: "conversation" as const, session_id: "s1" } };
     expect(draftDetails(draftOf(login({ details: conversation })))).toEqual(conversation);
+  });
+
+  it("treats agents as one unordered choice and never merges incompatible grants or expiry choices", () => {
+    const initial = draftOf(login({ details: { agents: ["writer", "reader"] } }));
+    const current = login({ details: {
+      agents: ["writer", "reader", "gardener"],
+      kept_until: { kind: "schedule", schedule_id: "n1" },
+    } });
+    expect(loginChange(initial, { ...initial, agents: ["reader", "writer"] }, current).details)
+      .toMatchObject(current.details);
+    expect(() => loginChange(initial, { ...initial, agents: [] }, current)).toThrow("who may use");
+    expect(() => loginChange(initial, { ...initial, anyAgent: true }, current)).toThrow("who may use");
+    expect(() => loginChange(initial, { ...initial, end: "date", lastDay: "2030-01-01" }, current))
+      .toThrow("how long to keep");
+    expect(loginChange(initial, { ...initial, end: "schedule", scheduleId: "n1" }, current).details)
+      .toMatchObject(current.details);
   });
 
   it("says what is missing", () => {

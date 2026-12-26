@@ -5,12 +5,13 @@
   straight to Swage's list of logins, never into the conversation.
 
   A request waits until it is answered, here or on the Logins page of
-  Settings, so the box can be put away meanwhile (`open` brings it back).
+  Settings, so the box can be put away meanwhile.
 -->
 <script lang="ts">
   import * as generated from "../protocol/client";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { answer, creation, draftBeside, draftFor, emptyDraft, type LoginAgent, type LoginDraft } from "../logins";
+  import { addSeparateLogin, answer, draftBeside, draftFor, emptyDraft, loginSchedules, type LoginAgent, type LoginDraft } from "../logins";
+  import type { Schedule } from "../protocol/Schedule";
   import type { SecretResponse } from "../protocol/SecretResponse";
   import type { WaitingLoginRequest } from "../protocol/WaitingLoginRequest";
   import LoginForm from "./LoginForm.svelte";
@@ -23,31 +24,56 @@
     agents: readonly LoginAgent[];
     /** Whether the box has anything to show. */
     showing?: boolean;
+    deferred?: boolean;
     openChannel?: () => WorkSurfaceChannel;
   }
 
   let {
-    sessionId, agentId, agents, showing = $bindable(false), openChannel = openSharedWorkSurfaceChannel,
+    sessionId, agentId, agents, showing = $bindable(false), deferred = $bindable(false), openChannel = openSharedWorkSurfaceChannel,
   }: Props = $props();
 
   let waiting = $state<WaitingLoginRequest[]>([]);
   // The requests the person put away for now, by id.
   let putAway = $state<string[]>([]);
   let adding = $state(false);
+  let schedules = $state<Schedule[]>([]);
+  let schedulesRevision = $state(0);
+  let scheduleError = $state(false);
   // The request the person enters another login for, though they have one of its name.
   let another = $state<string | null>(null);
 
   const request = $derived(waiting.find((asked) => !putAway.includes(asked.id)));
   const more = $derived(waiting.filter((asked) => !putAway.includes(asked.id)).length - 1);
 
+  const visible = $derived(adding || request !== undefined);
   $effect(() => {
-    showing = adding || request !== undefined;
+    showing = visible;
+    deferred = !visible && waiting.length > 0;
   });
 
-  /** Show the box: for what is waiting, or else to add a login. */
+  $effect(() => {
+    if (!visible) return;
+    void schedulesRevision;
+    let current = true;
+    void loginSchedules().then((eligible) => {
+      if (!current) return;
+      schedules = eligible;
+      scheduleError = false;
+    }, () => {
+      if (!current) return;
+      schedules = [];
+      scheduleError = true;
+    });
+    return () => { current = false; };
+  });
+
+  /** Adding a separate login leaves any question and its draft alone. */
   export function open(): void {
+    adding = true;
+  }
+
+  export function reopenRequests(): void {
     putAway = [];
-    adding = waiting.length === 0;
   }
 
   let asked = 0;
@@ -74,8 +100,12 @@
     const channel = openChannel();
     channel.onSignal((event) => {
       if ((event.type === "session_updated" && event.session_id === id) || event.type === "lagged") void reread(id);
+      if (event.type === "schedules_changed" || event.type === "lagged") schedulesRevision++;
     });
-    channel.onReconnect(() => void reread(id));
+    channel.onReconnect(() => {
+      void reread(id);
+      schedulesRevision++;
+    });
     return () => {
       asked++;
       channel.close();
@@ -102,8 +132,9 @@
   }
 
   async function add(draft: LoginDraft): Promise<void> {
-    await generated.createSecret(creation(draft));
-    adding = false;
+    const id = sessionId;
+    await addSeparateLogin(draft);
+    if (id === sessionId) adding = false;
   }
 
   function nameOf(agent: string): string {
@@ -119,18 +150,22 @@
   </p>
 {/snippet}
 
+{#if visible && scheduleError}
+  <p class="notice error" role="alert">Could not read schedules. <button type="button" class="btn small" onclick={() => schedulesRevision++}>Try again</button></p>
+{/if}
 {#if adding}
   <div class="login-card float" role="dialog" aria-label="Add a login">
     <h2>Add a login</h2>
     {@render privacy()}
     <LoginForm
-      start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} compact
+      start={emptyDraft({ sessionId, anyAgent: false, agents: [agentId] })} {agents} {schedules} compact
       saveLabel="Store login" save={add} leave={() => { adding = false; }}
     />
   </div>
-{:else if request}
+{/if}
+{#if request}
   {#key request.id}
-    <div class="login-card float" role="dialog" aria-label="An agent asks for a login">
+    <div hidden={adding} class="login-card float" role="dialog" aria-label="An agent asks for a login">
       <header>
         <h2>{nameOf(request.agent_id)} asks for a login: {request.name}</h2>
         <button type="button" class="btn small quiet" title="Put this away. It stays in Settings, under Logins, until you answer it." onclick={() => (putAway = [...putAway, request.id])}>Later</button>
@@ -145,7 +180,7 @@
       {:else}
         {@render privacy()}
         <LoginForm
-          start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} askedBy={request.agent_id} compact
+          start={request.already_stored ? draftBeside(request) : draftFor(request)} {agents} {schedules} askedBy={request.agent_id} compact
           saveLabel="Store login" save={(draft) => store(request, draft)}
           leaveLabel="Don’t store it" leave={() => decline(request)}
           takesFocus={another === request.id}
@@ -157,6 +192,10 @@
 {/if}
 
 <style>
+  .login-card[hidden] {
+    display: none;
+  }
+
   .login-card {
     display: grid;
     gap: var(--space-2);
