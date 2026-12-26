@@ -10,7 +10,7 @@
   untouched.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { deleteLibraryEntry } from "../api/surfaces";
   import { momentWords } from "../schedule-words";
   import Icon from "./Icon.svelte";
@@ -42,7 +42,16 @@
   let error = $state<string | null>(null);
 
   onMount(() => {
-    void store.refreshLibrary();
+    // A read that fails is said on the page, from the store's own account of it.
+    void store.refreshLibrary().catch(() => {});
+  });
+
+  // The person left the library. A surface still being added is added, and
+  // is in the session's list when they go there; it does not take them out
+  // of where they went.
+  let left = false;
+  onDestroy(() => {
+    left = true;
   });
 
   const entries = $derived.by(() => {
@@ -62,7 +71,7 @@
     error = null;
     try {
       const surface = await store.createSurface(sessionId, name, entryId);
-      if (surface) onSurfaceAdded?.(surface.id);
+      if (surface && !left) onSurfaceAdded?.(surface.id);
     } catch (err) {
       error = err instanceof Error ? err.message : "The surface could not be added to the session.";
     } finally {
@@ -117,7 +126,14 @@
     <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
-  {#if store.library.length === 0}
+  {#if store.library.length === 0 && store.libraryRead === "failed"}
+    <p class="notice error" role="alert">
+      <span>Could not load the library.</span>
+      <button type="button" class="text-btn" onclick={() => void store.refreshLibrary().catch(() => {})}>Try again</button>
+    </p>
+  {:else if store.library.length === 0 && store.libraryRead === "pending"}
+    <p class="empty" role="status">Loading library…</p>
+  {:else if store.library.length === 0}
     <div class="empty">
       <p class="empty-title">Nothing is saved yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>

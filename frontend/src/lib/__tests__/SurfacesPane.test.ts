@@ -18,7 +18,7 @@ import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
-import type { SurfacesStore } from "../stores/surfaces";
+import type { ReadState, SurfacesStore } from "../stores/surfaces";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
 
@@ -59,6 +59,8 @@ function fakeStore(initial: SurfaceResponse) {
   const activeState = fromStore(activeStore);
   const store = {
     surfaces: [{ id: initial.id, title: initial.title, updated_at: initial.updated_at }],
+    listRead: "read" as ReadState,
+    libraryRead: "read" as ReadState,
     get activeSurface() {
       return activeState.current;
     },
@@ -500,6 +502,87 @@ describe("SurfacesPane module controls", () => {
 });
 
 
+describe("what the surfaces pane says of a list or a library it could not read", () => {
+  let component: MountedComponent | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  // A session none of whose surfaces are on show, with the list's read as given.
+  function show(listRead: ReadState, overrides: Record<string, unknown> = {}) {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { surfaces: [], listRead, ...overrides });
+    store.setActive(null);
+    const onOpenSurface = vi.fn();
+    component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID, onOpenSurface } });
+    flushSync();
+    return { store, onOpenSurface };
+  }
+  const form = () => document.querySelector<HTMLFormElement>('form[aria-label="New surface"]');
+
+  it("says the surfaces could not be loaded and offers to load them again, in place of saying there are none", () => {
+    const { store } = show("failed");
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load this session's surfaces.");
+    // Nothing offers to make a first surface the session may already have.
+    expect(form()).toBeNull();
+    expect(store.loadSurfaces).toHaveBeenCalledTimes(1);
+    button("Try again").click();
+    expect(store.loadSurfaces).toHaveBeenCalledTimes(2);
+    expect(store.loadSurfaces).toHaveBeenLastCalledWith(SESSION_ID);
+    // A surface can still be asked for.
+    button("New").click();
+    flushSync();
+    expect(form()).not.toBeNull();
+    expect(form()!.textContent).not.toContain("This session has no surfaces yet");
+    expect(() => button("Cancel", form()!)).not.toThrow();
+  });
+
+  it("says the surfaces are loading until the list has been read", () => {
+    show("pending");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading surfaces…");
+    expect(document.body.textContent).not.toContain("This session has no surfaces yet");
+    expect(form()).toBeNull();
+  });
+
+  it("offers to make the first surface where the list was read and is empty", () => {
+    show("read");
+    expect(form()!.textContent).toContain("This session has no surfaces yet");
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("says the library could not be loaded where a new surface would be started from it", () => {
+    const { store } = show("read", { libraryRead: "failed" });
+    expect(form()!.querySelector("select")).toBeNull();
+    expect(form()!.textContent).toContain("Could not load the library, so this surface will start blank.");
+    button("Try again", form()!).click();
+    expect(store.refreshLibrary).toHaveBeenCalledOnce();
+  });
+
+  it("says nothing of the library where it was read and holds nothing", () => {
+    show("read");
+    expect(form()!.textContent).not.toContain("Could not load the library");
+  });
+
+  it("opens nothing when a creation finishes after the person has left the pane", async () => {
+    const { store, onOpenSurface } = show("read");
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    const title = form()!.querySelector<HTMLInputElement>("label input")!;
+    title.value = "Boreal plan";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("Create", form()!).click();
+    flushSync();
+    expect(store.createSurface).toHaveBeenCalledOnce();
+
+    // The person goes to the library or to Settings: the pane is gone.
+    unmount(component!);
+    component = undefined;
+    pending.resolve({ ...surface([]), id: "new-surface", title: "Boreal plan" });
+    await settled();
+    expect(onOpenSurface).not.toHaveBeenCalled();
+  });
+});
+
 describe("surface workspace corrections", () => {
   let component: MountedComponent | undefined;
   afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
@@ -720,6 +803,54 @@ describe("surface workspace corrections", () => {
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m", source.replace("1. [ ] Ordered", "1. [x] Ordered"), 0);
   });
 
+});
+
+describe("what the library page says of a catalogue it could not read", () => {
+  let component: ReturnType<typeof mount> | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  it("says the library could not be loaded and offers to load it again, in place of saying nothing is saved", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "failed" });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Could not load the library.");
+    expect(document.querySelector(".empty-title")).toBeNull();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(1);
+    button("Try again").click();
+    expect(store.refreshLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("says the library is loading until it has been read, then that nothing is saved", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { libraryRead: "pending" });
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading library…");
+    expect(document.querySelector(".empty-title")).toBeNull();
+    unmount(component);
+    component = mount(SurfaceLibrary, { target: document.body, props: { store: fakeStore(surface([])), sessionId: null } });
+    flushSync();
+    expect(document.querySelector(".empty-title")).not.toBeNull();
+  });
+
+  it("opens nothing when an entry finishes being added after the person has left the library", async () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    const onSurfaceAdded = vi.fn();
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: SESSION_ID, onSurfaceAdded } });
+    flushSync();
+    button("Add to session").click();
+    flushSync();
+    unmount(component);
+    component = undefined;
+    pending.resolve({ ...surface([]), id: "new-surface" });
+    await settled();
+    expect(store.createSurface).toHaveBeenCalledExactlyOnceWith(SESSION_ID, "Plan", "saved");
+    expect(onSurfaceAdded).not.toHaveBeenCalled();
+  });
 });
 
 it("distinguishes identical library cards by their recorded save times", () => {
