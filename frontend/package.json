@@ -18,13 +18,15 @@
     "dompurify": "^3.4.16",
     "highlight.js": "^11.11.1",
     "marked": "^18.0.9",
-    "marked-highlight": "^2.2.4"
+    "marked-highlight": "^2.2.4",
+    "pdfmake": "^0.3.16"
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",
     "@sveltejs/vite-plugin-svelte": "^7.2.0",
     "@testing-library/jest-dom": "^7.0.0",
     "@tsconfig/svelte": "^5.0.8",
+    "@types/pdfmake": "^0.3.6",
     "fake-indexeddb": "^6.2.9",
     "jsdom": "^29.1.1",
     "svelte": "^5.56.8",

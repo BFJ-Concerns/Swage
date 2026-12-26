@@ -1,7 +1,6 @@
 /**
  * Guards semantic paint in authored styles and the registers used by schedule badges.
  */
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { readFileSync } from "node:fs";
 import { mount, unmount } from "svelte";
 import { describe, expect, it, vi } from "vitest";

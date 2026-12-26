@@ -5,11 +5,8 @@
  * styles use the measured colour roles.
  */
 import { describe, it, expect } from "vitest";
-// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
 import { tmpdir } from "node:os";
-// @ts-expect-error Vitest supplies Node APIs. The application has browser types.
 import { join } from "node:path";
 import { measure, RISO_CSS_PATH as TOKENS_CSS_PATH } from "../../../scripts/verify-status-hues.mjs";
 

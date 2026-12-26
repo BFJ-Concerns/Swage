@@ -12,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
+  import TranscriptDownload from "./TranscriptDownload.svelte";
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
@@ -153,6 +154,7 @@
   }
 
   // ---- The session's menu ----------------------------------------------------
+  let downloading = $state(false);
   let menuOpen = $state(false);
   let confirmingDelete = $state(false);
   let deleteError = $state<string | null>(null);
@@ -200,6 +202,8 @@
   $effect(() => {
     // Another session in view never inherits an open menu.
     void activeConversation?.id;
+    void activeThreadId;
+    downloading = false;
     closeMenu();
     deleteError = null;
   });
@@ -422,6 +426,7 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
+                <button type="button" class="menu-item" onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
                 <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -430,6 +435,18 @@
       </div>
     {/if}
   </header>
+
+  {#if downloading && activeConversation}
+    <TranscriptDownload
+      sessionId={activeConversation.id}
+      threadId={activeThreadId}
+      branch={activeBranch ? "Branch " + (activeBranchIndex + 1) : "Main thread"}
+      onClose={() => {
+        downloading = false;
+        menuRoot?.querySelector("button")?.focus();
+      }}
+    />
+  {/if}
 
   {#if namingTopic && !activeConversation}
     <form class="new-topic" onsubmit={createTopic}>

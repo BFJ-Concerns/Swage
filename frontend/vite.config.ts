@@ -7,6 +7,8 @@ const frontendRoot = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig({
   plugins: [svelte()],
+  // Otherwise the first PDF download makes Vite reload the page mid-export.
+  optimizeDeps: { include: ["pdfmake/build/pdfmake", "pdfmake/build/vfs_fonts"] },
   test: {
     include: ["src/**/*.test.ts"],
     setupFiles: ["src/test-setup.ts"],

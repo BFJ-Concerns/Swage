@@ -16,6 +16,7 @@ import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { makeSchedule } from "./fixtures/schedules";
+import * as conversations from "../api/conversations";
 import { listSchedules } from "../api/operator";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -153,6 +154,37 @@ describe("ConversationChannel thread controls", () => {
     if (component) unmount(component);
     component = undefined;
     document.body.replaceChildren();
+  });
+
+  it.each([null, "branch-1"])("downloads the whole saved thread from Session actions (%s)", async (thread) => {
+    const messages = Array.from({ length: 501 }, (_, i) => ({
+      role: "assistant" as const, content: "Reply " + i, timestamp: "2026-12-26T12:00:00Z",
+    }));
+    const main = vi.spyOn(conversations, "getConversation").mockResolvedValue(makeConversationDetail({ messages }));
+    const branch = vi.spyOn(conversations, "getThread").mockResolvedValue({
+      id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages,
+    });
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+    const save = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      save(this.download);
+    });
+    const create = vi.fn((_blob: Blob) => "blob:test");
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = create; });
+    component = mountChannel(makeConversationStore([makeBranch()], thread));
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Download transcript…")!.click());
+    const boxes = [...document.querySelectorAll<HTMLInputElement>('dialog input[type="checkbox"]')];
+    expect(boxes.map(box => box.checked)).toEqual([true, false, false, false]);
+    buttonWithText("Download")!.click();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith("session-" + (thread ?? "conv-1") + ".md"));
+    expect(main).toHaveBeenCalledTimes(thread ? 0 : 1);
+    expect(branch).toHaveBeenCalledTimes(thread ? 1 : 0);
+    const text = await create.mock.calls[0][0].text();
+    expect(text).toContain(thread ? "Branch 1" : "Main thread");
+    expect(text).toContain("Reply 0\n");
+    expect(text).toContain("Reply 500\n");
   });
 
   it("shows no thread switcher while the conversation has no branch", () => {

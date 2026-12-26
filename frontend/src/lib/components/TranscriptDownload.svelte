@@ -1,0 +1,124 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { getConversation, getThread } from "../api/conversations";
+  import { transcript, transcriptText, type Transcript } from "../transcript";
+
+  let { sessionId, threadId, branch, onClose }: {
+    sessionId: string;
+    threadId: string | null;
+    branch: string;
+    onClose: () => void;
+  } = $props();
+
+  let dialog: HTMLDialogElement;
+  let format = $state("md");
+  let include = $state({ messages: true, reasoning: false, tools: false, subagents: false });
+  let busy = $state(false);
+  let error = $state("");
+  let worker: Worker | undefined;
+  let cancelled = false;
+
+  onMount(() => {
+    dialog.showModal();
+    return () => {
+      cancelled = true;
+      worker?.terminate();
+    };
+  });
+
+  function pdf(contents: Transcript): Promise<Blob> {
+    return new Promise((resolve, reject) => {
+      worker = new Worker(new URL("../transcript-pdf.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = ({ data }) => data instanceof Blob ? resolve(data) : reject();
+      worker.onerror = reject;
+      worker.postMessage(contents);
+    });
+  }
+
+  async function download() {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      const record = threadId ? await getThread(threadId) : await getConversation(sessionId);
+      if (cancelled) return;
+      const contents = transcript("Session transcript · " + branch, record.messages, include);
+      if (!contents.entries.length) {
+        error = "Nothing saved in this thread matches your choices.";
+        return;
+      }
+      const blob = format === "pdf" ? await pdf(contents)
+        : new Blob([transcriptText(contents, format === "md")], {
+            type: format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8",
+          });
+      if (cancelled) return;
+      const link = document.createElement("a");
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      link.download = "session-" + (threadId ?? sessionId) + "." + format;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      dialog.close();
+    } catch {
+      error = "Could not download this transcript. Try again or choose another format.";
+    } finally {
+      worker?.terminate();
+      worker = undefined;
+      busy = false;
+    }
+  }
+</script>
+
+<dialog class="float" bind:this={dialog} aria-labelledby="transcript-heading" onclose={onClose}>
+  <h2 id="transcript-heading">Download transcript</h2>
+  <p>{branch} · Saved messages only. Pictures are marked in the text.</p>
+  <fieldset disabled={busy}>
+    <label>Format
+      <select class="input" bind:value={format}>
+        <option value="md">Markdown</option>
+        <option value="pdf">PDF</option>
+        <option value="txt">Plain text</option>
+      </select>
+    </label>
+    {#if format === "pdf"}
+      <p>Some scripts and emoji may be missing in the PDF. Markdown and plain text keep every character.</p>
+    {/if}
+    <details>
+      <summary>Customise what to include</summary>
+      <label><input type="checkbox" bind:checked={include.messages} /> Your messages and replies</label>
+      <label><input type="checkbox" bind:checked={include.reasoning} /> Reasoning</label>
+      <label><input type="checkbox" bind:checked={include.tools} /> Tool calls and results</label>
+      <label><input type="checkbox" bind:checked={include.subagents} /> Subagent requests and answers in this thread</label>
+    </details>
+  </fieldset>
+  {#if error}<p role="alert">{error}</p>{/if}
+  {#if busy}<p role="status">Preparing your transcript…</p>{/if}
+  <div class="actions">
+    <button class="btn quiet" type="button" onclick={() => dialog.close()}>Cancel</button>
+    <button class="btn primary" type="button" disabled={busy || !Object.values(include).some(Boolean)} onclick={download}>Download</button>
+  </div>
+</dialog>
+
+<style>
+  dialog {
+    margin: auto;
+    padding: var(--space-5);
+    width: min(27rem, 92vw);
+    color: var(--ink);
+  }
+
+  dialog::backdrop { background: var(--scrim); }
+  h2 { font-size: var(--font-title-2); }
+  p { color: var(--ink-soft); font-size: var(--font-body-sm); margin-top: var(--space-2); }
+  [role="alert"] { color: var(--error); }
+  fieldset { border: 0; min-width: 0; }
+  label, .actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    margin-top: var(--space-3);
+  }
+
+  summary { cursor: pointer; margin-top: var(--space-4); }
+  .actions { justify-content: end; margin-top: var(--space-5); }
+</style>

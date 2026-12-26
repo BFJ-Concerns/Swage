@@ -1,9 +1,6 @@
 // @vitest-environment node
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { fork } from "node:child_process";
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { once } from "node:events";
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
