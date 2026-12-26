@@ -179,6 +179,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export SavePluginSettingsSection");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::WebActionModules::export_all(&cfg).expect("export web action modules");
     client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
     client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
         .expect("export offered reply control request");

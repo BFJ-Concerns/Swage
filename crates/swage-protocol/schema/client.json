@@ -16327,6 +16327,21 @@
       "x-settings-panel": "voice",
       "x-settings-save-route": "general"
     },
+    "WebActionModules": {
+      "description": "Replacements selected for this conversation, by web action name.\nEach value is a base64 WebAssembly module. An absent name uses the\nbuilt-in action. Action inputs and results stay in the browser.",
+      "properties": {
+        "modules": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "modules"
+      ],
+      "type": "object"
+    },
     "WorkerIsolation": {
       "description": "Runtime-managed isolation requested for a dispatched worker.",
       "enum": [
@@ -20166,6 +20181,9 @@
     "voice_capabilities": {
       "$ref": "#/$defs/VoiceCapabilitiesResponse"
     },
+    "web_action_modules": {
+      "$ref": "#/$defs/WebActionModules"
+    },
     "worker_isolation": {
       "$ref": "#/$defs/WorkerIsolation"
     },
@@ -20320,6 +20338,7 @@
     "plugin_settings_query",
     "save_plugin_settings_section",
     "plugin_settings_section_values",
+    "web_action_modules",
     "reply_control_offers",
     "invoke_offered_reply_control",
     "invoke_reply_control",

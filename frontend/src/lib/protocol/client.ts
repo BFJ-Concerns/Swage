@@ -127,6 +127,7 @@ import type { TurnPollResponse } from "./TurnPollResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
+import type { WebActionModules } from "./WebActionModules";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
@@ -543,6 +544,11 @@ export async function savePluginSettingsSection(name: string, section: string, b
   if (key != null) query.set("key", key);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`, body);
+}
+
+/** Select and record web action replacements for this conversation. */
+export async function selectWebActions(id: string): Promise<WebActionModules> {
+  return request<WebActionModules>("POST", `/api/conversations/${encodeURIComponent(id)}/web-actions`);
 }
 
 /** List the reply controls offered to this conversation. */
