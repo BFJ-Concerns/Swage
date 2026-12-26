@@ -19,6 +19,7 @@
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
+  import { ApiError } from "../api/error";
   import type { SurfacesStore } from "../stores/surfaces";
   import { NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
   import type { LibrarySave, Writing } from "../stores/surface-drafts";
@@ -205,8 +206,11 @@
     return DOMPurify.sanitize(raw);
   }
 
+  // Why something was refused, in the gateway's words. A request that got
+  // no answer fails in the browser's ("Failed to fetch"), which say nothing
+  // of what the person was doing: `otherwise` says that.
   function said(error: unknown, otherwise: string): string {
-    return error instanceof Error ? error.message : otherwise;
+    return error instanceof ApiError ? error.message : otherwise;
   }
 
   // A change the gateway refused can mean the surface is not as it is shown

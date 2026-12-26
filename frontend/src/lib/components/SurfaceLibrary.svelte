@@ -16,6 +16,7 @@
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import { ApiError } from "../api/error";
   import { deleteLibraryEntry, updateLibraryEntry } from "../api/surfaces";
   import { momentWords } from "../schedule-words";
   import Icon from "./Icon.svelte";
@@ -38,6 +39,13 @@
   }
 
   let { store, sessionId, topics = [], generalName = "General", onClose, onSurfaceAdded }: Props = $props();
+
+  // Why something was refused, in the gateway's words. A request that got
+  // no answer fails in the browser's ("Failed to fetch"), which say nothing
+  // of what the person was doing: `otherwise` says that.
+  function said(error: unknown, otherwise: string): string {
+    return error instanceof ApiError ? error.message : otherwise;
+  }
 
   function originName(topicId: string | undefined): string {
     if (!topicId) return generalName;
@@ -96,7 +104,7 @@
       void store.openSurface(surface);
       onSurfaceAdded?.(surface.id);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not add surface to session.";
+      error = said(err, "Could not add this surface to the session.");
     } finally {
       busyEntryId = null;
     }
@@ -142,7 +150,7 @@
         tags: tagsChanged ? tags : undefined,
       });
     } catch (err) {
-      changeEdit(entryId, { saving: false, error: err instanceof Error ? err.message : "Could not save change." });
+      changeEdit(entryId, { saving: false, error: said(err, "Could not save this change.") });
       return;
     }
     const held = store.drafts.entries.all[entryId];
@@ -171,7 +179,7 @@
       store.drafts.entries.close(entryId);
       await store.refreshLibrary();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not remove surface from library.";
+      error = said(err, "Could not remove this surface from the library.");
     } finally {
       busyEntryId = null;
       pendingRemove = null;

@@ -17,6 +17,7 @@ import { createConversationStore } from "../stores/conversations";
 import * as conversationApi from "../api/conversations";
 import * as pluginApi from "../api/plugins";
 import * as surfacesApi from "../api/surfaces";
+import { ApiError } from "../api/error";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { SurfacesStore } from "../stores/surfaces";
@@ -102,6 +103,11 @@ function button(label: string, within: ParentNode = document): HTMLButtonElement
     );
   if (!(found instanceof HTMLButtonElement)) throw new Error(`no "${label}" button`);
   return found;
+}
+
+/** A change the gateway answered with a refusal, in its own words. */
+function refusal(message: string): ApiError {
+  return new ApiError(409, "conflict", message);
 }
 
 async function settled(): Promise<void> {
@@ -215,7 +221,7 @@ describe("SurfacesPane module controls", () => {
     submit.click();
     flushSync();
     expect(submit.disabled).toBe(true);
-    pending.reject(new Error("This template is unavailable"));
+    pending.reject(refusal("This template is unavailable"));
     await settled();
     expect(form.querySelector('[role="alert"]')?.textContent).toBe("This template is unavailable");
     expect(title.value).toBe("Monday");
@@ -370,7 +376,7 @@ describe("SurfacesPane module controls", () => {
 
   it("keeps an edit the gateway refused, says why beside it, and reads the surface again", async () => {
     const store = fakeStore(surface([module("m-1", "# Gone soon", 0)]));
-    store.writeModule.mockRejectedValueOnce(new Error("no module m-1 on surface"));
+    store.writeModule.mockRejectedValueOnce(refusal("no module m-1 on surface"));
     component = mount(SurfacesPane, {
       target: document.body,
       props: { store, sessionId: SESSION_ID },
@@ -394,7 +400,7 @@ describe("SurfacesPane module controls", () => {
 
     button("Cancel", article).click();
     flushSync();
-    store.deleteModule.mockRejectedValueOnce(new Error("surface belongs to another session"));
+    store.deleteModule.mockRejectedValueOnce(refusal("surface belongs to another session"));
     button("Delete module").click();
     await settled();
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("another session");
@@ -747,7 +753,7 @@ describe("surface workspace corrections", () => {
     ];
     const initial = surface([plan]);
     const store = fakeStore(initial);
-    const failure = new Error(`${operation} temporarily unavailable`);
+    const failure = refusal(`${operation} temporarily unavailable`);
     if (operation === "rename") store.renameSurface.mockRejectedValueOnce(failure);
     else store.resolveAnnotation.mockRejectedValueOnce(failure);
     store.openSurface.mockImplementationOnce(async () => {
@@ -788,7 +794,7 @@ describe("surface workspace corrections", () => {
   it("preserves an open note draft after a failed checklist toggle", async () => {
     const initial = surface([module("m", "- [ ] Draft approved by Maya", 0)]);
     const store = fakeStore(initial);
-    store.writeModule.mockRejectedValueOnce(new Error("Checklist save unavailable"));
+    store.writeModule.mockRejectedValueOnce(refusal("Checklist save unavailable"));
     store.openSurface.mockImplementationOnce(async () => { store.setActive({ ...initial }); });
     show(store);
     button("Add note").click(); await settled();
@@ -809,7 +815,7 @@ describe("surface workspace corrections", () => {
     plan.annotations = [{ id: "note", module_id: "m", body: "Act on this", tags: [], author: "gateway", created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z" }];
     const store = fakeStore(surface([plan]));
     const mutation = operation === "rename" ? store.renameSurface : store.resolveAnnotation;
-    mutation.mockRejectedValueOnce(new Error("The change was not applied."));
+    mutation.mockRejectedValueOnce(refusal("The change was not applied."));
     show(store);
     if (operation === "rename") { button("Rename surface").click(); await settled(); }
     const submit = () => button(operation === "rename" ? "Save title" : "Resolve").click();
@@ -1016,7 +1022,7 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
 
   it("says a save to the library was refused, beside the form as it was filled in", async () => {
     const store = fakeStore(surface([]));
-    store.saveToLibrary.mockRejectedValueOnce(new Error("The library refused this name"));
+    store.saveToLibrary.mockRejectedValueOnce(refusal("The library refused this name"));
     show(store);
     button("Save to library").click();
     flushSync();
@@ -1041,7 +1047,7 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
 
   it("keeps a note that could not be saved in its box, with the reason beside it", async () => {
     const store = fakeStore(surface([module("m", "# Plan", 0)]));
-    store.annotate.mockRejectedValueOnce(new Error("Notes are unavailable"));
+    store.annotate.mockRejectedValueOnce(refusal("Notes are unavailable"));
     show(store);
     button("Add note").click();
     await settled();
@@ -1059,11 +1065,25 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
+  it("says what could not be saved when the gateway gave no answer, in place of the browser's words", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    store.annotate.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    show(store);
+    button("Add note").click();
+    await settled();
+    type(field("Note on this module")!, "Check the dates");
+    button("Save note").click();
+    await settled();
+
+    expect(field("Note on this module")?.value).toBe("Check the dates");
+    expect(document.querySelector('article.module [role="alert"]')?.textContent).toBe("Could not save this note.");
+  });
+
   it("keeps a rewording that could not be saved, with the reason beside it", async () => {
     const plan = module("m", "# Plan", 0);
     plan.annotations = [{ id: "note", module_id: "m", body: "Act on this", tags: ["plan"], author: "user", created_at: at, updated_at: at }];
     const store = fakeStore(surface([plan]));
-    store.updateAnnotation.mockRejectedValueOnce(new Error("Notes are unavailable"));
+    store.updateAnnotation.mockRejectedValueOnce(refusal("Notes are unavailable"));
     show(store);
     button("Edit", document.querySelector(".annotation-actions")!).click();
     await settled();
@@ -1322,7 +1342,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("keeps the edit open and says why when the change is refused", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("no library entry with id saved"));
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(refusal("no library entry with id saved"));
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
     type("Tags to add", "planning");
@@ -1452,7 +1472,7 @@ describe("changing a library entry from the library page", () => {
   });
 
   it("says a refused change in the form it was made in, and nowhere else", async () => {
-    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("The library refused this name"));
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(refusal("The library refused this name"));
     onTestFinished(() => update.mockRestore());
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [entry("first", "Plan"), entry("second", "Rota")] });
@@ -1467,6 +1487,22 @@ describe("changing a library entry from the library page", () => {
     expect(Array.from(document.querySelectorAll('[role="alert"]'), (alert) => alert.textContent)).toEqual(["The library refused this name"]);
     expect(editForm("Rota")!.querySelector('[role="alert"]')).not.toBeNull();
     expect(typed(editForm("Rota"), "Entry name")).toBe("Plan");
+  });
+
+  it("says a change could not be saved when the gateway gave no answer, and keeps it", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new TypeError("Failed to fetch"));
+    onTestFinished(() => update.mockRestore());
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan")] });
+    showLibrary(store);
+    button("Edit", row("Plan")).click();
+    flushSync();
+    typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
+    button("Save", editForm("Plan")!).click();
+    await settled();
+
+    expect(editForm("Plan")!.querySelector('[role="alert"]')?.textContent).toBe("Could not save this change.");
+    expect(typed(editForm("Plan"), "Entry description")).toBe("A plan for the north");
   });
 
   it("has a change waiting when the person leaves the library and comes back", () => {
