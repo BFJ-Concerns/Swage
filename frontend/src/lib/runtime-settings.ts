@@ -81,7 +81,7 @@ export const searchProviders = settingsControls
 // no words here is shown as it is declared.
 const CHOICE_WORDS: Record<string, Record<string, string>> = {
   "hitl.timeout_policy": {
-    reject: "Refuse the request and carry on",
+    reject: "Deny request and continue",
     interrupt: "Stop the turn",
   },
 };

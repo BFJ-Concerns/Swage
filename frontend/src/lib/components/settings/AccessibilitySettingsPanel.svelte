@@ -33,8 +33,8 @@
     preferences = { ...preferences, ...change };
     failure = null;
     saveDisplayPreferences(change).catch((error: unknown) => {
-      failure = `Applied in this browser only; the gateway did not keep it: ${
-        error instanceof Error ? error.message : "it could not be reached"
+      failure = `Applied in this browser only; could not save to the gateway: ${
+        error instanceof Error ? error.message : "gateway unreachable"
       }`;
     });
   }
@@ -89,7 +89,7 @@
   <h2>Movement</h2>
   <div class="setting">
     <div class="setting-text" id="a11y-motion">Movement
-      <small>Off stops everything that moves: the background pattern, surfaces that follow the pointer, and the pulse on running work. Nothing you need is shown by movement alone.</small>
+      <small>Off stops animations: the background pattern, pointer-tracking surfaces, and running-work pulses.</small>
     </div>
     <div class="setting-control">
       {@render choice("motion", "a11y-motion", [
@@ -143,12 +143,12 @@
   </div>
   <div class="setting">
     <div class="setting-text" id="a11y-links">Links
-      <small>Always underlined marks a link by more than its colour.</small>
+      <small>Marks links with an underline, not colour alone.</small>
     </div>
     <div class="setting-control">
       {@render choice("link_underlines", "a11y-links", [
-        { value: "on-hover", label: "Underlined under the pointer" },
-        { value: "always", label: "Always underlined" },
+        { value: "on-hover", label: "Underline on hover" },
+        { value: "always", label: "Always underline" },
       ])}
     </div>
   </div>
@@ -190,7 +190,7 @@
 
 <section class="settings-group">
   <div class="setting">
-    <div class="setting-text">Reset<small>Puts every setting on this page back to how it started.</small></div>
+    <div class="setting-text">Reset<small>Restore default accessibility settings.</small></div>
     <div class="setting-control">
       <button type="button" class="btn" disabled={!changed} onclick={reset}>Reset accessibility settings</button>
     </div>

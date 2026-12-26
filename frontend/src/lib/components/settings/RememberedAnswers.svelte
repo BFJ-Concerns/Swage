@@ -87,7 +87,7 @@
           : rememberedForWords(answer.remembered_for, (id) => topicNames.get(id), (id) => sessionNames.get(id))}
         {@const agentsWork = answer.leaves_out?.length ? answer.leaves_out[0] : null}
         {@const leftOut = agentsWork
-          ? `, except in the work of the agent that answered: ${sessionNames.has(agentsWork) ? `the session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and the sessions it started or came from`
+          ? `, except in the work of the agent that answered (${sessionNames.has(agentsWork) ? `the session “${sessionNames.get(agentsWork)}”` : `session ${agentsWork}`} and every other session in the same work tree)`
           : ""}
         {@const description = `${allowedWords(answer.subject)} ${reach}${leftOut}`}
         <li>

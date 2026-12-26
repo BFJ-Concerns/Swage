@@ -76,7 +76,7 @@ test("keeps the Settings save state in view and clear of navigation while a long
   await page.getByRole("button", { name: "Add model", exact: true }).click();
   // The confirmation expires after four seconds. Observe it before the
   // screenshot and scroll, then check the persistent status back at the top.
-  await expect(page.getByRole("status").filter({ hasText: "Saved automatically" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Saved. Changes apply to new turns." })).toBeVisible();
   await expect(saveState).toHaveText("All changes saved");
   await clearOfNavigation(saveState);
   await page.screenshot({ path: testInfo.outputPath("settings-saved.png") });

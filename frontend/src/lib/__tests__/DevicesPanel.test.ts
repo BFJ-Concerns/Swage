@@ -64,13 +64,13 @@ describe("Devices settings", () => {
     const panel = openPanel();
 
     expect(fetchOverview).toHaveBeenCalledTimes(1);
-    expect(panel).toHaveTextContent("Reading the device list…");
-    expect(panel).not.toHaveTextContent("No devices are attached");
+    expect(panel).toHaveTextContent("Loading devices…");
+    expect(panel).not.toHaveTextContent("No devices attached");
 
     response.resolve(overview());
     await vi.waitFor(() => {
-      expect(panel).toHaveTextContent("No devices are attached. An agent works on this machine only.");
-      expect(panel).not.toHaveTextContent("Reading the device list…");
+      expect(panel).toHaveTextContent("No devices attached. Agents work on the gateway machine only.");
+      expect(panel).not.toHaveTextContent("Loading devices…");
     });
   });
 
@@ -110,8 +110,8 @@ describe("Devices settings", () => {
     expect(workshop).toHaveTextContent("Last seen 5m ago");
     expect(spare).toHaveTextContent("Spare machine");
     expect(spare).toHaveTextContent("Not connected");
-    expect(spare).toHaveTextContent("Has not connected yet");
-    expect(spare).toHaveTextContent("Nothing reported until it connects");
+    expect(spare).toHaveTextContent("Not connected since Swage restarted");
+    expect(spare).toHaveTextContent("Unknown until connected");
   });
 
   it("explains how to attach a device from the command line", () => {
@@ -133,14 +133,14 @@ describe("Devices settings", () => {
     const alert = () => panel.querySelector('[role="alert"]');
 
     await vi.waitFor(() => expect(alert()).toHaveTextContent("The gateway is unavailable."));
-    expect(panel).not.toHaveTextContent("Reading the device list…");
-    expect(panel).not.toHaveTextContent("No devices are attached");
+    expect(panel).not.toHaveTextContent("Loading devices…");
+    expect(panel).not.toHaveTextContent("No devices attached");
     const retry = alert()!.querySelector("button")!;
-    expect(retry).toHaveAccessibleName("Try again");
+    expect(retry).toHaveAccessibleName("Reload");
     expect(retry).toBeEnabled();
     retry.click();
     expect(fetchOverview).toHaveBeenCalledTimes(2);
-    await vi.waitFor(() => expect(alert()).toHaveTextContent("The device list could not be read."));
+    await vi.waitFor(() => expect(alert()).toHaveTextContent("Could not load devices."));
 
     alert()!.querySelector("button")!.click();
     expect(fetchOverview).toHaveBeenCalledTimes(3);

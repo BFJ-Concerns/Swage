@@ -30,8 +30,8 @@
     preferences = { ...preferences, ...change };
     failure = null;
     saveDisplayPreferences(change).catch((error: unknown) => {
-      failure = `Applied in this browser only; the gateway did not keep it: ${
-        error instanceof Error ? error.message : "it could not be reached"
+      failure = `Applied in this browser only; could not save to the gateway: ${
+        error instanceof Error ? error.message : "gateway unreachable"
       }`;
     });
   }
@@ -61,7 +61,7 @@
     {
       key: "density",
       label: "Spacing",
-      help: "Compact fits more of a conversation on the screen.",
+      help: "Compact fits more of a session on screen.",
       options: [
         { value: "comfortable", label: "Comfortable" },
         { value: "compact", label: "Compact" },
@@ -70,7 +70,7 @@
     {
       key: "conversation_rendering",
       label: "Replies",
-      help: "Formatted draws headings, lists, tables and code. Plain text shows a reply exactly as it was written.",
+      help: "Formatted renders Markdown (headings, lists, tables, and code). Plain text shows raw text.",
       options: [
         { value: "markdown", label: "Formatted" },
         { value: "plain", label: "Plain text" },
@@ -79,7 +79,7 @@
     {
       key: "message_model_display",
       label: "Model name on messages",
-      help: "Shows which model wrote a reply, or which model each of your messages was sent to as well.",
+      help: "Show the model name on replies, or on every message.",
       options: [
         { value: "off", label: "Hidden" },
         { value: "assistant", label: "On replies" },

@@ -31,7 +31,7 @@
     try {
       inventory = (await listPluginSecrets()).secrets;
     } catch (error) {
-      inventoryError = error instanceof Error ? error.message : "Failed to load held secrets.";
+      inventoryError = error instanceof Error ? error.message : "Could not load secrets.";
     } finally {
       loading = false;
     }
@@ -45,11 +45,11 @@
 </script>
 
 {#if loading}
-  <p role="status">Reading the secrets held…</p>
+  <p role="status">Loading secrets…</p>
 {:else if inventoryError}
-  <p role="alert">{inventoryError} <button type="button" class="text-btn" onclick={loadInventory}>Read them again</button></p>
+  <p role="alert">{inventoryError} <button type="button" class="text-btn" onclick={loadInventory}>Reload</button></p>
 {:else if canGrant && eligible.length === 0}
-  <p>No secret is held that this plugin could be given.</p>
+  <p>No secrets available to grant to this plugin.</p>
 {/if}
 
 <ul>
@@ -57,7 +57,7 @@
     <li>
       <span><code>{secret.name}</code> — {secret.description}</span>
       {#if plugin.profile === "isolate"}
-        <span role="status">{secret.secret_id ? grantLabel(secret.secret_id) : "Not given a secret"}</span>
+        <span role="status">{secret.secret_id ? grantLabel(secret.secret_id) : "Not granted"}</span>
         <div class="controls">
           {#if canGrant && eligible.length}
             <select class="input" aria-label={`Held secret for ${secret.name}`} bind:value={choices[secret.name]} {disabled}>
