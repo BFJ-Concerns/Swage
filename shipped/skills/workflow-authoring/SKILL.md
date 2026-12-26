@@ -305,15 +305,16 @@ the script accepts: at least two distinct strings, or the call throws
 `HoldError` and no decider sees it. It resolves to `{ verdict }`, one of the
 set.
 
-The script names no decider. A hold is answered by an agent: any agent in
+The script names no decider. A hold is answered by the person on the run
+page, or by an agent: any agent in
 the run's topic that holds the `workflow_hold` tool lists the open holds
 (`action: "list"`) and answers one (`action: "answer"`, with the `hold_id`
 and a `verdict`), and an agent in any topic that holds `workflow_question`
 answers one in the person's place. That tool is refused a run the agent's
 own work started, so an agent that starts a run cannot answer it as the
-person. The run page shows an open hold with its question and verdicts and
-takes no answer, so a person who is to decide tells an agent that can
-answer. An answer outside the set is refused and the hold keeps waiting. The
+person. The run page shows an open hold with its question and a control
+for each verdict, so a person who is to decide answers there. An answer
+outside the set is refused and the hold keeps waiting. The
 raise, the answer and each refused answer are in the run record, and
 cancelling the run releases its holds.
 

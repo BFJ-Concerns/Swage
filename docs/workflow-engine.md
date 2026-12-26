@@ -27,7 +27,7 @@ A run progresses through these states:
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
-| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page lists open holds). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
+| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source
 (`POST /api/topics/{id}/workflow-runs`) or a saved script
@@ -602,6 +602,15 @@ letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
 is refused. Calls to the script's `postEvent()` are journalled for replay,
 and the queue assigns events increasing sequence numbers.
 
+A script that asks for a decision this way, as some shipped workflows do,
+posts `decision.needed` with `{ stage, nonce, content, options }` and waits
+for a `decision.answer` event carrying `{ nonce, verdict, note? }`. The run's
+page shows such a question under **Decisions**, beside its holds, with a
+button for each option and a place for a note, and posts the answer for you.
+The script checks that answer itself, so the page shows it as sent until the
+script has read it. A question that needs more than a verdict and a note is
+answered by posting the event yourself or by asking an agent.
+
 ### Wake-gate evaluation
 
 `gate({ criteria, model? })` evaluates accumulated pending events against the
@@ -654,14 +663,20 @@ nothing else in it is live (see [Parking conditions](#parking-conditions)).
 The script names the question and the verdicts it accepts, at least two
 distinct strings; a hold with fewer is refused when it is raised.
 
-To answer one yourself, send the hold's ID and one of its verdicts. The run
-page shows the question and the verdicts but takes no answer, and
-`GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`:
+To answer one yourself, open the run's page. Under **Decisions** it shows the
+question with a button for each verdict and a place for a note, and once the
+hold is answered it shows the verdict, the note and who gave them. The card
+for the run in the conversation that started it reads *Waiting for a
+decision* while one is open.
+
+The same answer can be sent over HTTP, with the hold's ID and one of its
+verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
+and `note` is optional:
 
 ```sh
 curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
   -H 'Content-Type: application/json' \
-  -d '{"hold_id": "<hold-id>", "verdict": "approve"}'
+  -d '{"hold_id": "<hold-id>", "verdict": "approve", "note": "after the release"}'
 ```
 
 An agent can answer with one of two tools:
@@ -677,7 +692,9 @@ The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 
 An answer outside the set is refused with feedback and the hold keeps waiting.
-The run resumes with `{ verdict }`; cancelling the run releases its holds. The
+The run resumes with `{ verdict, note }`, where `note` is what the answerer
+wrote beside the verdict and `null` where they wrote nothing; cancelling the
+run releases its holds. The
 raise and the answer are journalled, each refused answer is kept on the hold's
 record with its feedback and source, and a replayed `hold` returns its recorded
 verdict. With `awaitEvent` the script has to judge the reply itself; with a
@@ -768,7 +785,15 @@ the response, and `journal` lists the run's journal entries, each with its
 `failed_call.seq`) is the call that failed; its call detail (see
 [Run detail](#run-detail)) gives the worker's dispatch, attempts and
 settlement. The web UI's run page shows the handover under *Handover*, with a
-link to the failed worker's conversation.
+link to the failed worker's conversation. The card for the run in the
+conversation that started it reads *Failed*.
+
+A failed run has ended and is not carried on from the call it failed in:
+starting the workflow again does its work from the beginning. What its
+workers finished stays on the run page, each answer drawn as the Markdown it
+is. A run in the `interrupted` state is a different case: the gateway
+stopped under it, and where the gateway has not relaunched it by itself the
+run page offers **Resume run**.
 
 ### The handover record
 

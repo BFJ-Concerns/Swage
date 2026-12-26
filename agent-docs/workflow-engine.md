@@ -811,6 +811,16 @@ takes that topic as its scope and answers a run outside it as not found.
 `POST /api/workflow-runs/{id}/events`, in the person's place
 (`stand_in::refuse_own_run`).
 
+The run page reads one event convention (`workflow-decisions.ts`): a
+`decision.needed` event the script itself posted, whose payload is
+`{ stage, nonce, content, options }`, is shown under *Decisions* beside the
+run's holds, and choosing an option posts `decision.answer` with
+`WorkflowDecisionEventPayload`'s `{ nonce, verdict, note? }`. The page counts
+the question answered once an `await_event` entry records a
+`decision.answer` with that nonce and an offered verdict, which is what the
+shipped scripts accept. The card a conversation draws for a run
+(`WorkflowRunStanding.svelte`) reads the same module for how the run stands.
+
 ### Awaiting events
 
 `awaitEvent({ kinds })` waits — parking the run, holding no process, when
@@ -829,15 +839,19 @@ run must wait on is a hold (below), which validates the answer.
 the park guard admits it. The script names
 the question and the verdicts it accepts — at least two distinct strings; a
 hold with fewer is refused at raise and never reaches a decider. The hold is
-registered on the run: the run page shows it and takes no answer, and an
+registered on the run: the run page shows it under *Decisions* with a control
+for each verdict and a field for a note, and shows the answer once it is
+given (`WorkflowRunView.svelte`, reading `workflow-decisions.ts`); an
 agent granted the `workflow_hold` tool lists the open holds in its topic
 (`action: "list"`) and answers one (`action: "answer"` with the `hold_id` and a `verdict` from
 the set), the answering session recorded; the script names no decider.
 `POST /api/workflow-runs/{id}/holds` (`workflow/hold.rs::answer_hold`)
 answers one in any topic, for the person's client and for an agent granted
-`workflow_question`. An
+`workflow_question`, and takes an optional `note`, kept in
+`workflow_run_holds.answer_note`. An
 answer outside the set is refused with feedback and the hold keeps waiting.
-The run resumes with `{ verdict }`; cancelling the run releases its holds.
+The run resumes with `{ verdict, note }`, `note` being `null` where none was
+given; cancelling the run releases its holds.
 The raise and the answer are journalled (the `hold` entry, settled by the
 waiting run); each refused answer is stored in
 `workflow_run_hold_rejections` and shown in the hold projection's
