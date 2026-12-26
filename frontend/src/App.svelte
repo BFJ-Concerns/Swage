@@ -621,7 +621,7 @@
 
   function tellDeletionOutcome(deleted: "session" | "topic", answer: DeletionAnswer): void {
     const lines = deletionOutcome(deleted, answer);
-    if (lines.length > 0) deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
+    deletionNotices.push({ id: ++deletionNoticeCount, deleted, lines });
   }
 
   // Nothing runs, waits for an answer or is followed here in a session that
@@ -1335,7 +1335,8 @@
   }
 
   /* Notices sit at the top of the viewport so they never cover the message
-     box or its controls, including on phone screens. */
+     box or its controls, including on phone screens. Several can outgrow
+     that space together, even if each fits, so the stack scrolls. */
   .toasts {
     position: fixed;
     top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
@@ -1345,9 +1346,10 @@
     display: grid;
     gap: var(--space-2);
     width: min(34rem, calc(100vw - 2rem));
+    grid-auto-rows: max-content;
     max-height: min(40vh, 20rem);
     overflow-y: auto;
-    pointer-events: none;
+    overscroll-behavior: contain;
   }
 
   .toast {
@@ -1357,7 +1359,14 @@
     padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
     border-left: 2px solid var(--error);
     font-size: var(--font-body-sm);
-    pointer-events: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .toast .icon-btn {
+    position: sticky;
+    top: var(--space-2);
+    align-self: flex-start;
+    flex-shrink: 0;
   }
 
   .toast span,
@@ -1374,6 +1383,5 @@
   .toast-text {
     display: grid;
     gap: var(--space-1);
-    overflow-wrap: anywhere;
   }
 </style>
