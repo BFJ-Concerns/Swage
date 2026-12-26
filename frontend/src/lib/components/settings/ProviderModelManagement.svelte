@@ -257,7 +257,7 @@
     const levels = choices.levels.filter(level => level !== "off").map(level => effortLabels[level]);
     const control = choices.switch_on ? "On or off" : levels.length
       ? `${levels.join(", ")} · ${choices.levels.includes("off") ? "Can switch off" : "Cannot switch off"}`
-      : "No effort setting";
+      : choices.levels.includes("off") ? "Can switch off only" : "No effort setting · Cannot switch off";
     return `${control} (${source})`;
   }
 
@@ -508,7 +508,7 @@
                 <small>
                   {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
                     {@const served = modelEffortChoices[modelKey]?.served_default}
-                    {served ? `Swage sends ${effortLabels[served]} instead.` : efforts.length ? "Swage uses the nearest supported effort." : "Swage sends no effort setting."}
+                    {served ? `Swage sends ${effortLabels[served]} instead.` : efforts.some(level => level !== "off") ? "Swage uses the nearest supported effort." : "Swage sends no effort setting."}
                   {:else if !model.default_effort && !choices.listed_default}
                     Swage sends no effort setting. The model chooses how much to reason.
                   {:else}

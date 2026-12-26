@@ -113,6 +113,7 @@ struct InForce {
     /// Set where the model's reasoning only switches on or off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     effort_switches_reasoning: bool,
+    effort_levels: Vec<Effort>,
     reasoning_replay: ReasoningReplay,
     reasoning_replay_source: CapabilitySource,
     accepts_supplied_reasoning: bool,
@@ -192,7 +193,7 @@ impl InForce {
         let served_effort = entry.served_effort(&protocol);
         let (default_effort, default_effort_source) =
             served_default_effort(entry.default_effort_in_force(&protocol), &served_effort);
-        let effort_switches_reasoning = served_effort.choices().switch_on.is_some();
+        let choices = served_effort.choices();
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
         let drops = entry.drops_earlier_reasoning(&protocol);
@@ -208,7 +209,8 @@ impl InForce {
             output_limit_source,
             default_effort,
             default_effort_source,
-            effort_switches_reasoning,
+            effort_switches_reasoning: choices.switch_on.is_some(),
+            effort_levels: choices.levels,
             reasoning_replay: replay.value,
             reasoning_replay_source: replay.source,
             accepts_supplied_reasoning: accepts.answer,
@@ -580,6 +582,12 @@ mod tests {
     /// A gateway whose Settings hold one provider serving one model, and the
     /// context a turn of one session would hand the tool.
     async fn configured_session() -> (GatewayToolContext, AppState, Uuid, SwageHomeGuard) {
+        configured_session_on("openai").await
+    }
+
+    async fn configured_session_on(
+        protocol: &str,
+    ) -> (GatewayToolContext, AppState, Uuid, SwageHomeGuard) {
         let home = SwageHomeGuard::new();
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let general = storage.general_scope().await.unwrap();
@@ -599,7 +607,7 @@ mod tests {
         let document = serde_json::from_value(json!({
             "default_provider": "local",
             "providers": {
-                "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
+                "local": {"protocol": protocol, "base_url": "http://127.0.0.1:65535/v1"},
                 "other": {"protocol": "openai", "base_url": "https://fixture-user:fixture-password@127.0.0.1:65534/v1?token=fixture-token", "api_key_env": "SWAGE_TEST_OTHER_KEY"}
             },
             "default_model": "local:fast",
@@ -638,6 +646,47 @@ mod tests {
             .into_iter()
             .filter(|event| event.entity_kind == NAME && event.metadata["source"] == NAME)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_only_accepts_off_and_clears_without_promising_on() {
+        let (context, _, _, _home) = configured_session_on("anthropic").await;
+        let change = |control: Value, default: Value| {
+            json!({
+                "action":"update","provider":"local","model":"local:plain",
+                "effort":control, "default_effort":default
+            })
+        };
+        let control = json!({"control":"off_only"});
+        assert!(
+            ModelProviderTool
+                .execute(change(control.clone(), json!("high")), &context)
+                .await
+                .is_err()
+        );
+        let changed = ModelProviderTool
+            .execute(change(control.clone(), json!("off")), &context)
+            .await
+            .unwrap();
+        let listed = ModelProviderTool
+            .execute(json!({"action":"list"}), &context)
+            .await
+            .unwrap();
+        for row in [
+            &changed,
+            &listed["providers"]["local"]["models"]["local:plain"],
+        ] {
+            assert_eq!(row["effort"], control);
+            assert_eq!(row["effort_levels"], json!(["off"]));
+            assert!(row.get("effort_switches_reasoning").is_none());
+            assert_eq!(row["default_effort"], "off");
+        }
+        let cleared = ModelProviderTool
+            .execute(change(Value::Null, Value::Null), &context)
+            .await
+            .unwrap();
+        assert_eq!(cleared["effort"], Value::Null);
+        assert_eq!(cleared["default_effort"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]

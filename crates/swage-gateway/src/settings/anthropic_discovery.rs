@@ -32,33 +32,37 @@ impl Model {
         };
         // Anthropic lists each level separately. Absence of the optional
         // xhigh field is not permission to offer it.
-        let effort = match supported("/effort/supported") {
-            Some(false) => Some(EffortCapability::None),
-            Some(true) => {
-                let levels: Vec<_> = Effort::ALL
-                    .into_iter()
-                    .filter(|level| {
-                        *level != Effort::Off
-                            && supported(&format!("/effort/{}/supported", level.as_str()))
-                                == Some(true)
-                    })
-                    .collect();
-                (!levels.is_empty()).then(|| EffortCapability::Levels {
-                    levels,
-                    can_disable: supported("/thinking/types/disabled/supported").unwrap_or_else(
-                        || {
-                            matches!(
-                                swage_config::effort_control::anthropic_effort_capability(&self.id),
-                                Some(EffortCapability::Levels {
-                                    can_disable: true,
-                                    ..
-                                })
-                            )
-                        },
-                    ),
-                })
+        let disabled = supported("/thinking/types/disabled/supported");
+        let named = supported("/effort/supported");
+        let levels: Vec<_> = Effort::ALL
+            .into_iter()
+            .filter(|level| {
+                named == Some(true)
+                    && *level != Effort::Off
+                    && supported(&format!("/effort/{}/supported", level.as_str())) == Some(true)
+            })
+            .collect();
+        // Disabled is a separate thinking mode. It promises neither an
+        // explicit On mode nor any particular depth of reasoning.
+        let effort = if levels.is_empty() {
+            match disabled {
+                Some(true) => Some(EffortCapability::OffOnly),
+                Some(false) => Some(EffortCapability::None),
+                None => named.map(|_| EffortCapability::None),
             }
-            None => None,
+        } else {
+            Some(EffortCapability::Levels {
+                levels,
+                can_disable: disabled.unwrap_or_else(|| {
+                    matches!(
+                        swage_config::effort_control::anthropic_effort_capability(&self.id),
+                        Some(EffortCapability::Levels {
+                            can_disable: true,
+                            ..
+                        })
+                    )
+                }),
+            })
         };
         super::model_listing::read_swage_block(
             self.swage.as_ref(),
@@ -142,8 +146,37 @@ fn anthropic_lists_each_level_and_thinking_off_separately() {
         model.listed().effort.unwrap().levels_served_as_asked(),
         [Effort::Off, Effort::High]
     );
-    model.capabilities["effort"]["supported"] = false.into();
+    for effort in [
+        serde_json::json!({"supported":false}),
+        serde_json::json!({"supported":true,"unknown":{"supported":true}}),
+        serde_json::Value::Null,
+    ] {
+        model.capabilities["effort"] = effort;
+        for disabled in [true, false] {
+            model.capabilities["thinking"]["types"]["disabled"]["supported"] = disabled.into();
+            let listed = model.listed();
+            assert_eq!(listed.reasons, Some(true));
+            let control = listed.effort.unwrap();
+            assert_eq!(
+                control,
+                if disabled {
+                    EffortCapability::OffOnly
+                } else {
+                    EffortCapability::None
+                }
+            );
+            let choices = control.choices();
+            assert!(choices.switch_on.is_none());
+            assert_eq!(choices.serves(Effort::Off), disabled);
+            assert!(!choices.serves(Effort::High));
+        }
+    }
+    model.capabilities["thinking"]["supported"] = false.into();
+    model.capabilities["thinking"]["types"]["disabled"]["supported"] = true.into();
+    assert_eq!(model.listed().reasons, Some(false));
+    model.swage = Some(serde_json::json!({"effort":{"control":"none"}}));
     assert_eq!(model.listed().effort, Some(EffortCapability::None));
+    model.swage = None;
     model.capabilities = serde_json::Value::Null;
     assert!(model.listed().effort.is_none());
 }

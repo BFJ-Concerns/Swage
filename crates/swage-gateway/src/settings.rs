@@ -735,18 +735,18 @@ fn unserved_new_default_efforts(
                 .every_row()
                 .any(|(earlier, model)| earlier == key && model.default_effort == Some(level));
             let protocol = &resolved.providers.entries.get(&row.provider_id)?.protocol;
-            (!unchanged && row.served_effort(protocol) == swage_core::EffortCapability::None).then(
-                || swage_config::ConfigProblem {
-                    file_path: path.to_path_buf(),
-                    field_path: Some(format!("models.entries.{key}.default_effort")),
-                    kind: swage_config::ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "model '{key}' is served no effort control, so no request to it \
+            (!unchanged
+                && swage_core::served_effort_level(level, &row.served_effort(protocol)).is_none())
+            .then(|| swage_config::ConfigProblem {
+                file_path: path.to_path_buf(),
+                field_path: Some(format!("models.entries.{key}.default_effort")),
+                kind: swage_config::ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "no request to model '{key}' \
                              would carry a default effort of {level}; remove the setting"
-                        ),
-                    },
+                    ),
                 },
-            )
+            })
         })
         .collect()
 }

@@ -95,13 +95,15 @@ pub enum EffortCapability {
     /// level, so every level but `off` switches it on at the model's own
     /// depth, and `off` switches it off.
     Switch,
+    /// Only an explicit request to disable reasoning is sent.
+    OffOnly,
     /// The model has no effort control; every intent is omitted.
     None,
 }
 
 impl EffortCapability {
     /// The levels a model serves as asked, lowest first: a level outside the
-    /// list is clamped to another, and an empty list means the model takes no
+    /// list is clamped or omitted, and an empty list means the model takes no
     /// effort setting at all. `off` is in the list where the model can switch
     /// reasoning off. The effort resolver never clamps other levels to it.
     pub fn levels_served_as_asked(&self) -> Vec<Effort> {
@@ -110,7 +112,7 @@ impl EffortCapability {
             // Only `off` reaches a switch as asked. Any other level turns
             // reasoning on at the model's own depth, which is none of the
             // named levels.
-            Self::Switch => return vec![Effort::Off],
+            Self::Switch | Self::OffOnly => return vec![Effort::Off],
             Self::Levels {
                 levels,
                 can_disable,
@@ -150,13 +152,15 @@ impl EffortCapability {
                 served_default: None,
                 change_costs_cache: false,
             },
-            Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
-                levels: self.levels_served_as_asked(),
-                switch_on: None,
-                listed_default: None,
-                served_default: None,
-                change_costs_cache: false,
-            },
+            Self::Levels { .. } | Self::Budget { .. } | Self::OffOnly | Self::None => {
+                EffortChoices {
+                    levels: self.levels_served_as_asked(),
+                    switch_on: None,
+                    listed_default: None,
+                    served_default: None,
+                    change_costs_cache: false,
+                }
+            }
         }
     }
 
@@ -193,7 +197,7 @@ impl EffortCapability {
                 }
                 Ok(())
             }
-            EffortCapability::Switch | EffortCapability::None => Ok(()),
+            EffortCapability::Switch | EffortCapability::OffOnly | EffortCapability::None => Ok(()),
         }
     }
 }
@@ -209,8 +213,8 @@ impl EffortCapability {
 pub struct EffortChoices {
     /// The levels the model is served at as asked, lowest first, `off`
     /// among them where its reasoning can be switched off. With
-    /// `switch_on` unset, a level outside the list is clamped to one in
-    /// it, and an empty list means the model takes no effort setting.
+    /// `switch_on` unset, other levels clamp to a supported reasoning
+    /// level or are omitted if the list is empty or contains only `off`.
     pub levels: Vec<Effort>,
     /// Set where the model takes no level and its reasoning only switches
     /// on or off: the level to write for "on" ([`Effort::SWITCH_ON`]).

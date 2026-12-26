@@ -333,6 +333,19 @@
           "type": "object"
         },
         {
+          "description": "Only an explicit request to disable reasoning is sent.",
+          "properties": {
+            "control": {
+              "const": "off_only",
+              "type": "string"
+            }
+          },
+          "required": [
+            "control"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The model has no effort control; every intent is omitted.",
           "properties": {
             "control": {

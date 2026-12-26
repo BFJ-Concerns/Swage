@@ -198,9 +198,15 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
     let modalities = modality_names(entry.pointer("/architecture/input_modalities"));
     let parameters = strings(entry.get("supported_parameters"));
     let reasoning = entry.get("reasoning");
-    let efforts = reasoning
+    let mut efforts = reasoning
         .map(|reasoning| levels(reasoning.get("supported_efforts")))
         .unwrap_or_default();
+    let can_disable = reasoning
+        .and_then(|r| r.get("mandatory"))
+        .and_then(Value::as_bool)
+        != Some(true);
+    let names_off = efforts.contains(&Effort::Off);
+    efforts.retain(|level| *level != Effort::Off);
     // `architecture.modality` reads `<inputs>-><outputs>`, each joined by
     // `+`, for a listing that gives no list of its own on either side.
     let modality = string(entry.pointer("/architecture/modality"));
@@ -239,21 +245,21 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
         // Reasoning can be switched off unless the listing says it is
         // mandatory.
-        effort: (!efforts.is_empty()).then(|| EffortCapability::Levels {
-            levels: efforts,
-            can_disable: reasoning
-                .and_then(|reasoning| reasoning.get("mandatory"))
-                .and_then(Value::as_bool)
-                != Some(true),
-        }),
+        effort: if !efforts.is_empty() {
+            Some(EffortCapability::Levels {
+                levels: efforts,
+                can_disable,
+            })
+        } else {
+            (names_off && can_disable).then_some(EffortCapability::OffOnly)
+        },
         default_effort: reasoning.and_then(|reasoning| level(reasoning.get("default_effort"))),
         ..ListedCapabilities::default()
     }
 }
 
 /// The levels a listing's list names, in Swage's words. A name Swage has
-/// no level for is left out, and so is `off`, which a listing says through
-/// whether reasoning is mandatory.
+/// no level for is left out.
 fn levels(value: Option<&Value>) -> Vec<Effort> {
     let mut levels = Vec::new();
     let names = match value {
@@ -262,7 +268,7 @@ fn levels(value: Option<&Value>) -> Vec<Effort> {
     };
     for name in names {
         match effort(&name) {
-            Some(Effort::Off) | None => {}
+            None => {}
             Some(level) if !levels.contains(&level) => levels.push(level),
             Some(_) => {}
         }
@@ -533,6 +539,20 @@ mod tests {
             );
             assert_eq!(model.listed.default_effort, Some(Effort::Low));
             assert_eq!(model.listed.supports_tools, Some(false));
+        }
+    }
+
+    #[test]
+    fn an_explicit_off_survives_without_named_levels_unless_reasoning_is_mandatory() {
+        for (mandatory, expected) in [
+            (true, EffortCapability::None),
+            (false, EffortCapability::OffOnly),
+        ] {
+            let model = only(
+                json!({"data":[{"id":"m","supported_parameters":["reasoning"],
+                "reasoning":{"mandatory":mandatory,"supported_efforts":["none","unknown"]}}]}),
+            );
+            assert_eq!(model.listed.effort, Some(expected));
         }
     }
 

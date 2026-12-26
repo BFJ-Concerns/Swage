@@ -803,6 +803,10 @@ impl Protocol {
                 Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
                 EffortCapability::Levels { .. },
             ) => true,
+            (
+                Self::Anthropic | Self::OpenAi | Self::OpenAiResponses | Self::OpenRouter,
+                EffortCapability::OffOnly,
+            ) => true,
             (Self::Google, EffortCapability::Budget { .. }) => true,
             (
                 Self::Codex | Self::Antigravity | Self::ClaudeSubscription,

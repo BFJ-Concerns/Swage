@@ -13,8 +13,8 @@ export type EffortChoices = {
 /**
  * The levels the model is served at as asked, lowest first, `off`
  * among them where its reasoning can be switched off. With
- * `switch_on` unset, a level outside the list is clamped to one in
- * it, and an empty list means the model takes no effort setting.
+ * `switch_on` unset, other levels clamp to a supported reasoning
+ * level or are omitted if the list is empty or contains only `off`.
  */
 levels: Array<Effort>,
 /**

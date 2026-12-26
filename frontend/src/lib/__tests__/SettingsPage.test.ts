@@ -641,6 +641,51 @@ describe("SettingsPage", () => {
     expect(modelSetting("proxy:MixedCase-Model", "Prompt cache after an effort change")).toBeNull();
   });
 
+  it("offers only Off and the model default when the listing names no On mode", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "anthropic";
+    settings.models[key].found = answersOf({
+      effort: { answer: { control: "off_only" }, source: "listing", why: "Listed" },
+    });
+    settings.model_effort_choices[key] = { levels: ["off"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    expect(document.querySelector(".model-facts")!.textContent).toContain("Can switch off only (From listing)");
+    const select = modelSetting(key, "Default effort");
+    expect([...select.options].map(option => option.textContent)).toEqual(["Model default", "Off"]);
+    choose(select, "off");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key].default_effort).toBe("off");
+  });
+
+  it("can override a named control with Off only and clears a conflicting default", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "anthropic";
+    settings.models[key].default_effort = "high";
+    settings.model_effort_choices[key] = { levels: ["high"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    const control = modelSetting(key, "Reasoning control");
+    expect([...control.options].map(option => option.value)).not.toContain("switch");
+    choose(control, "off_only");
+    await flushUi();
+    expect(document.body.textContent).toContain("Applying this clears the saved default effort.");
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.effort).toEqual({ control: "off_only" });
+    expect(saved.default_effort).toBeFalsy();
+  });
+
   it("offers a reasoning switch as off and on, and keeps a level saved for on", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";

@@ -237,7 +237,7 @@ pub(super) fn parameters() -> Value {
                 "description": EFFORT_DESCRIPTION,
                 "oneOf": [
                     {"type": "null"},
-                    {"type": "object", "properties": {"control": {"enum": ["none", "switch"]}},
+                    {"type": "object", "properties": {"control": {"enum": ["none", "switch", "off_only"]}},
                      "required": ["control"], "additionalProperties": false},
                     {"type": "object", "properties": {
                         "control": {"const": "levels"}, "can_disable": {"type": "boolean"},

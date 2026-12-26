@@ -12,6 +12,7 @@
   } = $props();
 
   const installed = $derived(["codex", "antigravity", "claude-subscription"].includes(protocol));
+  const canOfferOffOnly = $derived(!installed && protocol !== "google");
   const canSwitch = $derived(protocol === "plugin" || protocol === "openrouter" ||
     (protocol === "openai" && model.answers?.api?.answer !== "responses" &&
       !!(model.capabilities?.effort_parameters ?? model.listed?.effort_parameters)?.switch));
@@ -31,7 +32,7 @@
     const control = own ?? automatic;
     kind = control?.control ?? "none";
     levels = control?.control === "levels" ? [...control.levels] : [];
-    canDisable = !!(control && "can_disable" in control && control.can_disable);
+    canDisable = control?.control === "off_only" || control?.control === "switch" || !!(control && "can_disable" in control && control.can_disable);
     minimum = control?.control === "budget" ? control.min_tokens : undefined;
     maximum = control?.control === "budget" ? control.max_tokens : undefined;
     editing = true;
@@ -48,9 +49,13 @@
     return { control: kind };
   });
 
+  function clearsDefault(control?: EffortCapability["control"]) {
+    return model.default_effort && (control === "none" || (control === "off_only" && model.default_effort !== "off"));
+  }
+
   function apply(effort: EffortCapability | undefined) {
     model.capabilities = { ...model.capabilities, effort };
-    if (effort?.control === "none") model.default_effort = undefined;
+    if (clearsDefault(effort?.control)) model.default_effort = undefined;
     editing = false;
   }
 </script>
@@ -62,6 +67,7 @@
         <option value="none">No effort setting</option>
         {#if protocol !== "google"}<option value="levels">Named levels</option>{/if}
         {#if protocol === "google" || protocol === "plugin"}<option value="budget">Token budget</option>{/if}
+        {#if canOfferOffOnly}<option value="off_only">Off only</option>{/if}
         {#if canSwitch}<option value="switch">On or off</option>{/if}
       </select>
     </label>
@@ -76,7 +82,7 @@
       <label>Minimum tokens <input class="input" type="number" min="0" bind:value={minimum} /></label>
       <label>Maximum tokens <input class="input" type="number" min="0" bind:value={maximum} /></label>
       {#if !draft}<small>Enter a whole number for each limit. The maximum must be at least the minimum.</small>{/if}
-    {:else if kind === "none" && model.default_effort}
+    {:else if clearsDefault(kind)}
       <small>Applying this clears the saved default effort.</small>
     {/if}
     {#if !installed && (kind === "levels" || kind === "budget")}

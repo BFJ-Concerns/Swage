@@ -890,14 +890,16 @@ pub fn validate_resolved_catalog_references(
         // then sent as none, as the turn's record says, and Settings shows
         // it unavailable.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && model.owner_effort(protocol) == Some(swage_core::EffortCapability::None)
+            && let Some(control) = model.owner_effort(protocol)
+            && control.validate().is_ok()
+            && swage_core::served_effort_level(level, &control).is_none()
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.default_effort")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' sets a default effort of {level}, but its own effort setting gives it no effort control its provider's requests carry, so no request to it would carry one; remove the default effort or change the effort setting"
+                        "model '{model_id}' sets a default effort of {level}, but its own effort setting means no request would carry that default; remove the default effort or change the effort setting"
                     ),
                 },
             ));
@@ -3250,6 +3252,24 @@ offered = false
             },
         );
         validate_resolved_catalog_references(&config, Path::new("config.toml"))
+    }
+
+    #[test]
+    fn off_only_accepts_only_an_off_default() {
+        use swage_core::{Effort, EffortCapability};
+        for level in Effort::ALL {
+            let problems = problems_for_default_effort(
+                crate::Protocol::Anthropic,
+                "model",
+                level,
+                Some(EffortCapability::OffOnly),
+            );
+            assert_eq!(
+                problems.is_empty(),
+                level == Effort::Off,
+                "{level}: {problems:?}"
+            );
+        }
     }
 
     #[test]
