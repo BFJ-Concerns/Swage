@@ -39,14 +39,15 @@ it("finds the point of the page under a point of its picture", () => {
 });
 
 describe("what is sent to a page", () => {
-  const text = (value: string): BrowserPageInput => ({ kind: "text", text: value });
+  const text = (value: string, into?: string): BrowserPageInput => ({ kind: "text", text: value, into });
+  const all = (inputs: BrowserPageInput[]) => ({ done: inputs.length, typed: 0 });
 
   it("goes in order, and together where a request is on its way", async () => {
     const sent: BrowserPageInput[][] = [];
     let release = () => {};
     const queue = new InputQueue((inputs) => {
       sent.push(inputs);
-      return new Promise<void>((resolve) => { release = resolve; });
+      return new Promise((resolve) => { release = () => resolve(all(inputs)); });
     }, vi.fn());
     const first = queue.add(text("a"));
     await vi.waitFor(() => expect(sent).toHaveLength(1));
@@ -66,29 +67,49 @@ describe("what is sent to a page", () => {
   });
 
   it("says when it did not get there, and drops what was to follow it", async () => {
-    const send = vi.fn().mockRejectedValueOnce(new Error("no")).mockResolvedValue(undefined);
+    const send = vi.fn().mockRejectedValueOnce(new Error("no")).mockImplementation(async (inputs) => all(inputs));
     const failed = vi.fn();
     const queue = new InputQueue(send, failed);
-    expect(await queue.add(text("a"))).toBe(false);
+    expect(await queue.add(text("a"))).toEqual([text("a")]);
     expect(failed).toHaveBeenCalledOnce();
-    expect(await queue.add(text("b"))).toBe(true);
+    expect(await queue.add(text("b"))).toEqual([]);
     expect(send).toHaveBeenLastCalledWith([text("b")]);
   });
 
-  it("tells each whether its own inputs got there", async () => {
-    const settle: ((error?: Error) => void)[] = [];
-    const queue = new InputQueue(() => new Promise<void>((resolve, reject) => {
-      settle.push((error) => (error ? reject(error) : resolve()));
-    }), vi.fn());
-    const first = queue.add(text("a"));
-    await vi.waitFor(() => expect(settle).toHaveLength(1));
-    const second = queue.add({ kind: "back" });
-    settle[0]();
-    expect(await first).toBe(true);
-    await vi.waitFor(() => expect(settle).toHaveLength(2));
-    const dropped = queue.add(text("c"));
-    settle[1](new Error("no"));
-    expect(await Promise.all([second, dropped])).toEqual([false, false]);
-    expect(settle).toHaveLength(2);
+  it("gives each back only what the page did not take of its own", async () => {
+    const failed = vi.fn();
+    const send = vi.fn().mockResolvedValue({ done: 1, typed: 5, stopped: "The page showed a message." });
+    const queue = new InputQueue(send, failed);
+    const given = [
+      queue.add({ kind: "back" }), queue.add(text("Ada")), queue.add(text("é🙂l")), queue.add({ kind: "reload" }),
+    ];
+    expect(await Promise.all(given)).toEqual([[], [], [text("l")], [{ kind: "reload" }]]);
+    expect(send).toHaveBeenCalledWith([{ kind: "back" }, text("Adaé🙂l"), { kind: "reload" }]);
+    expect(failed).toHaveBeenCalledExactlyOnceWith("The page showed a message.");
+  });
+
+  it("keeps what is typed for one field out of another's", async () => {
+    const send = vi.fn(async (inputs: BrowserPageInput[]) => all(inputs));
+    const queue = new InputQueue(send, vi.fn());
+    void queue.add(text("Ada", "f1"));
+    void queue.add(text("hunter2", "f2"));
+    await queue.add(text("!", "f2"));
+    expect(send).toHaveBeenCalledWith([text("Ada", "f1"), text("hunter2!", "f2")]);
+  });
+
+  it("tells the last first, so that what comes back is put together in order", async () => {
+    let fail = (_error: Error) => {};
+    const send = vi.fn(() => new Promise<never>((_resolve, reject) => { fail = reject; }));
+    const queue = new InputQueue(send, vi.fn());
+    let given = "";
+    const back = (left: BrowserPageInput[]) => { for (const input of left) if (input.kind === "text") given = input.text + given; };
+    const first = queue.add(text("one ")).then(back);
+    await vi.waitFor(() => expect(send).toHaveBeenCalled());
+    const second = queue.add(text("two ")).then(back);
+    const third = queue.add(text("three")).then(back);
+    fail(new Error("no"));
+    await Promise.all([first, second, third]);
+    expect(given).toBe("one two three");
+    expect(send).toHaveBeenCalledOnce();
   });
 });

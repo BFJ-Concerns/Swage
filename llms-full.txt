@@ -5260,6 +5260,27 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
+A page showing a JavaScript dialog (`alert`, `confirm`, `prompt` or the
+`beforeunload` question) answers nothing else until the dialog is answered, so
+the call that met it returns at once with the dialog as its snapshot: an
+`alertdialog` with the dialog's message, a `button` for each answer and, for a
+`prompt`, a `textbox`, each with a `ref`. `click` and `type` on those refs
+answer it, with the effect and the approval those actions always have; `submit`
+on the `textbox` accepts. The result is the page after the answer, or its next
+dialog. Until then `browser_navigate` and any other action are refused before
+they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
+gives it to the person with the page. An address opened from a page that asks
+whether to be left opens once its `Leave` is clicked. The call's audit event
+holds the dialog under `message_box`. `browser/message_box.rs` listens for the
+dialogs of every page and of the windows it opens, for the agent and the
+person alike (`MessageBoxes`): a window's dialog holds up its opener too. A
+dialog is told of once, as it opens, so each window is held before anything in
+it runs until it is listened to (`DevToolsPipe::hold_windows`,
+`ListenedPages::listen_to_windows`). A window that cannot reach its opener
+(`noopener`, as a `target="_blank"` link opens) starts no renderer while it is
+held, so it is not held; a dialog it shows as its document first loads can go
+unheard, and holds up nothing but that window.
+
 `browser_hand_over` raises a `sign_in` question on every preset, and where
 permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
 a snapshot of the page once the person hands it back. It is refused, with
@@ -5284,8 +5305,13 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   waits up to 20 seconds for a view with another stamp. Frames of other
   origins and closed shadow roots are in the picture alone (`parts_missing`).
 - Inputs are pointer, wheel, key and text events, or act on a part by its
-  `reference`. A window the page opens is shown in its place, and a JavaScript
-  dialog is passed on to be answered.
+  `reference`. `text` with `into` types in that field and no other, giving it
+  the cursor where it has lost it. The first input that cannot be done ends
+  the request, and the response tells how far it got: `done` inputs, `typed`
+  characters of the `text` after them, and `stopped`, the reason in words for
+  the person. A window the page opens is shown in its place. A JavaScript
+  dialog of the page or of any of its windows takes the place of the view's
+  picture and parts, and `answer_dialog` names it by its `id`.
 - The person may open any `http` or `https` address except the gateway's own.
   Handing a page back gives its host to the session (`BrowserHost::give_site`):
   every later call of that session's opens it unasked, on every preset and
@@ -5293,8 +5319,12 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   host is forgotten. The address checks still apply, so a private address is
   refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
-  `sign_in` question. Closing without it closes the page and refuses the
-  question. A page not viewed for 30 minutes is closed without finishing.
+  `sign_in` question; with a window of the page's open or a dialog showing it
+  is refused (`validation_error`) and the page stays the person's. Closing
+  without it closes the page and refuses the question. A page not viewed for
+  30 minutes is closed, and the question expires. No other answer allows the
+  question: `approved` on it is refused by every route
+  (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
   `timeout_at` is null meanwhile. It runs on if the browser stops.
@@ -5302,24 +5332,29 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor
   answer for. That world remembers a field once kept, so it stays kept whatever
-  the page makes of it. Kept: a
-  password field, one that was one earlier or that hides its text,
-  `autocomplete` of `one-time-code`, `current-password` or `new-password`, a
-  field for digits or one character with no `autocomplete` purpose, a
+  the page makes of it. Kept: a password field, one that was one earlier or
+  that hides its text, `autocomplete` of `one-time-code`, `current-password`
+  or `new-password`, a field for digits (by `type`, `inputmode` or a `pattern`
+  that takes nothing else) or one character with no `autocomplete` purpose, a
   JavaScript prompt, and anywhere a script cannot find the field, as in a
   frame of another origin. Everything else is read as the page shows it.
-- What is kept is held in memory only: each run of keys, and what the field held whenever the person left off
-  typing in it (`PersonPage::leave_off_typing`), since a correction makes the
-  value none of the runs. When the page is handed back, strings of four
-  characters or more join `SiteGate::typed_secrets`. Fields of those kinds left
-  filled are masked by element, and no screenshot is taken while one is on the
-  page (`PageSession::kept_fields`). A field the same document draws later is
-  masked where it is of those kinds and holds what was typed
-  (`keep_fields_drawn_again`).
+- What is kept is held in memory only: each run of keys, and what the field
+  held whenever the person left off typing in it
+  (`PersonPage::leave_off_typing`), since a correction makes the value none of
+  the runs. A code spread over single-character fields is held as those fields
+  have it together, worked out before each character is typed, since the last
+  may take the page away (`CursorField::boxes`). When the page is handed back,
+  strings of four characters or more join `SiteGate::typed_secrets`. Fields of
+  those kinds left filled are masked by element, and no screenshot is taken
+  while one is on the page (`PageSession::kept_fields`). A field the same
+  document draws later is masked where it is of those kinds and holds what was
+  typed (`keep_fields_drawn_again`).
 - No screenshot is taken for as long as the page is open
   (`PageSession::no_pictures`) once a kept value went into a frame or a
   JavaScript prompt, is shorter than four characters, or went into fields that
-  take fewer.
+  take fewer. A frame that cannot be read keeps a screenshot back only on the
+  document that was handed back; after a secret the agent had entered, on every
+  later one too (`SiteGate::entered_secret`).
 - What the page does to a value itself is not followed: cut, spaced, recased or
   copied to an unmarked field and corrected there, it is read. The person is
   told so beside the button that hands the page back.
@@ -5330,8 +5365,8 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   kept from the agent is recorded where the agent then reads it, in the
   tool's result and the full snapshot's file, as any page's text is.
 - `browser_page_taken` and `browser_page_returned` audit events (entity kind
-  `browser_page`) record the site's origin, whether it was finished and handed
-  back, and how long it was open.
+  `browser_page`) record the site's origin, whether it was finished, handed
+  back or left unused, and how long it was open.
 
 Chromium starts with `--restore-last-session`, which keeps cookies that name
 no end date across a restart; the saved tabs themselves are deleted first

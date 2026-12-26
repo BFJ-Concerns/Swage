@@ -14,6 +14,10 @@
   const input = tag === "INPUT";
   if (!input && tag !== "TEXTAREA" && !element?.isContentEditable) return "kept";
 
+  // Whether `pattern` names digits and nothing else that could be written.
+  const takesDigitsOnly = (pattern) =>
+    /\\d|0-9/.test(pattern) && !/[a-z.]/i.test(pattern.replace(/\\[ds]/g, ""));
+
   const kept = () => {
     if (input && element.type === "password") return true;
     if ((getComputedStyle(element).webkitTextSecurity || "none") !== "none") return true;
@@ -22,11 +26,11 @@
       .filter((purpose) => !["", "on", "off"].includes(purpose));
     const SECRET = ["one-time-code", "current-password", "new-password"];
     if (purposes.some((purpose) => SECRET.includes(purpose))) return true;
-    if (!input || purposes.length > 0) return false;
+    if (purposes.length > 0) return false;
 
     // Digits, or a single character, wanted for a purpose the page does not
     // give, are how many pages ask for a code.
-    const digits = ["number", "tel"].includes(element.type)
+    const digits = (input && (["number", "tel"].includes(element.type) || takesDigitsOnly(element.pattern)))
       || ["numeric", "decimal", "tel"].includes(element.inputMode);
     return digits || element.maxLength === 1;
   };

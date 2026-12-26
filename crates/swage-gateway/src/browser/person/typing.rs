@@ -7,7 +7,7 @@ use chromiumoxide::error::CdpError;
 use chromiumoxide::keys::{KeyDefinition, get_key_definition};
 use chromiumoxide::{Command, Page};
 
-use super::reading::{CursorField, FieldKind};
+use super::reading::{Boxes, CursorField, FieldKind};
 
 /// The keys held down with another, as Chromium's input commands count them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,50 +38,41 @@ pub(super) fn key(name: &str) -> Option<&'static KeyDefinition> {
 /// Longer text than this goes to the page in one piece, as a paste does.
 const TYPED_CHARACTERS: usize = 200;
 
-/// The commands that type `text` where the page's cursor is. Each character
-/// is a key press of its own, which a page of separate boxes for the digits
-/// of a code moves along by; one no key gives, and long text, is put in as an
-/// input method puts it.
-pub(super) enum Typing {
-    Keys(Vec<TypedCharacter>),
-    Whole(InsertTextParams),
-}
-
-pub(super) enum TypedCharacter {
+/// A part of a text that goes to the page by itself. Each character is a key
+/// press of its own, which a page of separate boxes for the digits of a code
+/// moves along by; one no key gives, and long text, is put in as an input
+/// method puts it.
+#[derive(Debug, Clone)]
+pub(super) enum Stroke {
     Key(&'static KeyDefinition),
-    Inserted(InsertTextParams),
+    Inserted(String),
 }
 
-impl Typing {
-    pub(super) fn of(text: &str) -> Self {
+impl Stroke {
+    pub(super) fn all_of(text: &str) -> Vec<Self> {
         if text.contains(['\n', '\r']) || text.chars().count() > TYPED_CHARACTERS {
-            return Self::Whole(InsertTextParams::new(text));
+            return vec![Self::Inserted(text.to_owned())];
         }
-        Self::Keys(
-            text.chars()
-                .map(|character| {
-                    let character = character.to_string();
-                    match key(&character) {
-                        Some(key) => TypedCharacter::Key(key),
-                        None => TypedCharacter::Inserted(InsertTextParams::new(character)),
-                    }
-                })
-                .collect(),
-        )
+        text.chars()
+            .map(|character| {
+                let character = character.to_string();
+                key(&character).map_or(Self::Inserted(character), Self::Key)
+            })
+            .collect()
     }
-}
 
-pub(super) async fn type_on(page: &Page, typing: Typing) -> Result<(), CdpError> {
-    match typing {
-        Typing::Whole(text) => send(page, text).await,
-        Typing::Keys(characters) => {
-            for character in characters {
-                match character {
-                    TypedCharacter::Key(key) => press(page, key, Modifiers::default()).await?,
-                    TypedCharacter::Inserted(text) => send(page, text).await?,
-                }
-            }
-            Ok(())
+    /// The text it types.
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Key(key) => key.text.unwrap_or(key.key),
+            Self::Inserted(text) => text,
+        }
+    }
+
+    pub(super) async fn send(self, page: &Page) -> Result<(), CdpError> {
+        match self {
+            Self::Key(key) => press(page, key, Modifiers::default()).await,
+            Self::Inserted(text) => send(page, InsertTextParams::new(text)).await,
         }
     }
 }
@@ -138,6 +129,12 @@ pub(super) struct Typed {
     /// Whether the field with the cursor has changed since it was last read.
     changed: bool,
     anything: bool,
+    /// What the boxes of a code held together when last seen or typed in, with
+    /// whether each held something.
+    boxed: Option<(String, bool)>,
+    /// The short runs typed one after the other in fields that do not tell of
+    /// each other. They may be the characters of one code.
+    pieces: String,
     /// Whether some of it could be in a picture of the page with nothing to
     /// tell that it is: it is too short to look for, or a frame has it.
     unseen: bool,
@@ -153,7 +150,12 @@ impl Typed {
     pub(super) fn add(&mut self, text: &str, field: &CursorField) {
         if field.kind == FieldKind::Open {
             self.end_run();
+            self.end_code();
             return;
+        }
+        match &field.boxes {
+            Some(boxes) => self.over_boxes(&boxes.clone().with(text)),
+            None => self.end_boxes(),
         }
         self.anything |= !text.is_empty();
         // A box for each digit of a code shows the digit by itself.
@@ -179,9 +181,15 @@ impl Typed {
         std::mem::take(&mut self.changed)
     }
 
-    /// The field typed in, one for a password or a code, holds `value` as the
+    /// The field typed in, one for a password or a code, is `field` as the
     /// person leaves off typing in it.
-    pub(super) fn held(&mut self, value: &str) {
+    pub(super) fn held(&mut self, field: &CursorField) {
+        if let Some(boxes) = &field.boxes {
+            self.over_boxes(boxes);
+        }
+        let Some(value) = &field.kept else {
+            return;
+        };
         self.anything |= !value.is_empty();
         if !value.trim().is_empty() {
             // The run may be no more than what put the value right.
@@ -194,7 +202,42 @@ impl Typed {
     /// What is typed next goes somewhere else.
     pub(super) fn end_run(&mut self) {
         let run = std::mem::take(&mut self.run);
+        let piece = run.trim();
+        if (1..SHORTEST_SOUGHT).contains(&piece.chars().count()) {
+            self.pieces.push_str(piece);
+        } else if !piece.is_empty() {
+            self.end_pieces();
+        }
         self.keep_and_judge(&run);
+    }
+
+    /// The boxes of a code hold `boxes`. A page repeats the code whole, so
+    /// that is what is looked for there, whatever order it was typed in.
+    fn over_boxes(&mut self, boxes: &Boxes) {
+        // One that was whole was a code, though another is begun over it.
+        if matches!(self.boxed, Some((_, true))) {
+            self.end_boxes();
+        }
+        self.boxed = Some((boxes.together(), boxes.full()));
+    }
+
+    fn end_boxes(&mut self) {
+        if let Some((code, _)) = self.boxed.take() {
+            self.keep(&code);
+        }
+    }
+
+    fn end_pieces(&mut self) {
+        let pieces = std::mem::take(&mut self.pieces);
+        if pieces.chars().count() >= SHORTEST_SOUGHT {
+            self.keep(&pieces);
+        }
+    }
+
+    /// What is typed next is no more of the code typed last.
+    fn end_code(&mut self) {
+        self.end_boxes();
+        self.end_pieces();
     }
 
     fn keep_and_judge(&mut self, value: &str) {
@@ -216,6 +259,7 @@ impl Typed {
     /// All of it, now that the person is done with the page.
     pub(super) fn finish(mut self) -> Hidden {
         self.end_run();
+        self.end_code();
         Hidden {
             values: self.runs,
             unseen: self.unseen,
@@ -275,6 +319,7 @@ mod tests {
         kept: None,
         room: None,
         framed: false,
+        boxes: None,
     };
     const OPEN: CursorField = CursorField {
         kind: FieldKind::Open,
@@ -313,22 +358,20 @@ mod tests {
 
     #[test]
     fn a_code_is_typed_a_key_at_a_time_and_other_scripts_are_put_in() {
-        let Typing::Keys(digits) = Typing::of("123456") else {
-            panic!("a code is short");
-        };
+        let digits = Stroke::all_of("123456");
         assert_eq!(digits.len(), 6);
-        assert!(
-            digits
-                .iter()
-                .all(|digit| matches!(digit, TypedCharacter::Key(_)))
-        );
-        let Typing::Keys(letters) = Typing::of("aé") else {
-            panic!("two letters are short");
-        };
-        assert!(matches!(letters[0], TypedCharacter::Key(_)));
-        assert!(matches!(letters[1], TypedCharacter::Inserted(_)));
-        assert!(matches!(Typing::of("one\ntwo"), Typing::Whole(_)));
-        assert!(matches!(Typing::of(&"a".repeat(201)), Typing::Whole(_)));
+        assert!(digits.iter().all(|digit| matches!(digit, Stroke::Key(_))));
+        assert!(matches!(
+            Stroke::all_of("aé")[..],
+            [Stroke::Key(_), Stroke::Inserted(_)]
+        ));
+        for whole in ["one\ntwo", &"a".repeat(201)] {
+            assert!(
+                matches!(&Stroke::all_of(whole)[..], [Stroke::Inserted(text)] if text == whole)
+            );
+        }
+        let typed: String = Stroke::all_of("a é1").iter().map(Stroke::text).collect();
+        assert_eq!(typed, "a é1");
     }
 
     #[test]
@@ -357,7 +400,10 @@ mod tests {
         assert!(!typed.take_changed(), "nothing was typed since");
         typed.add("e", &KEPT);
         assert!(typed.take_changed());
-        typed.held("hunter2");
+        typed.held(&CursorField {
+            kept: Some("hunter2".into()),
+            ..KEPT
+        });
         let hidden = typed.finish();
         assert!(!hidden.unseen, "the password is long enough to look for");
         assert_eq!(hidden.into_values(), ["huntr2", "e", "hunter2"]);
@@ -385,6 +431,79 @@ mod tests {
             ..OPEN
         };
         assert_eq!(unseen("Ada", &framed), (false, 0));
+    }
+
+    fn boxed(values: [&str; 6], at: usize) -> CursorField {
+        CursorField {
+            kept: Some(values[at].into()),
+            room: Some(1),
+            boxes: Some(Boxes {
+                values: values.map(str::to_owned).to_vec(),
+                at,
+            }),
+            ..KEPT
+        }
+    }
+
+    #[test]
+    fn a_code_typed_box_by_box_is_looked_for_whole() {
+        let mut typed = Typed::default();
+        let code = ["4", "9", "3", "8", "1", "7"];
+        // Out of order, and one of them put right.
+        let mut held = [""; 6];
+        for (at, digit) in [
+            (0, "4"),
+            (2, "3"),
+            (1, "6"),
+            (3, "8"),
+            (5, "7"),
+            (1, "9"),
+            (4, "1"),
+        ] {
+            typed.add(digit, &boxed(held, at));
+            held[at] = digit;
+            if typed.take_changed() {
+                typed.held(&boxed(held, at));
+            }
+            typed.end_run();
+        }
+        assert_eq!(held, code);
+        let hidden = typed.finish();
+        assert!(hidden.sought().any(|value| value == "493817"));
+        assert!(hidden.unseen, "each box shows its digit");
+    }
+
+    #[test]
+    fn the_last_digit_completes_a_code_whose_page_is_gone_at_once() {
+        let mut typed = Typed::default();
+        typed.add("7", &boxed(["4", "9", "3", "8", "1", ""], 5));
+        assert_eq!(typed.finish().sought().collect::<Vec<_>>(), ["493817"]);
+    }
+
+    #[test]
+    fn a_second_code_leaves_the_first_looked_for() {
+        let mut typed = Typed::default();
+        typed.add("493817", &boxed([""; 6], 0));
+        typed.add("111222", &boxed([""; 6], 0));
+        typed.add("Ada", &OPEN);
+        let hidden = typed.finish();
+        for code in ["493817", "111222"] {
+            assert!(hidden.sought().any(|value| value == code), "{code}");
+        }
+    }
+
+    #[test]
+    fn digits_typed_in_fields_that_tell_nothing_are_looked_for_together() {
+        let mut typed = Typed::default();
+        for digit in ["4", "9", "3", "8", "1", "7"] {
+            typed.add(digit, &CursorField::UNTOLD);
+            typed.end_run();
+        }
+        typed.add("hunter2", &KEPT);
+        assert_eq!(
+            typed.finish().sought().collect::<Vec<_>>(),
+            ["493817", "hunter2"]
+        );
     }
 
     #[test]

@@ -26,8 +26,9 @@ use crate::hosting::{
 use super::{
     access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
     browser_page::{
-        BrowserPageInputRequest, BrowserPageListResponse, BrowserPageSummary, BrowserPageView,
-        BrowserPageViewQuery, CloseBrowserPageRequest, OpenBrowserPageRequest,
+        BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
+        BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
+        OpenBrowserPageRequest,
     },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
@@ -2445,8 +2446,8 @@ pub fn routes() -> Vec<Route> {
 
             request: schema::<BrowserPageInputRequest>(),
             response: Response {
-                status: 204,
-                body: None,
+                status: 200,
+                body: schema::<BrowserPageInputResponse>(),
             },
         },
         Route {

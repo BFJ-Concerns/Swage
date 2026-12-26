@@ -4,7 +4,7 @@ import type { BrowserPointerPhase } from "./BrowserPointerPhase";
 /**
  * One thing the person does on a page.
  */
-export type BrowserPageInput = { "kind": "pointer", phase: BrowserPointerPhase, x: number, y: number, } | { "kind": "scroll", x: number, y: number, across: number, down: number, } | { "kind": "key", key: string, shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean, } | { "kind": "text", text: string, } | { "kind": "press", reference: string, } | { "kind": "fill", reference: string, text: string, } | { "kind": "choose", reference: string, position: number, } | { "kind": "open", address: string, } | { "kind": "back" } | { "kind": "reload" } | { "kind": "close_popup" } | { "kind": "answer_dialog", accept: boolean,
+export type BrowserPageInput = { "kind": "pointer", phase: BrowserPointerPhase, x: number, y: number, } | { "kind": "scroll", x: number, y: number, across: number, down: number, } | { "kind": "key", key: string, shift?: boolean, control?: boolean, alt?: boolean, meta?: boolean, } | { "kind": "text", text: string, into?: string | null, } | { "kind": "press", reference: string, } | { "kind": "fill", reference: string, text: string, } | { "kind": "choose", reference: string, position: number, } | { "kind": "open", address: string, } | { "kind": "back" } | { "kind": "reload" } | { "kind": "close_popup" } | { "kind": "answer_dialog", id: number, accept: boolean,
 /**
  * The line of text a `prompt` asks for.
  */

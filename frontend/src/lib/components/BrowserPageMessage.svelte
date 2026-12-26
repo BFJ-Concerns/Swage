@@ -9,7 +9,7 @@
 
   interface Props {
     dialog: BrowserPageDialog;
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { dialog, onInput }: Props = $props();
@@ -32,11 +32,12 @@
 
   async function answer(accept: boolean): Promise<void> {
     answered = true;
-    await onInput({
-      kind: "answer_dialog", accept,
+    const left = await onInput({
+      kind: "answer_dialog", id: dialog.id, accept,
       text: accept && dialog.kind === "prompt" ? written ?? dialog.suggestion ?? "" : null,
     });
-    answered = false;
+    // One that was answered goes with the page's next view.
+    answered = left.length === 0;
   }
 </script>
 

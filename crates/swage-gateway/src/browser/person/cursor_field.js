@@ -3,6 +3,10 @@
 // and the most characters it takes (`room`), where it sets a limit.
 // The kind is "frame" where the cursor is in a frame of the document, and
 // "elsewhere" where it is in another document.
+//
+// A code is often asked for in a box for each of its characters. `boxes`
+// tells what each of those holds, in the page's order, and which has the
+// cursor (`at`).
 (kindOf) => {
   if (!document.hasFocus()) return { kind: "elsewhere" };
   let element = document.activeElement;
@@ -11,9 +15,26 @@
   const kind = kindOf(element);
   if (kind !== "kept") return { kind };
   const value = element?.isContentEditable ? element.innerText : element?.value;
+
+  // Some pages limit each box to its character, and others move the cursor on
+  // instead, so boxes are known by being alike and holding no more than one.
+  const boxes = () => {
+    if (element?.tagName !== "INPUT" || element.maxLength > 1) return null;
+    const limited = element.maxLength === 1;
+    // A password and the same again are two fields with no limit.
+    if (!limited && element.type === "password") return null;
+    const alike = (other) => other.type === element.type && other.maxLength === element.maxLength
+      && other.inputMode === element.inputMode && [...other.value].length <= 1 && kindOf(other) === "kept";
+    const inputs = (element.form ?? element.getRootNode()).querySelectorAll("input");
+    const group = Array.from(inputs).filter(alike);
+    const at = group.indexOf(element);
+    return at >= 0 && group.length >= (limited ? 2 : 3) ? { values: group.map((box) => box.value), at } : null;
+  };
+
   return {
     kind,
     value: typeof value === "string" ? value : null,
     room: element?.maxLength > 0 ? element.maxLength : null,
+    boxes: boxes(),
   };
 }

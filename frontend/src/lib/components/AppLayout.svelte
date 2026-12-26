@@ -433,7 +433,7 @@
       {:else if browser}
         <main class="scroll-page reading-band" use:fieldClearing>
           {#if browser.pageId}
-            <PersonBrowserPage pageId={browser.pageId} {onNavigate} />
+            {#key browser.pageId}<PersonBrowserPage pageId={browser.pageId} {onNavigate} />{/key}
           {:else}
             {#key route}
               <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />

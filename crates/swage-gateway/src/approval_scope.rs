@@ -1,8 +1,8 @@
 use swage_agent::approval::ApprovalDecisionValue;
-use swage_protocol::client::question::QuestionOwner;
+use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
 use swage_storage::model::ApprovalRequest;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{browser::person::Ending, error::ApiError, state::AppState};
 
 /// Validate and claim a waiting call in one map operation. A claimed slot
 /// remains present until the agent finishes its gate, so a competing decision
@@ -95,6 +95,81 @@ fn restore_approval_waiter(
     }
 }
 
+/// Said to whoever answers yes to a question that only handing the page back
+/// answers.
+const HAND_THE_PAGE_BACK: &str = "Opening the page and handing it back is what answers this. Open \
+     the page, take the step there, then hand it back to the agent.";
+
+/// Settle the question in which an agent asked the person to use its page, by
+/// what became of the page.
+pub(crate) async fn end_sign_in(
+    state: &AppState,
+    question: &ApprovalRequest,
+    ending: Ending,
+) -> Result<(), ApiError> {
+    let decision = match ending {
+        Ending::HandedBack => ApprovalDecisionValue::Approved,
+        Ending::Finished | Ending::NotFinished | Ending::NotReturned => {
+            ApprovalDecisionValue::Rejected
+        }
+        // Leaving a page alone is no answer.
+        Ending::LeftUnused => {
+            return leave_unanswered(state, question, "the page was closed after going unused")
+                .await;
+        }
+    };
+    let decision = swage_agent::ApprovalDecision {
+        decision,
+        scope: AnswerScope::Once,
+        reason: None,
+    };
+    settle(state, question, decision, &[]).await
+}
+
+/// End a question that a turn is waiting on as one nobody answered.
+async fn leave_unanswered(
+    state: &AppState,
+    question: &ApprovalRequest,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let QuestionOwner::Turn(turn) = question.owner else {
+        return Err(ApiError::conflict(
+            "no turn is waiting on this question".into(),
+        ));
+    };
+    let waiter = claim_approval_waiter(state, question, Some(turn)).await?;
+    let expired = state
+        .storage
+        .update_approval_state(
+            question.id,
+            swage_storage::ApprovalState::Expired,
+            Some(reason),
+        )
+        .await;
+    if let Err(error) = expired {
+        restore_approval_waiter(state, question, waiter);
+        return Err(ApiError::internal(error.to_string()));
+    }
+    // The turn takes a waiter dropped unanswered for one whose time ran out.
+    drop(waiter);
+    Ok(())
+}
+
+/// Answer a question as the person, or an agent in their place, decides.
+/// No yes answers one that asks the person to use an agent's page: that they
+/// have done so is told by their handing it back ([`end_sign_in`]).
+pub(crate) async fn decide_approval(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+    leaves_out: &[uuid::Uuid],
+) -> Result<(), ApiError> {
+    if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
+        return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
+    }
+    settle(state, approval, decision, leaves_out).await
+}
+
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 ///
@@ -102,7 +177,7 @@ fn restore_approval_waiter(
 /// is remembered: empty for the person's own answer, and the answering
 /// agent's lineage where an agent answers in their place
 /// ([`crate::stand_in::work_left_out`]).
-pub(crate) async fn decide_approval(
+async fn settle(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,

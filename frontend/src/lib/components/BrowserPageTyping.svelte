@@ -2,6 +2,8 @@
   A field for what is typed into the picture of a page: a phone's keyboard,
   an input method and a voice each need one, and the picture is not one. It
   stands for the field of the page that has the cursor, where that is known.
+  What is typed here is for that field, and stays so if the cursor moves on
+  before it is sent.
   Beside it are the keys a phone's keyboard lacks.
 -->
 <script lang="ts">
@@ -10,7 +12,7 @@
 
   interface Props {
     parts: BrowserPagePart[];
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { parts, onInput }: Props = $props();
@@ -26,11 +28,35 @@
     { key: "ArrowRight", label: "Right" },
   ];
 
-  let text = $state("");
+  type Field = Extract<BrowserPagePart, { kind: "field" }>;
+  /** What was typed for one field, or for wherever the cursor is where no field was known to have it. */
+  type Draft = { text: string; field: Field | null };
 
-  const field = $derived(parts.find((part) => part.kind === "field" && part.focused));
-  const into = $derived(field?.kind === "field" ? field : null);
+  // What the page has not been given, the first of it shown. There is more
+  // than one where the page gave some back after the next was begun.
+  let drafts = $state.raw<Draft[]>([]);
+
+  const fields = $derived(parts.filter((part) => part.kind === "field"));
+  const focused = $derived(fields.find((field) => field.focused) ?? null);
+  const draft = $derived(drafts[0]);
+  const text = $derived(draft?.text ?? "");
+  const own = $derived(draft?.field ?? null);
+  // The field as the page has it now, or as it was last.
+  const into = $derived(own ? fields.find((field) => field.reference === own.reference) ?? own : focused);
+  const gone = $derived(own !== null && !fields.some((field) => field.reference === own.reference));
+  // Hidden from the screen for as long as it was ever to be.
+  const secret = $derived(Boolean(own?.secret || into?.secret));
   const label = $derived(into?.label ? `Type in “${into.label}” on the page` : "Type where the page’s cursor is");
+
+  // Typed before the page showed which field has the cursor.
+  $effect(() => {
+    if (draft && !draft.field && focused) drafts = [{ ...draft, field: focused }, ...drafts.slice(1)];
+  });
+
+  function write(text: string): void {
+    const rest = drafts.slice(1);
+    drafts = text ? [{ text, field: draft ? draft.field : focused }, ...rest] : rest;
+  }
 
   function key(name: string): BrowserPageInput {
     return { kind: "key", key: name, shift: false, control: false, alt: false, meta: false };
@@ -38,11 +64,18 @@
 
   async function type(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    const typed = text;
-    if (!typed) return;
-    text = "";
+    if (!draft || gone) return;
+    const { text, field } = draft;
+    drafts = drafts.slice(1);
+    const left = await onInput({ kind: "text", text, into: field?.reference });
     // What the page did not take is given back, before anything typed since.
-    if (!(await onInput({ kind: "text", text: typed }))) text = typed + text;
+    for (const input of left) {
+      if (input.kind !== "text") continue;
+      const [next, ...rest] = drafts;
+      drafts = next && next.field?.reference === field?.reference
+        ? [{ text: input.text + next.text, field }, ...rest]
+        : [{ text: input.text, field }, ...drafts];
+    }
   }
 </script>
 
@@ -52,16 +85,23 @@
     <input
       id="browser-page-typing"
       class="input"
-      type={into?.secret ? "password" : "text"}
-      autocomplete={(into?.secret ? "off" : into?.autocomplete ?? "off") as "off"}
+      type={secret ? "password" : "text"}
+      autocomplete={(secret ? "off" : into?.autocomplete ?? "off") as "off"}
       inputmode={(into?.input_mode ?? undefined) as "numeric" | undefined}
       autocapitalize="none"
       spellcheck="false"
       value={text}
-      oninput={(event) => (text = event.currentTarget.value)}
+      oninput={(event) => write(event.currentTarget.value)}
+      aria-describedby={gone ? "browser-page-typing-gone" : undefined}
     />
-    <button type="submit" class="btn" disabled={!text}>Type it</button>
+    <button type="submit" class="btn" disabled={!text || gone}>Type it</button>
+    {#if gone}<button type="button" class="btn" onclick={() => write("")}>Clear</button>{/if}
   </div>
+  {#if gone}
+    <p id="browser-page-typing-gone" class="gone" role="status">
+      The page no longer shows the field this was typed for. Clear it to type somewhere else.
+    </p>
+  {/if}
   <div class="keys" role="group" aria-label="Keys to press on the page">
     {#each KEYS as entry (entry.key)}
       <button type="button" class="btn small" onclick={() => void onInput(key(entry.key))}>{entry.label}</button>
@@ -84,6 +124,11 @@
     display: flex;
     gap: var(--space-2);
     max-width: 34rem;
+  }
+
+  .gone {
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
   }
 
   .keys {

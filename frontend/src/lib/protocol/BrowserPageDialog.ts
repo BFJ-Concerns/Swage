@@ -4,7 +4,12 @@ import type { BrowserPageDialogKind } from "./BrowserPageDialogKind";
 /**
  * A message a page is showing through the browser.
  */
-export type BrowserPageDialog = { kind: BrowserPageDialogKind, message: string,
+export type BrowserPageDialog = {
+/**
+ * Tells this message from any other of the page's, for the answer to
+ * name it by.
+ */
+id: number, kind: BrowserPageDialogKind, message: string,
 /**
  * What the page suggests as the answer, for a `prompt`.
  */

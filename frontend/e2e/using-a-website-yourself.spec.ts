@@ -41,6 +41,17 @@ class SignInSite {
         return;
       }
       response.setHeader("content-type", "text/html");
+      if (request.url === "/moves-on") {
+        // The cursor leaves the password's field by itself, and a click on the
+        // page is answered with a message.
+        response.end(page(`<label>Password <input id="password" type="password"></label>
+          <label>Name <input id="who" style="top: 200px"></label>
+          <button onclick="who.focus()">Move on</button>
+          <button style="top: 260px" onclick="told.textContent = confirm('Share your name?') ? 'Shared' : 'Kept'">Share</button>
+          <p id="told"></p>
+          <script>addEventListener("input", () => { told.textContent = password.value.length + " and " + who.value.length; });</script>`));
+        return;
+      }
       if (cookie.includes("signed-in")) response.end(page("<h1>Signed in as Ada</h1>"));
       else if (cookie.includes("password-given")) {
         response.end(page(`<form method="post"><label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code"></label><button>Continue</button></form>`));
@@ -94,6 +105,30 @@ test("signs in to a website from the keyboard alone, and finds it still signed i
   await page.getByRole("textbox", { name: "Website" }).fill(site.address);
   await page.keyboard.press("Enter");
   await expect(listed(page).getByRole("heading", { name: "Signed in as Ada" })).toBeVisible();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page).toHaveURL(/\/browser$/);
+});
+
+test("keeps a password for its own field when the page moves the cursor on, through a message too", async ({ page }) => {
+  await page.goto(`/browser?website=${encodeURIComponent(`${site.address}moves-on`)}`);
+  await page.getByRole("button", { name: "Open", exact: true }).click();
+  const picture = page.getByRole("application", { name: "Picture of Example account" });
+  await expect(picture.locator("img")).toBeVisible();
+  await picture.click({ position: { x: 100, y: 100 } });
+  const typing = page.getByLabel("Type in “Password” on the page");
+  await typing.fill(PASSWORD);
+
+  await listed(page).getByRole("button", { name: "Move on" }).click();
+  await expect(listed(page).getByLabel("Name")).toBeVisible();
+  await expect(typing).toHaveAttribute("type", "password");
+  await listed(page).getByRole("button", { name: "Share" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Share your name?");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(listed(page).getByText("Kept")).toBeVisible();
+
+  await expect(typing).toHaveValue(PASSWORD);
+  await page.getByRole("button", { name: "Type it" }).click();
+  await expect(listed(page).getByText(`${PASSWORD.length} and 0`)).toBeVisible();
   await page.getByRole("button", { name: "Done", exact: true }).click();
   await expect(page).toHaveURL(/\/browser$/);
 });

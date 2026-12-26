@@ -10,6 +10,7 @@ import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
 import type { BrowserPageInputRequest } from "./BrowserPageInputRequest";
+import type { BrowserPageInputResponse } from "./BrowserPageInputResponse";
 import type { BrowserPageListResponse } from "./BrowserPageListResponse";
 import type { BrowserPageSummary } from "./BrowserPageSummary";
 import type { BrowserPageView } from "./BrowserPageView";
@@ -817,8 +818,8 @@ export async function viewBrowserPage(id: string, seen?: string | null): Promise
 }
 
 /** Click, type and move about on a page the person has open. */
-export async function useBrowserPage(id: string, body: BrowserPageInputRequest): Promise<void> {
-  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/input`, body);
+export async function useBrowserPage(id: string, body: BrowserPageInputRequest): Promise<BrowserPageInputResponse> {
+  return request<BrowserPageInputResponse>("POST", `/api/browser-pages/${encodeURIComponent(id)}/input`, body);
 }
 
 /** Finish with a page: hand it back to the conversation's agent, or close it undone. */

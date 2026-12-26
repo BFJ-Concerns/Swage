@@ -5,6 +5,8 @@
 // - "done": nothing;
 // - "type": the control has the cursor and what was in it is selected, so
 //   typing puts the new text in its place;
+// - "elsewhere": the cursor is not in the control, which was asked about and
+//   not acted on;
 // - "Enter" or " ": the control has the cursor and that key uses it, as it
 //   would from a keyboard. A page can tell such a press from one a script
 //   made, and some take only the first.
@@ -18,6 +20,8 @@
   };
   const hasCursor = () => element.getRootNode().activeElement === element;
 
+  if (act === "ask") return document.hasFocus() && hasCursor() ? "type" : "elsewhere";
+
   element.scrollIntoView({ block: "center", inline: "nearest" });
   element.focus();
 
@@ -27,6 +31,8 @@
     changed();
     return "done";
   }
+
+  if (act === "enter") return hasCursor() ? "type" : "gone";
 
   if (act === "fill") {
     const SET_WHOLE = ["date", "time", "datetime-local", "month", "week", "color", "range"];

@@ -1815,7 +1815,14 @@ below it as a list of the page's own text, fields and buttons, which work
 from a keyboard, with a screen reader or by voice. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
-checks do, is in the picture only.
+checks do, is in the picture only. A phone's keyboard types in the box under
+the picture, and what you write there is for the field the box names: it goes
+to no other, even if the page moves on before you press **Type it**.
+
+If the page stops taking what you type, because it showed a message or closed
+the window for instance, Swage says so. The box under the picture gets back
+the part that did not get there. What you typed straight onto the picture is
+not given back, so look at the page to see how much of it arrived.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
@@ -1829,9 +1836,12 @@ these fields:
   wants them.
 
 It is masked in the field. Where the page's own words repeat the whole of it
-just as you typed it, that is masked too, if it is four characters or longer.
-So is what you typed in a part of the page that belongs to another website, or
-in a message the website shows, where the page's words repeat it.
+just as you typed it, that is masked too, if it is four characters or longer;
+a code that has a box for each character counts as one. So is what you typed
+in a part of the page that belongs to another website, or in a message the
+website shows, where the page's words repeat it. Swage can't see what such a
+part holds, though, so if you go back there and put a character right, the
+corrected text is not masked.
 
 **Finish the step before you hand the page back.** Swage cannot recognise
 every password or code that the page itself goes on showing, and the agent may
@@ -1840,12 +1850,14 @@ instance, or a password the page shows in part, spaced out or in capitals.
 Once the website has moved on from the step, there is usually nothing left to
 read.
 
-The agent gets no picture of the page while something masked is on it. After
-you type a password or a code of fewer than four characters, one that goes in
-a box for each character, or one in a page set inside the page, it gets no
-picture for as long as the page stays open in its browser. The same goes for
-anything you type in a part that belongs to another website, or in a message
-the website shows.
+The agent gets no picture of the page while something masked is on it. If you
+typed a password or a code, it also gets none of the page you hand back while
+a part of that page belongs to another website; once the website moves on, it
+does again. After you type a password or a code of fewer than four characters,
+one that goes in a box for each character, or one in a page set inside the
+page, it gets no picture for as long as the page stays open in its browser.
+The same goes for anything you type in a part that belongs to another website,
+or in a message the website shows.
 
 Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else
@@ -1854,6 +1866,12 @@ kept with the session, as with any page it reads: a name or an email address
 still showing is part of that, and what is masked from the agent is masked in
 it too.
 
+The agent gets the page itself, not a window the website has opened over it.
+Finish with such a window or close it, and answer any message the website is
+showing, before you hand the page back; Swage asks you to if you have not. If
+the page has stopped answering, **Close without finishing** always closes it.
+You can't take back a page once Swage has begun to hand it over.
+
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.
 A website on the gateway's own network is the exception: the agent is refused
@@ -1861,9 +1879,10 @@ it, handed back or not, unless you have listed it among the browser's allowed
 hosts (`allow_hosts` under `[tools.browser]`).
 
 A page you leave open closes after thirty minutes without your looking at it.
-Its agent is not given it, and is told that the step was not taken. If you
-have set a time limit on questions, it does not run while you have the page
-open.
+Its agent is not given it, and is told that nobody said the step was done.
+That counts as no answer, not as your refusal. Only handing the page back
+tells an agent that you have finished. If you have set a time limit on
+questions, it does not run while you have the page open.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you
@@ -2796,7 +2815,10 @@ document instead, as a flat list of elements, and one too long is cut at
 its end, `... (snapshot truncated - full snapshot saved)`, with nothing
 collapsed or kept in front. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
-model that reads images sees the page it is driving. Explicit tool grants
+model that reads images sees the page it is driving. When a website opens a
+message box, such as one asking whether to delete something, the agent is
+shown the box in place of the page and answers it by clicking its buttons,
+under the same permission as any other click. Explicit tool grants
 and approval settings use `browser_act` for all four actions. The
 `browser_actions` bundle grants that tool. A remembered approval applies
 to the action shown on the approval card and within the scope you choose.

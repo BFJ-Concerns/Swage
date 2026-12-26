@@ -420,6 +420,14 @@ pub(crate) async fn dispatch_client_message(
             )
             .await
             {
+                // An answer the question does not take leaves it open.
+                if error.code() == swage_protocol::client::error::ErrorCode::ValidationError {
+                    let _ = tx.send(ServerEvent::Error {
+                        code: error_codes::REQUEST_FAILED.to_string(),
+                        message: error.message().to_string(),
+                    });
+                    return;
+                }
                 if error.code() != swage_protocol::client::error::ErrorCode::Conflict {
                     tracing::error!(%approval_uuid, %error, "failed to record approval decision");
                     let _ = tx.send(ServerEvent::Error {

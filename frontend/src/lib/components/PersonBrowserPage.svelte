@@ -11,6 +11,7 @@
   import { newBrowserPagePath } from "../browser-page";
   import * as generated from "../protocol/client";
   import type { BrowserPageInput } from "../protocol/BrowserPageInput";
+  import type { BrowserPagePart } from "../protocol/BrowserPagePart";
   import type { BrowserPageView } from "../protocol/BrowserPageView";
   import { conversationPath } from "../router";
   import BrowserPageMessage from "./BrowserPageMessage.svelte";
@@ -26,6 +27,10 @@
 
   let { pageId, onNavigate }: Props = $props();
 
+  // One of these is for one page, whatever the address bar goes on to: what
+  // is done here never reaches another. A new page is given a new one.
+  const id = untrack(() => pageId);
+
   const FIRST_RETRY_MS = 500;
   const LAST_RETRY_MS = 10_000;
 
@@ -38,19 +43,32 @@
   let outOfTouch = $state(false);
   // Why the last thing done did not reach the page.
   let refused = $state<string | null>(null);
-  let address = $state<string | null>(null);
-  let closing = $state(false);
+  // What the person has typed in place of the page's address, where the page
+  // was then, and whether they have asked for it.
+  let address = $state.raw<{ typed: string; from: string; sent: boolean } | null>(null);
+  // The address they last asked for.
+  let asked: string | null = null;
+  // How the person is ending their use of the page, if they are.
+  let ending = $state<"finish" | "close" | null>(null);
+  // Whether Swage has been told. Nothing takes that back.
+  let told = $state(false);
+  // The page's controls, which wait where they are while it shows a message.
+  let parts = $state.raw<{ parts: BrowserPagePart[]; missing: boolean } | null>(null);
+  const moved = $derived(address !== null && !!view?.address && view.address !== address.from);
 
-  const queue = $derived(new InputQueue(
-    (inputs) => generated.useBrowserPage(pageId, { inputs }),
+  const queue = new InputQueue(
+    (inputs) => generated.useBrowserPage(id, { inputs }),
     (error) => {
-      refused = error instanceof ApiError ? error.message : "That did not reach the page. Try again.";
+      if (typeof error === "string") refused = error;
+      else if (error instanceof ApiError) refused = error.message;
+      else refused = "Swage did not answer, so that may not have reached the page. Check the page before you try again.";
     },
-  ));
+  );
 
-  function act(...inputs: BrowserPageInput[]): Promise<boolean> {
+  /** Resolves to what the page did not take, once that is known. */
+  function act(...inputs: BrowserPageInput[]): Promise<BrowserPageInput[]> {
     // The page is on its way out of the person's hands.
-    if (closing) return Promise.resolve(false);
+    if (ending) return Promise.resolve(inputs);
     // The page's size is told as it is measured, which answers nothing the
     // person did.
     if (inputs.some((input) => input.kind !== "resize" && !(input.kind === "pointer" && input.phase === "move"))) {
@@ -59,23 +77,15 @@
     return queue.add(...inputs);
   }
 
-  // A page may ask something else as soon as it is answered. That is a new
-  // message, with none of the last answer in it.
-  let answers = $state(0);
-  async function answer(...inputs: BrowserPageInput[]): Promise<boolean> {
-    const taken = await act(...inputs);
-    if (taken) answers += 1;
-    return taken;
+  function show(next: BrowserPageView): void {
+    if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
+    if (address?.sent && next.address !== address.from) address = null;
+    // An address that did not open is there to put right.
+    if (next.problem && asked !== null) address ??= { typed: asked, from: next.address, sent: true };
+    view = next;
   }
 
   $effect(() => {
-    const id = pageId;
-    view = null;
-    sessionId = undefined;
-    ended = null;
-    outOfTouch = false;
-    refused = null;
-    address = null;
     let followed = true;
     // Ends a wait early: the page came back into view, or is left.
     let wake = () => {};
@@ -102,7 +112,7 @@
           if (sessionId === undefined) await learnSession();
           const next = await generated.viewBrowserPage(id, seen);
           if (!followed) return;
-          if (next.stamp !== seen) view = next;
+          if (next.stamp !== seen) show(next);
           seen = next.stamp;
           outOfTouch = false;
           retry = FIRST_RETRY_MS;
@@ -143,30 +153,51 @@
     if (hadFocus && !root?.contains(document.activeElement)) root?.querySelector<HTMLElement>("#browser-page-parts")?.focus();
   });
 
-  async function close(finished: boolean): Promise<void> {
-    closing = true;
+  let left = false;
+  $effect(() => () => { left = true; });
+
+  async function close(how: "finish" | "close"): Promise<void> {
+    ending = how;
     refused = null;
+    // Closing takes the place of a finish that is still waiting.
+    const overtaken = () => left || ending !== how;
     try {
       // The last thing done may still be on its way, and closing cuts it
       // short. Where it did not reach the page, the step is not finished.
-      if (finished) await queue.settled();
-      if (refused) return;
-      await generated.closeBrowserPage(pageId, { finished });
-      onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
+      if (how === "finish") await queue.settled();
+      if (refused || overtaken()) return;
+      told = true;
+      await generated.closeBrowserPage(id, { finished: how === "finish" });
+      if (!overtaken()) onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
+      if (overtaken()) return;
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;
-      else refused = error instanceof ApiError ? error.message : "That did not reach Swage. Try again.";
+      else refused = error instanceof ApiError ? error.message : "Swage did not answer. Try again.";
     } finally {
-      closing = false;
+      if (ending === how) {
+        ending = null;
+        told = false;
+      }
     }
   }
 
   function go(event: SubmitEvent): void {
     event.preventDefault();
-    const typed = address?.trim();
+    const typed = address?.typed.trim();
     if (!typed) return;
-    address = null;
+    asked = typed;
+    address = { typed, from: view?.address ?? "", sent: true };
     void act({ kind: "open", address: typed });
+  }
+
+  function writeAddress(typed: string): void {
+    const from = address && !address.sent ? address.from : view?.address ?? "";
+    address = { typed, from, sent: false };
+  }
+
+  function dropAddress(): void {
+    address = null;
+    asked = null;
   }
 </script>
 
@@ -186,10 +217,11 @@
       <div class="way-out">
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
-          <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={closing} onclick={() => void close(true)}>Hand it back to the agent</button>
-          <button type="button" class="btn" disabled={closing} onclick={() => void close(false)}>Close without finishing</button>
+          <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={ending !== null} onclick={() => void close("finish")}>Hand it back to the agent</button>
+          <button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close without finishing</button>
         {:else}
-          <button type="button" class="btn primary" disabled={closing} onclick={() => void close(true)}>Done</button>
+          <button type="button" class="btn primary" disabled={ending !== null} onclick={() => void close("finish")}>Done</button>
+          {#if ending}<button type="button" class="btn" disabled={told} onclick={() => void close("close")}>Close it now</button>{/if}
         {/if}
       </div>
     {/if}
@@ -218,11 +250,18 @@
       <input
         class="input" type="text" inputmode="url" aria-label="Address"
         autocomplete="off" autocapitalize="none" spellcheck="false"
-        value={address ?? view?.address ?? ""}
-        oninput={(event) => (address = event.currentTarget.value)}
+        value={address?.typed ?? view?.address ?? ""}
+        oninput={(event) => writeAddress(event.currentTarget.value)}
+        onkeydown={(event) => { if (event.key === "Escape") dropAddress(); }}
       />
-      <button type="submit" class="btn" disabled={!address?.trim()}>Go</button>
+      <button type="submit" class="btn" disabled={!address?.typed.trim()}>Go</button>
     </form>
+    {#if moved}
+      <p class="notice">
+        <span>The page is now at {view?.address}</span>
+        <button type="button" class="btn small" onclick={dropAddress}>Show that address</button>
+      </p>
+    {/if}
     {#if view?.popup}
       <p class="notice">
         <span>The website opened this in a window of its own.</span>
@@ -230,13 +269,17 @@
       </p>
     {/if}
     {#if view?.dialog}
-      {#key answers}<BrowserPageMessage dialog={view.dialog} onInput={answer} />{/key}
+      <!-- A page may ask something else as soon as it is answered. That is a
+           new message, with none of the last answer in it. -->
+      {#key view.dialog.id}<BrowserPageMessage dialog={view.dialog} onInput={act} />{/key}
     {/if}
 
     <BrowserPageScreen picture={view?.picture ?? null} title={view?.title ?? ""} onInput={act} />
-    {#if view && !view.dialog}
-      <BrowserPageTyping parts={view.parts} onInput={act} />
-      <BrowserPageParts parts={view.parts} missing={view.parts_missing} onInput={act} />
+    {#if parts}
+      <div class="controls" hidden={Boolean(view?.dialog)}>
+        <BrowserPageTyping parts={parts.parts} onInput={act} />
+        <BrowserPageParts parts={parts.parts} missing={parts.missing} onInput={act} />
+      </div>
     {/if}
     <p class="lead">
       This browser runs on the machine Swage is on, so it can't use a passkey
@@ -247,11 +290,15 @@
 </div>
 
 <style>
-  .browser-page {
+  .browser-page,
+  .controls:not([hidden]) {
     display: grid;
     /* Nothing in a page widens Swage's own. */
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-4);
+  }
+
+  .browser-page {
     max-width: 68rem;
     margin: 0 auto;
     padding: var(--space-5) var(--space-4) var(--space-7);
