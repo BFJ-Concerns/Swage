@@ -218,23 +218,34 @@ describe("ConversationChannel thread controls", () => {
       terminate() {}
     });
 
-    component = mountChannel(store);
+    const streaming = createStreamingStore({ conversationStore: store });
+    writeDraftText(saved.id, "Private newer draft");
+    const kept = { conversation_id: saved.id, thread_id: null, timestamp: saved.created_at };
+    streaming.takeUpKeptSends([
+      { ...kept, client_id: "returned", content: "Refused before reload", state: "returned", reason: "Not sent" },
+      { ...kept, client_id: "waiting", content: "Still on the page", state: "waiting" },
+      { ...kept, client_id: "picture", content: "", state: "returned", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }] },
+    ]);
+    component = mountChannel(store, streaming);
     await Promise.resolve();
     flushSync();
     const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
     for (const button of buttons) button.click();
-    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    const texts = ["My question", "My answer", "Refused before reload", "Still on the page"];
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(texts.length));
+    expect(document.querySelector("textarea")?.value).toBe("Private newer draft");
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
     flushSync(() => buttonWithText("Download transcript…")!.click());
     buttonWithText("Download")!.click();
     await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
     const file = await create.mock.calls[0][0].text();
     if (name === "copy_message") {
-      expect(calls).toEqual([["selected", "My question"], ["selected", "My answer"]]);
-      expect(writeText.mock.calls).toEqual([["Custom output"], ["Custom output"]]);
+      expect(calls).toEqual(texts.map(text => ["selected", text]));
+      expect(writeText.mock.calls).toEqual(texts.map(() => ["Custom output"]));
       expect(file).toContain("## Assistant\n\nMy answer");
+      expect(file).not.toMatch(/Private newer draft|Refused before reload|Still on the page/);
     } else {
-      expect(writeText.mock.calls).toEqual([["My question"], ["My answer"]]);
+      expect(writeText.mock.calls).toEqual(texts.map(text => [text]));
       expect(calls).toHaveLength(1);
       expect(calls[0][0]).toBe("selected");
       expect(JSON.parse(calls[0][1])).toEqual({
@@ -246,6 +257,8 @@ describe("ConversationChannel thread controls", () => {
       });
       expect(file).toBe("Custom output");
     }
+    streaming.forgetSends(saved.id);
+    writeDraftText(saved.id, "");
   });
 
   it("shows no thread switcher while the conversation has no branch", () => {
@@ -424,6 +437,13 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value)
       .toBe("sent as the branch was set aside");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("This branch takes no more messages.");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    buttonWithText("Copy message")!.click();
+    expect(writeText).toHaveBeenCalledWith("sent as the branch was set aside");
+    flushSync(() => writeDraftText(store.activeConversation!.id, "Edited draft"));
+    expect(buttonWithText("Copy message")).toBeUndefined();
+    writeDraftText(store.activeConversation!.id, "");
   });
 
   it("shows a reply control's waiting question on an abandoned branch", () => {
