@@ -44,16 +44,28 @@
     { timer: settings.hitl.unsandboxed, name: "running without the sandbox" },
   ].filter(({ timer }) => timer?.timeout != null).map(({ name }) => name));
   const tools = $derived(choicesOf(choices, "tool"));
-  // What the allow list can hold beside a tool: everything, or a bundle.
+  // A shared name selects both the tool and the bundle in a single rule.
+  const ruleChoices = $derived.by(() => {
+    const byName = new Map(tools.map((tool) => [tool.value, tool]));
+    const choices: SettingsChoice[] = [];
+    for (const [value, members] of Object.entries(settings.tools.bundles).sort(([a], [b]) => a.localeCompare(b))) {
+      const tool = byName.get(value);
+      const bundle = members.length ? `Stands for ${members.join(", ")}.` : "Stands for no tool yet.";
+      const description = tool ? `${tool.description || "Names a tool."} Also a bundle. ${bundle}` : bundle;
+      choices.push({ value, description, group: "Bundles" });
+      byName.delete(value);
+    }
+    return [...choices, ...byName.values()];
+  });
   const allowChoices = $derived<SettingsChoice[]>([
     { value: "*", description: "Every tool, but the few that are offered only where named.", group: "Everything" },
-    ...Object.entries(settings.tools.bundles).sort(([a], [b]) => a.localeCompare(b)).map(([name, held]) => ({
-      value: name,
-      description: held.length > 0 ? `Stands for ${held.join(", ")}.` : "Stands for no tool yet.",
-      group: "Bundles",
-    })),
-    ...tools,
+    ...ruleChoices,
   ]);
+
+  function renamedRules(rules: string[], from: string, to: string): string[] {
+    const keep = /[*?[]/.test(from) || tools.some((tool) => tool.value === from);
+    return [...new Set(rules.flatMap((entry) => entry !== from ? [entry] : keep ? [from, to] : [to]))];
+  }
   // The bundles an approval rule names. Security keeps that list and saves
   // it apart from this page, so a change of name here could not take the
   // rule with it, and the bundle's tools would stop waiting for a yes.
@@ -62,10 +74,14 @@
       .map((entry) => typeof entry === "string" ? entry : entry.tool)
       .filter((name) => name in settings.tools.bundles),
   );
-  // A deny entry that is no tool's name is a pattern where it holds one of
-  // the characters a pattern is written with.
+  // Only describe the simple wildcards unconditionally. The gateway checks
+  // the full glob syntax on save. Older files can contain rejected patterns.
   function denyPattern(entry: string): string | null {
-    return /[*?[]/.test(entry) ? "A pattern: every tool whose name it matches is withheld." : null;
+    if (!/[*?[]/.test(entry)) return null;
+    if (entry.includes("**") || entry.includes("[")) {
+      return "Check this pattern. Invalid patterns withhold nothing. Use * for any text or ? for one character.";
+    }
+    return "A pattern: every tool whose name it matches is withheld.";
   }
 </script>
 
@@ -114,20 +130,21 @@
   <div class="setting">
     <div class="setting-text"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small id={`${id}-deny-hint`}>A tool listed here is never offered, whatever is allowed above. A pattern, such as browser_*, withholds every tool whose name it matches.</small></div>
     <div class="setting-control">
-      <ChoiceList id={`${id}-deny`} label={settingsLabels["tools.deny"]} values={settings.tools.deny} choices={tools} known={choices !== null}
-        allowOther describeOther={denyPattern} emptyWords="No tool is withheld." addWords="Find a tool to withhold, or type a pattern…" describedBy={`${id}-deny-hint`}
+      <ChoiceList id={`${id}-deny`} label={settingsLabels["tools.deny"]} values={settings.tools.deny} choices={ruleChoices} known={choices !== null}
+        allowOther describeOther={denyPattern} emptyWords="No tool is withheld." addWords="Find a tool or bundle to withhold, or type a pattern…" describedBy={`${id}-deny-hint`}
         onchange={(values) => { settings.tools.deny = values; changed(); }} />
     </div>
   </div>
   <div class="setting">
     <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
     <div class="setting-control">
-      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null} waitingForYes={bundlesWaitingForYes}
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} known={choices !== null} waitingForYes={bundlesWaitingForYes} rules={[settings.tools.allow, settings.tools.deny]}
         onchange={(bundles, renamed) => {
           settings.tools.bundles = bundles;
-          // A renamed bundle is still what the allow rules named. Where
-          // they already held the new name, as a tool's, they hold it once.
-          if (renamed) settings.tools.allow = [...new Set(settings.tools.allow.map((entry) => entry === renamed.from ? renamed.to : entry))];
+          if (renamed) {
+            settings.tools.allow = renamedRules(settings.tools.allow, renamed.from, renamed.to);
+            settings.tools.deny = renamedRules(settings.tools.deny, renamed.from, renamed.to);
+          }
           changed();
         }} />
     </div>

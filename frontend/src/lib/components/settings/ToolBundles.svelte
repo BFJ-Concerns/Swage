@@ -21,11 +21,13 @@
      * so a bundle it names keeps its name and stays until the rule lets go.
      */
     waitingForYes?: readonly string[];
+    /** Lists that would follow a rename onto a tool of the same name. */
+    rules?: readonly (readonly string[])[];
     /** The bundles as changed, and the renaming where the change was one. */
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, known, waitingForYes = [], onchange }: Props = $props();
+  let { id, labelledBy, bundles, tools, known, waitingForYes = [], rules = [], onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -35,11 +37,17 @@
   // A name a bundle may take: not blank, and no other bundle's.
   function nameProblem(name: string, renaming?: string): string | null {
     if (name === "") return "A bundle needs a name.";
+    if (/[*?[]/.test(name)) return "Choose a bundle name without pattern characters (*, ? or [).";
+    if (renaming && tools.some((tool) => tool.value === name)
+        && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
+      return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;
+    }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
   }
 
   function add(): void {
+    if (!adding.trim()) return;
     const name = adding.trim();
     const problem = nameProblem(name);
     refused = problem ? { bundle: "", message: problem } : null;
@@ -121,6 +129,8 @@
       aria-invalid={refused?.bundle === "" ? "true" : undefined}
       aria-describedby={refused?.bundle === "" ? `${id}-refused` : undefined}
       placeholder="Name for a new bundle"
+      data-taken-on-leave
+      onchange={add}
       bind:value={adding}
     />
     <button type="submit" class="btn small" disabled={adding.trim() === ""}>Add bundle</button>
