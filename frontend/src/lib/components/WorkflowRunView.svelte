@@ -244,9 +244,9 @@
       {/if}
       {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
       {#if run.state === "interrupted"}
-        <p class="detail">The gateway stopped while this run was going, and the run has not carried on since.</p>
+        <p class="detail">Swage stopped before this run finished.</p>
         <button type="button" class="btn small" onclick={resume} disabled={resuming}>{resuming ? "Resuming…" : "Resume run"}</button>
-        <p class="detail">Resuming carries on from the run's record. Work that was cut off part-way is done again.</p>
+        <p class="detail">Swage will repeat any work that was interrupted.</p>
       {/if}
       {#if resumeError && run.state === "interrupted"}<p class="notice error" role="alert"><span>{resumeError}</span></p>{/if}
       <p>Started {@render recordedTime(run.created_at)}{#if run.completed_at} · Ended {@render recordedTime(run.completed_at)}{/if}</p>
@@ -316,6 +316,9 @@
                             {describeWorker(worker)}
                           {/if}
                         </span>
+                        {#if result?.kind === "agent_call" && result.served_model}
+                          <span class="detail">Model: {result.served_model}</span>
+                        {/if}
                         <span class="detail">{describeTermination(worker)}</span>
                         {#if result?.kind === "agent_call"}{@render workerOutput(result.output)}{/if}
                         {#each worker.redispatch_causes as cause}
@@ -399,7 +402,7 @@
       {#if "error" in call && !handover.failure.includes(call.error)}<p class="output">{call.error}</p>{/if}
     {/if}
     {#if handover.classification === "interrupted"}
-      <p class="detail">The run ended at this call and cannot be carried on from it. Starting the workflow again does its work from the beginning; what its workers finished is listed under Workers.</p>
+      <p class="detail">This run failed and cannot resume. Starting it again repeats all the work. See Workers for completed results.</p>
       {#if handover.events.length > 0}
         <h4>Events ({handover.events_delivered_to_failed_call} delivered to the failed call, {handover.events_pending} pending)</h4>
         <ul>

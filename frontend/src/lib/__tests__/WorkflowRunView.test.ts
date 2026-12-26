@@ -146,7 +146,7 @@ describe("WorkflowRunView", () => {
     expect(text).toContain("Error: no plan");
     expect(text).toContain("Failed in planner agent call, journal entry 3");
     expect(text).toContain("the worker timed out");
-    expect(text).toContain("The run ended at this call and cannot be carried on from it.");
+    expect(text).toContain("This run failed and cannot resume.");
     expect(text).not.toContain("replay");
     expect([...section.querySelectorAll("li")].map((item) => item.textContent!.replace(/\s+/g, " ").trim())).toEqual([
       "worker.escalation delivered to the failed call",
@@ -412,12 +412,13 @@ describe("run page completeness", () => {
       label: `worker ${seq}`, placement: "/Worktrees/MyRun", worktree: null, termination: null,
       redispatch_causes: [] }));
     const shared = detail(run(account));
-    shared.journal = account.workers.done.map((worker, index) => ({ id: worker.journal_entry_id, result: { kind: "agent_call", output: `Worker output ${index}` } } as unknown as WorkflowRunDetailResponse["journal"][number]));
+    shared.journal = account.workers.done.map((worker, index) => ({ id: worker.journal_entry_id, result: { kind: "agent_call", output: `Worker output ${index}`, served_model: `model-${index}` } } as unknown as WorkflowRunDetailResponse["journal"][number]));
     page = mount(WorkflowRunView, { target: document.body, props: { detail: shared, loadState: "loaded", errorMessage: "" } });
     expect(document.body.textContent?.split("/Worktrees/MyRun")).toHaveLength(2);
     const placement = document.querySelector(".placement")!;
     expect(getComputedStyle(placement).textTransform).toBe("none");
     expect(placement.parentElement?.textContent).toContain("worker 0");
+    expect(placement.parentElement?.textContent).toContain("Model: model-0");
     expect(placement.parentElement?.textContent).toContain("worker 1");
     expect(placement.parentElement?.textContent).toContain("Worker output 0");
     expect(placement.parentElement?.textContent).toContain("Worker output 1");
@@ -607,13 +608,13 @@ describe("a run's decisions", () => {
   });
 
   it("says why an answer did not go through and leaves the question open", async () => {
-    const refusal = { error: { code: "conflict", message: "workflow run run-1 is already cancelled" } };
+    const refusal = { code: "conflict", message: "workflow run run-1 is already cancelled" };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(refusal), {
       status: 409, headers: { "Content-Type": "application/json" },
     })));
     show(parkedOnHold());
     flushSync(() => verdictButton("approve").click());
-    await vi.waitFor(() => expect(document.querySelector('.decision [role="alert"]')).not.toBeNull());
+    await vi.waitFor(() => expect(document.querySelector('.decision [role="alert"]')?.textContent).toContain(refusal.message));
     expect(verdictButton("approve").disabled).toBe(false);
   });
 

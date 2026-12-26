@@ -179,6 +179,10 @@
           <dl>
             <dt>Status</dt>
             <dd class="termination">{terminationLabel(termination)}</dd>
+            {#if call.served_model}
+              <dt>Answered by</dt>
+              <dd>{call.served_model}</dd>
+            {/if}
             <dt>Provider rounds</dt>
             <dd>{call.provider_rounds == null ? "Not recorded" : call.provider_rounds.length}</dd>
           </dl>
