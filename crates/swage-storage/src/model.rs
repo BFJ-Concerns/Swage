@@ -1877,6 +1877,14 @@ pub enum QueuedInputAdmission {
     Unreached,
 }
 
+/// The rows that account for a sent message, read at one instant. A turn
+/// may return its input to the queue or remove it on refusal as it ends.
+pub struct ThreadSnapshot {
+    pub messages: Vec<Message>,
+    pub turns: Vec<Turn>,
+    pub queued: Vec<QueuedTurnInput>,
+}
+
 /// Transcript account of an inbound veto.
 pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
 
@@ -4425,12 +4433,4 @@ mod tests {
         assert_eq!(nm.kind, MessageKind::Cancel);
         assert!(nm.correlation_id.is_some());
     }
-}
-
-/// The rows that account for a sent message, read at one instant. A turn
-/// may return its input to the queue or remove it on refusal as it ends.
-pub struct ThreadSnapshot {
-    pub messages: Vec<Message>,
-    pub turns: Vec<Turn>,
-    pub queued: Vec<QueuedTurnInput>,
 }
