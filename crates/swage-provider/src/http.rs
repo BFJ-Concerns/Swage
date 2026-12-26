@@ -587,19 +587,18 @@ pub(crate) async fn end_reply(
     terminal: StreamChunk,
     wrapped: Option<&WrappedReply>,
 ) {
-    end_reply_by(tx, events, terminal, wrapped, None).await;
+    let _ = tx.send(settle_reply(events, terminal, wrapped, None).await);
 }
 
 /// [`end_reply`] for an adapter that read on past its provider's last word
 /// and set `deadline` there: the rest is read no later than it, so reading
 /// on never stretches the bound.
-pub(crate) async fn end_reply_by(
-    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+async fn settle_reply(
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
     terminal: StreamChunk,
     wrapped: Option<&WrappedReply>,
     deadline: Option<tokio::time::Instant>,
-) {
+) -> StreamChunk {
     let limit = match (&terminal, wrapped) {
         (StreamChunk::Done { .. }, Some(wrapped)) if wrapped.reads_reply() => {
             Some((WRAPPED_END_LIMIT, wrapped))
@@ -615,7 +614,7 @@ pub(crate) async fn end_reply_by(
         }
         _ => None,
     };
-    let terminal = match limit {
+    match limit {
         Some((limit, wrapped)) => {
             let bound = tokio::time::Instant::now() + limit;
             let bound = deadline.map_or(bound, |deadline| deadline.min(bound));
@@ -634,8 +633,7 @@ pub(crate) async fn end_reply_by(
             stopped.map_or(terminal, failure_chunk)
         }
         None => terminal,
-    };
-    let _ = tx.send(terminal);
+    }
 }
 
 /// How long a wrapped reply closed at its bound is still read for a part a
@@ -677,11 +675,20 @@ impl ReadOn {
         self.settles_by.is_some()
     }
 
-    /// Settle the reply on `terminal` as [`end_reply_by`] does, reading
+    /// Settle the reply on `terminal` as [`end_reply`] does, reading
     /// what remains of `events` no later than the bound set at the last
     /// word. Where that bound has already passed, a wrapped reply is closed
     /// at once and a stop a wrapper was already deciding on is still read
     /// for [`CLOSING_LIMIT`].
+    pub(crate) async fn settle(
+        self,
+        events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+        terminal: StreamChunk,
+        wrapped: Option<&WrappedReply>,
+    ) -> StreamChunk {
+        settle_reply(events, terminal, wrapped, self.settles_by).await
+    }
+
     pub(crate) async fn end(
         self,
         tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
@@ -689,7 +696,7 @@ impl ReadOn {
         terminal: StreamChunk,
         wrapped: Option<&WrappedReply>,
     ) {
-        end_reply_by(tx, events, terminal, wrapped, self.settles_by).await;
+        let _ = tx.send(self.settle(events, terminal, wrapped).await);
     }
 }
 
@@ -748,6 +755,19 @@ pub(crate) fn parse_sse_block(block: &str) -> Option<SseEvent> {
 // ---------------------------------------------------------------------------
 // HTTP error mapping
 // ---------------------------------------------------------------------------
+
+/// Some endpoints report request validation failures as server errors.
+/// Recover only the upstream body formatted by `map_http_error` below,
+/// leaving transport failures and the default retry policy alone.
+pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
+    match error {
+        ProviderError::Network { provider, message } if provider == "upstream" => {
+            let (status, body) = message.split_once(": ")?;
+            matches!(status, "HTTP 500" | "HTTP 502" | "HTTP 503" | "HTTP 504").then_some(body)
+        }
+        _ => None,
+    }
+}
 
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.
 ///

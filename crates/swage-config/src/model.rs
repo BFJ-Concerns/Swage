@@ -2476,11 +2476,32 @@ mod tests {
             Protocol::OpenRouter,
             Protocol::OpenAiResponses,
         ] {
-            assert_eq!(
-                reasons("gpt-5").served_effort(&protocol),
-                documented,
-                "{protocol:?}"
-            );
+            for id in [
+                "gpt-5",
+                "openai/gpt-5.5",
+                "openai/gpt-6",
+                "openai/o1-mini",
+                "openai/o3",
+                "OpenAI/O4-mini",
+            ] {
+                assert_eq!(
+                    protocol.documented_effort_capability(id).as_ref(),
+                    Some(&documented),
+                    "{protocol:?} {id}"
+                );
+                assert_eq!(
+                    reasons(id).served_effort(&protocol),
+                    documented,
+                    "{protocol:?} {id}"
+                );
+            }
+            for id in ["openai/gpt-4o", "another/gpt-5", "openai/openai/o3"] {
+                assert_eq!(
+                    protocol.documented_effort_capability(id),
+                    None,
+                    "{protocol:?} {id}"
+                );
+            }
         }
         assert_eq!(
             reasons("glm-4.6").served_effort(&Protocol::OpenRouter),
@@ -2505,7 +2526,7 @@ mod tests {
             named_field.served_effort(&Protocol::OpenAi),
             EffortCapability::Switch
         );
-        let mut owners = reasons("gpt-5");
+        let mut owners = reasons("openai/gpt-5");
         owners.capabilities.effort = Some(EffortCapability::Switch);
         assert_eq!(
             owners.served_effort(&Protocol::OpenRouter),

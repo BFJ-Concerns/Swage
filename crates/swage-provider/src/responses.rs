@@ -116,12 +116,120 @@ struct ResponsesTextOptions {
     verbosity: &'static str,
 }
 
-/// Reasoning controls. Only `effort` is sent: `context` pairs with the
-/// native harness's own handling of earlier reasoning, which Swage does not
-/// share, so sending it would be a guess (see the divergence register).
+/// A readable summary is independent of both the level the caller set
+/// and whether the encrypted item will be sent back on a later request.
 #[derive(Serialize)]
 struct ResponsesReasoning {
-    effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
+}
+
+impl ResponsesRequest {
+    fn summary_refused(&self, error: &ProviderError) -> bool {
+        let (body, server_error) = match error {
+            ProviderError::HttpError {
+                status: 400 | 403 | 422,
+                body,
+            } => (body.as_str(), false),
+            _ => match crate::http::server_error_body(error) {
+                Some(body) => (body, true),
+                None => return false,
+            },
+        };
+        let Some(reasoning) = self.reasoning.as_ref().filter(|r| r.summary.is_some()) else {
+            return false;
+        };
+        // Dropping the entire object is safe only if we added it solely
+        // for the summary. A caller's effort must survive the correction.
+        let summary_only = reasoning.effort.is_none();
+        let parsed = serde_json::from_str::<Value>(body).ok();
+        let error = parsed
+            .as_ref()
+            .map(|value| value.get("error").unwrap_or(value));
+        let param = error.and_then(|e| e["param"].as_str()).unwrap_or_default();
+        match param {
+            "reasoning.summary" | "summary" if !server_error => return true,
+            "reasoning.summary" | "summary" | "reasoning" | "" => {}
+            _ => return false,
+        }
+        // Structured validation errors often echo the input. Only a path
+        // in the request controls can identify the setting we can change.
+        if let Some(errors) = error.and_then(|e| e["detail"].as_array()) {
+            return errors.iter().any(|e| {
+                e["loc"].as_array().is_some_and(|path| {
+                    let path = match path.as_slice() {
+                        [prefix, rest @ ..] if prefix == "body" => rest,
+                        _ => path.as_slice(),
+                    };
+                    match path {
+                        [parent, field] => parent == "reasoning" && field == "summary",
+                        [field] => {
+                            field == "reasoning.summary" || (summary_only && field == "reasoning")
+                        }
+                        _ => false,
+                    }
+                })
+            });
+        }
+        let text = error
+            .map_or(body, |e| {
+                e["message"]
+                    .as_str()
+                    .or_else(|| e["detail"].as_str())
+                    .or_else(|| e.as_str())
+                    .unwrap_or_default()
+            })
+            .to_ascii_lowercase();
+        // Some proxies put a validator's diagnostic in the message,
+        // including the parent and child keys as separate quoted words.
+        let names = |key: &str| {
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == key)
+        };
+        // A server failure must explicitly reject the field. Merely
+        // mentioning it must not disable summaries on later requests.
+        let rejected = [
+            "unsupported",
+            "not supported",
+            "unknown",
+            "unrecognized",
+            "unrecognised",
+            "unexpected",
+            "invalid",
+            "extra_forbidden",
+            "not permitted",
+            "not allowed",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase));
+        if server_error {
+            return rejected
+                && (text.contains("reasoning.summary")
+                    || matches!(param, "reasoning.summary" | "summary")
+                    || (param == "reasoning" && names("summary")));
+        }
+        if text.contains("reasoning summaries")
+            || text.contains("summaries of reasoning")
+            || names("reasoning_summary")
+        {
+            return true;
+        }
+        let summary = names("summary");
+        let parent = summary_only
+            && (param == "reasoning" || names("reasoning"))
+            && !names("effort")
+            && !text.contains("reasoning.encrypted_content");
+        if summary
+            && (text.contains("reasoning.summary")
+                || text.contains("reasoning summary")
+                || text.contains("summary of reasoning"))
+        {
+            return true;
+        }
+        (summary || parent) && rejected
+    }
 }
 
 /// A tool definition in the Responses format — flattened, not nested under a
@@ -286,15 +394,100 @@ struct ResponsesError {
 // ResponsesProvider
 // ---------------------------------------------------------------------------
 
+fn summary_parts(item: &Value) -> impl Iterator<Item = (u64, &str)> {
+    item["summary"]
+        .as_array()
+        .into_iter()
+        .filter(|_| item["type"] == "reasoning")
+        .flatten()
+        .enumerate()
+        .filter(|(_, part)| part["type"] == "summary_text")
+        .filter_map(|(index, part)| Some((index as u64, part["text"].as_str()?)))
+        .filter(|(_, text)| !text.is_empty())
+}
+
+pub(crate) fn summary_text(items: &[Value]) -> String {
+    items
+        .iter()
+        .flat_map(summary_parts)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// One output item can have several summary parts. A part's deltas are
+/// fragments of one paragraph, while each new part starts a fresh passage.
+#[derive(Default)]
+struct SeenOutput {
+    tool_call: bool,
+    summaries: std::collections::BTreeSet<(u64, u64)>,
+    current_part: BTreeMap<u64, u64>,
+}
+
+impl SeenOutput {
+    fn summary(&mut self, item: u64, part: u64, text: &str, delta: bool) -> Option<StreamChunk> {
+        if text.is_empty() {
+            return None;
+        }
+        let first = self.summaries.is_empty();
+        let new_part = self.summaries.insert((item, part));
+        if !new_part && !delta {
+            return None;
+        }
+        let content = if new_part && !first {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        Some(StreamChunk::Reasoning {
+            content,
+            details: None,
+        })
+    }
+
+    fn summary_event(&mut self, kind: &str, payload: &Value) -> Option<StreamChunk> {
+        let item = payload["output_index"].as_u64().unwrap_or(0);
+        if let Some(index) = payload["summary_index"].as_u64() {
+            self.current_part.insert(item, index);
+        }
+        let part = self.current_part.get(&item).copied().unwrap_or(0);
+        let text = match kind {
+            "response.reasoning_summary_text.delta" => payload["delta"].as_str()?,
+            "response.reasoning_summary_text.done" => payload["text"].as_str()?,
+            "response.reasoning_summary_part.done" if payload["part"]["type"] == "summary_text" => {
+                payload["part"]["text"].as_str()?
+            }
+            _ => return None,
+        };
+        self.summary(
+            item,
+            part,
+            text,
+            kind == "response.reasoning_summary_text.delta",
+        )
+    }
+
+    fn finished_summary(&mut self, index: u64, item: &Value) -> Vec<StreamChunk> {
+        summary_parts(item)
+            .filter_map(|(part, text)| self.summary(index, part, text, false))
+            .collect()
+    }
+}
+
 /// LLM provider for the OpenAI Responses API.
+#[derive(Clone)]
 pub struct ResponsesProvider {
+    no_summary: crate::openai::Refusals,
     config: ProviderConfig,
 }
 
 impl ResponsesProvider {
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            no_summary: Default::default(),
+        }
     }
 
     /// Build default headers — includes Authorization if an API key is present.
@@ -534,6 +727,15 @@ impl ResponsesProvider {
         }
     }
 
+    fn reasoning(&self, model: &str, effort: Option<String>) -> Option<ResponsesReasoning> {
+        let reasons = match effort.as_deref() {
+            Some(level) => level != "none",
+            None => is_openai_reasoning_model(model) || self.config.asks_for_reasoning(false),
+        };
+        let summary = (reasons && !self.no_summary.contains(model)).then_some("auto");
+        (effort.is_some() || summary.is_some()).then_some(ResponsesReasoning { effort, summary })
+    }
+
     /// Low verbosity where the model's configuration answers that it is
     /// asked for short replies (`ModelEndpointConfig::asks_for_short_replies`).
     fn text_options(&self) -> Option<ResponsesTextOptions> {
@@ -567,11 +769,10 @@ impl ResponsesProvider {
             .unwrap_or(&self.config.model)
             .to_string();
         let tools = Self::convert_tool_definitions(&request.tool_definitions);
-        let reasoning = request
+        let effort = request
             .effort
             .as_ref()
-            .and_then(|effort| openai_reasoning_effort(effort.control))
-            .map(|effort| ResponsesReasoning { effort });
+            .and_then(|effort| openai_reasoning_effort(effort.control));
 
         ResponsesRequest {
             input: self.wire_input(&request.messages, &model),
@@ -583,10 +784,10 @@ impl ResponsesProvider {
             tools,
             parallel_tool_calls: self.config.several_tool_calls,
             store: false,
-            include: self.reasoning_include(&model, reasoning.is_some()),
+            include: self.reasoning_include(&model, effort.is_some()),
+            reasoning: self.reasoning(&model, effort),
             text: self.text_options(),
             model,
-            reasoning,
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stream: if stream { Some(true) } else { None },
@@ -619,9 +820,8 @@ impl ResponsesProvider {
             store: false,
             include: self.reasoning_include(&model, false),
             text: self.text_options(),
+            reasoning: self.reasoning(&model, None),
             model,
-            // ToolCompletionRequest has no per-call effort surface.
-            reasoning: None,
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stream: if stream { Some(true) } else { None },
@@ -739,9 +939,9 @@ impl ResponsesProvider {
     /// Parse one typed SSE event into stream chunks.
     ///
     /// A complete function call arrives whole on `response.output_item.done`, so there is no
-    /// cross-chunk accumulation. `saw_tool_call` shapes the terminal finish
+    /// cross-chunk accumulation. `seen.tool_call` shapes the terminal finish
     /// reason.
-    fn parse_stream_event_chunks(event: &SseEvent, saw_tool_call: &mut bool) -> Vec<StreamChunk> {
+    fn parse_stream_event_chunks(event: &SseEvent, seen: &mut SeenOutput) -> Vec<StreamChunk> {
         let Some(kind) = event.event_type.as_deref() else {
             return Vec::new();
         };
@@ -763,19 +963,12 @@ impl ResponsesProvider {
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
-            "response.reasoning_summary_text.delta" => {
+            "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done" => {
                 match serde_json::from_str::<Value>(&event.data) {
-                    Ok(payload) => payload
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .filter(|delta| !delta.is_empty())
-                        .map(|delta| {
-                            vec![StreamChunk::Reasoning {
-                                content: delta.to_string(),
-                                details: None,
-                            }]
-                        })
-                        .unwrap_or_default(),
+                    Ok(payload) => seen.summary_event(kind, &payload).into_iter().collect(),
                     Err(error) => vec![Self::parse_error(error)],
                 }
             }
@@ -817,7 +1010,8 @@ impl ResponsesProvider {
                         return Vec::new();
                     };
                     if item.get("type").and_then(Value::as_str) != Some("function_call") {
-                        return Vec::new();
+                        return seen
+                            .finished_summary(payload["output_index"].as_u64().unwrap_or(0), item);
                     }
                     // The output limit leaves a call `incomplete`, its arguments cut
                     // off; the `response.incomplete` that follows says why.
@@ -826,7 +1020,7 @@ impl ResponsesProvider {
                     }
                     match Self::parse_function_call_item(item) {
                         Ok(call) => {
-                            *saw_tool_call = true;
+                            seen.tool_call = true;
                             vec![StreamChunk::ToolUse {
                                 call_id: call.call_id,
                                 name: call.name,
@@ -849,6 +1043,14 @@ impl ResponsesProvider {
                 // A failed response still reports what it spent; the counts
                 // go ahead of the outcome so the account keeps them.
                 let mut chunks = Vec::new();
+                if let Some(items) = response["output"].as_array() {
+                    chunks.extend(
+                        items
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(index, item)| seen.finished_summary(index as u64, item)),
+                    );
+                }
                 if let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) {
                     chunks.push(StreamChunk::Usage(ResponsesUsage::from_event(usage)));
                 }
@@ -870,7 +1072,7 @@ impl ResponsesProvider {
                     finish_reason: Some(Self::finish_reason(
                         status,
                         incomplete_reason,
-                        *saw_tool_call,
+                        seen.tool_call,
                         Self::output_refused(&response),
                     )),
                 });
@@ -907,6 +1109,22 @@ impl ResponsesProvider {
         })
     }
 
+    async fn complete_request(
+        &self,
+        mut body: ResponsesRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ResponsesResponse, ProviderError> {
+        match self.complete_once(&body, report).await {
+            Err(error) if body.summary_refused(&error) => {
+                self.no_summary.remember(&body.model);
+                let effort = body.reasoning.and_then(|r| r.effort);
+                body.reasoning = self.reasoning(&body.model, effort);
+                self.complete_once(&body, report).await
+            }
+            result => result,
+        }
+    }
+
     async fn complete_once(
         &self,
         body: &ResponsesRequest,
@@ -934,6 +1152,10 @@ impl ResponsesProvider {
         }
         if let Some(usage) = &response.usage {
             report(CallObservation::Usage(usage.token_usage()));
+        }
+        let summary = summary_text(&response.output);
+        if !summary.is_empty() {
+            report(CallObservation::Reasoning(summary));
         }
         Ok(response)
     }
@@ -978,7 +1200,7 @@ impl LlmProvider for ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
         let body = self.build_request(&request, false);
-        let response = self.complete_once(&body, report).await?;
+        let response = self.complete_request(body, report).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -1022,7 +1244,7 @@ impl LlmProvider for ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
         let body = self.build_tool_request(&request, false);
-        let response = self.complete_once(&body, report).await?;
+        let response = self.complete_request(body, report).await?;
         if let Some(error) = response.error {
             return Err(ProviderError::InvalidResponse(error.message));
         }
@@ -1061,6 +1283,8 @@ impl LlmProvider for ResponsesProvider {
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let provider = self.clone();
+        let correction = crate::retry::correction_reporter();
         let document = Self::request_document(&body, true);
 
         spawn_stream_forwarder(move |tx| async move {
@@ -1083,7 +1307,24 @@ impl LlmProvider for ResponsesProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(error) => return departure.fail(&tx, crate::http::failure_chunk(error)),
+                Err(error) => {
+                    if body.summary_refused(&error) {
+                        provider.no_summary.remember(&body.model);
+                        if let Some(correction) = correction {
+                            correction(crate::retry::Correction::Learned);
+                        } else {
+                            return crate::retry::resend_stream(&provider, request, tx, None).await;
+                        }
+                    }
+                    let mut failure = crate::http::failure_chunk(error);
+                    if let StreamChunk::Error { message } = &mut failure {
+                        *message = crate::provider::without_key(
+                            message,
+                            provider.config.api_key.as_deref(),
+                        );
+                    }
+                    return departure.fail(&tx, failure);
+                }
             };
             forward_responses_stream(metadata, origin, sse_stream, tx).await;
         })
@@ -1101,7 +1342,7 @@ async fn forward_responses_stream(
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
 ) {
     tokio::pin!(sse_stream);
-    let mut saw_tool_call = false;
+    let mut seen = SeenOutput::default();
     let mut output = ModelOutputWitness::default();
     let wrapped = metadata.wrapped.clone();
     let mut witness = ResponsesStreamWitness::new(metadata);
@@ -1164,7 +1405,7 @@ async fn forward_responses_stream(
         if let Some(chunk) = ResponsesProvider::native_reasoning_chunk(&event, &origin) {
             let _ = tx.send(chunk);
         }
-        for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
+        for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut seen) {
             let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
             let Some(chunk) = output.observe(chunk) else {
                 return crate::http::end_reply(
@@ -1587,6 +1828,280 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn summaries_reach_the_stream_and_the_record_even_with_replay_off() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            assert_eq!(body["reasoning"], serde_json::json!({"summary":"auto"}));
+            assert!(body.get("include").is_none());
+            if body["stream"] == true {
+                return ("200 OK", "text/event-stream", concat!(
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"Thinking\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Hello\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                ).into());
+            }
+            (
+                "200 OK",
+                "application/json",
+                serde_json::json!({"output":[
+                    {"type":"reasoning","encrypted_content":"opaque","summary":[
+                        {"type":"summary_text","text":"Thinking"},
+                        {"type":"other","text":"private"},
+                        {"type":"summary_text","text":""},
+                        {"type":"summary_text","text":"Planning"}
+                    ]},
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":"Checking"}]},
+                    {"type":"message","content":[{"type":"output_text","text":"Hello"}]}
+                ]})
+                .to_string(),
+            )
+        });
+        let provider = ResponsesProvider::from_config(
+            ProviderConfig::keyless("openai/gpt-5", server.base_url())
+                .with_reasoning_replay(Some(ReasoningReplay::Off)),
+        );
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        assert!(
+            chunks.iter().any(
+                |c| matches!(c, StreamChunk::Reasoning { content, .. } if content == "Thinking")
+            )
+        );
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+        let observed = std::sync::Mutex::new(String::new());
+        let reply = provider
+            .complete_reporting(empty_completion_request(), &|event| {
+                if let CallObservation::Reasoning(text) = event {
+                    observed.lock().unwrap().push_str(&text);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Hello");
+        assert_eq!(
+            observed.into_inner().unwrap(),
+            "Thinking\n\nPlanning\n\nChecking"
+        );
+    }
+
+    fn hello(body: &Value) -> (&'static str, &'static str, String) {
+        if body["stream"] == true {
+            return ("200 OK", "text/event-stream", concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                    ).into());
+        }
+        (
+            "200 OK",
+            "application/json",
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello"}]}]}"#
+                .into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refusal_drops_only_the_summary_on_streams_and_whole_replies() {
+        for (stream, status) in [
+            (true, "400 Bad Request"),
+            (false, "400 Bad Request"),
+            (true, "500 Internal Server Error"),
+            (false, "500 Internal Server Error"),
+        ] {
+            let server = crate::test_support::serve_requests(2, move |body| {
+                assert_eq!(body["reasoning"]["effort"], "low");
+                assert_eq!(body["include"][0], "reasoning.encrypted_content");
+                if body["reasoning"]["summary"] == "auto" {
+                    return (
+                        status,
+                        "application/json",
+                        r#"{"error":{"param":"reasoning","message":"Unrecognized key(s) in object: 'summary'"}}"#.into(),
+                    );
+                }
+                assert!(body["reasoning"].get("summary").is_none());
+                hello(&body)
+            });
+            let provider =
+                ResponsesProvider::from_config(ProviderConfig::keyless("house", server.base_url()));
+            let request = CompletionRequest {
+                effort: Some(swage_core::resolve_effort(
+                    swage_core::Effort::Low,
+                    &openai_effort_capability(),
+                )),
+                ..empty_completion_request()
+            };
+            if stream {
+                let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+                assert!(
+                    matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+                    "{chunks:?}"
+                );
+            } else {
+                assert_eq!(
+                    provider.complete(request.clone()).await.unwrap().content,
+                    "Hello"
+                );
+            }
+            assert_eq!(
+                provider.provider_request_snapshot(&request, stream)["body"]["reasoning"],
+                serde_json::json!({"effort":"low"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_reasoning_object_is_removed_only_when_it_held_just_a_summary() {
+        for stream in [false, true] {
+            let server = crate::test_support::serve_requests(2, |body| {
+                if let Some(reasoning) = body.get("reasoning") {
+                    assert_eq!(*reasoning, serde_json::json!({"summary":"auto"}));
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"param":"reasoning","message":"Unsupported parameter: 'reasoning' is not supported with this model."}}"#.into(),
+                    );
+                }
+                hello(&body)
+            });
+            let provider =
+                ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+            if stream {
+                let retry = crate::retry::RetryProvider::with_defaults(provider.clone());
+                let chunks: Vec<_> = retry.stream(empty_completion_request()).collect().await;
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+                assert!(chunks.iter().any(
+                    |chunk| matches!(chunk,StreamChunk::Delta { content } if content=="Hello")
+                ));
+            } else {
+                assert_eq!(
+                    provider
+                        .complete(empty_completion_request())
+                        .await
+                        .unwrap()
+                        .content,
+                    "Hello"
+                );
+            }
+            assert!(
+                provider
+                    .build_request(&empty_completion_request(), stream)
+                    .reasoning
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_request_keeps_its_tools_when_the_summary_is_refused() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            assert_eq!(body["tools"][0]["name"], "search");
+            assert_eq!(body["tool_choice"], "auto");
+            if body.get("reasoning").is_some() {
+                return (
+                    "422 Unprocessable Entity",
+                    "application/json",
+                    r#"{"detail":[{"loc":["body","reasoning","summary"],"type":"extra_forbidden"}]}"#.into(),
+                );
+            }
+            hello(&body)
+        });
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", server.base_url()));
+        let reply = provider
+            .complete_with_tools(ToolCompletionRequest {
+                messages: vec![ChatMessage::new(Role::User, "Hello")],
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![serde_json::json!({"name":"search","description":"Search"})],
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "Hello");
+    }
+
+    #[test]
+    fn validators_can_name_the_rejected_summary_in_the_message_or_path() {
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", "http://localhost"));
+        let mut body = provider.build_request(&empty_completion_request(), true);
+        let refused = |body: &ResponsesRequest, text: &str| {
+            body.summary_refused(&ProviderError::HttpError {
+                status: 400,
+                body: text.into(),
+            })
+        };
+        let parent = r#"{"error":{"message":"Unsupported parameter: 'reasoning' is not supported with this model.","param":"reasoning"}}"#;
+        assert!(refused(&body, parent));
+        assert!(refused(
+            &body,
+            r#"{"detail":[{"loc":["body","reasoning"],"type":"extra_forbidden"}]}"#
+        ));
+        assert!(!refused(
+            &body,
+            "Unsupported parameter reasoning.encrypted_content"
+        ));
+        body.reasoning.as_mut().unwrap().effort = Some("low".into());
+        assert!(!refused(&body, parent));
+        for message in [
+            r#"{"error":{"message":"[{'type': 'extra_forbidden', 'loc': ('body', 'reasoning', 'summary'), 'msg': 'Extra inputs are not permitted', 'input': 'auto'}]","param":null}}"#,
+            r#"{"error":{"message":"Unrecognized key(s) in object: 'summary'","param":"reasoning"}}"#,
+            r#"{"error":{"message":"Unrecognized key(s) in object: 'summary'","param":null}}"#,
+            r#"{"error":{"message":"Additional properties are not allowed ('summary' was unexpected)"}}"#,
+            r#"{"error":{"message":"Invalid value for summary: auto"}}"#,
+            r#"json: unknown field "summary""#,
+            r#"{"error":{"param":"reasoning.summary","message":"Unsupported parameter"}}"#,
+        ] {
+            assert!(refused(&body, message), "{message}");
+        }
+        for unrelated in [
+            r#"{"error":{"param":"input","message":"Invalid value for summary: auto"}}"#,
+            r#"{"error":{"message":"Unknown field summary_length"}}"#,
+            r#"{"detail":[{"loc":["body","input",0,"reasoning","summary"]}]}"#,
+        ] {
+            assert!(!refused(&body, unrelated), "{unrelated}");
+        }
+    }
+
+    #[test]
+    fn no_summary_for_disabled_reasoning_or_after_a_summary_only_refusal() {
+        let provider =
+            ResponsesProvider::from_config(ProviderConfig::keyless("gpt-5", "http://localhost"));
+        assert!(
+            provider
+                .reasoning("gpt-5", Some("none".into()))
+                .unwrap()
+                .summary
+                .is_none()
+        );
+        let request = empty_completion_request();
+        let body = provider.build_request(&request, true);
+        assert!(!body.summary_refused(&ProviderError::HttpError {
+            status: 400,
+            body: "Unsupported parameter reasoning.effort".into()
+        }));
+        assert!(!body.summary_refused(&crate::http::map_http_error(
+            "local",
+            500,
+            "reasoning.summary".into(),
+            None
+        )));
+        assert!(!body.summary_refused(&ProviderError::HttpError {
+            status: 422,
+            body: r#"{"detail":[{"loc":["body","input"],"input":"unsupported reasoning.summary"}]}"#.into()
+        }));
+        assert!(body.summary_refused(&ProviderError::HttpError {
+            status: 422,
+            body: r#"{"detail":[{"loc":["body","reasoning","summary"],"type":"extra_forbidden"}]}"#.into()
+        }));
+        assert!(body.summary_refused(&ProviderError::HttpError {
+            status: 403,
+            body: r#"{"error":{"message":"Verify your organisation to generate reasoning summaries."}}"#.into()
+        }));
+        provider.no_summary.remember("gpt-5");
+        assert!(provider.build_request(&request, true).reasoning.is_none());
+    }
+
     #[test]
     fn every_native_level_maps_to_responses_reasoning_effort() {
         use swage_core::Effort;
@@ -1606,6 +2121,7 @@ mod tests {
                 ..empty_completion_request()
             };
             let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
+            assert_eq!(body["reasoning"]["summary"], "auto");
             assert_eq!(body["reasoning"]["effort"], expected);
             assert!(body["reasoning"].get("context").is_none());
         }
@@ -1747,6 +2263,41 @@ mod tests {
         }
         for category in ["vendor_dynamic_context", "vendor_tool_material"] {
             assert!(register.contains(category), "register omits {category}");
+        }
+    }
+
+    #[test]
+    fn gateway_names_keep_their_route_and_request_the_same_reasoning() {
+        let provider = ResponsesProvider::from_config(local_provider_config());
+        for (model, reasons) in [
+            ("openai/gpt-5.5", true),
+            ("openai/gpt-6.2-sol", true),
+            ("openai/o3", true),
+            ("openai/gpt-4o", false),
+            ("another/gpt-5.5", false),
+        ] {
+            let request = CompletionRequest {
+                model: Some(model.into()),
+                ..empty_completion_request()
+            };
+            let body = provider.provider_request_snapshot(&request, true);
+            let body = &body["body"];
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                provider.effort_capability(model).is_some(),
+                reasons,
+                "{model}"
+            );
+            if reasons {
+                assert_eq!(body["reasoning"], serde_json::json!({"summary":"auto"}));
+                assert_eq!(
+                    body["include"],
+                    serde_json::json!(["reasoning.encrypted_content"])
+                );
+            } else {
+                assert!(body.get("reasoning").is_none());
+                assert!(body.get("include").is_none());
+            }
         }
     }
 
@@ -2055,7 +2606,7 @@ mod tests {
         assert_eq!(extracted.text, "Provider policy: no.");
         assert!(extracted.refused);
 
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let delta = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.refusal.delta",
@@ -2130,7 +2681,7 @@ mod tests {
 
     #[test]
     fn parse_stream_output_text_delta() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event("response.output_text.delta", r#"{"delta":"Hello"}"#),
             &mut saw,
@@ -2142,7 +2693,7 @@ mod tests {
 
     #[test]
     fn parse_stream_reasoning_summary_delta() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.reasoning_summary_text.delta",
@@ -2158,7 +2709,7 @@ mod tests {
 
     #[test]
     fn parse_stream_completed_function_call_item_emits_tool_use() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.output_item.done",
@@ -2166,7 +2717,7 @@ mod tests {
             ),
             &mut saw,
         );
-        assert!(saw);
+        assert!(saw.tool_call);
         assert!(matches!(
             chunks.as_slice(),
             [StreamChunk::ToolUse { call_id, name, arguments }]
@@ -2176,7 +2727,7 @@ mod tests {
 
     #[test]
     fn parse_stream_malformed_function_call_item_reports_an_error() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.output_item.done",
@@ -2184,7 +2735,7 @@ mod tests {
             ),
             &mut saw,
         );
-        assert!(!saw);
+        assert!(!saw.tool_call);
         assert!(matches!(
             chunks.as_slice(),
             [StreamChunk::Error { message }] if message.contains("malformed arguments")
@@ -2193,7 +2744,7 @@ mod tests {
 
     #[test]
     fn parse_stream_non_function_item_done_is_ignored() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.output_item.done",
@@ -2202,12 +2753,12 @@ mod tests {
             &mut saw,
         );
         assert!(chunks.is_empty());
-        assert!(!saw);
+        assert!(!saw.tool_call);
     }
 
     #[test]
     fn parse_stream_completed_emits_usage_then_done_with_stop() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.completed",
@@ -2226,7 +2777,10 @@ mod tests {
 
     #[test]
     fn parse_stream_completed_after_tool_call_finishes_with_tool_use() {
-        let mut saw = true;
+        let mut saw = SeenOutput {
+            tool_call: true,
+            ..Default::default()
+        };
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.completed",
@@ -2244,7 +2798,7 @@ mod tests {
 
     #[test]
     fn parse_stream_incomplete_maps_max_output_tokens_to_length() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.incomplete",
@@ -2262,7 +2816,7 @@ mod tests {
 
     #[test]
     fn parse_stream_failed_reports_the_error() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.failed",
@@ -2278,7 +2832,7 @@ mod tests {
 
     #[test]
     fn parse_stream_failed_keeps_the_usage_it_reports() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event(
                 "response.failed",
@@ -2295,7 +2849,7 @@ mod tests {
 
     #[test]
     fn parse_stream_error_event_reports_the_message() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event("error", r#"{"message":"bad request"}"#),
             &mut saw,
@@ -2308,7 +2862,7 @@ mod tests {
 
     #[test]
     fn parse_stream_unknown_event_kinds_are_ignored() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         for kind in [
             "response.created",
             "response.in_progress",
@@ -2326,7 +2880,7 @@ mod tests {
 
     #[test]
     fn parse_stream_malformed_payload_reports_parse_error() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let chunks = ResponsesProvider::parse_stream_event_chunks(
             &event("response.output_text.delta", "{not-json"),
             &mut saw,
@@ -2340,7 +2894,7 @@ mod tests {
 
     #[test]
     fn parse_stream_untyped_event_is_ignored() {
-        let mut saw = false;
+        let mut saw = SeenOutput::default();
         let untyped = SseEvent {
             event_type: None,
             data: r#"{"delta":"x"}"#.into(),
@@ -2425,6 +2979,111 @@ mod tests {
                 _ => None,
             })
             .expect("the stream carries the provider's account")
+    }
+
+    #[tokio::test]
+    async fn summary_parts_are_paragraphs_live_and_when_reopened() {
+        let texts = [
+            "**Reading**\n\nOne.",
+            "**Planning**\n\nTwo.",
+            "Three.",
+            "Four.",
+        ];
+        let item = serde_json::json!({
+            "type":"reasoning",
+            "summary": texts.map(|text| serde_json::json!({"type":"summary_text","text":text})),
+        });
+        let expected = texts.join("\n\n");
+        let origin = local_provider_config().reasoning_origin(ADAPTER, "gpt-5");
+        let kept = origin.keep(NativeReasoningFormat::OpenaiResponses, item.clone());
+        assert_eq!(crate::recorded_reasoning(&kept), expected);
+        let add = |index| {
+            event(
+                "response.reasoning_summary_part.added",
+                &serde_json::json!({"output_index":0,"summary_index":index}).to_string(),
+            )
+        };
+        let fragment = |index, text| {
+            event(
+                "response.reasoning_summary_text.delta",
+                &serde_json::json!({"output_index":0,"summary_index":index,"delta":text})
+                    .to_string(),
+            )
+        };
+        let done = event(
+            "response.reasoning_summary_part.done",
+            &serde_json::json!({"output_index":0,"summary_index":2,"part":item["summary"][2]})
+                .to_string(),
+        );
+        let end = event(
+            "response.completed",
+            &serde_json::json!({"response":{
+                "status":"completed", "output":[item]
+            }})
+            .to_string(),
+        );
+        for events in [
+            vec![
+                add(0),
+                fragment(0, "**Reading**"),
+                fragment(0, "\n\nOne."),
+                add(1),
+                delta("response.reasoning_summary_text.delta", 0, texts[1]),
+                done,
+                event(
+                    "response.reasoning_summary_text.done",
+                    r#"{"output_index":0,"summary_index":3,"text":"Four."}"#,
+                ),
+                item_done(0, item.clone()),
+            ],
+            vec![
+                fragment(0, texts[0]),
+                fragment(1, texts[1]),
+                item_done(0, item.clone()),
+            ],
+            vec![item_done(0, item.clone())],
+            vec![],
+        ] {
+            let chunks = forwarded(events.into_iter().chain([end.clone()]).map(Ok).collect()).await;
+            let shown: String = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shown, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_readable_summary_is_delivered_once() {
+        let item = |text| {
+            serde_json::json!({
+                "type":"reasoning",
+                "summary":[{"type":"summary_text", "text":text}],
+                "encrypted_content":"opaque"
+            })
+        };
+        let response = serde_json::json!({"response":{
+            "status":"completed", "output":[item("one"), item("two"), item("three")]
+        }});
+        let chunks = forwarded(vec![
+            Ok(delta("response.reasoning_summary_text.delta", 0, "one")),
+            Ok(item_done(0, item("one"))),
+            Ok(item_done(1, item("two"))),
+            Ok(delta("response.output_text.delta", 3, "Hello")),
+            Ok(event("response.completed", &response.to_string())),
+        ])
+        .await;
+        let summaries: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.concat(), "one\n\ntwo\n\nthree");
     }
 
     #[tokio::test]
