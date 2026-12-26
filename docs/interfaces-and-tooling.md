@@ -2024,7 +2024,8 @@ session** returns there after a reload as well.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
-description and its tags. The entry stays the one it was, with the content
+description and its tags: each tag it has is shown with a control that
+takes it off, and a field adds more, separated by commas. The entry stays the one it was, with the content
 it saved and the day it was saved, which is the date the Library page and a
 topic's page show, and surfaces already started from it are not changed; an agent
 makes the same change through the `surface` tool when asked to. The audit

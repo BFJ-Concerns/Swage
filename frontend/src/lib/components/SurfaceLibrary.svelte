@@ -45,7 +45,11 @@
   let editing = $state.raw<LibraryEntrySummary | null>(null);
   let editName = $state("");
   let editDescription = $state("");
-  let editTags = $state("");
+  // The tags the entry keeps, each whole, and those typed to be added. A
+  // tag is never put into one line of text with the others and cut out of
+  // it again: one that holds a comma would come back as two.
+  let editTags = $state.raw<string[]>([]);
+  let editNewTags = $state("");
 
   onMount(() => {
     // A read that fails is said on the page, from the store's own account of it.
@@ -93,7 +97,8 @@
     editing = { ...entry, tags: [...entry.tags] };
     editName = entry.name;
     editDescription = entry.description;
-    editTags = entry.tags.join(", ");
+    editTags = [...entry.tags];
+    editNewTags = "";
     pendingRemove = null;
     error = null;
   }
@@ -106,16 +111,33 @@
     const name = editName.trim();
     const description = editDescription.trim();
     if (!name || !description) return;
-    const tags = editTags.split(",").map((tag) => tag.trim()).filter(Boolean);
+    const tags = [...editTags, ...editNewTags.split(",").map((tag) => tag.trim()).filter(Boolean)];
+    const tagsChanged = tags.length !== entry.tags.length || tags.some((tag, at) => tag !== entry.tags[at]);
+    // The form as it was sent. The fields stay open to typing while the
+    // save is out, and what is typed then is not in it.
+    const sent = { name: editName, description: editDescription, tags: editTags, newTags: editNewTags };
     busyEntryId = entry.id;
     error = null;
     try {
       await updateLibraryEntry(entry.id, {
         name: name === entry.name ? undefined : name,
         description: description === entry.description ? undefined : description,
-        tags: editTags === entry.tags.join(", ") ? undefined : tags,
+        tags: tagsChanged ? tags : undefined,
       });
-      if (editing === entry) editing = null;
+      if (editing === entry) {
+        const tagsAsSent = editTags === sent.tags && editNewTags === sent.newTags;
+        if (editName === sent.name && editDescription === sent.description && tagsAsSent) {
+          editing = null;
+        } else {
+          // Something was typed since. It stays, measured from here on
+          // against the entry as just saved, so the next save sends it alone.
+          editing = { ...entry, name, description, tags };
+          if (tagsAsSent) {
+            editTags = tags;
+            editNewTags = "";
+          }
+        }
+      }
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not save change.";
       return;
@@ -236,7 +258,20 @@
             >
               <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={editName} /></label>
               <label><span>Description</span><textarea class="input" aria-label="Entry description" rows="3" bind:value={editDescription}></textarea></label>
-              <label><span>Tags, separated by commas</span><input class="input" aria-label="Entry tags" bind:value={editTags} /></label>
+              <div class="entry-tags" role="group" aria-label="Entry tags">
+                <span>Tags</span>
+                {#if editTags.length > 0}
+                  <ul class="kept-tags" aria-label="Tags on this entry">
+                    {#each editTags as tag (tag)}
+                      <li class="tag">
+                        <span>{tag}</span>
+                        <button type="button" class="icon-btn" aria-label={`Remove tag ${tag}`} title="Remove this tag" onclick={() => (editTags = editTags.filter((kept) => kept !== tag))}><Icon name="close" size={0.75} /></button>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+                <label><span>Add tags, separated by commas</span><input class="input" aria-label="Tags to add" bind:value={editNewTags} /></label>
+              </div>
               <p class="note">Surfaces already started from this entry are not changed.</p>
               <div class="edit-actions">
                 <button type="submit" class="btn small primary" disabled={busyEntryId === entry.id || !editName.trim() || !editDescription.trim()}>Save</button>
@@ -297,11 +332,26 @@
     max-width: var(--measure);
   }
 
-  .entry-edit label {
+  .entry-edit label,
+  .entry-tags {
     display: grid;
     gap: var(--space-1);
     color: var(--ink-soft);
     font-size: var(--font-label-md);
+  }
+
+  .kept-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: 0;
+    list-style: none;
+  }
+
+  .kept-tags .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
   }
 
   .edit-actions {

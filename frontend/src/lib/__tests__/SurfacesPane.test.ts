@@ -1249,9 +1249,9 @@ describe("changing a library entry from the library page", () => {
   let component: ReturnType<typeof mount> | undefined;
   afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
 
-  function showEntry() {
+  function showEntry(tags: string[] = ["ops"]) {
     const store = fakeStore(surface([]));
-    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: ["ops"], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
+    Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags, created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
     component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
     flushSync();
     button("Edit").click();
@@ -1272,11 +1272,12 @@ describe("changing a library entry from the library page", () => {
     const { store, form, field, type } = showEntry();
     expect(field("Entry name").value).toBe("Plan");
     expect(field("Entry description").value).toBe("A plan");
-    expect(field("Entry tags").value).toBe("ops");
+    expect(Array.from(form.querySelectorAll('[aria-label="Tags on this entry"] li > span'), (tag) => tag.textContent)).toEqual(["ops"]);
+    expect(field("Tags to add").value).toBe("");
 
     // A live rename while editing must survive the change to tags.
     Object.assign(store.library[0]!, { name: "Updated elsewhere" });
-    type("Entry tags", "ops, planning");
+    type("Tags to add", "planning");
     button("Save", form).click();
     await settled();
 
@@ -1306,12 +1307,76 @@ describe("changing a library entry from the library page", () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("no library entry with id saved"));
     onTestFinished(() => update.mockRestore());
     const { form, field, type } = showEntry();
-    type("Entry tags", "planning");
+    type("Tags to add", "planning");
     button("Save", form).click();
     await settled();
     expect(document.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
     expect(form.isConnected).toBe(true);
-    expect(field("Entry tags").value).toBe("planning");
+    expect(field("Tags to add").value).toBe("planning");
+  });
+
+  it("keeps a tag that holds a comma whole when another is added beside it", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry(["ops", "plans, north"]);
+    const kept = Array.from(form.querySelectorAll('[aria-label="Tags on this entry"] li > span'), (tag) => tag.textContent);
+    expect(kept).toEqual(["ops", "plans, north"]);
+    type("Tags to add", "daily, weekly");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", {
+      name: undefined, description: undefined, tags: ["ops", "plans, north", "daily", "weekly"],
+    });
+  });
+
+  it("takes one tag off an entry and leaves the rest as they were", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form } = showEntry(["ops", "plans, north"]);
+    button("Remove tag ops", form).click();
+    flushSync();
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: undefined, tags: ["plans, north"] });
+  });
+
+  it("sends no tags when none was added or taken off", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, type } = showEntry(["ops", "plans, north"]);
+    type("Entry description", "A plan for the north");
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: undefined, description: "A plan for the north", tags: undefined });
+  });
+
+  it("keeps what is typed while a save is out, and sends it alone the next time", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Entry name", "Morning plan");
+    type("Tags to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    expect(button("Save", form).disabled).toBe(true);
+    type("Entry description", "For the morning call");
+    pending.resolve({} as LibraryEntryResponse);
+    await settled();
+
+    expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: ["ops", "daily"] });
+    expect(form.isConnected).toBe(true);
+    expect(field("Entry description").value).toBe("For the morning call");
+    // What was saved is the entry's now: the tag that was added is one it keeps.
+    expect(field("Tags to add").value).toBe("");
+    expect(form.querySelector('[aria-label="Tags on this entry"]')?.textContent).toContain("daily");
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
+    expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
   });
 
   it("closes the edit without saving on Cancel", () => {
