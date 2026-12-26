@@ -580,7 +580,7 @@ pub(super) fn build_permission_config(
     // The two sets of rules may use the same label for different tools.
     // Once joined, every list uses concrete names, with no second expansion.
     let mut permissions = PermissionConfig {
-        allow: super::expanded_names(rules.allow.clone(), &rules.bundles, tool_names)
+        allow: super::expanded_grants(rules.allow.clone(), &rules.bundles, tool_names)
             .into_iter()
             .collect(),
         deny,

@@ -779,7 +779,7 @@ fn tools_without_effect(
         .flatten()
         .map(|rules| ("*".to_owned(), rules));
     let named = definition.allow.iter().filter(|name| *name != "*").cloned();
-    let named = expanded_names(named, &definition.bundles, tools)
+    let named = expanded_grants(named, &definition.bundles, tools)
         .into_iter()
         .filter(|name| !denied(definition, name))
         .map(|name| {
@@ -898,6 +898,26 @@ pub(super) fn expanded_names(
         .collect()
 }
 
+/// Only a top-level star grants every ordinary tool. A bundle contains
+/// literal names, even when someone typed a star in its member list.
+pub(super) fn expanded_grants(
+    names: impl IntoIterator<Item = String>,
+    bundles: &std::collections::BTreeMap<String, Vec<String>>,
+    tools: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    names
+        .into_iter()
+        .flat_map(|name| {
+            if name == "*" {
+                return vec![name];
+            }
+            let mut members = super::expanded_name(name, bundles, |name| tools.contains(name));
+            members.retain(|member| member != "*");
+            members
+        })
+        .collect()
+}
+
 /// Resolve each denial where it was written. Keep the original name as
 /// well, since it can also be a tool (including a plugin loaded later) or a
 /// pattern. Never interpret a member as another bundle in the receiving scope.
@@ -908,10 +928,15 @@ pub(super) fn joined_denials(
     let mut denied = Vec::new();
     for rules in [left, right] {
         for entry in &rules.deny {
-            for name in std::iter::once(entry).chain(rules.bundles.get(entry).into_iter().flatten())
-            {
-                if !denied.contains(name) {
-                    denied.push(name.clone());
+            let members = rules
+                .bundles
+                .get(entry)
+                .into_iter()
+                .flatten()
+                .map(|member| glob::Pattern::escape(member));
+            for name in std::iter::once(entry.clone()).chain(members) {
+                if !denied.contains(&name) {
+                    denied.push(name);
                 }
             }
         }
@@ -928,7 +953,7 @@ fn expanded_allow(
     if permissions.allow.iter().any(|tool| tool == "*") {
         return None;
     }
-    Some(expanded_names(
+    Some(expanded_grants(
         permissions.allow.clone(),
         &permissions.bundles,
         tools,
@@ -1011,7 +1036,7 @@ pub(crate) fn effective_tool_permissions_record(
         names
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
-        expanded_names(permissions.allow.clone(), &bundles, &tools)
+        expanded_grants(permissions.allow.clone(), &bundles, &tools)
             .into_iter()
             .filter(|tool| swage_tool::permission::check_permission(permissions, tool).is_ok())
             .filter(|tool| !without_effect.iter().any(|without| without.name == *tool))
@@ -1107,7 +1132,7 @@ fn apply_tool_permission_bound(
             .partition(|entry| entry == "*");
         worker.allow = wildcard;
         worker.allow.extend(
-            expanded_names(named, &worker.bundles, tools)
+            expanded_grants(named, &worker.bundles, tools)
                 .into_iter()
                 .filter(|tool| !excluded.contains(&tool.as_str())),
         );
@@ -1970,6 +1995,49 @@ mod tests {
         config.runtime.tools.permissions.deny =
             deny.iter().map(|tool| (*tool).to_owned()).collect();
         config
+    }
+
+    #[test]
+    fn bundle_members_are_never_wildcard_rules() {
+        let names = tool_names(&["shell", "file_read", "web_search"]);
+        let mut rules = ruled(&["offered"], &["hidden"]);
+        rules.runtime.tools.permissions.bundles = [
+            ("offered".into(), vec!["*".into(), "file_read".into()]),
+            (
+                "hidden".into(),
+                vec!["file_*".into(), "web_?earch".into(), "[s]hell".into()],
+            ),
+        ]
+        .into();
+        let broad = allowing(&["*"]);
+        for wildcard in [false, true] {
+            if wildcard {
+                rules.runtime.tools.permissions.allow = vec!["*".into()];
+            }
+            for config in [
+                rules.clone(),
+                apply_dispatch_bound(rules.clone(), &broad, &names),
+                apply_dispatch_bound(broad.clone(), &rules, &names),
+            ] {
+                let permissions = super::super::build_permission_config(
+                    &config,
+                    &broad,
+                    &crate::question::SessionAnswers::default(),
+                    &registry(&["shell", "file_read", "web_search"]),
+                    &names,
+                );
+                assert_eq!(permissions.allow.iter().any(|name| name == "*"), wildcard);
+                assert!(
+                    swage_tool::permission::check_permission(&permissions, "file_read").is_ok()
+                );
+                for tool in ["shell", "web_search"] {
+                    assert_eq!(
+                        swage_tool::permission::check_permission(&permissions, tool).is_ok(),
+                        wildcard
+                    );
+                }
+            }
+        }
     }
 
     #[test]
