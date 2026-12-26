@@ -662,6 +662,37 @@ describe("AppLayout shell navigation", () => {
     expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
   });
 
+  it("acts from the library on the session that is open, and puts an address that names another right", () => {
+    const onNavigate = vi.fn();
+    // As after the browser's Back from a second session: the address still
+    // names the first, and the second is the one open.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    // The address is put right where it stands, so a reload acts on the same session.
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/library?session=conv-1", { replace: true });
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenLastCalledWith("/conversations/conv-1");
+  });
+
+  it("leaves a library address alone that names the open session", () => {
+    const onNavigate = vi.fn();
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-1",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
   it("renders the sessions place with its index, messages, and composer", () => {
     component = mountLayout();
 

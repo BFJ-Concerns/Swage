@@ -80,7 +80,7 @@
     onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     route?: Route;
-    onNavigate?: (path: string) => void;
+    onNavigate?: (path: string, options?: { replace?: boolean }) => void;
     settingsRevision?: number;
     onSettingsSaved?: () => void | Promise<void>;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
@@ -285,6 +285,18 @@
   // on a page reloaded at the library with none open, the one its address
   // names.
   const librarySessionId = $derived(activeConversation?.id ?? route?.librarySessionId ?? null);
+
+  // The library acts on the session that is open, and its address says
+  // which, so that a reload acts on the same one. An address that names
+  // another session, as after the browser's Back from a second one, or
+  // names none, is put right where it stands. The id is read apart from the
+  // conversation, which is replaced at every message.
+  const openSessionId = $derived(activeConversation?.id ?? null);
+  $effect(() => {
+    if (route?.library && openSessionId && route.librarySessionId !== openSessionId) {
+      onNavigate?.(libraryPath(openSessionId), { replace: true });
+    }
+  });
 
   /** The way back from the library, optionally to one of the session's surfaces. */
   function libraryReturnPath(surfaceId: string | null = null): string {

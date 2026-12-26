@@ -1919,7 +1919,9 @@ the URL in step; a deep link or Back restores the surface with the session.
 `/library?session={id}` (`Route.librarySessionId`; `libraryPath(id)`) is the
 library as opened from a session. `AppLayout` adds entries to that session
 and returns to it from the address when the page holds no open
-conversation, as after a reload.
+conversation, as after a reload. With a conversation open the library acts
+on that one, and an address that names another session or none is replaced
+in place with one that names it, so a reload acts on the same session.
 
 ### Work-surface reconnect
 
