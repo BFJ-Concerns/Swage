@@ -1845,8 +1845,8 @@ pub enum QueuedInputAdmission {
     /// left and joins the model's history.
     Admitted(Vec<(Uuid, String)>),
     /// The input was refused before it reached the agent: the rows stay in
-    /// the transcript only, and lose the attachments admission may have
-    /// refused.
+    /// the transcript only, attachments included, for the person to send
+    /// again.
     Refused,
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
@@ -1864,8 +1864,8 @@ pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reache
 /// queued beside it go on to their turn (`refuse_queued_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuedMessageRefusal {
-    /// The message stays in the transcript only, without the attachments
-    /// admission may have refused, as a refused direct message is kept.
+    /// The message stays in the transcript only, attachments included, as a
+    /// refused direct message is kept.
     Kept,
     /// An inbound hook vetoed the message: its row is removed, as a vetoed
     /// direct message is never recorded.
@@ -2026,6 +2026,7 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
 /// fails it, saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnding {
+    Completed,
     Cancelled,
     Interrupted(String),
     ShutDown(String),
@@ -2036,6 +2037,7 @@ impl TurnEnding {
     /// The state the turn ends in.
     pub fn state(&self) -> TurnState {
         match self {
+            Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
             Self::Failed(_) => TurnState::Failed,
@@ -2045,7 +2047,7 @@ impl TurnEnding {
     /// Why the turn ended, where its ending says.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Cancelled => None,
+            Self::Completed | Self::Cancelled => None,
             Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
                 Some(reason)
             }

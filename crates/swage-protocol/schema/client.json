@@ -12018,7 +12018,7 @@
           "type": "object"
         },
         {
-          "description": "The saved request and its turn state. The view adopts it when the\nturn ends or when inbound hooks rewrite a queued request. Match by\nthe originating client ID if present, or by the saved message ID.",
+          "description": "The saved request and its turn state, sent as soon as the gateway\nholds the message and its attachments, again when its turn ends,\nand when inbound hooks rewrite a queued request.\nMatch by the originating client ID if present, or by the saved\nmessage ID.",
           "properties": {
             "message": {
               "$ref": "#/$defs/MessageView"

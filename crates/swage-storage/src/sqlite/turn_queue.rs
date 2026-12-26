@@ -2075,9 +2075,10 @@ mod tests {
         let rows = rows_of(refused.turn.id).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].history, MessageHistory::TranscriptOnly);
-        assert!(
-            rows[0].attachments.is_empty(),
-            "a refused input keeps only its text"
+        assert_eq!(
+            rows[0].attachments.len(),
+            1,
+            "a refused input keeps its picture"
         );
 
         let vetoed = drain(&["four"]).await;
@@ -2171,9 +2172,10 @@ mod tests {
         );
         let two_row = rows.iter().find(|message| message.id == two.id).unwrap();
         assert_eq!(two_row.history, MessageHistory::TranscriptOnly);
-        assert!(
-            two_row.attachments.is_empty(),
-            "a refused row keeps only its text"
+        assert_eq!(
+            two_row.attachments.len(),
+            1,
+            "a refused message keeps its picture"
         );
         let one_row = rows.iter().find(|message| message.id == one.id).unwrap();
         assert_eq!(

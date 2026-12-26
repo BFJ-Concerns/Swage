@@ -26,6 +26,7 @@ pub struct AgentBuilder {
     model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
     interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    restart_completing_turn: Option<Arc<std::sync::OnceLock<uuid::Uuid>>>,
     delegation_handler: Option<Arc<dyn crate::delegation::DelegationHandler>>,
     context_transfer_config: Option<swage_config::ContextTransferConfig>,
     compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
@@ -47,6 +48,7 @@ impl AgentBuilder {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: None,
             compaction_summariser: None,
@@ -123,6 +125,16 @@ impl AgentBuilder {
         self
     }
 
+    /// The turn that asked for a gateway restart: when shutdown stops turns,
+    /// this turn settles as completed with no fault instead of interrupted.
+    pub fn restart_completing_turn(
+        mut self,
+        turn_id: Arc<std::sync::OnceLock<uuid::Uuid>>,
+    ) -> Self {
+        self.restart_completing_turn = Some(turn_id);
+        self
+    }
+
     pub fn delegation_handler(
         mut self,
         handler: Arc<dyn crate::delegation::DelegationHandler>,
@@ -196,6 +208,7 @@ impl AgentBuilder {
             model_call_steps: self.model_call_steps,
             required_step_failure: self.required_step_failure,
             interruption: self.interruption,
+            restart_completing_turn: self.restart_completing_turn,
             delegation_handler: self.delegation_handler,
             context_transfer_config: self.context_transfer_config.unwrap_or_default(),
             compaction_summariser: self.compaction_summariser,

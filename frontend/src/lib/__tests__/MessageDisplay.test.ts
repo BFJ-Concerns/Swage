@@ -2336,3 +2336,117 @@ describe("message link navigation", () => {
     expect(intercepted).toBe(false);
   });
 });
+
+describe("restarts and interruptions", () => {
+  it("does not show Provider settings on an interrupted turn or duplicate a live shutdown box", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const interrupted: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Restart please",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "interrupted",
+      failure_message: "The gateway shut down while the turn was running.",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([interrupted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const boxes = document.querySelectorAll(".turn-error");
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0].textContent).toContain("The gateway shut down while the turn was running.");
+    expect(boxes[0].textContent).not.toContain("the gateway is restarting");
+    expect(boxes[0].querySelector("a")).toBeNull();
+  });
+
+  it("shows a completed agent-requested restart line without fault or Provider settings", () => {
+    const streaming = makeStreamingStore();
+    Object.defineProperty(streaming, "turnError", {
+      get: () => ({ code: "gateway_shutdown", message: "the gateway is restarting" }),
+    });
+    const request: MessageView = {
+      id: "msg-1",
+      role: "user",
+      origin: "user",
+      content: "Please restart Swage.",
+      timestamp: "2026-12-26T00:00:00Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const restarted: MessageView = {
+      id: "msg-2",
+      role: "assistant",
+      origin: "platform",
+      content: "Swage restarted and is running.",
+      timestamp: "2026-12-26T00:00:02Z",
+      turn_id: "turn-1",
+      turn_state: "completed",
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([request, restarted]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    expect(document.querySelector(".turn-error")).toBeNull();
+    expect(document.body.textContent).not.toContain("Interrupted before a reply");
+    expect(document.body.textContent).not.toContain("Provider settings");
+    expect(document.body.textContent).toContain("Swage restarted and is running.");
+  });
+
+  it("preserves retry_of when clicking Send again on an unconfirmed retry", () => {
+    const clearUnconfirmedSend = vi.fn(() => true);
+    const startTurn = vi.fn();
+    const streaming = {
+      ...makeStreamingStore(),
+      startTurn,
+      clearUnconfirmedSend,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [{
+          client_id: "unconfirmed-retry",
+          content: "Retry my request",
+          retry_of: "failed-turn-42",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          unconfirmed: "This message did not arrive: Swage has no record of it.",
+        }],
+        refusedSends: [],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    const component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore([]), streamingStore: streaming },
+    });
+    onTestFinished(() => unmount(component));
+    flushSync();
+
+    const sendAgain = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find((b) => b.textContent?.trim() === "Send again");
+    expect(sendAgain).toBeDefined();
+    flushSync(() => sendAgain!.click());
+    expect(startTurn).toHaveBeenCalledExactlyOnceWith({ content: "Retry my request", retry_of: "failed-turn-42" });
+  });
+});

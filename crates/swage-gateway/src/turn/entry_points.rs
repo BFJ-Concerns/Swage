@@ -141,6 +141,15 @@ pub(crate) async fn claim_person_turn(
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
 ) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), PersonTurnRefusal> {
+    if state
+        .turn_shutdown_started
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state.shutdown_signal.is_cancelled()
+    {
+        return Err(PersonTurnRefusal::Failed(GatewayError::RuntimeError(
+            "Your message was not sent, because the gateway is shutting down. Send it again once it is back.".into(),
+        )));
+    }
     let claim = state
         .turn_ownership
         .session(session_id)
