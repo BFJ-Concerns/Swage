@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use swage_core::ToolError;
@@ -34,14 +35,21 @@ pub(super) struct PageUse {
     /// its browser runs.
     with_person: Arc<watch::Sender<bool>>,
     process_closed: CancellationToken,
+    /// Whether a call of the session's has said that the browser closed.
+    said_closed: Arc<AtomicBool>,
 }
 
 impl SessionPages {
+    /// The session's slot in the browser `process_closed` tells of, made
+    /// where it has none: one that went with an earlier browser is replaced.
     pub(super) fn reserve(
         &mut self,
         session_id: &str,
         process_closed: &CancellationToken,
     ) -> PageUse {
+        if self.running(session_id).is_none() {
+            self.entries.remove(session_id);
+        }
         self.entries
             .entry(session_id.to_owned())
             .or_insert_with(|| PageUse {
@@ -52,17 +60,37 @@ impl SessionPages {
                 })),
                 with_person: Arc::default(),
                 process_closed: process_closed.clone(),
+                said_closed: Arc::default(),
             })
             .clone()
     }
 
-    pub(super) fn existing(&self, session_id: &str) -> Option<PageUse> {
-        self.entries.get(session_id).cloned()
+    /// The session's page, where the browser it is in still runs.
+    pub(super) fn running(&self, session_id: &str) -> Option<PageUse> {
+        self.entries
+            .get(session_id)
+            .filter(|entry| !entry.process_closed.is_cancelled())
+            .cloned()
+    }
+
+    /// The session's page, or none where it has none open. Where its browser
+    /// has closed, the page is let go of, and the session is told once.
+    pub(super) fn existing(&mut self, session_id: &str) -> Result<Option<PageUse>, ToolError> {
+        if let Some(page) = self.running(session_id) {
+            return Ok(Some(page));
+        }
+        match self.entries.remove(session_id) {
+            Some(gone) if !gone.said_closed.load(Ordering::Relaxed) => {
+                Err(browser_closed().before_execution())
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn take_idle(&mut self, now: Instant) -> Vec<PageSession> {
         let mut expired = Vec::new();
         self.entries.retain(|_, entry| {
+            let closed = entry.process_closed.is_cancelled();
             // A caller queued on the page owns a reservation too.
             let Some(slot) = Arc::get_mut(&mut entry.slot) else {
                 return true;
@@ -74,7 +102,8 @@ impl SessionPages {
             if slot.page.is_some() && now.saturating_duration_since(slot.last_used) < slot.idle {
                 return true;
             }
-            expired.extend(slot.page.take());
+            // A page that went with its browser has nothing left to close.
+            expired.extend(slot.page.take().filter(|_| !closed));
             false
         });
         expired
@@ -93,10 +122,10 @@ impl PageUse {
     ) -> Result<R, ToolError> {
         tokio::select! {
             biased;
-            _ = self.process_closed.cancelled() => Err(ToolError::ExecutionFailed {
-                name: "browser".to_owned(),
-                message: "the browser closed while this call was using its page".to_owned(),
-            }),
+            _ = self.process_closed.cancelled() => {
+                self.said_closed.store(true, Ordering::Relaxed);
+                Err(browser_closed())
+            }
             result = async {
                 let mut slot = self.slot.lock().await;
                 if *self.with_person.borrow() {
@@ -152,6 +181,14 @@ impl PageUse {
         slot.page = page;
         slot.idle = slot.idle.max(idle);
         slot.last_used = Instant::now();
+    }
+}
+
+fn browser_closed() -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "browser".to_owned(),
+        message: "the browser has stopped, and the page that was open in it is gone; browser_navigate opens a page in a new one"
+            .to_owned(),
     }
 }
 

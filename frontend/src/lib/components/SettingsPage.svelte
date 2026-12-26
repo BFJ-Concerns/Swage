@@ -13,6 +13,7 @@
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
+  import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
@@ -93,7 +94,7 @@
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
-  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0);
+  const refusedEditsShown = $derived(Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -278,7 +279,11 @@
   // preset clears its binding in the same request.
   function modelsForSave(current: SettingsResponse, last: SettingsResponse, presets: SettingsPayload["generation_presets"]): SettingsPayload["models"] {
     const models: SettingsPayload["models"] = {};
-    for (const [id, model] of Object.entries(current.models)) {
+    // A name another model has is refused where it is typed: the model is
+    // sent with the names it had at the last save.
+    const refusedNames = new Set(modelsWithRefusedNames(current.models, last.models));
+    for (const [id, edited] of Object.entries(current.models)) {
+      const model = refusedNames.has(id) ? { ...edited, aliases: last.models[id]?.aliases ?? [] } : edited;
       const binding = model.generation_preset;
       if (!binding || presets[binding]) {
         models[id] = model;
@@ -686,6 +691,7 @@
       <ProviderSettingsPanel
         bind:settings
         savedProviders={saved?.providers ?? {}}
+        savedModels={saved?.models ?? {}}
         modelEffortChoices={saved?.model_effort_choices ?? {}}
         {providerCredentialRevisions}
         focusProvider={provider}

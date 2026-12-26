@@ -2903,6 +2903,56 @@ describe("App", () => {
     }
   });
 
+  it("shows a reply that ended in another tab while its conversation was being opened in this one", async () => {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    const branches = Promise.withResolvers<[]>();
+    try {
+      vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+      vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+        makeConversationSummary({ id: reconnectId }),
+      ]);
+      // The record is read while the reply is still being written, in the
+      // tab that holds the conversation.
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [{ ...recoveredRequest, turn_state: "processing" }],
+      }));
+      vi.mocked(conversationsApi.listBranches).mockReturnValueOnce(branches.promise);
+      setPath(`/conversations/${reconnectId}`);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(conversationsApi.listBranches).toHaveBeenCalled());
+
+      // The reply ends before this tab has the conversation in view, and
+      // the gateway's signal of it comes while the rest is still being read.
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [
+          { ...recoveredRequest, turn_state: "completed" },
+          {
+            id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+            timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The reply finished elsewhere",
+          },
+        ],
+      }));
+      for (const listener of listeners) listener({ type: "session_updated", session_id: reconnectId });
+      await settleUi();
+      branches.resolve([]);
+      await vi.waitFor(() => expect(websocketHarness.clientFor(reconnectId)).toBeDefined());
+      // The other tab holds the conversation: this one's socket is refused.
+      websocketHarness.fireStatus("error");
+
+      await vi.waitFor(() => expect(document.querySelector(".message-display")?.textContent)
+        .toContain("The reply finished elsewhere"));
+      expect(requestText(recoveredRequest.content)).toBeDefined();
+    } finally {
+      branches.resolve([]);
+      signals.mockRestore();
+    }
+  });
+
   it("settles a followed turn from the record once another tab holds its conversation", async () => {
     const listeners: Array<(event: ServerEvent) => void> = [];
     const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({

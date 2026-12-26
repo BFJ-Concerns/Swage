@@ -2400,6 +2400,11 @@
           },
           "type": "array"
         },
+        "most_recent_thread_id": {
+          "description": "The thread with the most recent activity, among the root and the\nbranches not abandoned: where a view that was told no thread opens\nthe conversation. It is the root where nothing newer was said, made\nor run on a branch.",
+          "format": "uuid",
+          "type": "string"
+        },
         "permission_preset": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "How much the session asks before it acts."
@@ -2446,6 +2451,7 @@
         "created_at",
         "last_activity",
         "root_thread_id",
+        "most_recent_thread_id",
         "messages"
       ],
       "type": "object"
@@ -4409,6 +4415,11 @@
         {
           "const": "provider_error",
           "description": "An upstream model provider failed.",
+          "type": "string"
+        },
+        {
+          "const": "provider_refused_key",
+          "description": "An upstream model provider refused the key it was sent, or asked for\none where none was sent: a new key is what mends it.",
           "type": "string"
         },
         {

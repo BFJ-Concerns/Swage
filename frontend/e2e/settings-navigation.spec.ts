@@ -5,7 +5,8 @@ import type { SettingsResponse } from "../src/lib/protocol/SettingsResponse";
 
 test("describes the Anthropic Base URL from its field", async ({ page }) => {
   await page.goto("/settings/providers");
-  await page.getByText("More connection options", { exact: true }).click();
+  // Every provider's section starts closed; its address is the first field inside.
+  await page.getByRole("button", { name: /^Provider .+ — expand$/ }).click();
   await expect(page.getByRole("textbox", { name: /^Base URL for / })).toHaveAccessibleDescription(
     /Leave off \/v1: Swage adds \/v1\/messages/,
   );
@@ -29,6 +30,8 @@ test("keeps the Settings save state in view and clear of navigation while a long
   const places = page.getByRole("navigation", { name: "Places", exact: true });
   const saveState = page.getByRole("status").filter({ hasText: /^(?:All changes saved|Saving…|Changes not saved yet)$/ });
   await expect(heading).toBeVisible();
+  // A provider's section starts closed, and its fields are what make the page long.
+  await page.getByRole("button", { name: /^Provider .+ — expand$/ }).click();
 
   async function clearOfNavigation(element: Locator): Promise<void> {
     const box = await element.boundingBox();
