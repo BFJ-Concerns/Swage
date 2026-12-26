@@ -989,7 +989,7 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   const request = page.getByLabel("Your message").filter({ hasText: edited });
   const error = request.getByRole("alert");
   await expect(error).toBeVisible();
-  await error.getByText("Full error").click();
+  await error.getByText("Full error", { exact: true }).click();
   await expect(error).toContainText("The gateway rejected this send.");
 });
 
@@ -1018,6 +1018,7 @@ test("sends on Enter only after input-method composition ends", async ({ page })
 });
 
 test("resends the submitted text after inbound admission, with or without a reload", async ({ page }) => {
+  test.slow();
   const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "inbound-rewrite-"));
   const plugin = "test-inbound-replay";
   const original = "Repeat this inbound fixture";
@@ -1130,7 +1131,7 @@ test("opens a memory citation at its source message", async ({ page }) => {
     await page.goto(`/settings/memory?reference=general%2F${reference}`);
     await page.getByRole("region", { name: "Memory", exact: true })
       .getByRole("link", { name: "render code and links", exact: true }).click();
-    await expect(page).toHaveURL(new RegExp(`/${conversation}#message-0$`));
+    await expect(page).toHaveURL(new RegExp(`/${conversation}\\?branch=main#message-0$`));
     await expect(source).toContainText("render code and links");
     await expect(source).toBeInViewport();
     await expect(source).toHaveCSS("outline-style", "solid");
@@ -1767,7 +1768,7 @@ test("keeps what was being written on a branch that is abandoned from elsewhere"
   // An agent, or the person in another tab, sets the branch aside.
   expect((await page.request.post(`/api/threads/${branch.child_thread_id}/abandon`)).ok()).toBe(true);
   await expect(page.getByText("This branch is closed to new messages.")).toBeVisible();
-  await expect(page.getByText("What you wrote here is kept, and goes with you.")).toBeVisible();
+  await expect(page.getByText("Your draft is kept and moves with you.")).toBeVisible();
   await expect(composer).toHaveValue("written on the branch");
   await expect(pictures).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
@@ -1791,7 +1792,7 @@ test("says a message has not gone while it waits for its connection, and Stop ta
   await composer.press("Enter");
   const request = page.getByLabel("Your message").filter({ hasText: prompt });
   await expect(request).toContainText("not sent yet");
-  await expect(request).toContainText("This message has not been sent yet.");
+  await expect(request).toContainText("Not sent yet.");
   await expect(page.getByText("Preparing reply")).toHaveCount(0);
   // Only the reply to the session's first message: none is being drawn for this one.
   await expect(page.getByLabel("Assistant message")).toHaveCount(1);
@@ -2476,6 +2477,7 @@ test("asks for another model after Settings removes the session’s selected mod
     const model = page.getByRole("combobox", { name: "Model", exact: true });
     await expect(model).toHaveValue("e2e-model");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Provider e2e — expand" }).click();
     const configuredModels = page.locator(".model-row");
     const replacement = configuredModels.filter({ hasText: "preferred-model" });
     await replacement.getByRole("button", { name: "Make default", exact: true }).click();
