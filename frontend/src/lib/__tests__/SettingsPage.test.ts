@@ -1076,6 +1076,42 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).toContain("is already here as 'proxy/listed-model', switched off");
   });
 
+  it("keeps pending key refusals and searches with the provider that asked", async () => {
+    const { ApiError } = await import("../api/error");
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const pending = Promise.withResolvers<never>();
+    vi.mocked(settingsApi.discoverModels).mockReturnValueOnce(pending.promise);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("proxy");
+    const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    type(input, "mixed");
+    await openProvider("second");
+    pending.reject(new ApiError(502, "provider_refused_key", "Key refused"));
+    await flushUi();
+    expect(providerHead("proxy").textContent).toContain("Key refused");
+    expect(providerHead("second").textContent).not.toContain("Key refused");
+    input.focus();
+    await flushUi();
+    expect(input.value).toBe("mixed");
+    expect(settingsApi.discoverModels).toHaveBeenCalledTimes(2);
+  });
+
+  it("removing a provider leaves closed providers alone", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("second");
+    flushSync(() => buttonNamed("Remove this provider…").click());
+    buttonLabelled("Remove provider Second").click();
+    await flushUi();
+    expect(vi.mocked(settingsApi.discoverModels).mock.calls.map(([id]) => id)).toEqual(["second"]);
+  });
+
   it("filters a provider's models by a search without asking the gateway", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy/listed-model"] = {

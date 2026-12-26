@@ -36,7 +36,7 @@
     context: SettingsResponse["context"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
-    selected: boolean; discoveryWaiting: boolean; query: string; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
+    listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
     startsOpen?: boolean;
     /** Whether the provider's endpoint refused the key the provider uses now. */
@@ -48,12 +48,12 @@
     /** Whether an agent set the saved address, and the way to trust it. */
     agentSetAddress?: boolean; ontrustaddress?: () => Promise<void>;
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
-    onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string) => void;
-    onquery: (id: string, query: string) => void; onrefresh: (id: string) => void;
+    onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
+    onrefresh: (id: string) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, selected, discoveryWaiting, query, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onquery, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -62,7 +62,7 @@
   function toggle(): void {
     const opening = collapsed;
     openChoice = opening;
-    if (opening && !selected) onselect(id);
+    onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
   // Whether the provider names its own address, as a proxy or a server of
@@ -280,7 +280,7 @@
   </div>
   {#if !collapsed}
     <!-- Whichever provider a person is at work in is the one whose listing the page follows. -->
-    <div class="provider-body" onfocusin={() => { if (!selected) onselect(id); }}>
+    <div class="provider-body">
       {#if provider.protocol === "plugin"}
         <div class="setting">
           <div class="setting-text"><label for={`provider-${id}-adapter`}>{settingsLabels["providers.*.adapter"]}</label><small>The installed plugin that translates this endpoint's requests and replies.</small></div>
@@ -383,7 +383,8 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
+      {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
+      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

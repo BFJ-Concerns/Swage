@@ -42,8 +42,7 @@
     carriesImages: boolean;
     readsImages: ProtocolDefault | null;
     supportsTools: ProtocolDefault | null;
-    selected: boolean;
-    query: string;
+
     /** How many models the provider's listing named when last read; null until it has been read here. */
     listedCount: number | null;
     /** Why the listing could not be read, where that is not yet an error: no key has been entered. */
@@ -53,17 +52,17 @@
     onmanualadd: (providerId: string, modelId: string) => string | null;
     onremove: (id: string) => void;
     ondefault: (id: string) => void;
-    onselect: (id: string) => void;
-    onquery: (id: string, query: string) => void;
+
     onrefresh: (id: string) => void;
     /** Why a name cannot be given to a model: another model has it. Null where it can. */
     nameRefusal: (modelKey: string, name: string) => string | null;
   }
 
-  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, nameRefusal }: Props = $props();
+  let { context, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
-  const needle = $derived((selected ? query : "").trim().toLowerCase());
+  let query = $state("");
+  const needle = $derived(query.trim().toLowerCase());
   const matchingModels = $derived(needle
     ? models.filter(([key, model]) => nameTyped?.key === key || [key, model.model_id, model.listed?.name ?? "", ...model.aliases]
         .some((text) => text.toLowerCase().includes(needle)))
@@ -289,9 +288,7 @@
     <input
       type="search"
       class="input search"
-      value={selected ? query : ""}
-      onfocus={() => onselect(providerId)}
-      oninput={(event) => onquery(providerId, event.currentTarget.value)}
+      bind:value={query}
       placeholder="Search models"
       aria-label={`Search ${providerName}'s models`}
       autocomplete="off"
@@ -307,7 +304,7 @@
   <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
   {#if missingSignIn}<p class="sign-in-guidance warning">These models cannot be used until the {missingSignIn} is signed in.</p>{/if}
   {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
-  {:else if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+  {:else if listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
 
   {#if models.length > 1 && matchingModels.length > 0}
     <div class="switch-together">
