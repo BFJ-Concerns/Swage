@@ -475,13 +475,23 @@ impl<'a> Judging<'a> {
             .map(|part| json!({"tool": part.tool, "arguments": part.arguments}))
             .collect();
         let refuse = |refused| Ok(Judged::new(Some(reviewed.clone()), Err(refused)));
-        let Some(part) = parts.first() else {
+        let mut actions = Vec::new();
+        for part in &parts {
+            match self.action(&part.tool, params, part.arguments.clone()) {
+                Ok(action) => actions.push(action),
+                Err(refused) => return refuse(refused),
+            }
+        }
+        // Each part is another tool's, which the run may lack by itself. The
+        // folders are the whole patch's, so one part has them for all.
+        let Some((action, others)) = actions.split_first() else {
             return refuse("it amounts to no tool's call".into());
         };
-        let action = match self.action(&part.tool, params, part.arguments.clone()) {
-            Ok(action) => action,
-            Err(refused) => return refuse(refused),
-        };
+        for other in others {
+            if let Err(error) = other.have_the_tool().await? {
+                return refuse(error.into());
+            }
+        }
         if let Err(error) = action
             .have_files(&touched.paths, LocationAccess::Write, may_write)
             .await?

@@ -759,3 +759,44 @@ async fn a_command_waits_once_for_a_shell_the_handing_agent_lacked() {
     ran.done();
     assert_eq!(ran.lacks_told()[0]["lacks"][0]["because"], "declined");
 }
+
+/// A patch that edits one file and makes another is the work of two tools,
+/// and the agent that handed on the work had only the one that edits.
+#[tokio::test]
+async fn a_patch_waits_for_each_tool_the_handing_agent_lacked() {
+    let changes = json!([
+        {"path":"/work/a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"},
+        {"path":"/work/b","kind":{"type":"add"},"diff":"new"},
+    ]);
+    for (answer, decision, decided) in [
+        (Approved, "accept", ("allowed", json!("once"))),
+        (Rejected, "decline", ("refused", json!("declined"))),
+    ] {
+        let mut scenario = patch_answered(&changes, decision);
+        if decision == "decline" {
+            scenario["steps"].as_array_mut().unwrap().insert(2, told());
+        }
+        let ran = Scripted {
+            scenario,
+            limits: crate::turn::Limits::of(swage_tool::run_access::RunAccess {
+                held: ["tool:file_edit", "folder:/work"]
+                    .map(|name| name.parse().unwrap())
+                    .into(),
+                ..Default::default()
+            }),
+            answers: vec![(answer, Once)],
+            ..turn(PermissionPreset::Workspace, Vec::new())
+        }
+        .run()
+        .await;
+        assert_eq!(ran.questions().len(), 1, "{decision}");
+        let writing = || "tool:file_write".to_owned();
+        assert_eq!(
+            ran.decided().await,
+            [
+                (writing(), "asked".to_owned(), Value::Null),
+                (writing(), decided.0.to_owned(), decided.1),
+            ]
+        );
+    }
+}
