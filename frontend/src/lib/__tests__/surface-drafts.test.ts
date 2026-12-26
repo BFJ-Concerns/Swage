@@ -1,10 +1,11 @@
 /**
- * What a person is writing in the surfaces pane, kept by what it was written
- * for: one surface's writing is never another's, and a save that settles
- * after the person dropped a draft brings nothing back.
+ * What a person is writing about surfaces, kept by what it was written for:
+ * one surface's writing is never another's, nor one library entry's, and a
+ * save that settles after the person dropped a draft brings nothing back.
  */
 import { describe, it, expect } from "vitest";
 import { createSurfaceDrafts, NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
+import type { EntryEdit } from "../stores/surface-drafts";
 
 const FIRST = "surface-1";
 const SECOND = "surface-2";
@@ -61,5 +62,36 @@ describe("the form that makes a new surface", () => {
 
     expect(drafts.newSurface("session-1")).toEqual({ ...NO_NEW_SURFACE, open: true, title: "Boreal plan", entryId: "saved" });
     expect(drafts.newSurface("session-2")).toEqual(NO_NEW_SURFACE);
+  });
+});
+
+describe("the change being made to a library entry", () => {
+  const edit = (name: string): EntryEdit => ({
+    from: { name, description: "A plan", tags: ["ops"] },
+    name,
+    description: "A plan",
+    tags: ["ops"],
+    newTags: "",
+    saving: false,
+    error: null,
+  });
+
+  it("is each entry's own, and one is dropped without touching another", () => {
+    const drafts = createSurfaceDrafts();
+    drafts.entries.open("entry-1", edit("Plan"));
+    drafts.entries.open("entry-2", edit("Rota"));
+    drafts.entries.change("entry-2", { name: "Night rota" });
+    drafts.entries.close("entry-1");
+
+    expect(drafts.entries.all).toEqual({ "entry-2": { ...edit("Rota"), name: "Night rota" } });
+  });
+
+  it("stays dropped when its save settles afterwards", () => {
+    const drafts = createSurfaceDrafts();
+    drafts.entries.open("entry-1", { ...edit("Plan"), saving: true });
+    drafts.entries.close("entry-1");
+    drafts.entries.change("entry-1", { saving: false, error: "Could not save change." });
+
+    expect(drafts.entries.all).toEqual({});
   });
 });

@@ -8,6 +8,11 @@
   can be removed here; removal leaves every surface seeded from the entry
   untouched. An entry's name, description and tags can be changed here too:
   the entry stays the one it was, with what it saved.
+
+  A change being made to an entry is not the page's to hold. It is kept in
+  the store's drafts by its entry, so changing a second entry leaves the
+  first's as it was typed, and so does a look at the session and back. It
+  goes when the person saves it or drops it.
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
@@ -15,6 +20,8 @@
   import { momentWords } from "../schedule-words";
   import Icon from "./Icon.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
+  import type { EntryEdit } from "../stores/surface-drafts";
+  import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import type { Topic } from "../types";
 
@@ -40,16 +47,20 @@
   let filter = $state("");
   let busyEntryId = $state<string | null>(null);
   let pendingRemove = $state<string | null>(null);
+  // Why adding or removing an entry was refused. A change to an entry that
+  // was refused says so in its own form.
   let error = $state<string | null>(null);
-  // The entry whose name, description and tags are being changed, if any.
-  let editing = $state.raw<LibraryEntrySummary | null>(null);
-  let editName = $state("");
-  let editDescription = $state("");
-  // The tags the entry keeps, each whole, and those typed to be added. A
-  // tag is never put into one line of text with the others and cut out of
-  // it again: one that holds a comma would come back as two.
-  let editTags = $state.raw<string[]>([]);
-  let editNewTags = $state("");
+
+  // The change being made to each entry, read from the store each time: a
+  // save can settle after the person has left this page.
+  const edits = $derived(store.drafts.entries.all);
+  // Changes begun on entries the library no longer has: someone removed the
+  // entry meanwhile. Each is shown, for the person to read and drop.
+  const editsOfRemoved = $derived(
+    store.libraryRead === "read"
+      ? Object.entries(edits).filter(([entryId]) => !store.library.some((entry) => entry.id === entryId))
+      : [],
+  );
 
   onMount(() => {
     // A read that fails is said on the page, from the store's own account of it.
@@ -92,57 +103,59 @@
   }
 
   function startEditing(entry: LibraryEntrySummary): void {
-    // Compare the form to what was shown when it opened. A live refresh
-    // while typing must not turn an untouched field into an overwrite.
-    editing = { ...entry, tags: [...entry.tags] };
-    editName = entry.name;
-    editDescription = entry.description;
-    editTags = [...entry.tags];
-    editNewTags = "";
+    const { name, description } = entry;
+    const tags = [...entry.tags];
+    store.drafts.entries.open(entry.id, {
+      from: { name, description, tags },
+      name,
+      description,
+      tags,
+      newTags: "",
+      saving: false,
+      error: null,
+    });
     pendingRemove = null;
-    error = null;
+  }
+
+  function changeEdit(entryId: string, change: Partial<EntryEdit>): void {
+    store.drafts.entries.change(entryId, change);
   }
 
   // Save the edit as a change to the entry itself. Only what the person
   // altered is sent, so a field somebody else changed meanwhile is kept.
-  async function saveEdit(): Promise<void> {
-    const entry = editing;
-    if (!entry) return;
-    const name = editName.trim();
-    const description = editDescription.trim();
+  async function saveEdit(entryId: string): Promise<void> {
+    // The form as it is sent. Its fields stay open to typing while the save
+    // is out, and what is typed then is not in it.
+    const sent = edits[entryId];
+    if (!sent || sent.saving) return;
+    const name = sent.name.trim();
+    const description = sent.description.trim();
     if (!name || !description) return;
-    const tags = [...editTags, ...editNewTags.split(",").map((tag) => tag.trim()).filter(Boolean)];
-    const tagsChanged = tags.length !== entry.tags.length || tags.some((tag, at) => tag !== entry.tags[at]);
-    // The form as it was sent. The fields stay open to typing while the
-    // save is out, and what is typed then is not in it.
-    const sent = { name: editName, description: editDescription, tags: editTags, newTags: editNewTags };
-    busyEntryId = entry.id;
-    error = null;
+    const tags = [...sent.tags, ...sent.newTags.split(",").map((tag) => tag.trim()).filter(Boolean)];
+    const tagsChanged = tags.length !== sent.from.tags.length || tags.some((tag, at) => tag !== sent.from.tags[at]);
+    changeEdit(entryId, { saving: true, error: null });
+    let saved: LibraryEntryResponse;
     try {
-      await updateLibraryEntry(entry.id, {
-        name: name === entry.name ? undefined : name,
-        description: description === entry.description ? undefined : description,
+      saved = await updateLibraryEntry(entryId, {
+        name: name === sent.from.name ? undefined : name,
+        description: description === sent.from.description ? undefined : description,
         tags: tagsChanged ? tags : undefined,
       });
-      if (editing === entry) {
-        const tagsAsSent = editTags === sent.tags && editNewTags === sent.newTags;
-        if (editName === sent.name && editDescription === sent.description && tagsAsSent) {
-          editing = null;
-        } else {
-          // Something was typed since. It stays, measured from here on
-          // against the entry as just saved, so the next save sends it alone.
-          editing = { ...entry, name, description, tags };
-          if (tagsAsSent) {
-            editTags = tags;
-            editNewTags = "";
-          }
-        }
-      }
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not save change.";
+      changeEdit(entryId, { saving: false, error: err instanceof Error ? err.message : "Could not save change." });
       return;
-    } finally {
-      busyEntryId = null;
+    }
+    const held = store.drafts.entries.all[entryId];
+    if (held) {
+      const tagsAsSent = held.tags === sent.tags && held.newTags === sent.newTags;
+      if (held.name === sent.name && held.description === sent.description && tagsAsSent) {
+        store.drafts.entries.close(entryId);
+      } else {
+        // Something was typed since. It stays, measured from here on
+        // against the entry as just saved, so the next save sends it alone.
+        const from = { name: saved.name, description: saved.description, tags: [...saved.tags] };
+        changeEdit(entryId, { saving: false, from, ...(tagsAsSent ? { tags: from.tags, newTags: "" } : {}) });
+      }
     }
     // The change is saved, whatever comes of reading the catalogue again:
     // the store reads it again itself, and on the signal the change sends.
@@ -154,6 +167,8 @@
     error = null;
     try {
       await deleteLibraryEntry(entryId);
+      // A change the person was making to it goes with it, by their own act.
+      store.drafts.entries.close(entryId);
       await store.refreshLibrary();
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not remove surface from library.";
@@ -203,6 +218,25 @@
     </p>
   {/if}
 
+  {#each editsOfRemoved as [entryId, edit] (entryId)}
+    <div class="removed-edit" role="group" aria-label={`Your change to ${edit.from.name}, which was removed`}>
+      <p class="notice warning">
+        <span>“{edit.from.name}” was removed from the library while you were changing it. What you had typed for it is below.</span>
+        <button type="button" class="text-btn" onclick={() => store.drafts.entries.close(entryId)}>Discard</button>
+      </p>
+      <dl>
+        <dt>Name</dt>
+        <dd>{edit.name}</dd>
+        <dt>Description</dt>
+        <dd>{edit.description}</dd>
+        {#if edit.tags.length > 0 || edit.newTags.trim()}
+          <dt>Tags</dt>
+          <dd>{[...edit.tags, edit.newTags.trim()].filter(Boolean).join(", ")}</dd>
+        {/if}
+      </dl>
+    </div>
+  {/each}
+
   {#if store.libraryRead === "pending"}
     <p class="empty" role="status">Loading library…</p>
   {:else if store.libraryRead === "read" && store.library.length === 0}
@@ -215,6 +249,7 @@
   {:else if entries.length > 0}
     <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
+        {@const edit = edits[entry.id]}
         <li class="entry">
           <div class="entry-text">
             <strong class="entry-name">{entry.name}</strong>
@@ -243,39 +278,42 @@
                   <Icon name="plus" /><span>Add to session</span>
                 </button>
               {/if}
-              <button type="button" class="text-btn" aria-expanded={editing?.id === entry.id} onclick={() => (editing?.id === entry.id ? (editing = null) : startEditing(entry))}>Edit</button>
+              {#if !edit}
+                <button type="button" class="text-btn" onclick={() => startEditing(entry)}>Edit</button>
+              {/if}
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
-          {#if editing?.id === entry.id}
+          {#if edit}
             <form
               class="entry-edit"
               aria-label={`Edit ${entry.name}`}
               onsubmit={(event) => {
                 event.preventDefault();
-                void saveEdit();
+                void saveEdit(entry.id);
               }}
             >
-              <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={editName} /></label>
-              <label><span>Description</span><textarea class="input" aria-label="Entry description" rows="3" bind:value={editDescription}></textarea></label>
+              <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={() => edit.name, (name: string) => changeEdit(entry.id, { name })} /></label>
+              <label><span>Description</span><textarea class="input" aria-label="Entry description" rows="3" bind:value={() => edit.description, (description: string) => changeEdit(entry.id, { description })}></textarea></label>
               <div class="entry-tags" role="group" aria-label="Entry tags">
                 <span>Tags</span>
-                {#if editTags.length > 0}
+                {#if edit.tags.length > 0}
                   <ul class="kept-tags" aria-label="Tags on this entry">
-                    {#each editTags as tag (tag)}
+                    {#each edit.tags as tag (tag)}
                       <li class="tag">
                         <span>{tag}</span>
-                        <button type="button" class="icon-btn" aria-label={`Remove tag ${tag}`} title="Remove this tag" onclick={() => (editTags = editTags.filter((kept) => kept !== tag))}><Icon name="close" size={0.75} /></button>
+                        <button type="button" class="icon-btn" aria-label={`Remove tag ${tag}`} title="Remove this tag" onclick={() => changeEdit(entry.id, { tags: edit.tags.filter((kept) => kept !== tag) })}><Icon name="close" size={0.75} /></button>
                       </li>
                     {/each}
                   </ul>
                 {/if}
-                <label><span>Add tags, separated by commas</span><input class="input" aria-label="Tags to add" bind:value={editNewTags} /></label>
+                <label><span>Add tags, separated by commas</span><input class="input" aria-label="Tags to add" bind:value={() => edit.newTags, (newTags: string) => changeEdit(entry.id, { newTags })} /></label>
               </div>
               <p class="note">Surfaces already started from this entry are not changed.</p>
+              {#if edit.error}<p class="notice error" role="alert"><span>{edit.error}</span></p>{/if}
               <div class="edit-actions">
-                <button type="submit" class="btn small primary" disabled={busyEntryId === entry.id || !editName.trim() || !editDescription.trim()}>Save</button>
-                <button type="button" class="btn small quiet" onclick={() => (editing = null)}>Cancel</button>
+                <button type="submit" class="btn small primary" disabled={edit.saving || !edit.name.trim() || !edit.description.trim()}>{edit.saving ? "Saving…" : "Save"}</button>
+                <button type="button" class="btn small quiet" onclick={() => store.drafts.entries.close(entry.id)}>Cancel</button>
               </div>
             </form>
           {/if}
@@ -357,6 +395,30 @@
   .edit-actions {
     display: flex;
     gap: var(--space-2);
+  }
+
+  .removed-edit {
+    display: grid;
+    gap: var(--space-2);
+    max-width: var(--measure);
+    padding-bottom: var(--space-4);
+  }
+
+  .removed-edit dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--space-1) var(--space-3);
+    font-size: var(--font-body-sm);
+  }
+
+  .removed-edit dt {
+    color: var(--ink-mute);
+  }
+
+  .removed-edit dd {
+    color: var(--ink-soft);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
 
   .entry-text {

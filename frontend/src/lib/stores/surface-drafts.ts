@@ -1,17 +1,19 @@
-// What a person is writing in the surfaces pane and has not saved yet: a new
-// surface's title, a surface's new name, the form that saves it to the
-// library, a module being rewritten, a note being left or reworded.
+// What a person is writing about surfaces and has not saved yet. In the pane
+// beside a conversation: a new surface's title, a surface's new name, the
+// form that saves it to the library, a module being rewritten, a note being
+// left or reworded. On the library's page: the change being made to an entry.
 //
 // Each is kept by what it was written for: the new-surface form by its
-// session, everything else by its surface, and within a surface by the
-// module or the note. Looking at another surface or another session
-// therefore shows that one's own writing, and coming back finds this one's
-// as it was left. Nothing here is cleared by a page that reads something
-// again. It goes when the person saves it or drops it.
+// session, a library entry's change by the entry, everything else by its
+// surface, and within a surface by the module or the note. Looking at
+// another surface, session or entry therefore shows that one's own writing,
+// and coming back finds this one's as it was left. Nothing here is cleared
+// by a page that reads something again. It goes when the person saves it or
+// drops it.
 //
-// It is kept for the life of the page, outside the pane, so closing the pane
-// or going to the library and coming back loses nothing. A reload starts
-// with none.
+// It is kept for the life of the page, outside the views that show it, so
+// closing the pane or going to the library and coming back loses nothing. A
+// reload starts with none.
 
 import { fromStore, get, writable } from "svelte/store";
 import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
@@ -74,6 +76,35 @@ export interface NewSurfaceForm {
   error: string | null;
 }
 
+/** The change being made to a library entry's name, description and tags. */
+export interface EntryEdit {
+  // The entry as the form opened on it, or as the form's last save left it.
+  // A save sends only what differs from this, so what somebody else changed
+  // meanwhile in a field the person left alone is kept.
+  from: { name: string; description: string; tags: readonly string[] };
+  name: string;
+  description: string;
+  // The tags the entry keeps, each whole. A tag is never put into one line
+  // of text with the others and cut out of it again: one that holds a comma
+  // would come back as two.
+  tags: readonly string[];
+  /** As typed: tags to add, separated by commas. */
+  newTags: string;
+  saving: boolean;
+  error: string | null;
+}
+
+/** The changes being made to library entries, each kept by its entry. */
+export interface EntryEdits {
+  /** Every change being made, by entry. */
+  readonly all: Readonly<Record<string, EntryEdit>>;
+  /** Begin one, in place of any already held for the entry. */
+  open(entryId: string, edit: EntryEdit): void;
+  /** Change one that is held. One the person has dropped since stays dropped. */
+  change(entryId: string, change: Partial<EntryEdit>): void;
+  close(entryId: string): void;
+}
+
 /** One kind of writing on a surface, kept by what each piece is for. */
 export interface KeyedDrafts<T> {
   /** Begin one, in place of any already held for the same thing. */
@@ -94,6 +125,7 @@ export interface SurfaceDrafts {
   /** A session's new-surface form: closed and empty, where it was never used. */
   newSurface(sessionId: string): NewSurfaceForm;
   writeNewSurface(sessionId: string, change: Partial<NewSurfaceForm>): void;
+  readonly entries: EntryEdits;
 }
 
 /** A surface nobody is writing on. */
@@ -126,6 +158,8 @@ export function createSurfaceDrafts(): SurfaceDrafts {
   const surfaces = fromStore(surfacesStore);
   const formsStore = writable<Readonly<Record<string, NewSurfaceForm>>>({});
   const forms = fromStore(formsStore);
+  const entriesStore = writable<Readonly<Record<string, EntryEdit>>>({});
+  const entries = fromStore(entriesStore);
 
   function write(surfaceId: string, change: (now: SurfaceWriting) => SurfaceWriting): void {
     const all = get(surfacesStore);
@@ -174,6 +208,24 @@ export function createSurfaceDrafts(): SurfaceDrafts {
     writeNewSurface(sessionId, change): void {
       const all = get(formsStore);
       formsStore.set({ ...all, [sessionId]: { ...(all[sessionId] ?? NO_NEW_SURFACE), ...change } });
+    },
+    entries: {
+      get all() {
+        return entries.current;
+      },
+      open(entryId, edit): void {
+        entriesStore.set({ ...get(entriesStore), [entryId]: edit });
+      },
+      change(entryId, change): void {
+        const all = get(entriesStore);
+        const held = all[entryId];
+        if (held !== undefined) entriesStore.set({ ...all, [entryId]: { ...held, ...change } });
+      },
+      close(entryId): void {
+        const all = get(entriesStore);
+        if (all[entryId] === undefined) return;
+        entriesStore.set(Object.fromEntries(Object.entries(all).filter(([other]) => other !== entryId)));
+      },
     },
   };
 }

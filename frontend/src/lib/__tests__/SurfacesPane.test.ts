@@ -1310,9 +1310,10 @@ describe("changing a library entry from the library page", () => {
     type("Tags to add", "planning");
     button("Save", form).click();
     await settled();
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("no library entry with id saved");
     expect(form.isConnected).toBe(true);
     expect(field("Tags to add").value).toBe("planning");
+    expect(button("Save", form).disabled).toBe(false);
   });
 
   it("keeps a tag that holds a comma whole when another is added beside it", async () => {
@@ -1361,9 +1362,9 @@ describe("changing a library entry from the library page", () => {
     type("Tags to add", "daily");
     button("Save", form).click();
     flushSync();
-    expect(button("Save", form).disabled).toBe(true);
+    expect(button("Saving…", form).disabled).toBe(true);
     type("Entry description", "For the morning call");
-    pending.resolve({} as LibraryEntryResponse);
+    pending.resolve({ name: "Morning plan", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
     await settled();
 
     expect(update).toHaveBeenCalledExactlyOnceWith("saved", { name: "Morning plan", description: undefined, tags: ["ops", "daily"] });
@@ -1387,6 +1388,122 @@ describe("changing a library entry from the library page", () => {
     flushSync();
     expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
     expect(update).not.toHaveBeenCalled();
+  });
+
+  const entry = (id: string, name: string) => ({
+    id, name, description: `About ${name}`, tags: ["ops"], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false,
+  });
+  function showLibrary(store: SurfacesStore) {
+    component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: null } });
+    flushSync();
+  }
+  const row = (name: string) =>
+    Array.from(document.querySelectorAll<HTMLElement>("li.entry")).find((li) => li.querySelector(".entry-name")?.textContent === name)!;
+  const editForm = (name: string) => document.querySelector<HTMLFormElement>(`form[aria-label="Edit ${name}"]`);
+  function typeInto(form: HTMLFormElement, label: string, value: string): void {
+    const field = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+  const typed = (form: HTMLFormElement | null, label: string) =>
+    form?.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)?.value;
+
+  it("keeps what was typed for one entry when a second is changed, and saves each as its own", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan"), entry("second", "Rota")] });
+    showLibrary(store);
+
+    button("Edit", row("Plan")).click();
+    flushSync();
+    typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
+    button("Edit", row("Rota")).click();
+    flushSync();
+    typeInto(editForm("Rota")!, "Entry name", "Night rota");
+
+    expect(typed(editForm("Plan"), "Entry description")).toBe("A plan for the north");
+    expect(typed(editForm("Rota"), "Entry name")).toBe("Night rota");
+
+    button("Save", editForm("Rota")!).click();
+    await settled();
+    expect(update).toHaveBeenCalledExactlyOnceWith("second", { name: "Night rota", description: undefined, tags: undefined });
+    expect(editForm("Rota")).toBeNull();
+    expect(typed(editForm("Plan"), "Entry description")).toBe("A plan for the north");
+  });
+
+  it("says a refused change in the form it was made in, and nowhere else", async () => {
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry").mockRejectedValue(new Error("The library refused this name"));
+    onTestFinished(() => update.mockRestore());
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan"), entry("second", "Rota")] });
+    showLibrary(store);
+    button("Edit", row("Plan")).click();
+    button("Edit", row("Rota")).click();
+    flushSync();
+    typeInto(editForm("Rota")!, "Entry name", "Plan");
+    button("Save", editForm("Rota")!).click();
+    await settled();
+
+    expect(Array.from(document.querySelectorAll('[role="alert"]'), (alert) => alert.textContent)).toEqual(["The library refused this name"]);
+    expect(editForm("Rota")!.querySelector('[role="alert"]')).not.toBeNull();
+    expect(typed(editForm("Rota"), "Entry name")).toBe("Plan");
+  });
+
+  it("has a change waiting when the person leaves the library and comes back", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan")] });
+    showLibrary(store);
+    button("Edit", row("Plan")).click();
+    flushSync();
+    typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
+    typeInto(editForm("Plan")!, "Tags to add", "north");
+
+    // Back to the session, and to the library again.
+    unmount(component!);
+    showLibrary(store);
+    expect(typed(editForm("Plan"), "Entry description")).toBe("A plan for the north");
+    expect(typed(editForm("Plan"), "Tags to add")).toBe("north");
+  });
+
+  it("shows a change whose entry was removed meanwhile, for the person to drop", () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan"), entry("second", "Rota")] });
+    showLibrary(store);
+    button("Edit", row("Plan")).click();
+    flushSync();
+    typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
+
+    // Somebody else removed it, and the catalogue was read again.
+    unmount(component!);
+    Object.assign(store, { library: [entry("second", "Rota")] });
+    showLibrary(store);
+    const kept = document.querySelector<HTMLElement>('[aria-label="Your change to Plan, which was removed"]')!;
+    expect(kept.textContent).toContain("“Plan” was removed from the library while you were changing it.");
+    expect(kept.textContent).toContain("A plan for the north");
+    button("Discard", kept).click();
+    flushSync();
+    expect(document.querySelector('[aria-label="Your change to Plan, which was removed"]')).toBeNull();
+    expect(store.drafts.entries.all).toEqual({});
+  });
+
+  it("drops the change to an entry the person removes, with the entry", async () => {
+    const removed = vi.spyOn(surfacesApi, "deleteLibraryEntry").mockResolvedValue();
+    onTestFinished(() => removed.mockRestore());
+    const store = fakeStore(surface([]));
+    Object.assign(store, { library: [entry("first", "Plan")] });
+    showLibrary(store);
+    button("Edit", row("Plan")).click();
+    flushSync();
+    typeInto(editForm("Plan")!, "Entry description", "A plan for the north");
+    button("Remove…", row("Plan")).click();
+    flushSync();
+    button("Remove", row("Plan")).click();
+    await settled();
+
+    expect(removed).toHaveBeenCalledExactlyOnceWith("first");
+    expect(store.drafts.entries.all).toEqual({});
   });
 });
 

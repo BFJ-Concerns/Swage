@@ -1968,8 +1968,9 @@ title of a new surface to its session. Open another surface or another
 session, close the pane or go to the library, and it is there when you come
 back. A save that fails says so beside what you typed and leaves it in its
 box. If the module or the note you were writing for is removed meanwhile,
-your text is shown at the head of the surface to keep or discard. All of
-this is kept in the open page, so a reload starts without it.
+your text is shown at the head of the surface: an edit can be added as a
+new module, and any of it discarded. All of this is kept in the open page,
+so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes
 the module and its notes from the surface. Their content remains in the
@@ -2025,10 +2026,16 @@ From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
 description and its tags: each tag it has is shown with a control that
-takes it off, and a field adds more, separated by commas. The entry stays the one it was, with the content
-it saved and the day it was saved, which is the date the Library page and a
-topic's page show, and surfaces already started from it are not changed; an agent
-makes the same change through the `surface` tool when asked to. The audit
+takes it off, and a field adds more, separated by commas. Several entries
+can be open for change at once, and what you have typed for each stays
+until you save it or cancel it, through a look at the session and back as
+well; a reload starts without it. A change that is refused says so in its
+own form, and one whose entry somebody removed meanwhile is shown at the
+head of the page to read and discard. The entry stays the one it was, with
+the content it saved and the day it was saved, which is the date the
+Library page and a topic's page show, and surfaces already started from it
+are not changed; an agent makes the same change through the `surface` tool
+when asked to. The audit
 trail records a `surface_library_entry_updated` event holding what the
 entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
