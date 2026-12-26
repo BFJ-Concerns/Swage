@@ -140,13 +140,13 @@
     return value;
   }
 
-  function sentEffort(control: EffortControl): string {
+  function sentEffort(control: EffortControl, sent: boolean): string {
     switch (control.kind) {
       case "level": return control.level;
       case "budget": return `${control.tokens} thinking tokens`;
       case "disabled": return "Disabled";
       case "enabled": return "Switched on";
-      case "omitted": return "No effort control sent";
+      case "omitted": return sent ? "No effort control sent" : "No effort control prepared";
     }
   }
 
@@ -306,7 +306,7 @@
             <td>tool definitions</td>
             <td>
               <details>
-                <summary>{toolDefinitions.length} {toolDefinitions.length === 1 ? "tool" : "tools"} sent with each request</summary>
+                <summary>{toolDefinitions.length} {toolDefinitions.length === 1 ? "tool" : "tools"} {openingSent ? "sent with each request" : "prepared for each request"}</summary>
                 <table class="tool-definitions">
                   <thead>
                     <tr>
@@ -354,7 +354,7 @@
         {/if}
         {#if effort}
           <p>Effort: {effort.requested} → {effort.clamped_to ?? effort.requested}{effort.clamped_to ? " (clamped)" : ""}</p>
-          <p>Sent effort: {sentEffort(effort.control)}</p>
+          <p>{openingSent ? "Sent effort" : "Prepared effort"}: {sentEffort(effort.control, openingSent)}</p>
           {#if effort.note}<p>{effort.note}</p>{/if}
         {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
@@ -430,7 +430,7 @@
       <p>{sandboxStatement(isolation)}</p>
       {#if toolPermissions}
         {#if toolPermissions.sent}
-          <p>Sent to the model: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
+          <p>{openingSent ? "Sent to the model" : "Prepared for the model"}: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
         {/if}
         {#if toolPermissions.without_effect?.length}
           <p>Requested by agent, not granted:</p>

@@ -283,6 +283,8 @@ describe("ActivityPage", () => {
       const accountLinks = Array.from(document.querySelectorAll("a"))
         .filter((link) => link.textContent === "View run");
       expect(accountLinks.map((link) => link.getAttribute("href"))).toEqual(["/workflow-runs/run-2", "/workflow-runs/run-1"]);
+      expect(sectionHeaded("Running").textContent).toContain("Cancellation requested.");
+      expect(sectionHeaded("Running").textContent).not.toContain("Run cancelled.");
       flushSync(() => accountLinks[1].click());
       expect(onNavigate).toHaveBeenCalledWith("/workflow-runs/run-1");
       expect(document.querySelector('a[href="/conversations/child-1"]')).toBeNull();
@@ -313,6 +315,9 @@ describe("ActivityPage", () => {
       expect(buttonNamed("Stop", session)).toBeUndefined();
       flushSync(() => buttonNamed("Cancel run", session)!.click());
       await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-9/cancel", { method: "POST", headers: { "x-swage-page-request": "1" } }));
+      await vi.waitFor(() => expect(sectionHeaded("Running").textContent).toContain("Cancellation requested."));
+      expect(sectionHeaded("Running").textContent).not.toContain("Run cancelled.");
+      expect(sectionHeaded("Running").querySelector('a[href="/workflow-runs/run-9"]')?.textContent).toBe("View run");
     } finally {
       vi.unstubAllGlobals();
     }

@@ -398,7 +398,7 @@
       <section class="group" aria-labelledby="activity-running">
         <h2 id="activity-running">Running{#if runningCount > 0}<span class="tag">{runningCount}</span>{/if}</h2>
         {#each cancelledRunIds as runId (runId)}
-          <p class="quiet">Run cancelled. <a href={runPath(runId)} onclick={follow}>View run</a></p>
+          <p class="quiet">Cancellation requested. <a href={runPath(runId)} onclick={follow}>View run</a></p>
         {/each}
         {#if runningCount === 0}
           <p class="quiet">Nothing is running.</p>

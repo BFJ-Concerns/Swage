@@ -621,3 +621,38 @@ it.each([
   expect(text).not.toContain("answered");
   if (told.length) expect(text).toContain(`Changes prepared for the model: ${told.join(", ")}`);
 });
+
+it.each([
+  ["not_sent attempt", [{ ...recordedRequest().provider_attempts[0], outcome: "not_sent" as const }], "recorded-attempt", { kind: "level" as const, level: "high" as const }, "Prepared effort: high", "Request not sent"],
+  ["no attempts and omitted effort", [], undefined, { kind: "omitted" as const }, "Prepared effort: No effort control prepared", "Prepared request, not yet sent"],
+])("never claims anything was sent anywhere in the inspector when no request left the gateway (%s)", async (_label, provider_attempts, attempt_id, control, effortLine, requestHeading) => {
+  const base = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...base,
+    provider_attempts,
+    tool_definitions: [{ name: "file_read", token_count: 300 }],
+    opening: { first_sent_by: "this-turn", opened_for: "model", told: ["The skill filing"] },
+    provider_visible: {
+      ...base.provider_visible,
+      effort: { requested: "xhigh", clamped_to: "high", control },
+      requests: [{ ...base.provider_visible.requests![0], ...(attempt_id ? { attempt_id } : {}) }],
+    },
+    effective_tool_permissions: { sent: ["file_read"], allow: ["*"], deny: [], require_approval: [] },
+  }, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "this-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Tool settings"]')).not.toBeNull());
+  const whole = document.querySelector('[aria-label="Turn context"]')!.textContent!;
+  expect(whole).toContain("1 tool prepared for each request");
+  expect(whole).toContain("prepared fresh because a different model was selected for this turn");
+  expect(whole).toContain("Changes prepared for the model: The skill filing");
+  expect(whole).toContain(effortLine);
+  expect(whole).toContain(requestHeading);
+  expect(whole).toContain("Prepared for the model: file_read");
+  expect(whole).not.toContain("sent with each request");
+  expect(whole).not.toContain("Sent effort");
+  expect(whole).not.toContain("No effort control sent");
+  expect(whole).not.toContain("Sent to the model");
+  expect(whole).not.toContain("Sent request");
+  expect(whole).not.toContain("sent fresh");
+  expect(whole).not.toContain("resent");
+  expect(whole).not.toContain("Changes this turn told the model of");
+});
