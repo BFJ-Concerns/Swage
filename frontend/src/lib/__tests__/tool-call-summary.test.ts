@@ -1,3 +1,4 @@
+import { nestCalls } from "../message-parts";
 import { describe, expect, it } from "vitest";
 import { childLeftIncomplete, displayedTool, toolCallOutcome } from "../tool-call-outcome";
 import { durationWords, summariseToolRun, timesWords, toolRunWords } from "../tool-call-summary";
@@ -243,6 +244,42 @@ describe("each fault in a run, counted once", () => {
     const parent = makeCall({ tool: "python_execute", status: "error", sub_calls: [child] });
 
     expect(summariseToolRun([parent], false).problems).toEqual(["python_execute"]);
+  });
+
+  it.each(["interrupted", "expired", "error"] as const)(
+    "counts one %s parent and the interrupted calls below it once",
+    (status) => {
+      const calls = nestCalls([
+        makeCall({ call_id: "p", tool: "python_execute", status,
+          execution: status === "error" ? undefined : { outcome: "cancelled", stage: "started", completion: "unknown" } }),
+        makeCall({ call_id: "c", parent_call_id: "p", tool: "shell", status: "interrupted" }),
+        makeCall({ call_id: "g", parent_call_id: "c", tool: "search", status: "interrupted" }),
+      ]);
+      for (const live of [true, false]) {
+        const summary = summariseToolRun(calls, live);
+        expect(summary.problems).toEqual(["python_execute"]);
+        expect(toolRunWords(summary)).toBe("Ran python_execute once; 1 problem: python_execute");
+      }
+    },
+  );
+
+  it("keeps independent errors and sibling interruptions under a successful call", () => {
+    const interrupted = makeCall({ tool: "shell", status: "interrupted" });
+    const failed = makeCall({ tool: "search", status: "error" });
+    const calls = [makeCall({ sub_calls: [
+      { ...interrupted, sub_calls: [interrupted, failed] }, interrupted,
+    ] })];
+    expect(summariseToolRun(calls, false).problems).toEqual(["shell", "search", "shell"]);
+  });
+
+  it("keeps interrupted descendants out of a stop and an expiry before execution", () => {
+    const sub_calls = [makeCall({ tool: "shell", status: "interrupted" })];
+    const stopped = summariseToolRun([makeCall({ status: "cancelled", sub_calls })], false);
+    expect(stopped.problems).toEqual([]);
+    expect(stopped.stoppedCalls).toEqual(["read_file"]);
+    const expired = summariseToolRun([makeCall({ status: "expired", sub_calls })], false);
+    expect(expired.problems).toEqual([]);
+    expect(expired.didNotRun).toEqual(["read_file"]);
   });
 
   it("counts two calls that each failed as two", () => {

@@ -74,15 +74,25 @@ export function summariseToolRun(calls: readonly ToolCallView[], live: boolean):
       }
     } else {
       const outcome = toolCallOutcome(call);
-      if (outcome.stopped !== null) {
+      // Storage settles every unfinished descendant as interrupted.
+      // That row describes the same cut-off as its enclosing call. A
+      // child's own error, refusal or expiry still counts independently.
+      if (call.status === "interrupted" && within !== null) {
+        inside = within;
+      } else if (outcome.stopped !== null) {
         if (within !== "stop") stoppedCalls.push(tool);
         inside = "stop";
-      } else if (outcome.didNotRun) didNotRun.push(tool);
-      else if (outcome.problem !== null || childLeftIncomplete(call)) {
+      } else if (outcome.didNotRun) {
+        didNotRun.push(tool);
+        inside = "fault";
+      } else if (outcome.problem !== null || childLeftIncomplete(call)) {
         problems.push(tool);
         if (topLevel) faultsAtTop += 1;
         inside = "fault";
-      } else if (childWasStopped(call)) stopped += 1;
+      } else if (childWasStopped(call)) {
+        stopped += 1;
+        inside = "stop";
+      }
       if (topLevel) {
         settled += 1;
         if (!outcome.didNotRun && outcome.stopped === null) ran.set(tool, (ran.get(tool) ?? 0) + 1);
