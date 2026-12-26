@@ -58,15 +58,27 @@ pub(crate) fn spawn_removal_loop_until_cancelled(
     state: AppState,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    let stopping = shutdown.clone();
     crate::background_loop::spawn_periodic_loop(
         REMOVAL_INTERVAL,
         shutdown,
         "logins that have reached their end could not be looked for",
-        move || {
-            let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED);
-            async move { secrets.remove_ended().await }
-        },
+        move || remove_ended(state.clone(), stopping.clone()),
     )
+}
+
+/// Remove each secret that has reached its end. A key a running provider was
+/// built with goes from the provider too.
+pub(crate) async fn remove_ended(
+    state: AppState,
+    stopping: CancellationToken,
+) -> Result<(), swage_core::GatewayError> {
+    let secrets = SecretManager::for_changes(&state, ConfigChangeCaller::LOGIN_ENDED);
+    if secrets.remove_ended().await? {
+        let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+        crate::provider_keys::follow_key_changes(&state, &keys, &stopping).await;
+    }
+    Ok(())
 }
 
 /// `record` as an agent names it and the person is asked about it.

@@ -921,6 +921,55 @@ mod tests {
         ));
     }
 
+    /// A key that has reached its end is no more used by the provider that was
+    /// built with it than by one built since.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_reaches_its_end_leaves_the_running_providers() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let (state, _home) = gateway();
+        let until = |hours| swage_storage::LoginDetails {
+            kept_until: Some(swage_storage::KeptUntil::Date {
+                at: chrono::Utc::now() + chrono::Duration::hours(hours),
+            }),
+            ..Default::default()
+        };
+        let sent = state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "key".into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "operator".into(),
+                backend_kind: "managed".into(),
+                scope_kind: "global".into(),
+                scope_id: None,
+                metadata: None,
+                value: Some("sk-until-noon".into()),
+                external_reference: None,
+                details: until(1),
+            })
+            .await
+            .unwrap();
+        save_provider_sending(&state, &sent.reference).await;
+        assert!(matches!(
+            running_built(&state, "local"),
+            BuiltKey::Sent(Some(_))
+        ));
+        state
+            .storage
+            .set_secret_details(
+                sent.id,
+                "key".into(),
+                until(-1),
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await
+            .unwrap();
+        crate::login::remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(running_built(&state, "local"), BuiltKey::Unread);
+    }
+
     /// A change that commits and then fails, as one whose audit write fails
     /// after the secret is written, still reaches the running providers.
     #[tokio::test(flavor = "multi_thread")]

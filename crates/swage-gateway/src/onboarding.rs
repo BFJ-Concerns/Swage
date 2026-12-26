@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -489,8 +489,20 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
             })
             .collect(),
         secrets: {
+            // One that has reached its end would come back into use where it
+            // is imported, with its conversation or schedule there anew.
+            let ended: HashSet<Uuid> = state
+                .storage
+                .ended_secrets(chrono::Utc::now())
+                .await?
+                .into_iter()
+                .map(|secret| secret.id)
+                .collect();
             let mut records = Vec::new();
-            for secret in secrets {
+            for secret in secrets
+                .into_iter()
+                .filter(|secret| !ended.contains(&secret.id))
+            {
                 let managed_value = if secret.backend_kind == "managed" {
                     state.storage.get_managed_secret_value(secret.id).await?
                 } else {
@@ -714,13 +726,17 @@ pub async fn import_gateway_recovery_bundle(
 
     // A login whose schedule is not there has reached its end, and is removed
     // for it. So one kept until a schedule ends is told so once the schedule
-    // is stored. The secrets are stored first, for a schedule already due.
+    // is stored. Until then it ends an hour from now, so that an import that
+    // stops part-way leaves none with no end. The secrets are stored first,
+    // for a schedule already due.
     let mut kept_for_a_schedule = Vec::new();
     for secret in bundle.secrets {
         let details = with_imported_end(secret.details, &session_map, &schedule_map);
         let mut stored_details = details.clone();
         if matches!(details.kept_until, Some(KeptUntil::Schedule { .. })) {
-            stored_details.kept_until = None;
+            stored_details.kept_until = Some(KeptUntil::Date {
+                at: chrono::Utc::now() + chrono::Duration::hours(1),
+            });
             kept_for_a_schedule.push((secret.id, secret.name.clone(), details));
         }
         state
@@ -857,7 +873,15 @@ pub async fn import_gateway_recovery_bundle(
         .await?;
     }
     for (id, name, details) in kept_for_a_schedule {
-        state.storage.set_secret_details(id, name, details).await?;
+        state
+            .storage
+            .set_secret_details(
+                id,
+                name,
+                details,
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await?;
     }
 
     Ok(())
@@ -1018,13 +1042,64 @@ mod tests {
             state.secret_manager.remove_ended().await.unwrap();
             let kept = state.storage.get_secret(login).await.unwrap().unwrap();
             let schedules = state.storage.list_schedules().await.unwrap();
-            assert_eq!(
-                kept.details.kept_until,
-                schedules.first().map(|schedule| KeptUntil::Schedule {
-                    schedule_id: schedule.id
-                })
-            );
+            match (kept.details.kept_until, schedules.first()) {
+                (Some(KeptUntil::Schedule { schedule_id }), Some(schedule)) => {
+                    assert_eq!(schedule_id, schedule.id);
+                }
+                // The schedule never came, and the login still ends.
+                (Some(KeptUntil::Date { .. }), None) => {}
+                other => panic!("{other:?}"),
+            }
         }
+    }
+
+    /// The gateway it is brought into has its conversation anew, and open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_that_has_ended_is_not_in_a_recovery_bundle() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, session_id) = crate::test_support::make_state_with_session(Vec::new()).await;
+        let store = async |name: &str, kept_until| {
+            state
+                .secret_manager
+                .store_secret(swage_storage::NewSecretRecord {
+                    id: Uuid::new_v4(),
+                    name: name.into(),
+                    material_kind: "password".into(),
+                    owner_kind: "operator".into(),
+                    backend_kind: "managed".into(),
+                    scope_kind: "global".into(),
+                    scope_id: None,
+                    external_reference: None,
+                    metadata: serde_json::json!({}),
+                    value: Some("the-password".into()),
+                    details: LoginDetails {
+                        kept_until,
+                        ..LoginDetails::default()
+                    },
+                })
+                .await
+                .unwrap();
+        };
+        store("always", None).await;
+        store("mail", Some(KeptUntil::Conversation { session_id })).await;
+        let exported = async || {
+            let mut names = gateway_recovery_bundle(&state)
+                .await
+                .unwrap()
+                .secrets
+                .into_iter()
+                .map(|secret| secret.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(exported().await, ["always", "mail"]);
+        state
+            .storage
+            .archive_inactive_sessions(chrono::Utc::now() + chrono::Duration::hours(1), &[])
+            .await
+            .unwrap();
+        assert_eq!(exported().await, ["always"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

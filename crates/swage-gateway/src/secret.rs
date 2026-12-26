@@ -601,19 +601,22 @@ impl SecretManager {
     /// has ended. One that cannot be removed stays, unusable, for the next
     /// attempt ([`Self::active_secret`]). So does one whose value would be left
     /// in the person's password store, where nobody would be told of it: it is
-    /// listed as needing attention until they remove it.
-    pub(crate) async fn remove_ended(&self) -> Result<(), GatewayError> {
+    /// listed as needing attention until they remove it. Returns whether any
+    /// that has ended is a credential Swage presents for itself, which a
+    /// running part of it may still hold.
+    pub(crate) async fn remove_ended(&self) -> Result<bool, GatewayError> {
         let ended = self
             .storage
             .ended_secrets(Utc::now())
             .await
             .map_err(GatewayError::Storage)?;
+        let presented = ended.iter().any(|record| !is_login(record));
         let ended: Vec<_> = ended
             .into_iter()
             .filter(|record| !self.is_stranded(record))
             .collect();
         if ended.is_empty() {
-            return Ok(());
+            return Ok(presented);
         }
         for record in &ended {
             if let Err(error) = self.remove(record, "kept only until now").await {
@@ -621,7 +624,7 @@ impl SecretManager {
             }
         }
         self.refresh_registered_values().await;
-        Ok(())
+        Ok(presented)
     }
 
     async fn remove(&self, record: &SecretRecord, why: &str) -> Result<(), GatewayError> {
@@ -671,26 +674,19 @@ impl SecretManager {
         &self,
         kept_until: Option<&KeptUntil>,
     ) -> Result<(), GatewayError> {
-        let over = match kept_until {
-            None => None,
-            Some(KeptUntil::Date { at }) => {
-                (*at <= Utc::now()).then_some("That date has already passed")
-            }
-            Some(KeptUntil::Conversation { session_id }) => self
-                .storage
-                .get_session(*session_id)
-                .await
-                .map_err(GatewayError::Storage)?
-                .is_none_or(|session| session.archived_at.is_some())
-                .then_some("That conversation is archived or deleted"),
-            Some(KeptUntil::Schedule { schedule_id }) => self
-                .storage
-                .get_schedule(*schedule_id)
-                .await
-                .map_err(GatewayError::Storage)?
-                .is_none_or(|schedule| schedule.status == swage_storage::ScheduleStatus::Completed)
-                .then_some("That schedule has made its last run or is deleted"),
+        let Some(end) = kept_until else {
+            return Ok(());
         };
+        let over = self
+            .storage
+            .is_over(end.clone(), Utc::now())
+            .await
+            .map_err(GatewayError::Storage)?
+            .then_some(match end {
+                KeptUntil::Date { .. } => "That date has already passed",
+                KeptUntil::Conversation { .. } => "That conversation is archived or deleted",
+                KeptUntil::Schedule { .. } => "That schedule has made its last run or is deleted",
+            });
         match over {
             Some(over) => Err(GatewayError::ValidationError(format!(
                 "{over}, so the login would be removed at once. Choose how long to keep it."
