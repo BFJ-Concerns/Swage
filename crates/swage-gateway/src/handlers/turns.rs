@@ -389,24 +389,12 @@ pub(crate) async fn accept_submission(
     let bg_state = state.clone();
     tokio::spawn(async move {
         let state = bg_state;
-        use crate::subscription::SubscriptionState;
-        use std::sync::Arc;
-        use tokio::sync::Mutex;
-
-        let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn_id).await;
-        let _ = events.send(crate::websocket::ServerEvent::TurnStarted {
-            turn_id,
-            thread_id,
-            client_id: None,
-        });
-        let subscription = Arc::new(Mutex::new(SubscriptionState::for_session_relay()));
         let result = crate::turn::process_turn_with_existing_turn_and_focus_and_model(
             &state,
             session_id,
             Some(thread_id),
             input,
-            events,
-            subscription,
+            None,
             output_schema,
             None,
             None,

@@ -15,6 +15,7 @@ use crate::test_support::{
     MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
     provider_witness_chunks,
 };
+use crate::turn::live_turn::unwatched;
 use crate::turn::{
     TurnInput, delegation_snapshot_recorder_for_state, process_turn,
     process_turn_with_existing_turn,
@@ -136,7 +137,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
             details: Some(serde_json::json!({"source": "provider"})),
         },
     ] {
-        delegation_snapshot_recorder_for_state(state.clone())
+        delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
             .record_event(session_id, event)
             .await
             .expect("record delegated provider event");
@@ -413,7 +414,7 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
                 ProviderSnapshotCapturePath::Ordinary,
             )
             .await;
-            delegation_snapshot_recorder_for_state(state.clone())
+            delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
                 .record_event(
                     session_id,
                     AgentEvent::ProviderRequestPrepared {
@@ -553,8 +554,10 @@ async fn existing_placeholder_turn_receives_provider_visible_snapshot() {
         session_id,
         Some(thread.id),
         "Async hello".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -926,7 +929,6 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
         serde_json::from_value(report_json.clone()).expect("assembly report");
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
@@ -958,7 +960,6 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             report_json: &mut report_json,
             assembly_report: &assembly_report,
             ws_tx: &ws_tx,
-            subscription: &subscription,
             activity_tracker: &activity,
             pricing_config: &pricing,
             model_name: "mock",

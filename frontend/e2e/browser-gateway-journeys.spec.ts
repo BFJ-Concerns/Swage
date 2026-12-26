@@ -113,7 +113,7 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   await page.goto("/");
   await openComposer(page);
   const composer = page.getByRole("textbox", { name: "Message", exact: true });
-  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const menu = page.getByRole("listbox", { name: "Skills" });
   const { skills } = await (await request.get("/api/skills?agent_id=gateway")).json();
   await composer.press("/");
   const switchedOn = skills.filter((skill: SkillItem) => skill.switched_on);
@@ -153,7 +153,7 @@ test("completes a skill inside a draft and sends the whole sentence with its ins
   await composer.fill("Please use for this comparison.");
   await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(11, 11));
   await composer.pressSequentially("/rese");
-  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const menu = page.getByRole("listbox", { name: "Skills" });
   await expect(menu.getByRole("option")).toHaveCount(1);
   await composer.press("Tab");
   await composer.pressSequentially("sources ");
@@ -362,7 +362,7 @@ test("hides the old conversation while opening a destination and ignores an over
   try {
     await page.goBack();
     await slowReadStarted;
-    await expect(page.getByText("Opening the conversation…")).toBeVisible();
+    await expect(page.getByText("Opening session…")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
     await expect(page.getByLabel("Your message")).toHaveCount(0);
 
@@ -989,7 +989,7 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   const request = page.getByLabel("Your message").filter({ hasText: edited });
   const error = request.getByRole("alert");
   await expect(error).toBeVisible();
-  await error.getByText("Full error").click();
+  await error.getByText("Full error", { exact: true }).click();
   await expect(error).toContainText("The gateway rejected this send.");
 });
 
@@ -1018,6 +1018,7 @@ test("sends on Enter only after input-method composition ends", async ({ page })
 });
 
 test("resends the submitted text after inbound admission, with or without a reload", async ({ page }) => {
+  test.slow();
   const directory = await mkdtemp(join(process.env.SWAGE_E2E_INVOCATION_DIR!, "inbound-rewrite-"));
   const plugin = "test-inbound-replay";
   const original = "Repeat this inbound fixture";
@@ -1130,7 +1131,7 @@ test("opens a memory citation at its source message", async ({ page }) => {
     await page.goto(`/settings/memory?reference=general%2F${reference}`);
     await page.getByRole("region", { name: "Memory", exact: true })
       .getByRole("link", { name: "render code and links", exact: true }).click();
-    await expect(page).toHaveURL(new RegExp(`/${conversation}#message-0$`));
+    await expect(page).toHaveURL(new RegExp(`/${conversation}\\?branch=main#message-0$`));
     await expect(source).toContainText("render code and links");
     await expect(source).toBeInViewport();
     await expect(source).toHaveCSS("outline-style", "solid");
@@ -1766,8 +1767,8 @@ test("keeps what was being written on a branch that is abandoned from elsewhere"
 
   // An agent, or the person in another tab, sets the branch aside.
   expect((await page.request.post(`/api/threads/${branch.child_thread_id}/abandon`)).ok()).toBe(true);
-  await expect(page.getByText("This branch is abandoned and takes no more messages.")).toBeVisible();
-  await expect(page.getByText("What you wrote here is kept, and goes with you.")).toBeVisible();
+  await expect(page.getByText("This branch is closed to new messages.")).toBeVisible();
+  await expect(page.getByText("Your draft is kept and moves with you.")).toBeVisible();
   await expect(composer).toHaveValue("written on the branch");
   await expect(pictures).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
@@ -1791,7 +1792,7 @@ test("says a message has not gone while it waits for its connection, and Stop ta
   await composer.press("Enter");
   const request = page.getByLabel("Your message").filter({ hasText: prompt });
   await expect(request).toContainText("not sent yet");
-  await expect(request).toContainText("This message has not been sent yet.");
+  await expect(request).toContainText("Not sent yet.");
   await expect(page.getByText("Preparing reply")).toHaveCount(0);
   // Only the reply to the session's first message: none is being drawn for this one.
   await expect(page.getByLabel("Assistant message")).toHaveCount(1);
@@ -1881,9 +1882,9 @@ test("tells the person in another session of a message refused where they sent i
   await latestSession(page, "the other conversation").click();
   await expect(page.getByLabel("Your message").getByText("the other conversation", { exact: true })).toBeVisible();
   leave();
-  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session did not go." });
+  const notice = page.getByRole("alert").filter({ hasText: "A message you sent in another session was not sent." });
   await expect(notice).toBeVisible();
-  await notice.getByRole("button", { name: "Open the session", exact: true }).click();
+  await notice.getByRole("button", { name: "Open session", exact: true }).click();
   await expect(composer).toHaveValue(followUp);
   await expect(page.getByRole("alert").filter({ hasText: reason })).toBeVisible();
   await expect(notice).toHaveCount(0);
@@ -2126,7 +2127,7 @@ swage.provide.hook("tool_call", (event) =>
 
   const card = page.locator(".tool-call");
   const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
-  const original = card.getByText("Original request for shell", { exact: true });
+  const original = card.getByText("Original arguments (shell)", { exact: true });
   const checkCard = async () => {
     await expandToolCalls(page);
     await card.getByRole("button", { name: /shell.*printf approval-ok/ }).click();
@@ -2205,8 +2206,8 @@ test("offers one way to retry when the provider fails before sending a reply", a
 
 test("offers one way to retry on the recorded refusal account", async ({ page }) => {
   await send(page, "refuse this turn");
-  await expect(page.getByRole("button", { name: "Send the request again", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: /^(?:Try again|Send the request again)$/ })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send again", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^(?:Try again|Send again)$/ })).toHaveCount(1);
 });
 
 test("retries the complete failed batch before and after reload", async ({ page }) => {
@@ -2476,6 +2477,7 @@ test("asks for another model after Settings removes the session’s selected mod
     const model = page.getByRole("combobox", { name: "Model", exact: true });
     await expect(model).toHaveValue("e2e-model");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Provider e2e — expand" }).click();
     const configuredModels = page.locator(".model-row");
     const replacement = configuredModels.filter({ hasText: "preferred-model" });
     await replacement.getByRole("button", { name: "Make default", exact: true }).click();

@@ -185,6 +185,12 @@ pub trait DelegationSnapshotRecorder: Send + Sync {
         report: &serde_json::Value,
     ) -> Result<(), AgentError>;
 
+    /// Show what the child does in its own conversation as it does it, and
+    /// hand back an event that is something to record instead.
+    fn show(&self, _turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
+        Some(event)
+    }
+
     /// Persist a diagnostic event emitted while the delegated child runs.
     /// The gateway owns the durable audit format; the agent runtime only
     /// ensures the child's events reach that same persistence boundary.
@@ -641,13 +647,27 @@ impl DelegationExecutor {
 
                 // Execute using the child turn created before context assembly.
                 // Keep the child turn's execution state out of the delegation future.
-                let result = Box::pin(agent.process_turn_streaming(turn_request, event_tx)).await;
-
-                // Delegated events are not delivered to the parent's live
-                // stream, but their diagnostic audit data belongs in the
-                // child's local record.
-                while let Ok(event) = event_rx.try_recv() {
+                let mut running = Box::pin(agent.process_turn_streaming(turn_request, event_tx));
+                // The child's work is shown as it comes; the diagnostic data
+                // that belongs in its local record waits for it to end.
+                let mut unrecorded = Vec::new();
+                let mut show = |event| {
                     if let Some(recorder) = &self.snapshot_recorder {
+                        unrecorded.extend(recorder.show(turn_id, event));
+                    }
+                };
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        Some(event) = event_rx.recv() => show(event),
+                        result = &mut running => break result,
+                    }
+                };
+                while let Ok(event) = event_rx.try_recv() {
+                    show(event);
+                }
+                if let Some(recorder) = &self.snapshot_recorder {
+                    for event in unrecorded {
                         // The child has already completed. Preserve that
                         // result if an optional diagnostic write cannot be
                         // recorded; the recorder itself is responsible for

@@ -2,17 +2,18 @@ use swage_protocol::client::question::AnswerScope;
 
 use super::*;
 
+use crate::test_support::MockStorage;
+
 use crate::turn::test_support::tool_question;
 
 #[test]
-fn approval_required_routes_to_ws_tx() {
-    // When the agent emits ApprovalRequired, the session-scoped ws_tx
-    // should receive the corresponding ServerEvent — not the broadcast channel.
+fn an_approval_that_is_asked_is_shown_on_its_conversation() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let approval_id = Uuid::new_v4();
     let turn_id = Uuid::new_v4();
 
-    route_approval_agent_event(
+    let left = LiveTurn::new(tx, Arc::new(MockStorage::new()), "test-model").show(
+        turn_id,
         AgentEvent::ApprovalRequired {
             approval_id,
             turn_id,
@@ -27,10 +28,13 @@ fn approval_required_routes_to_ws_tx() {
             timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
-        &tx,
     );
+    assert!(left.is_none(), "what is shown is not handed back");
 
-    match rx.try_recv().expect("ws_tx must receive the event") {
+    match rx
+        .try_recv()
+        .expect("the conversation must be sent the event")
+    {
         ServerEvent::ApprovalRequired {
             approval_id: aid,
             owner: swage_protocol::client::question::QuestionOwner::Turn(tid),
@@ -52,20 +56,25 @@ fn approval_required_routes_to_ws_tx() {
 }
 
 #[test]
-fn approval_confirmed_routes_to_ws_tx() {
+fn an_approval_that_is_answered_is_shown_on_its_conversation() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let approval_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
 
-    route_approval_agent_event(
+    let left = LiveTurn::new(tx, Arc::new(MockStorage::new()), "test-model").show(
+        turn_id,
         AgentEvent::ApprovalConfirmed {
             approval_id,
             decision: swage_agent::approval::ApprovalDecisionValue::Approved,
             reason: Some("looks safe".to_string()),
         },
-        &tx,
     );
+    assert!(left.is_none(), "what is shown is not handed back");
 
-    match rx.try_recv().expect("ws_tx must receive the event") {
+    match rx
+        .try_recv()
+        .expect("the conversation must be sent the event")
+    {
         ServerEvent::ApprovalConfirmed {
             approval_id: aid,
             decision,
@@ -80,19 +89,24 @@ fn approval_confirmed_routes_to_ws_tx() {
 }
 
 #[test]
-fn approval_expired_routes_to_ws_tx() {
+fn an_approval_that_ran_out_of_time_is_shown_on_its_conversation() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let approval_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
 
-    route_approval_agent_event(
+    let left = LiveTurn::new(tx, Arc::new(MockStorage::new()), "test-model").show(
+        turn_id,
         AgentEvent::ApprovalExpired {
             approval_id,
             timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
         },
-        &tx,
     );
+    assert!(left.is_none(), "what is shown is not handed back");
 
-    match rx.try_recv().expect("ws_tx must receive the event") {
+    match rx
+        .try_recv()
+        .expect("the conversation must be sent the event")
+    {
         ServerEvent::ApprovalExpired {
             approval_id: aid,
             timeout_policy,
@@ -102,42 +116,4 @@ fn approval_expired_routes_to_ws_tx() {
         }
         other => panic!("expected ApprovalExpired, got: {other:?}"),
     }
-}
-
-#[test]
-fn approval_events_routed_to_ws_tx_not_broadcast() {
-    // Two separate mpsc channels simulating two different sessions.
-    // Only the channel passed to route_approval_agent_event should receive
-    // the event — the other remains empty, proving session-scoped routing.
-    let (tx_a, mut rx_a) = mpsc::unbounded_channel::<ServerEvent>();
-    let (_tx_b, mut rx_b) = mpsc::unbounded_channel::<ServerEvent>();
-
-    route_approval_agent_event(
-        AgentEvent::ApprovalRequired {
-            approval_id: Uuid::new_v4(),
-            turn_id: Uuid::new_v4(),
-            agent_id: "agent-a".to_string(),
-            subject: tool_question("shell"),
-            offered: vec![AnswerScope::Once],
-            tool_name: None,
-            tool_arguments: None,
-            hook_name: None,
-            prompt: "Allow?".to_string(),
-            context: None,
-            timeout_at: Some("2026-01-01T00:00:00Z".to_string()),
-            timeout_policy: swage_core::ApprovalTimeoutPolicy::Reject,
-        },
-        &tx_a, // only agent-a's channel
-    );
-
-    // agent-a's client should receive the event.
-    assert!(
-        rx_a.try_recv().is_ok(),
-        "agent-a's ws_tx must receive the ApprovalRequired event"
-    );
-    // agent-b's client must NOT receive it — routing is session-scoped.
-    assert!(
-        rx_b.try_recv().is_err(),
-        "agent-b's ws_tx must not receive agent-a's approval event"
-    );
 }

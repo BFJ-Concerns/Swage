@@ -655,6 +655,7 @@ mod approval_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1217,6 +1218,7 @@ mod approval_tests {
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
+                restart_completing_turn: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(
                     child_error.to_owned(),
                     stopped,
@@ -1588,6 +1590,7 @@ mod compaction_caller_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1887,6 +1890,9 @@ pub struct Agent {
     /// their cancellation tokens: a turn the stop cuts off ends interrupted
     /// with this reason rather than cancelled as by a person's Stop.
     pub(crate) interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    /// The turn that asked for a gateway restart, set by the embedder before
+    /// stopping turns: that turn ends completed rather than interrupted.
+    pub(crate) restart_completing_turn: Option<Arc<std::sync::OnceLock<Uuid>>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -5630,9 +5636,18 @@ impl Agent {
     ) -> AgentError {
         let reply = (!partial.is_empty())
             .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
-        let ending = match self.interruption.as_ref().and_then(|reason| reason.get()) {
-            Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
-            None => swage_storage::model::TurnEnding::Cancelled,
+        let ending = if self
+            .restart_completing_turn
+            .as_ref()
+            .and_then(|id| id.get())
+            == Some(&turn_id)
+        {
+            swage_storage::model::TurnEnding::Completed
+        } else {
+            match self.interruption.as_ref().and_then(|reason| reason.get()) {
+                Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
+                None => swage_storage::model::TurnEnding::Cancelled,
+            }
         };
         self.end_turn_with_reply(thread_id, turn_id, reply, calls, ending, reply_events)
             .await;
@@ -5884,6 +5899,7 @@ mod judge_seam_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,

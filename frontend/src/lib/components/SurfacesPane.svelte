@@ -10,6 +10,7 @@
   the pane opens the one the URL names and reports the one the person opens.
 -->
 <script lang="ts">
+  import { onDestroy, untrack } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
@@ -48,8 +49,15 @@
   // session has none: making the first is then the only thing to do here.
   let creating = $state(false);
   let createError = $state<string | null>(null);
+  // Counts the views a creation can be asked from: another session, or the
+  // pane gone, and a creation asked for before then opens nothing.
   let sessionRevision = 0;
   let adding = $state(false);
+  // A list that was read and is empty, as distinct from one not read yet or
+  // one whose read failed: only the first means the session has no surfaces.
+  const noSurfaces = $derived(store.surfaces.length === 0 && store.listRead === "read");
+  // A failed refresh can leave earlier rows or a confirmed creation on show.
+  const listFailed = $derived(store.listRead === "failed");
 
   let newTitle = $state("");
   let renamingSurfaceId = $state<string | null>(null);
@@ -80,12 +88,9 @@
   }
 
   async function reportAndRefreshFailure(error: unknown, surfaceId: string): Promise<void> {
-    moduleError = error instanceof Error ? error.message : "The change was not applied.";
-    try {
-      await store.openSurface(surfaceId);
-    } catch {
-      // The failure message already shows; the next signal or open retries.
-    }
+    if (store.activeSurface?.id !== surfaceId) return;
+    moduleError = error instanceof Error ? error.message : "Could not save change.";
+    await store.openSurface(surfaceId);
   }
   // The module whose note the user is currently composing, if any.
   let annotatingModuleId = $state<string | null>(null);
@@ -115,12 +120,19 @@
     void store.loadSurfaces(sessionId);
   });
 
+  // The person left the pane, for the library or Settings or by closing it.
+  // A creation still on its way finishes and is listed when they come back;
+  // it does not take them out of where they went.
+  onDestroy(() => {
+    sessionRevision++;
+  });
+
   // The URL names a surface: open it, unless it is already the open one. A
   // surface the session does not have is left unopened — the list shows
   // what there is, and the address is corrected when the user opens one.
   $effect(() => {
     const wanted = routedSurfaceId;
-    if (!wanted || store.activeSurface?.id === wanted) return;
+    if (!wanted || untrack(() => store.selectedSurfaceId) === wanted) return;
     if (!store.surfaces.some((surface) => surface.id === wanted)) return;
     void store.openSurface(wanted);
   });
@@ -247,6 +259,8 @@
     const title = newTitle.trim();
     if (!title || creating) return;
     const revision = sessionRevision;
+    const previousRoute = routedSurfaceId;
+    const previousSurface = store.selectedSurfaceId;
     creating = true;
     adding = true;
     createError = null;
@@ -265,6 +279,8 @@
     newTitle = "";
     newEntryId = "";
     adding = false;
+    if (previousRoute !== routedSurfaceId || previousSurface !== store.selectedSurfaceId) return;
+    void store.openSurface(created);
     onOpenSurface?.(created.id);
   }
 
@@ -430,12 +446,12 @@
           <button
             type="button"
             class="surface-tab reactive"
-            aria-current={store.activeSurface?.id === surface.id ? "page" : undefined}
+            aria-current={store.selectedSurfaceId === surface.id ? "page" : undefined}
             onclick={() => open(surface.id)}
           >{surface.title}</button>
         </li>
       {/each}
-      {#if store.surfaces.length > 0}
+      {#if store.surfaces.length > 0 || listFailed}
         <li>
           <button type="button" class="surface-tab add" aria-expanded={adding} disabled={creating} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
         </li>
@@ -443,7 +459,30 @@
     </ul>
   </nav>
 
-  {#if adding || store.surfaces.length === 0}
+  {#if listFailed}
+    <div class="list-state">
+      <p class="notice error" role="alert">
+        <span>Could not load this session's surfaces.</span>
+        <button type="button" class="text-btn" onclick={() => void store.loadSurfaces(sessionId)}>Try again</button>
+      </p>
+    </div>
+  {:else if store.surfaces.length === 0 && store.listRead === "pending"}
+    <div class="list-state">
+      <p class="create-lead" role="status">Loading surfaces…</p>
+    </div>
+  {/if}
+
+  {#if store.selectedSurfaceId && store.activeRead === "failed"}
+    {@const selected = store.selectedSurfaceId}
+    <div class="list-state">
+      <p class="notice error" role="alert">
+        <span>{store.activeSurface ? "Could not refresh this surface. Showing the last version." : "Could not load this surface."}</span>
+        <button type="button" class="text-btn" onclick={() => void store.openSurface(selected)}>Try again</button>
+      </p>
+    </div>
+  {/if}
+
+  {#if adding || noSurfaces}
     <form
       class="create"
       aria-label="New surface"
@@ -452,7 +491,7 @@
         void createSurface();
       }}
     >
-      {#if store.surfaces.length === 0}
+      {#if noSurfaces}
         <p class="create-lead">This session has no surfaces yet. A surface is a page you and the agent both write: a plan, a checklist, a draft.</p>
       {/if}
       <label class="stack">
@@ -470,10 +509,16 @@
           </select>
         </label>
       {/if}
+      {#if store.libraryRead === "failed"}
+        <p class="hint" role="alert">
+          {store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library, so this surface will start blank."}
+          <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
+        </p>
+      {/if}
       {#if createError}<p class="notice error" role="alert">{createError}</p>{/if}
       <div class="row">
         <button type="submit" class="btn small primary" disabled={creating || !newTitle.trim()}>{creating ? "Creating…" : "Create"}</button>
-        {#if store.surfaces.length > 0}
+        {#if !noSurfaces}
           <button type="button" class="btn small quiet" disabled={creating} onclick={() => (adding = false)}>Cancel</button>
         {/if}
       </div>
@@ -538,8 +583,8 @@
           <p class="notice warning">The module you were editing has been removed. Your draft is below.</p>
           <textarea class="input mono" bind:value={editingSource} rows="8"></textarea>
           <div class="module-actions shown">
-            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add it as a new module</button>
-            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard the draft</button>
+            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add as new module</button>
+            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard draft</button>
           </div>
         </article>
       {/if}
@@ -559,8 +604,8 @@
                 <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
                 <div class="module-content prose-tables">{@html renderDocument(staleModule.source)}</div>
                 <div class="module-actions shown">
-                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace it with my edit</button>
-                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep the current version</button>
+                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace with my edit</button>
+                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep current version</button>
                 </div>
               </div>
             {/if}
@@ -677,7 +722,9 @@
         </article>
       {/each}
       <button type="button" class="btn small quiet append" onclick={() => void appendModule()}><Icon name="plus" size={0.75} /><span>Add module</span></button>
-    {:else if store.surfaces.length > 0}
+    {:else if store.selectedSurfaceId && store.activeRead === "pending"}
+      <p class="empty" role="status">Loading surface…</p>
+    {:else if !store.selectedSurfaceId && store.surfaces.length > 0}
       <p class="empty">Choose a surface above to open it.</p>
     {/if}
   </section>
@@ -759,6 +806,11 @@
 
   .save-form {
     padding-inline: 0;
+  }
+
+  .list-state {
+    padding: var(--space-4);
+    border-bottom: var(--border);
   }
 
   .create-lead,

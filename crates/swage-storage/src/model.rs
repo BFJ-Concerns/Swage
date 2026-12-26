@@ -240,9 +240,9 @@ pub struct Topic {
     /// Filesystem-safe identifier used for a topic's directory under
     /// `~/.swage/topics/{slug}/`; the general scope's slug is `general`.
     pub slug: TopicSlug,
-    /// Operator-chosen labels. They narrow the surface library's catalogue
-    /// for the topic's sessions by default; they grant nothing and add
-    /// nothing on their own.
+    /// Operator-chosen labels. The surface library's entries carrying one
+    /// of them are listed first for the topic's sessions; they grant nothing
+    /// and add nothing on their own.
     pub tags: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1784,8 +1784,8 @@ pub struct LibraryEntry {
     /// What the surface does and when to use it — written when it was saved,
     /// and what an agent chooses by.
     pub description: String,
-    /// Catalogue labels; a topic's tags narrow the catalogue to entries
-    /// sharing one.
+    /// Catalogue labels; an agent in a topic is shown the entries sharing
+    /// one of the topic's tags first.
     pub tags: Vec<String>,
     /// The scope (topic or the general scope) the surface was saved from.
     /// Seeding into a session of this scope keeps the saved content; seeding
@@ -1833,6 +1833,26 @@ pub struct NewLibraryEntry {
     pub saved_from_surface_id: Option<Uuid>,
 }
 
+/// What to change of a library entry's place in the catalogue. Each part
+/// that is `Some` replaces the entry's, and a part left `None` stays as it
+/// is. The entry's modules are no part of this: what was saved stays saved.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryEntryChange {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+}
+
+/// What came of a [`LibraryEntryChange`].
+#[derive(Debug, Clone)]
+pub struct LibraryEntryUpdate {
+    /// The entry as it now stands.
+    pub entry: LibraryEntry,
+    /// False where the entry already had everything asked for: nothing was
+    /// written then, and nothing recorded.
+    pub changed: bool,
+}
+
 /// A module's shape and content as the library keeps it.
 #[derive(Debug, Clone)]
 pub struct NewLibraryEntryModule {
@@ -1871,8 +1891,8 @@ pub enum QueuedInputAdmission {
     /// left and joins the model's history.
     Admitted(Vec<(Uuid, String)>),
     /// The input was refused before it reached the agent: the rows stay in
-    /// the transcript only, and lose the attachments admission may have
-    /// refused.
+    /// the transcript only, attachments included, for the person to send
+    /// again.
     Refused,
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
@@ -1890,8 +1910,8 @@ pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reache
 /// queued beside it go on to their turn (`refuse_queued_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueuedMessageRefusal {
-    /// The message stays in the transcript only, without the attachments
-    /// admission may have refused, as a refused direct message is kept.
+    /// The message stays in the transcript only, attachments included, as a
+    /// refused direct message is kept.
     Kept,
     /// An inbound hook vetoed the message: its row is removed, as a vetoed
     /// direct message is never recorded.
@@ -2052,6 +2072,7 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
 /// fails it, saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnding {
+    Completed,
     Cancelled,
     Interrupted(String),
     ShutDown(String),
@@ -2062,6 +2083,7 @@ impl TurnEnding {
     /// The state the turn ends in.
     pub fn state(&self) -> TurnState {
         match self {
+            Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
             Self::Failed(_) => TurnState::Failed,
@@ -2071,7 +2093,7 @@ impl TurnEnding {
     /// Why the turn ended, where its ending says.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Cancelled => None,
+            Self::Completed | Self::Cancelled => None,
             Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
                 Some(reason)
             }

@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use swage_core::{CompletionRequest, FinishReason, Role, StreamChunk};
 use swage_provider::LlmProvider;
-use swage_storage::SqliteStorage;
 use swage_storage::store::{
-    AuditStore, MessageStore, SessionStore, Storage, ThreadStore, TopicStore,
+    AuditStore, MessageStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore,
 };
+use swage_storage::{ContextSnapshotStore, SqliteStorage};
 
 use super::tests::{attended_conversation, attended_conversation_in, sweep};
 use super::*;
@@ -113,6 +113,42 @@ async fn curator_session_on(state: &AppState, attended: &Session, model: &str) -
     curator
 }
 
+/// Make `model` the one `attended` runs on, as the person's choice does.
+async fn choose_model(storage: &SqliteStorage, attended: &Session, model: &str) {
+    storage
+        .set_session_selected_model(attended.id, Some(model.into()))
+        .await
+        .unwrap();
+}
+
+async fn say_more(storage: &SqliteStorage, attended: &Session, said: &str) {
+    let thread = resolve_thread_for_session(storage, attended.id, None)
+        .await
+        .unwrap();
+    storage
+        .append_message(swage_storage::fixtures::append_message(
+            thread.id,
+            Role::User,
+            said,
+        ))
+        .await
+        .unwrap();
+}
+
+/// A configuration file's lines that switch `model` off.
+fn switched_off(model: &str) -> String {
+    format!(
+        "[models.entries.{model}]\nprovider_id = \"local\"\nmodel_id = \"{model}\"\noffered = false\n"
+    )
+}
+
+/// Write the configuration file of `agent_id` in General.
+fn write_agent_file(root: &std::path::Path, agent_id: &str, config: &str) {
+    let directory = ScopeLocation::General.agent_dir(root, agent_id);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("config.toml"), config).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_sweep_begins_a_few_passes_until_every_conversation_is_read() {
     let root = tempfile::tempdir().unwrap();
@@ -172,6 +208,280 @@ async fn a_pass_runs_on_the_configured_model_and_leaves_its_sessions_own() {
         opened.selected_model_id, None,
         "a pass gives its session no model to keep"
     );
+}
+
+/// A pass runs on the model its conversation's next turn would, read afresh
+/// each time, not on the installation's default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_follows_the_model_its_conversation_is_on_now() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied(), replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    choose_model(&storage, &attended, "earlier").await;
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    choose_model(&storage, &attended, "current").await;
+    say_more(&storage, &attended, "I sold the bees.").await;
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    assert_eq!(models_asked(&captured), ["earlier", "current"]);
+    let attended = storage.get_session(attended.id).await.unwrap().unwrap();
+    assert_eq!(attended.selected_model_id.as_deref(), Some("current"));
+    let curator = metadata_curator_session(&attended).unwrap();
+    let curator = storage.get_session(curator).await.unwrap().unwrap();
+    assert_eq!(
+        curator.selected_model_id, None,
+        "following a conversation gives the curator's session no model to keep"
+    );
+}
+
+/// A model the curator's agent file names is memory's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_named_for_the_curator_serves_every_conversations_passes() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    write_agent_file(
+        root.path(),
+        MEMORY_CURATOR_AGENT_ID,
+        "[models]\ndefault = \"current\"\n",
+    );
+    let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    choose_model(&storage, &attended, "earlier").await;
+
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    assert_eq!(models_asked(&captured), ["current"]);
+}
+
+/// A conversation with no choice of its own is on the model its agent's file
+/// names, which may be one that file alone offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_follows_a_model_only_its_conversations_agent_offers() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    write_agent_file(
+        root.path(),
+        &attended.agent_id,
+        "[models]\ndefault = \"private\"\n\
+         [models.entries.private]\nprovider_id = \"local\"\nmodel_id = \"current\"\n",
+    );
+
+    assert_eq!(sweep_at(&state, later()).await, 1);
+
+    assert_eq!(models_asked(&captured), ["current"]);
+    let attended = storage.get_session(attended.id).await.unwrap().unwrap();
+    let curator = metadata_curator_session(&attended).unwrap();
+    let thread = resolve_thread_for_session(storage.as_ref(), curator, None)
+        .await
+        .unwrap();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    let context = storage.get_snapshot(turns[0].id).await.unwrap().unwrap();
+    let context: serde_json::Value = serde_json::from_str(&context).unwrap();
+    assert_eq!(
+        context["provider_visible"]["effective_model"]["catalogue_entry"],
+        "private"
+    );
+}
+
+/// Where the conversation's own turn would be refused for its model, so is
+/// the pass, which then waits as any failed pass does. Nothing said in the
+/// conversation goes to another model instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_goes_to_no_other_model_where_its_conversations_cannot_be_had() {
+    for agent_file in [
+        switched_off("earlier"),
+        switched_off("earlier") + &switched_off("current"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage, captured) = state_with(vec![replied()], root.path());
+        let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+        choose_model(&storage, &attended, "earlier").await;
+        write_agent_file(root.path(), &attended.agent_id, &agent_file);
+
+        assert_eq!(sweep_at(&state, later()).await, 0, "{agent_file}");
+
+        assert!(models_asked(&captured).is_empty(), "{agent_file}");
+        let kept = retry_kept(&storage, &attended).await.expect("a wait");
+        assert_eq!(kept.failures, 1);
+    }
+
+    // With no choice of its own, and every model its agent had switched off.
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    write_agent_file(
+        root.path(),
+        &attended.agent_id,
+        &(switched_off("earlier") + &switched_off("current")),
+    );
+    assert_eq!(sweep_at(&state, later()).await, 0);
+    assert!(models_asked(&captured).is_empty());
+
+    // A choice an upgrade could not match, and one no longer offered.
+    for column in ["unmatched_model_choice", "selected_model_id"] {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage, captured) = state_with(vec![replied()], root.path());
+        let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+        let id = attended.id.to_string();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    &format!("UPDATE sessions SET {column} = 'gone' WHERE id = ?1"),
+                    [id],
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(sweep_at(&state, later()).await, 0, "{column}");
+        assert!(models_asked(&captured).is_empty(), "{column}");
+    }
+}
+
+/// A step before the pass reads the conversation too, so what it asks a model
+/// goes to the conversation's, and to none where that is not offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_a_pass_asks_the_model_the_pass_runs_on() {
+    for (chosen, asked) in [("earlier", vec!["earlier", "earlier"]), ("gone", vec![])] {
+        let root = tempfile::tempdir().unwrap();
+        let provider = Arc::new(Answering::default());
+        let (state, storage) =
+            state_over(Arc::clone(&provider) as Arc<dyn LlmProvider>, root.path());
+        ask_a_model_before_each_pass(&state, root.path()).await;
+        let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+        choose_model(&storage, &attended, chosen).await;
+
+        let passes = sweep_at(&state, later()).await;
+
+        assert_eq!(*provider.asked.lock().unwrap(), asked, "{chosen}");
+        assert_eq!(passes, asked.len() / 2, "{chosen}");
+    }
+}
+
+/// A provider that answers a step's completion as it does a pass's turn, and
+/// keeps the model each request named.
+#[derive(Default)]
+struct Answering {
+    asked: Mutex<Vec<String>>,
+}
+
+impl Answering {
+    fn keep(&self, request: CompletionRequest) {
+        let model = request.model.unwrap_or_default();
+        self.asked.lock().unwrap().push(model);
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for Answering {
+    fn model_id(&self) -> &str {
+        "answering"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+        self.keep(request);
+        Ok(swage_core::CompletionResponse {
+            content: "Read.".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            usage_reported: true,
+            finish_reason: FinishReason::Stop,
+            provider_stop_reason: None,
+            cost: None,
+            model: None,
+            upstream: None,
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: swage_core::ToolCompletionRequest,
+    ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+        unreachable!("a pass streams")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        self.keep(request);
+        Box::pin(futures::stream::iter(replied()))
+    }
+}
+
+/// Serve a turn graph with a step before the curator that hands the pass's
+/// brief to its model.
+async fn ask_a_model_before_each_pass(state: &AppState, root: &std::path::Path) {
+    use swage_protocol::client::turn_graph::{
+        RevisionActivation, StepFiller, StepPosition, TurnGraph, TurnSlot, TurnStep,
+    };
+    let plugin = root.join("brief-reader");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        "name = \"brief-reader\"\nversion = \"1\"\ndescription = \"Reads each brief.\"\nscript = \"plugin.js\"\ngrants = [\"model\"]\n[[provides.slots]]\nname = \"read\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("plugin.js"),
+        r#"swage.provide.slot("read", async ({ brief }) => {
+            await swage.complete({ messages: [{ role: "user", content: brief }] });
+            return { brief };
+        });"#,
+    )
+    .unwrap();
+    state.plugins.install(&plugin, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("brief-reader", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::Curator)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "read".into(),
+            slot: TurnSlot::Curator,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "brief-reader".into(),
+            },
+            placed_by: None,
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{:?}",
+        revision.failure
+    );
+}
+
+/// An instruction from Settings follows no conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instruction_runs_on_the_configured_model() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, storage, captured) = state_with(vec![replied()], root.path());
+    let attended = attended_conversation(&storage, &[(Role::User, "I keep bees.")]).await;
+    choose_model(&storage, &attended, "earlier").await;
+
+    apply_instruction(&state, attended.topic_id, "Forget the bees.")
+        .await
+        .unwrap();
+
+    assert_eq!(models_asked(&captured), ["current"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
