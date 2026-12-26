@@ -27,13 +27,14 @@
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
+  import { modelLabels as labelModels } from "../model-names";
 
   interface Props {
     // Injected by App.svelte once all stores are wired.
     store?: StreamingStore;
     selectedModelId?: string | null;
     modelOptions?: string[];
-    /** The name each model's listing gives it, by catalogue key; a model without one is shown by its key. */
+    /** What each model is called in place of its catalogue key: the person's own name for it, else its listing's. A model without one is shown by its key. */
     modelNames?: Record<string, string>;
     /** The conversation's own model where the catalogue no longer offers it. */
     unavailableModel?: string | null;
@@ -99,15 +100,8 @@
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
   const canAttach = $derived(Boolean(sessionId) || (!modelUnavailable && modelOptions.length > 0));
 
-  /** Each model by its listing's name, with its key beside a name two models share. */
-  const modelLabels = $derived.by(() => {
-    const named = modelOptions.map((id) => modelNames[id]).filter(Boolean);
-    return Object.fromEntries(modelOptions.map((id) => {
-      const name = modelNames[id];
-      if (!name) return [id, id];
-      return [id, named.filter((other) => other === name).length > 1 ? `${name} (${id})` : name];
-    })) as Record<string, string>;
-  });
+  /** Each model by its name, with its key beside a name two models share. */
+  const modelLabels = $derived(labelModels(modelOptions, modelNames));
   const stream = $derived(store?.streamFor?.(sessionId));
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
   const stopping = $derived(stream?.stopRequested ?? false);
@@ -974,7 +968,7 @@
               <option value="">Default · {modelLabels[modelFallback] ?? modelFallback}</option>
             {/if}
             {#each modelOptions as modelId (modelId)}
-              <option value={modelId}>{modelLabels[modelId] ?? modelId}</option>
+              <option value={modelId} title={modelId}>{modelLabels[modelId] ?? modelId}</option>
             {/each}
           </select>
         </label>

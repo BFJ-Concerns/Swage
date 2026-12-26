@@ -1,0 +1,155 @@
+<!--
+  The named sets of tools: each bundle with the tools it stands for, a way
+  to rename or remove it, and a way to start another. A bundle's tools are
+  picked from the tools the installation has, each with what it does.
+-->
+<script lang="ts">
+  import ChoiceList from "../choices/ChoiceList.svelte";
+  import type { SettingsChoice } from "../../settings-choices";
+
+  interface Props {
+    id: string;
+    /** The id of the words that name the whole set of bundles. */
+    labelledBy: string;
+    bundles: Record<string, string[]>;
+    tools: readonly SettingsChoice[];
+    /** Whether the installation's tools have been read. */
+    known: boolean;
+    /**
+     * The bundles a rule elsewhere names, whose tools wait for the person's
+     * yes because of it. Such a rule follows no change of name made here,
+     * so a bundle it names keeps its name and stays until the rule lets go.
+     */
+    waitingForYes?: readonly string[];
+    /** The bundles as changed, and the renaming where the change was one. */
+    onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
+  }
+
+  let { id, labelledBy, bundles, tools, known, waitingForYes = [], onchange }: Props = $props();
+
+  const names = $derived(Object.keys(bundles).sort());
+  let adding = $state("");
+  // Why the last name given was not taken, and for which bundle; "" is the new one.
+  let refused = $state<{ bundle: string; message: string } | null>(null);
+
+  // A name a bundle may take: not blank, and no other bundle's.
+  function nameProblem(name: string, renaming?: string): string | null {
+    if (name === "") return "A bundle needs a name.";
+    if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
+    return null;
+  }
+
+  function add(): void {
+    const name = adding.trim();
+    const problem = nameProblem(name);
+    refused = problem ? { bundle: "", message: problem } : null;
+    if (problem) return;
+    adding = "";
+    onchange({ ...bundles, [name]: [] });
+  }
+
+  function rename(from: string, field: HTMLInputElement): void {
+    const to = field.value.trim();
+    if (to === from || waitingForYes.includes(from)) {
+      field.value = from;
+      refused = null;
+      return;
+    }
+    const problem = nameProblem(to, from);
+    refused = problem ? { bundle: from, message: problem } : null;
+    if (problem) {
+      field.value = from;
+      return;
+    }
+    onchange(Object.fromEntries(Object.entries(bundles).map(([name, held]) => [name === from ? to : name, held])), { from, to });
+  }
+
+  function remove(name: string): void {
+    if (waitingForYes.includes(name)) return;
+    refused = null;
+    onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
+  }
+</script>
+
+<div class="bundles" role="group" aria-labelledby={labelledBy}>
+  {#each names as name, index (name)}
+    {@const kept = waitingForYes.includes(name)}
+    <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
+      <div class="head">
+        <input
+          class="input mono"
+          type="text"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-label={`Name of the bundle ${name}`}
+          aria-invalid={refused?.bundle === name ? "true" : undefined}
+          aria-describedby={refused?.bundle === name ? `${id}-refused` : kept ? `${id}-kept-${index}` : undefined}
+          readonly={kept}
+          data-taken-on-leave
+          value={name}
+          onchange={(event) => rename(name, event.currentTarget)}
+        />
+        <button type="button" class="btn small" disabled={kept} aria-label={`Remove the bundle ${name}`} aria-describedby={kept ? `${id}-kept-${index}` : undefined} onclick={() => remove(name)}>Remove bundle</button>
+      </div>
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.</small>{/if}
+      {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
+      <ChoiceList
+        id={`${id}-tools-${index}`}
+        label={`Tools in ${name}`}
+        values={bundles[name]}
+        choices={tools}
+        {known}
+        allowOther
+        emptyWords="This bundle stands for no tool yet."
+        addWords="Find a tool to add…"
+        onchange={(held) => onchange({ ...bundles, [name]: held })}
+      />
+    </div>
+  {:else}
+    <p class="setting-note">There are no bundles.</p>
+  {/each}
+  <form class="head" onsubmit={(event) => { event.preventDefault(); add(); }}>
+    <input
+      id={`${id}-new`}
+      class="input mono"
+      type="text"
+      autocomplete="off"
+      autocapitalize="none"
+      spellcheck="false"
+      aria-label="Name for a new bundle"
+      aria-invalid={refused?.bundle === "" ? "true" : undefined}
+      aria-describedby={refused?.bundle === "" ? `${id}-refused` : undefined}
+      placeholder="Name for a new bundle"
+      bind:value={adding}
+    />
+    <button type="submit" class="btn small" disabled={adding.trim() === ""}>Add bundle</button>
+  </form>
+  {#if refused?.bundle === ""}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
+</div>
+
+<style>
+  .bundles {
+    display: grid;
+    gap: var(--space-4);
+    width: 100%;
+    max-width: 30rem;
+  }
+
+  .bundle {
+    display: grid;
+    gap: var(--space-2);
+    padding-bottom: var(--space-4);
+    border-bottom: var(--border);
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .head .btn {
+    flex: none;
+  }
+</style>

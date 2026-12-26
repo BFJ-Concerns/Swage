@@ -418,6 +418,69 @@ async fn a_settings_change_names_what_it_changes_and_keeps_the_rest() {
     );
 }
 
+/// Which old servers may be connected to is the process's to know, and every
+/// save of settings by another test beside this one would clear it. nextest
+/// gives each test a process of its own; under any other runner this one is
+/// passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_an_old_server_connects_to_it_until_it_is_removed() {
+    use swage_outbound_tls::TooOld;
+    use swage_outbound_tls::test_peer::{self, old};
+
+    if std::env::var_os("NEXTEST").is_none() {
+        eprintln!("skipped: another test in this process may save settings");
+        return;
+    }
+
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let context = context(&state, session_id);
+    let name = async |servers: Value| {
+        tool.execute(
+            json!({"operation": "change_settings", "body": {"change": {
+                "connections": {"old_servers": servers}
+            }}}),
+            &context,
+        )
+        .await
+    };
+    let peer = old::serve(old::OldPeer::tls10()).await;
+    let client = swage_outbound_tls::http_client_builder(&test_peer::trusting(&[&peer.root]))
+        .unwrap()
+        .build()
+        .unwrap();
+    let ask = || {
+        client
+            .get(format!("https://localhost:{}/", peer.port))
+            .send()
+    };
+
+    let refused = ask().await.unwrap_err();
+    assert!(TooOld::beneath(&refused).is_some(), "{refused:?}");
+    let told = refused.to_string();
+    let server = format!("localhost:{}", peer.port);
+    assert!(
+        told.contains("the best it offers is TLS 1.0")
+            && told.contains(&format!("add {server} to")),
+        "{told}"
+    );
+
+    name(json!([server])).await.expect("the server is named");
+    assert_eq!(ask().await.unwrap().text().await.unwrap(), "ok");
+
+    let error = name(json!([server, "http://printer.example"]))
+        .await
+        .expect_err("an entry that names no server");
+    assert!(
+        error.to_string().contains("`http://printer.example`"),
+        "{error}"
+    );
+    assert_eq!(ask().await.unwrap().text().await.unwrap(), "ok");
+
+    name(json!([])).await.expect("the server is removed");
+    assert!(TooOld::beneath(&ask().await.unwrap_err()).is_some());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     let (state, session_id, _home) = configured_state().await;

@@ -70,8 +70,8 @@ create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
 Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
-**Tool bundles** must map that name to `["agent_definition", "task_definition"]`
-if the shipped mapping has been overridden. Denies and narrower agent or
+The bundle of that name under **Tool bundles** must hold `agent_definition`
+and `task_definition` if the shipped mapping has been overridden. Denies and narrower agent or
 delegation grants still apply; this tool cannot grant itself access.
 
 | Operation or field | Behaviour |
@@ -1697,6 +1697,7 @@ The shipped locations:
 | `prompts.memory_curator` | The memory curator's instructions | `default` |
 | `prompts.succession_summary` | The instruction a conversation summary is written under, chosen when a session first needs one | `default` |
 | `prompts.request_judge` | The request judge's instruction | `default`, `reach-tiers` |
+| `prompts.model_check` | What a model is told in the requests that [find out what it does](interfaces-and-tooling.md#checks-of-a-model), chosen for each check | `authored` |
 | `prompts.delivered_material_frame` | The frame around material another conversation wrote, such as a delegated agent's result | `authored` |
 | `turn.closing_account_request` | The request for a final account when the model's last round after tool rounds returns none | `authored` |
 | `turn.reasoning_replay_default` | How far earlier reasoning is sent back to a model with no [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning) setting of its own | `provider_default` |

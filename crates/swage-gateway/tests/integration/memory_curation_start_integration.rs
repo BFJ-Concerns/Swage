@@ -24,17 +24,21 @@ use crate::support::{journey, scratch_tempdir, start_live_server};
 const CURATOR: &str = "memory-curator";
 const MODELS: [&str; 4] = ["first", "second", "third", "current"];
 
-/// The model each request named, in the order the requests arrived.
+/// The model each turn's request named, in the order the requests arrived.
 type Asked = Arc<Mutex<Vec<String>>>;
 
 async fn answer(
     State(asked): State<Asked>,
     Json(body): Json<Value>,
 ) -> ([(header::HeaderName, &'static str); 1], String) {
-    asked
-        .lock()
-        .unwrap()
-        .push(body["model"].as_str().unwrap_or_default().to_owned());
+    // A turn streams its reply; what else a model is asked, such as the
+    // check of a model not used before, is no part of a pass.
+    if body["stream"] == true {
+        asked
+            .lock()
+            .unwrap()
+            .push(body["model"].as_str().unwrap_or_default().to_owned());
+    }
     let choice = json!({
         "delta": {"content": "Nothing here belonged in memory."},
         "finish_reason": "stop",
@@ -51,7 +55,7 @@ async fn answer(
 fn write_config(root: &Path, provider: std::net::SocketAddr) {
     let mut config = format!(
         "[providers]\ndefault = \"local\"\n\
-         [providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"http://{provider}/v1\"\n\
+         [providers.entries.local]\nprotocol = \"openai\"\napi = \"chat_completions\"\nbase_url = \"http://{provider}/v1\"\n\
          [models]\ndefault = \"current\"\n"
     );
     for model in MODELS {

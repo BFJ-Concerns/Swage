@@ -37,6 +37,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use reqwest::header::{ACCEPT, HOST, HeaderMap, HeaderValue};
+use swage_outbound_tls::ConnectError;
 use swage_protocol::plugin::provider_call::PeerConnection;
 use tokio::net::TcpStream;
 
@@ -174,10 +175,10 @@ impl HeldConnection {
     /// its peer verified as `trust` says, and nothing sent on it.
     ///
     /// A plain `http` endpoint is connected to and described by the address
-    /// reached alone. An `https` endpoint's session is negotiated with the
-    /// process-wide TLS provider, as every `reqwest` client's is, offering
-    /// HTTP/1.1 alone, and its peer is verified for the endpoint's host name
-    /// as a client's is ([`PeerTrust`]). Each value of its description is
+    /// reached alone. An `https` endpoint's session is made as every
+    /// `reqwest` client's is, offering HTTP/1.1 alone, and its peer is
+    /// verified for the endpoint's host name as a client's is
+    /// ([`PeerTrust`]). Each value of its description is
     /// specified where it is declared
     /// (`swage_protocol::plugin::provider_call::TlsSession`).
     pub(super) async fn open(
@@ -198,34 +199,42 @@ impl HeldConnection {
             "https" => true,
             other => return Err(failed(&format_args!("cannot be made over '{other}'"))),
         };
-        // The configuration first: a machine that cannot verify a peer
+        // The connector first: a machine that cannot verify a peer
         // opens no connection to one.
         let tls = if secured {
-            Some(tls::client_config(trust).map_err(|error| failed(&error))?)
+            Some(tls::connector(trust).map_err(|error| failed(&error))?)
         } else {
             None
         };
+        let unopened =
+            |error: &dyn fmt::Display| failed(&format_args!("could not be opened: {error}"));
+        let dial = || TcpStream::connect((host, port));
         let opening = async {
-            let stream = TcpStream::connect((host, port))
-                .await
-                .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
-            let address = stream
-                .peer_addr()
-                .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
             match tls {
                 None => {
-                    let (sender, driver) = drive(stream)
-                        .await
-                        .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
+                    let stream = dial().await.map_err(|error| unopened(&error))?;
+                    let address = stream.peer_addr().map_err(|error| unopened(&error))?;
+                    let (sender, driver) = drive(stream).await.map_err(|error| unopened(&error))?;
                     Ok((sender, driver, address, None))
                 }
-                Some(config) => {
-                    let (stream, session) = tls::handshake(config, host, stream)
-                        .await
-                        .map_err(|error| failed(&format_args!("could not be secured: {error}")))?;
-                    let (sender, driver) = drive(stream)
-                        .await
-                        .map_err(|error| failed(&format_args!("could not be opened: {error}")))?;
+                Some(connector) => {
+                    let unsecured = |error: &dyn fmt::Display| {
+                        failed(&format_args!("could not be secured: {error}"))
+                    };
+                    let stream =
+                        connector
+                            .connect(host, port, dial)
+                            .await
+                            .map_err(|error| match error {
+                                ConnectError::Dial(error) => unopened(&error),
+                                error => unsecured(&error),
+                            })?;
+                    let address = stream
+                        .get_ref()
+                        .peer_addr()
+                        .map_err(|error| unopened(&error))?;
+                    let session = tls::describe(&stream).map_err(|error| unsecured(&error))?;
+                    let (sender, driver) = drive(stream).await.map_err(|error| unopened(&error))?;
                     Ok((sender, driver, address, Some(session)))
                 }
             }

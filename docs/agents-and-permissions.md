@@ -102,8 +102,9 @@ The agent needs the `agent_definition` tool. Its shipped bundle,
 `definition-authoring`, also includes `task_definition` for delegated work
 contracts. In **Settings → Tools**, add `definition-authoring` to
 **Tool allow rules** if you use restricted rules; the default `*` already
-allows it. If you have overridden the shipped bundle mapping, **Tool bundles**
-must map `definition-authoring` to `["agent_definition", "task_definition"]`.
+allows it. If you have overridden the shipped bundle mapping, the
+`definition-authoring` bundle under **Tool bundles** must hold
+`agent_definition` and `task_definition`.
 Denies and narrower agent or delegation grants still apply. An agent that
 lacks this tool cannot grant itself access.
 
@@ -759,6 +760,34 @@ among them. To give it to one agent alone, put the `allow` list in that
 agent's own `config.toml` instead (see [How the overlay
 works](#how-the-overlay-works) for where it is) and name the tool in its
 definition as well.
+
+### Finding a tool in Settings
+
+**Tool allow rules**, **Tool deny rules** and each bundle under **Tool
+bundles** are lists you add to from the tools this installation has: Swage's
+own, those offered only where named, and those of each plugin that is
+serving. Type in the field under a list to find a tool by its name or by what
+it does, and each tool says what it does beside its name. The arrow keys move
+through the matches and Enter takes the one marked.
+
+A list also takes what no tool is called. Type it and choose the entry that
+adds it as typed: a `*` or a bundle's name in **Tool allow rules**, or a
+pattern such as `browser_*` in **Tool deny rules**. An entry that names no
+tool the installation has, such as a tool of a plugin since removed, stays in
+its list and says so until you remove it.
+
+A bundle can be renamed, and **Tool allow rules** follow the new name. A
+bundle whose tools wait for your yes, because **Settings → Security** names
+it among the tools that ask first, keeps its name and cannot be removed here:
+that rule would not follow a new name, and its tools would stop asking. Take
+the bundle off that list first.
+
+The other settings that name something the installation holds work the same
+way: the judge's model, the context assembly, the voice provider and its two
+models, and the schemes an image reference may arrive under. Each still takes
+a name its list does not hold, such as a model no provider's listing names.
+Text typed into one of these fields is taken when you press Enter or leave the
+field.
 
 ### Tools a definition names but does not get
 

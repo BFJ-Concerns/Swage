@@ -811,6 +811,11 @@ test("searches a provider's listed models without asking the gateway again as yo
     }
   });
   await page.goto("/settings/providers");
+  // Every provider's section starts closed, and opening one reads its listing.
+  const opened = page.waitForResponse((response) =>
+    /\/api\/settings\/providers\/[^/]+\/models/.test(new URL(response.url()).pathname));
+  await page.getByRole("button", { name: /^Provider .+ — expand$/ }).click();
+  await opened;
   const models = page.locator(".model-id");
   await expect(models.filter({ hasText: /^preferred-model$/ })).toBeVisible();
   await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toBeVisible();
