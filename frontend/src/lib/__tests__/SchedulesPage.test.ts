@@ -388,6 +388,19 @@ describe("SchedulesPage", () => {
     expect(links).toEqual(["/conversations/session-1"]);
   });
 
+  it("renders a reply in the runs list as sanitised Markdown", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: "**Three** checks passed. <script>bad()</script>" }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    expect(item.querySelector(".run-outcome strong")?.textContent).toBe("Three");
+    expect(item.querySelector(".run-outcome script")).toBeNull();
+  });
+
   it("shows empty successful runs as a visible non-outcome", async () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [EMPTY_RUN] });
     render();
