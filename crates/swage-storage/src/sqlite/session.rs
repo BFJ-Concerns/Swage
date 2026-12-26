@@ -469,57 +469,14 @@ impl SessionStore for SqliteStorage {
                         AND below.origin_source_id = work.id
                         AND below.origin_kind IN ('delegation', 'memory_curation')
                      UNION
-                     SELECT 'session', below.id
-                       FROM work
-                       JOIN sessions AS below
-                         ON work.kind = 'session'
-                        AND below.origin_kind != 'direct'
-                        AND below.metadata_json IS NOT NULL
-                        AND json_valid(below.metadata_json)
-                        AND json_type(below.metadata_json, '$.started_in.sessions') = 'array'
-                       JOIN json_each(below.metadata_json, '$.started_in.sessions') AS ancestor
-                         ON ancestor.value = work.id
-                     UNION
-                     SELECT 'session', ev.entity_id
-                       FROM work
-                       JOIN audit_events AS ev
-                         ON work.kind = 'session'
-                        AND ev.event_kind = 'work_behind'
-                        AND ev.entity_kind = 'session'
-                        AND json_valid(ev.metadata_json)
-                        AND json_type(ev.metadata_json, '$.sessions') = 'array'
-                       JOIN json_each(ev.metadata_json, '$.sessions') AS ancestor
-                         ON ancestor.value = work.id
-                     UNION
-                     SELECT 'session', below.id
-                       FROM work
-                       JOIN audit_events AS ev
-                         ON work.kind = 'session'
-                        AND ev.event_kind = 'work_behind'
-                        AND ev.entity_kind = 'schedule'
-                        AND json_valid(ev.metadata_json)
-                        AND json_type(ev.metadata_json, '$.sessions') = 'array'
-                       JOIN json_each(ev.metadata_json, '$.sessions') AS ancestor
-                         ON ancestor.value = work.id
-                       JOIN sessions AS below
-                         ON below.origin_kind = 'schedule_run'
-                        AND below.origin_source_id = ev.entity_id
+                     SELECT links.kind, links.child
+                       FROM work JOIN call_links AS links
+                         ON work.kind = 'session' AND links.parent = work.id
                      UNION
                      SELECT 'run', run.id
                        FROM work JOIN workflow_runs AS run
                          ON work.kind = 'session'
                         AND run.dispatching_session_id = work.id
-                     UNION
-                     SELECT 'run', ev.entity_id
-                       FROM work
-                       JOIN audit_events AS ev
-                         ON work.kind = 'session'
-                        AND ev.event_kind = 'work_behind'
-                        AND ev.entity_kind = 'workflow_run'
-                        AND json_valid(ev.metadata_json)
-                        AND json_type(ev.metadata_json, '$.sessions') = 'array'
-                       JOIN json_each(ev.metadata_json, '$.sessions') AS ancestor
-                         ON ancestor.value = work.id
                      UNION
                      SELECT 'run', run.id
                        FROM work JOIN workflow_runs AS run
@@ -1989,12 +1946,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn list_sessions_set_going_by_follows_fresh_schedules_and_survives_deleted_delegation() {
         use crate::model::{NewAuditEvent, NewSession, SessionOrigin};
-        use crate::store::{AuditStore, WorkflowRunStore};
+        use crate::store::{AuditStore, WorkflowStore};
 
-        let storage = SqliteStorage::in_memory().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.db");
+        let storage = SqliteStorage::open(&path).unwrap();
         let topic_id = storage.general_scope().await.unwrap().id;
 
         let conversation = storage
@@ -2116,14 +2075,33 @@ mod tests {
             .map(|session| session.id)
             .collect();
 
+        drop(storage);
+        let reopened = SqliteStorage::open(&path).unwrap();
+        let after_restart: Vec<_> = reopened
+            .list_sessions_set_going_by(conversation)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(listed, after_restart);
         assert_eq!(listed[0], conversation);
-        assert!(listed.contains(&grandchild), "grandchild survives parent deletion: {listed:?}");
-        assert!(listed.contains(&worker), "worker of deleted delegate's run survives: {listed:?}");
+        assert!(
+            listed.contains(&grandchild),
+            "grandchild survives parent deletion: {listed:?}"
+        );
+        assert!(
+            listed.contains(&worker),
+            "worker of deleted delegate's run survives: {listed:?}"
+        );
         assert!(
             listed.contains(&fresh_schedule_session),
             "fresh schedule session is listed: {listed:?}"
         );
-        assert!(!listed.contains(&delegated), "deleted session is not listed");
+        assert!(
+            !listed.contains(&delegated),
+            "deleted session is not listed"
+        );
         assert!(
             !listed.contains(&opened_direct),
             "direct conversation opened for the person is not listed"

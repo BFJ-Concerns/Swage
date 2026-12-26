@@ -156,8 +156,8 @@
 
 <section class="model-calls" aria-label="Model calls">
   <p class="lead">
-    Every call to a model that a session caused: its own, and those of the agents, workflow runs and memory
-    passes it set going. With no session named, the calls that belong to no session.
+    See the calls a session made and those made by agents, schedules, workflow runs and memory passes it started.
+    Leave the session id empty to see calls outside a session.
   </p>
   <form class="filters" aria-label="Whose model calls" onsubmit={askFor}>
     <label>
@@ -203,6 +203,9 @@
       {@const totalCached = cachedInputWords(totals.cache_read_tokens, totals.cache_write_tokens)}
       <p class="totals" aria-label="What the calls came to">
         <span>{tokenCount(totals.calls)} {totals.calls === 1 ? "call" : "calls"}</span>
+        {#if totals.input_tokens != null || totals.output_tokens != null || totalCached}
+          <span>Reported usage only</span>
+        {/if}
         {#if totals.input_tokens != null || totals.output_tokens != null}
           <span>{totals.input_tokens != null ? `${tokenCount(totals.input_tokens)} tokens in` : "Tokens in not reported"}</span>
           <span>{totals.output_tokens != null ? `${tokenCount(totals.output_tokens)} out` : "out not reported"}</span>

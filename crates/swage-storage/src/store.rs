@@ -231,7 +231,8 @@ pub trait SessionStore: Send + Sync {
     -> Result<Vec<Session>, StorageError>;
     /// A session with every session its work set going, itself first and
     /// the rest oldest first: the sessions a turn of it delegated to, the
-    /// memory passes attending it, the workers of each workflow run it
+    /// memory passes attending it, fresh sessions its schedules started,
+    /// the workers of each workflow run it
     /// dispatched and of each run composed from one, and whatever those
     /// sessions set going in turn. Empty where the session is not stored.
     async fn list_sessions_set_going_by(

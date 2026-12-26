@@ -1663,15 +1663,15 @@ async fn run_body(
             script_output.as_deref(),
             &gate_sessions,
         )
-            .await
-            .map_err(|error| RunFailure {
-                // Fail closed: an unreachable gate fails the run visibly
-                // rather than silently waking the main model. The next
-                // occurrence tries again.
-                message: format!("gate check failed: {error}"),
-                output: None,
-                delivery_attempted: false,
-            })?;
+        .await
+        .map_err(|error| RunFailure {
+            // Fail closed: an unreachable gate fails the run visibly
+            // rather than silently waking the main model. The next
+            // occurrence tries again.
+            message: format!("gate check failed: {error}"),
+            output: None,
+            delivery_attempted: false,
+        })?;
 
         record_gate_decision(state, schedule, run.id, &decision).await?;
 

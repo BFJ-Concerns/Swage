@@ -502,7 +502,10 @@ mod tests {
         assert_eq!(of_none.calls.len(), 1);
         assert_eq!(of_none.calls[0].id, "schedule-check");
         assert_eq!(of_none.calls[0].session_id, None);
-        assert_eq!(of_none.calls[0].purpose, Some(ModelCallPurpose::ScheduleCheck));
+        assert_eq!(
+            of_none.calls[0].purpose,
+            Some(ModelCallPurpose::ScheduleCheck)
+        );
         assert_eq!(of_none.totals.input_tokens, None);
         assert_eq!(of_none.totals.output_tokens, None);
         assert_eq!(of_none.totals.cache_read_tokens, None);
