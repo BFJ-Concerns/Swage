@@ -132,15 +132,7 @@ async fn submit_person_turn(
             // as the turn hands the session on.
             let state = state.clone();
             tokio::spawn(async move {
-                let _ = turn::run_person_turn(
-                    &state,
-                    session_id,
-                    turn,
-                    owner,
-                    input,
-                    Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
-                )
-                .await;
+                let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
             });
             return;
         }

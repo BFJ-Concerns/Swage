@@ -373,6 +373,48 @@ describe("provider failure notice", () => {
     expect(document.querySelector(".turn-error p")?.textContent).toBe(reason);
   });
 
+  it("counts a wait from when what it names began", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-12-26T12:02:05Z") });
+    try {
+      let preparingTools: { index: number; tool: string; arguments: string; startedAt: string }[] = [];
+      let since: { turnStartedAt: string | null; compactingSince: string | null } =
+        { turnStartedAt: "2026-12-26T12:00:00Z", compactingSince: null };
+      const label = () => {
+        if (component) unmount(component);
+        const streaming = Object.create(makeStreamingStore([], true), {
+          turnStartedAt: { value: since.turnStartedAt },
+          compactingSince: { value: since.compactingSince },
+          preparingTools: { value: preparingTools },
+        }) as StreamingStore;
+        Object.defineProperty(streaming, "streamFor", { value: () => streaming });
+        component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-12-26T12:00:00Z" }]), streamingStore: streaming } });
+        flushSync();
+        return document.querySelector(".preparation")?.textContent?.trim();
+      };
+      expect(label()).toBe("Preparing reply… 2:05");
+      vi.advanceTimersByTime(1_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply… 2:06");
+
+      since = { ...since, compactingSince: "2026-12-26T12:02:00Z" };
+      expect(label()).toBe("Summarising conversation history… 0:06");
+      preparingTools = [
+        { index: 1, tool: "file_read", arguments: "", startedAt: "2026-12-26T12:01:58Z" },
+        { index: 0, tool: "file_list", arguments: "", startedAt: "2026-12-26T12:01:56Z" },
+      ];
+      expect(label()).toBe("Preparing file_read, file_list… 0:10");
+
+      preparingTools = [];
+      since = { turnStartedAt: null, compactingSince: null };
+      expect(label(), "a wait whose start is not known gives no figure").toBe("Preparing reply…");
+      vi.advanceTimersByTime(3_000);
+      flushSync();
+      expect(document.querySelector(".preparation")?.textContent?.trim()).toBe("Preparing reply…");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("links a provider failure to that provider's settings", () => {
     const streaming = makeStreamingStore();
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "Model openai-2:m: provider 'openai-2' at http://127.0.0.1:1/v1: error sending request" }) });

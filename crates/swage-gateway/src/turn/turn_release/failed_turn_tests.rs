@@ -86,8 +86,10 @@ async fn failed_codex_attempt_recording_releases_the_prepared_turn() {
         session_id,
         None,
         TurnInput::from("refuse before provider execution"),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -140,8 +142,10 @@ async fn failed_ordinary_attempt_recording_releases_the_prepared_turn() {
         session_id,
         None,
         TurnInput::from("refuse before provider execution"),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -708,14 +712,12 @@ async fn failed_construction_is_only_announced_after_storage_recovers() {
         panic!("the submitted turn should be admitted")
     };
     let id = turn.id;
-    let relay = crate::turn_queue::deliver_turn_to_session(&state, session_id, id).await;
     let result = crate::turn::process_turn_with_existing_turn(
         &state,
         session_id,
         Some(thread.id),
         input,
-        relay,
-        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+        None,
         Some(serde_json::json!({"type":17})),
         None,
         None,
@@ -777,7 +779,7 @@ async fn failed_agent_build_marks_turn_failed_and_leaves_thread_usable() {
     .expect_err("malformed output schema must fail agent construction");
     assert!(error.to_string().contains("agent construction failed"));
     assert!(matches!(
-        rx.recv().await,
+        crate::test_support::next_after_the_request(&mut rx).await,
         Some(ServerEvent::Error { code, .. }) if code == "agent_construction_error"
     ));
     assert!(
@@ -834,7 +836,9 @@ async fn a_request_construction_failure_keeps_its_explanation_on_the_turn() {
     )
     .await
     .expect_err("malformed output schema must fail agent construction");
-    let Some(ServerEvent::Error { code, message }) = rx.recv().await else {
+    let Some(ServerEvent::Error { code, message }) =
+        crate::test_support::next_after_the_request(&mut rx).await
+    else {
         panic!("the failure must reach the person live");
     };
     assert_eq!(code, "agent_construction_error");
@@ -941,7 +945,6 @@ async fn a_refused_request_tells_its_client_what_was_recorded() {
         session_id,
         None,
         TurnInput::text("Hello").with_client_id(Some(client_id)),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
     )
     .await
     .expect_err("an unreadable agent configuration refuses the turn");
@@ -978,7 +981,6 @@ async fn a_request_its_provider_failed_tells_its_client_what_was_recorded() {
         session_id,
         None,
         TurnInput::text("Hello").with_client_id(Some(client_id)),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
     )
     .await
     .expect("the provider's failure ends the turn, not the request");
@@ -1022,15 +1024,9 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
 
-    let error = process_person_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::text("Hello"),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-    )
-    .await
-    .expect_err("an unreadable agent configuration refuses the turn");
+    let error = process_person_turn(&state, session_id, None, TurnInput::text("Hello"))
+        .await
+        .expect_err("an unreadable agent configuration refuses the turn");
 
     let thread = crate::thread_selection::resolve_thread_for_session(
         state.storage.as_ref(),
@@ -1074,15 +1070,9 @@ async fn a_turn_refused_at_admission_keeps_the_message_and_its_cause() {
         Some(root.path().to_path_buf()),
     )
     .await;
-    process_person_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::text("Again"),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-    )
-    .await
-    .expect("the mended configuration admits the next turn");
+    process_person_turn(&state, session_id, None, TurnInput::text("Again"))
+        .await
+        .expect("the mended configuration admits the next turn");
     let requests = captured.lock().unwrap();
     let sent: Vec<String> = requests[0]
         .messages
@@ -1214,8 +1204,10 @@ async fn repeat_a_call(
         session_id,
         None,
         "Try the call".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -1510,14 +1502,7 @@ async fn an_admission_refusal_whose_reason_cannot_be_kept_is_not_read_as_failed(
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
 
-    let _ = process_person_turn(
-        &state,
-        session_id,
-        None,
-        TurnInput::text("Hello"),
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
-    )
-    .await;
+    let _ = process_person_turn(&state, session_id, None, TurnInput::text("Hello")).await;
 
     assert_never_failed_without_why(&storage, session_id).await;
 }

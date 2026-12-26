@@ -236,7 +236,7 @@ async fn release_recorded(
     ) {
         state.turn_followers.finish(turn_id);
     }
-    state.turn_event_deliveries.lock().await.remove(&turn_id);
+    forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
@@ -298,6 +298,12 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
         tracing::warn!(%turn_id, %error, "a turn's events could not all reach its session");
     }
     true
+}
+
+/// Keep no more of a turn whose events its session has been sent
+/// ([`flush_turn_events`]).
+pub(crate) async fn forget_turn_events(state: &AppState, turn_id: Uuid) {
+    state.turn_event_deliveries.lock().await.remove(&turn_id);
 }
 
 /// Fail the turn for `reason`, written with the failed state in one write

@@ -119,6 +119,8 @@ export interface ToolPreview {
   index: number;
   tool: string;
   arguments: string;
+  /** When the model began to write the call. */
+  startedAt: string;
 }
 
 /** Live turn state for one conversation. The conversation id is deliberately
@@ -128,7 +130,8 @@ export interface ConversationStreamState {
   readonly turnId?: string | null;
   /** Destination of the live reply; null denotes the root thread. */
   readonly threadId: string | null;
-  readonly compacting?: boolean;
+  /** When the summary now being written of the history was begun, or null. */
+  readonly compactingSince?: string | null;
   readonly preparingTools?: readonly ToolPreview[];
   watchToolArguments?(active: boolean): void;
   readonly isStreaming: boolean;
@@ -257,6 +260,11 @@ const endsReplay: ReadonlySet<ServerEvent["type"]> = new Set([
   "turn_replay_ended", "turn_complete", "turn_failed", "turn_interrupted", "cancelled",
   "output_schema_failed", "error",
 ]);
+
+/** When what a frame begins began: now, or as long ago as the frame says when it is sent again. */
+function beganAt(event: { began_ms_ago?: number | null }): string {
+  return new Date(Date.now() - (event.began_ms_ago ?? 0)).toISOString();
+}
 
 /** The passages among the parts, without the calls between them. */
 function textAlone(parts: MessagePart[]): MessagePart[] {
@@ -389,8 +397,8 @@ export function createStreamingStore(
     isStreamingStore: Writable<boolean>;
     preparingToolsStore: Writable<ToolPreview[]>;
     preparingToolsState: { current: ToolPreview[] };
-    compactingStore: Writable<boolean>;
-    compactingState: { current: boolean };
+    compactingSinceStore: Writable<string | null>;
+    compactingSinceState: { current: string | null };
     stopRequestedStore: Writable<boolean>;
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
@@ -459,7 +467,7 @@ export function createStreamingStore(
     const threadIdStore = writable<string | null>(null);
     const threadIdState = fromStore(threadIdStore);
     const isStreamingStore = writable(false);
-    const compactingStore = writable(false);
+    const compactingSinceStore = writable<string | null>(null);
     const preparingToolsStore = writable<ToolPreview[]>([]);
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
@@ -472,10 +480,10 @@ export function createStreamingStore(
     const awaitingConnectionStore = writable<ReadonlySet<string>>(new Set());
     return {
       isStreamingStore,
-      compactingStore,
+      compactingSinceStore,
       preparingToolsStore,
       preparingToolsState: fromStore(preparingToolsStore),
-      compactingState: fromStore(compactingStore),
+      compactingSinceState: fromStore(compactingSinceStore),
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
@@ -653,6 +661,15 @@ export function createStreamingStore(
     return runningStates.has(latest?.turn_state ?? "");
   }
 
+  /** When the running turn began as the record has it: when its request was recorded. */
+  function requestBeganAt(conversationId: string | null): string | null {
+    if (!hasProcessingRequest(conversationId)) return null;
+    const messages = options?.conversationStore?.activeConversation?.messages ?? [];
+    const latest = messages.at(-1);
+    const request = messages.find((message) => message.turn_id && message.turn_id === latest?.turn_id) ?? latest;
+    return request?.timestamp ?? null;
+  }
+
   function currentStreamState(): InternalStreamState | undefined {
     return streams.get(currentConversationId());
   }
@@ -666,14 +683,16 @@ export function createStreamingStore(
       watchToolArguments(active) {
         if (conversationId) options?.connectionStore?.watchToolArguments?.(conversationId, active);
       },
-      get compacting() { return stream.compactingState.current; },
+      get compactingSince() { return stream.compactingSinceState.current; },
       get isStreaming() { return stream.isStreamingState.current || hasProcessingRequest(conversationId); },
       get stopRequested() { return stream.stopRequestedState.current; },
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get parts() { return stream.partsState.current; },
       get streamedContent() { return textOf(stream.partsState.current); },
       get turnError() { return stream.turnErrorState.current; },
-      get turnStartedAt() { return stream.turnStartedAtState.current; },
+      // A window the gateway sends nothing live, because another holds the
+      // conversation, still has the record to count from.
+      get turnStartedAt() { return stream.turnStartedAtState.current ?? requestBeganAt(conversationId); },
       get activeToolCalls() { return callsOf(stream.partsState.current); },
       get providerRetry() { return stream.providerRetryState.current; },
       get pendingApproval() { return stream.pendingApprovalState.current; },
@@ -698,7 +717,7 @@ export function createStreamingStore(
 
   function setStreamActive(conversationId: string | null, stream: InternalStreamState, active: boolean): void {
     if (!active) {
-      stream.compactingStore.set(false);
+      stream.compactingSinceStore.set(null);
       stream.preparingToolsStore.set([]);
       stream.stopRequestedStore.set(false);
       stream.runningTurnId = null;
@@ -723,7 +742,7 @@ export function createStreamingStore(
   function clearLiveOutput(stream: InternalStreamState): void {
     stream.stopRequestedStore.set(false);
     stream.partsStore.set([]);
-    stream.compactingStore.set(false);
+    stream.compactingSinceStore.set(null);
     stream.preparingToolsStore.set([]);
     if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: [] };
     stream.turnStartedAtStore.set(null);
@@ -801,9 +820,14 @@ export function createStreamingStore(
     stream: InternalStreamState,
     turnId: string,
     threadId: string,
+    startedAt: string,
     recovering: boolean,
   ): void {
-    if (stream.runningTurnId === turnId || stream.recoveredTurnId === turnId) return;
+    if (stream.recoveredTurnId === turnId) return;
+    if (stream.runningTurnId === turnId) {
+      stream.turnStartedAtStore.update((known) => known ?? startedAt);
+      return;
+    }
     stream.recoveredTurnId = undefined;
     if (recovering) {
       // Keep any partial reply until the record supplies its output and outcome.
@@ -819,7 +843,7 @@ export function createStreamingStore(
     clearLiveOutput(stream);
     stream.turnErrorStore.set(null);
     stream.activeTurnGeneration += 1;
-    stream.turnStartedAtStore.set(new Date().toISOString());
+    stream.turnStartedAtStore.set(startedAt);
     setStreamActive(conversationId, stream, true);
   }
 
@@ -932,7 +956,7 @@ export function createStreamingStore(
           case "tool_preparing":
             writePreviews(stream, (tools) => [
               ...tools.filter((tool) => tool.index !== event.index),
-              { index: event.index, tool: event.tool, arguments: "" },
+              { index: event.index, tool: event.tool, arguments: "", startedAt: beganAt(event) },
             ]);
             break;
 
@@ -947,7 +971,7 @@ export function createStreamingStore(
             break;
 
           case "context_compaction":
-            stream.compactingStore.set(event.active);
+            stream.compactingSinceStore.set(event.active ? beganAt(event) : null);
             break;
 
           case "reasoning":
@@ -1230,7 +1254,7 @@ export function createStreamingStore(
             // starting, as far as this view is concerned — no client called
             // startTurn for it.
             options?.conversationStore?.clearQueuedMessages?.(event.session_id, event.queued_ids);
-            observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, recovering);
+            observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, beganAt(event), recovering);
             break;
 
           case "queued_message_sent":
@@ -1259,7 +1283,7 @@ export function createStreamingStore(
 
           case "turn_started":
             if (!event.client_id) {
-              observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, recovering);
+              observeTurnStart(ownerId, stream, event.turn_id, event.thread_id, beganAt(event), recovering);
               break;
             }
             if (stream.recoveredTurnId === event.turn_id) break;
@@ -1295,7 +1319,7 @@ export function createStreamingStore(
             stream.recoveredTurnId = undefined;
             if (stream.runningTurnId !== event.turn_id) {
               clearLiveOutput(stream);
-              stream.turnStartedAtStore.set(new Date().toISOString());
+              stream.turnStartedAtStore.set(beganAt(event));
               if (!stream.pendingRequest) stream.activeTurnGeneration += 1;
             }
             // If the first detail read failed, the acknowledgement of our

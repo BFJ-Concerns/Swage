@@ -251,47 +251,103 @@ pub fn drains_queue_after(turn_state: TurnState) -> bool {
     !matches!(turn_state, TurnState::Interrupted | TurnState::Cancelled)
 }
 
-/// The channel a turn sends its events into so that they reach every view
-/// open on its session — those open when the turn starts and those that
-/// connect, or reconnect, while it runs. The turn's release waits for the
-/// events already sent to enter the session's listeners, so whatever the
-/// session does next reaches them after the turn's own ending.
+/// Something that reads a turn's events beside the views open on its
+/// session. It is given each event before those views are, its opening and
+/// what is said once the turn has handed on excepted.
+pub(crate) struct TurnEventReader {
+    events: mpsc::UnboundedSender<ServerEvent>,
+    subscription: Arc<Mutex<SubscriptionState>>,
+}
+
+impl TurnEventReader {
+    /// Read the events `subscription` takes, on `events`.
+    pub(crate) fn new(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        subscription: Arc<Mutex<SubscriptionState>>,
+    ) -> Self {
+        Self {
+            events,
+            subscription,
+        }
+    }
+
+    async fn read(&self, event: &ServerEvent) {
+        let mut event = event.clone();
+        if self
+            .subscription
+            .lock()
+            .await
+            .prepare_for_delivery(&mut event)
+        {
+            let _ = self.events.send(event);
+        }
+    }
+}
+
+/// Open `turn_id` on the views of its session with `opening`, and return the
+/// channel its events go into. They reach every view open on the session —
+/// those open when the turn starts and those that connect, or reconnect,
+/// while it runs, which are sent the turn from its opening. The coordinator
+/// calls this for every turn it runs, whatever started it, so nothing that
+/// starts a turn has to.
 pub(crate) async fn deliver_turn_to_session(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
+    opening: ServerEvent,
+    reader: Option<TurnEventReader>,
 ) -> mpsc::UnboundedSender<ServerEvent> {
-    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ServerEvent>();
-    let listeners = state.clone();
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    relay_turn_to_session(state, session_id, turn_id, opening, events_rx, reader).await;
+    events_tx
+}
+
+/// As [`deliver_turn_to_session`], for a turn whose events already go into a
+/// channel. The turn's release waits for the events already sent to enter
+/// the session's listeners, so whatever the session does next reaches them
+/// after the turn's own ending.
+pub(crate) async fn relay_turn_to_session(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    opening: ServerEvent,
+    mut events_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    reader: Option<TurnEventReader>,
+) {
+    state.turn_followers.relay(turn_id, &opening);
+    state.send_to_session(session_id, &opening).await;
+    let relay_state = state.clone();
     let finish = tokio_util::sync::CancellationToken::new();
     let relay_finish = finish.clone();
     let task = tokio::spawn(async move {
+        let relay = async |event: ServerEvent| {
+            if let Some(reader) = &reader {
+                reader.read(&event).await;
+            }
+            relay_state.turn_followers.relay(turn_id, &event);
+            relay_state.send_to_session(session_id, &event).await;
+        };
         loop {
             tokio::select! {
                 _ = relay_finish.cancelled() => {
                     events_rx.close();
                     while let Some(event) = events_rx.recv().await {
-                        listeners.turn_followers.relay(turn_id, &event);
-                        listeners.send_to_session(session_id, &event).await;
+                        relay(event).await;
                     }
                     break;
                 }
                 event = events_rx.recv() => match event {
-                    Some(event) => {
-                        listeners.turn_followers.relay(turn_id, &event);
-                        listeners.send_to_session(session_id, &event).await;
-                    }
+                    Some(event) => relay(event).await,
                     None => break,
                 },
             }
         }
-        listeners.finish_turn_events(session_id, turn_id).await;
+        relay_state.finish_turn_events(session_id, turn_id).await;
     });
     state.turn_event_deliveries.lock().await.insert(
         turn_id,
         Arc::new(Mutex::new(Some(SessionEventDelivery { finish, task }))),
     );
-    events_tx
 }
 
 /// Run the queue's drain on its own task, if no turn holds the session; a
@@ -412,8 +468,6 @@ async fn drain_claimed(
 
     let mut owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
     let settlement = owner.observe_settlement();
-    // No single client owns a turn the queue started.
-    let events_tx = deliver_turn_to_session(state, session_id, turn_id).await;
     let result = async {
         // A schedule's queued brief brings the work behind its firing to the
         // turn that runs it.
@@ -444,8 +498,8 @@ async fn drain_claimed(
             )
             .await?;
         }
-        // Each recorded row replaces the queued input it came from. Then
-        // the view starts displaying the new turn on that thread.
+        // Each recorded row replaces the queued input it came from, before
+        // the turn opens on the views.
         for (recorded, input) in drained.messages.iter().zip(&drained.inputs) {
             state
                 .send_to_session(
@@ -458,15 +512,6 @@ async fn drain_claimed(
                 )
                 .await;
         }
-        let started = ServerEvent::QueueDrained {
-            session_id,
-            turn_id,
-            thread_id,
-            queued_ids: drained.inputs.iter().map(|input| input.id).collect(),
-        };
-        state.turn_followers.relay(turn_id, &started);
-        state.send_to_session(session_id, &started).await;
-
         // The recorded rows hold the attachments the turn's history is
         // rebuilt from, and the turn admits each row's against its provider.
         let input = TurnInput {
@@ -493,12 +538,14 @@ async fn drain_claimed(
             session_id,
             Some(thread_id),
             input,
-            events_tx,
-            Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+            None,
             output_schema,
             None,
             None,
-            crate::turn::TurnAuthority::Owned(owner),
+            crate::turn::TurnAuthority::Drained {
+                owner,
+                queued_ids: drained.inputs.iter().map(|input| input.id).collect(),
+            },
             // Person-facing inputs make the whole batch attended; a batch of
             // channel and schedule inputs keeps their unattended execution.
             if drained.attended {
@@ -1240,6 +1287,7 @@ mod tests {
                     turn_id,
                     thread_id,
                     queued_ids: vec![Uuid::new_v4()],
+                    began_ms_ago: None,
                 },
             )
             .await;
@@ -2051,15 +2099,9 @@ mod tests {
             .collect();
         assert_eq!(endings, [blocked.to_string(), refused.to_string()]);
 
-        crate::turn::process_person_turn(
-            &state,
-            session_id,
-            None,
-            TurnInput::text("next"),
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-        )
-        .await
-        .expect("the next turn runs");
+        crate::turn::process_person_turn(&state, session_id, None, TurnInput::text("next"))
+            .await
+            .expect("the next turn runs");
         assert_eq!(
             user_texts(&captured)[1],
             ["my [redacted] plan".to_owned(), "next".to_owned()],
@@ -2172,16 +2214,9 @@ mod tests {
         .await
         .unwrap();
 
-        let blocked = crate::turn::run_person_turn(
-            &state,
-            session_id,
-            turn,
-            owner,
-            person,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-        )
-        .await
-        .expect_err("the hook blocks the person's message");
+        let blocked = crate::turn::run_person_turn(&state, session_id, turn, owner, person)
+            .await
+            .expect_err("the hook blocks the person's message");
         let mut order = Vec::new();
         loop {
             let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())

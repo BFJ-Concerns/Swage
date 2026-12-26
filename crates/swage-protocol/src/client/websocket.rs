@@ -88,7 +88,8 @@
 //! A view attached while a turn runs is given that turn from its start.
 //! The replay is the frames the view would have been sent had it been
 //! attached, with the channels it named, since the turn opened: in the
-//! order they were sent and each as it was sent, except that text is
+//! order they were sent and each as it was sent, except that what began says
+//! how long ago it did, that text is
 //! coalesced, so a run of `token` frames may arrive as fewer and longer
 //! ones, and if a turn's retained tool arguments and results exceed the
 //! replay payload budget, the oldest oversized payloads are replaced in
@@ -103,6 +104,10 @@
 //!   whatever it holds of a running turn's output, which may be left from
 //!   an earlier socket or another turn, and builds the output again from
 //!   the frames that follow.
+//! - **A replayed beginning says how long ago it was.** The frames that open
+//!   a turn, begin a shorter history or begin a proposed call carry
+//!   `began_ms_ago` in a replay, so a view counts a wait from when it began
+//!   and not from when the view attached.
 //! - **`turn_replay_ended` means caught up.** The frames after it are sent
 //!   as they happen. A turn that ends while its replay is being sent says
 //!   so after this frame, as any live turn does.
@@ -350,10 +355,29 @@ pub enum ServerEvent {
     /// and, like it, as the model wrote it.
     Reasoning { content: String },
     /// Preparation of a shorter conversation history has begun or ended.
-    ContextCompaction { active: bool },
+    ContextCompaction {
+        active: bool,
+        /// How long ago the preparation began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
+    },
     /// A proposed call, indexed within this provider attempt. Only
     /// `tool_start` means execution has begun.
-    ToolPreparing { index: u32, tool: String },
+    ToolPreparing {
+        index: u32,
+        tool: String,
+        /// How long ago the model began the call, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
+    },
     /// Unfinished JSON for the indexed proposal. A subscription starts
     /// with a snapshot, then sends fragments to append. Display only.
     ToolArguments {
@@ -485,14 +509,21 @@ pub enum ServerEvent {
         session_id: Uuid,
         message_ids: Vec<Uuid>,
     },
-    /// The gateway assigned a turn to this submitted request. The turn's
-    /// first frame, live and in a replay.
+    /// A turn has begun, whoever or whatever started it. The turn's first
+    /// frame, live and in a replay.
     TurnStarted {
         turn_id: Uuid,
         thread_id: Uuid,
         /// Correlates a WebSocket submission with its local request.
         #[serde(skip_serializing_if = "Option::is_none")]
         client_id: Option<Uuid>,
+        /// How long ago the turn began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A batch of queued messages became a turn. The turn's first frame,
     /// live and in a replay.
@@ -501,6 +532,13 @@ pub enum ServerEvent {
         turn_id: Uuid,
         thread_id: Uuid,
         queued_ids: Vec<Uuid>,
+        /// How long ago the turn began, in milliseconds, on a frame sent again in a
+        /// replay of the running turn, so that a view opened part-way
+        /// through counts the wait from its beginning. Absent on the frame
+        /// sent as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A Stop put inputs back at the front of their conversation's queue
     /// before they passed admission.

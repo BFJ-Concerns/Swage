@@ -746,7 +746,6 @@ async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_histor
                 session_id,
                 None,
                 TurnInput::text("cancel this request").with_client_id(Some(client_id)),
-                Arc::new(Mutex::new(SubscriptionState::new(true))),
             )
             .await
         }

@@ -11594,6 +11594,15 @@
               "active": {
                 "type": "boolean"
               },
+              "began_ms_ago": {
+                "description": "How long ago the preparation began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "type": {
                 "const": "context_compaction",
                 "type": "string"
@@ -11608,6 +11617,15 @@
           {
             "description": "A proposed call, indexed within this provider attempt. Only\n`tool_start` means execution has begun.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the model began the call, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "index": {
                 "format": "uint32",
                 "minimum": 0,
@@ -12079,8 +12097,17 @@
             "type": "object"
           },
           {
-            "description": "The gateway assigned a turn to this submitted request. The turn's\nfirst frame, live and in a replay.",
+            "description": "A turn has begun, whoever or whatever started it. The turn's first\nframe, live and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "client_id": {
                 "description": "Correlates a WebSocket submission with its local request.",
                 "format": "uuid",
@@ -12112,6 +12139,15 @@
           {
             "description": "A batch of queued messages became a turn. The turn's first frame,\nlive and in a replay.",
             "properties": {
+              "began_ms_ago": {
+                "description": "How long ago the turn began, in milliseconds, on a frame sent again in a\nreplay of the running turn, so that a view opened part-way\nthrough counts the wait from its beginning. Absent on the frame\nsent as it happens.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "queued_ids": {
                 "items": {
                   "format": "uuid",

@@ -2254,9 +2254,6 @@ mod tests {
                     session_id,
                     None,
                     crate::turn::TurnInput::text(text),
-                    Arc::new(tokio::sync::Mutex::new(
-                        crate::subscription::SubscriptionState::new(true),
-                    )),
                 )
                 .await
             }

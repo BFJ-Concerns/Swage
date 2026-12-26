@@ -317,11 +317,9 @@ async fn execute_external_delegate_message(
         .clone();
     let composition = crate::turn::DispatchContextComposition::from_payload(&delegate_msg.payload)
         .map_err(|error| ApiError::validation(error.to_string()))?;
-    // Delegated activity must not reach the parent WebSocket. Shared assembly
-    // still emits ContextAssembled into this silent channel; the stored child-
-    // turn snapshot is the delegated assembly's audit record.
-    let (silent_ws_tx, silent_ws_rx) = tokio::sync::mpsc::unbounded_channel();
-    drop(silent_ws_rx);
+    // What the child does is shown in its own conversation, not in its
+    // parent's.
+    let (child_events, child_events_rx) = tokio::sync::mpsc::unbounded_channel();
     let dispatcher_build = crate::turn::build_gateway_dispatcher_for_unattended_execution(
         &state,
         crate::turn::GatewayDispatcherRequest {
@@ -333,7 +331,7 @@ async fn execute_external_delegate_message(
             session_metadata: None,
             topic_id: Some(topic_id),
             active_workspace_attachment_id: None,
-            ws_tx: silent_ws_tx.clone(),
+            ws_tx: child_events.clone(),
             session_id: None,
             turn_id: sender_turn_id,
             call_hook: None,
@@ -401,7 +399,7 @@ async fn execute_external_delegate_message(
             target_resolved.clone(),
             delegate_msg.recipient_agent_id.clone(),
             tool_root,
-            silent_ws_tx,
+            child_events.clone(),
             crate::turn::effective_tool_permissions_record(
                 dispatcher_build.dispatcher.permissions(),
                 &dispatcher_build.dispatcher.enforced_approvals(),
@@ -417,6 +415,7 @@ async fn execute_external_delegate_message(
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
+            crate::turn::LiveTurn::new(child_events, state.storage.clone(), &selection.model_id),
         )),
         interruption: Some(Arc::clone(&state.turn_interruption)),
         stopped: Some(stopped.clone()),
@@ -454,6 +453,7 @@ async fn execute_external_delegate_message(
         cancel,
         withdrawal,
         stopped,
+        child_events_rx,
         started_rx,
         None,
         Box::pin(execution),
