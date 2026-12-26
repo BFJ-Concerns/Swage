@@ -395,7 +395,7 @@ describe("provider failure notice", () => {
     Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: "opaque diagnostic" }) });
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
     flushSync();
-    expect(document.querySelector(".turn-error p")?.textContent).toBe("The request failed. See the details for the reported cause.");
+    expect(document.querySelector(".turn-error p")?.textContent).toBe("Request failed. See Full error for details.");
     expect(document.querySelector(".turn-error button")).toBeNull();
     expect(document.querySelector(".turn-error a")?.textContent).toBe("Provider settings");
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers");
@@ -424,7 +424,7 @@ describe("turn context inspector trigger", () => {
       streaming.startTurn = vi.fn();
       component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
       expect(document.body.textContent).toContain("The model refused this request");
-      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
+      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send again");
       expect(retry, "a refused request has a usable retry action").toBeDefined();
       retry!.click();
       expect(streaming.startTurn).toHaveBeenCalledWith(request.content);
@@ -449,7 +449,7 @@ describe("turn context inspector trigger", () => {
     expect(document.body.textContent).toContain("The turn failed before a reply.");
     const buttons = Array.from(document.querySelectorAll("button"), button => button.textContent?.trim());
     expect(buttons).not.toContain("Try again");
-    expect(buttons).not.toContain("Send the request again");
+    expect(buttons).not.toContain("Send again");
   });
 
   it("retries every person input in a drained refused turn in recorded order", async () => {
@@ -462,7 +462,7 @@ describe("turn context inspector trigger", () => {
     const streaming = makeStreamingStore();
     streaming.startTurn = vi.fn();
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
-    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
+    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send again");
     expect(retry).toBeDefined();
     retry!.click();
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith("Inspect the files.\n\nInclude their sizes.");

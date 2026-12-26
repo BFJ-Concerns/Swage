@@ -113,7 +113,7 @@ test("discovers slash commands and shows loaded skills live and after reload", a
   await page.goto("/");
   await openComposer(page);
   const composer = page.getByRole("textbox", { name: "Message", exact: true });
-  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const menu = page.getByRole("listbox", { name: "Skills" });
   const { skills } = await (await request.get("/api/skills?agent_id=gateway")).json();
   await composer.press("/");
   const switchedOn = skills.filter((skill: SkillItem) => skill.switched_on);
@@ -153,7 +153,7 @@ test("completes a skill inside a draft and sends the whole sentence with its ins
   await composer.fill("Please use for this comparison.");
   await composer.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(11, 11));
   await composer.pressSequentially("/rese");
-  const menu = page.getByRole("listbox", { name: "Commands and skills" });
+  const menu = page.getByRole("listbox", { name: "Skills" });
   await expect(menu.getByRole("option")).toHaveCount(1);
   await composer.press("Tab");
   await composer.pressSequentially("sources ");
@@ -1761,7 +1761,7 @@ test("keeps what was being written on a branch that is abandoned from elsewhere"
 
   // An agent, or the person in another tab, sets the branch aside.
   expect((await page.request.post(`/api/threads/${branch.child_thread_id}/abandon`)).ok()).toBe(true);
-  await expect(page.getByText("This branch is abandoned and takes no more messages.")).toBeVisible();
+  await expect(page.getByText("This branch is closed to new messages.")).toBeVisible();
   await expect(page.getByText("What you wrote here is kept, and goes with you.")).toBeVisible();
   await expect(composer).toHaveValue("written on the branch");
   await expect(pictures).toHaveCount(1);
@@ -2200,8 +2200,8 @@ test("offers one way to retry when the provider fails before sending a reply", a
 
 test("offers one way to retry on the recorded refusal account", async ({ page }) => {
   await send(page, "refuse this turn");
-  await expect(page.getByRole("button", { name: "Send the request again", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: /^(?:Try again|Send the request again)$/ })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send again", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^(?:Try again|Send again)$/ })).toHaveCount(1);
 });
 
 test("retries the complete failed batch before and after reload", async ({ page }) => {

@@ -688,7 +688,7 @@ describe("ambient channel control path", () => {
     read.mockRejectedValueOnce(new Error("gateway unavailable"));
     setStatus("reconnecting");
     setStatus("connected");
-    const retry = () => button("Read it again", sessionRegion);
+    const retry = () => button("Reload", sessionRegion);
     await vi.waitFor(() => expect(retry()).toBeDefined());
     expect(button("Stop", sessionRegion)).not.toBeUndefined();
 
@@ -1203,9 +1203,9 @@ describe("ambient channel control path", () => {
       sendFollowUp("Sent after reconnect");
       readBranch.mockResolvedValue(empty);
       if (firstRead === "failed") {
-        expect(document.body.textContent).toContain("Some of this session could not be read, so the messages and queued messages shown may be incomplete.");
-        expect(button("Read it again")).toBeDefined();
-        button("Read it again")!.click();
+        expect(document.body.textContent).toContain("Some messages in this session could not be loaded, so the history or queue may be incomplete.");
+        expect(button("Reload")).toBeDefined();
+        button("Reload")!.click();
       } else {
         selectThread("");
         await vi.waitFor(() => expect(waiting()).toHaveLength(0));
@@ -1216,7 +1216,7 @@ describe("ambient channel control path", () => {
       expect(button("Clear")).toBeDefined();
       expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
       expect(waiting()[1]?.querySelector("header .margin-note")?.textContent).toBe("sending");
-      expect(button("Read it again")).toBeUndefined();
+      expect(button("Reload")).toBeUndefined();
     },
   );
 

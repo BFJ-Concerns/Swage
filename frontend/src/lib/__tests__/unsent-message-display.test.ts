@@ -68,7 +68,7 @@ describe("a message that waits for its connection", () => {
     const [request] = rows("Your message");
     expect(heading(request)).toBe("You not sent yet");
     expect(request.querySelector(".waiting-note")?.textContent).toBe(
-      "This message has not been sent yet. It goes as soon as it can, and comes back to you to send again if it cannot. Stop takes it back now.",
+      "Not sent yet. It will send when connected, or return to your draft if it cannot. Click Stop to cancel sending it.",
     );
     expect(rows("Assistant message")).toHaveLength(0);
     expect(document.body.textContent).not.toContain("Preparing reply");

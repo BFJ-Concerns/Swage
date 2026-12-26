@@ -252,12 +252,12 @@
 
   <div class="index-body">
     {#if filterTopicDeleted}
-      <p class="state" role="status">The topic this list was showing has been deleted. Sessions from every topic are shown.</p>
+      <p class="state" role="status">That topic was deleted. Showing sessions from all topics.</p>
     {/if}
     {#if loadState === "loading"}
       <p class="state" role="status">Loading sessions…</p>
     {:else if loadState === "error"}
-      <p class="state error" role="alert">The session list could not be read: {errorMessage}</p>
+      <p class="state error" role="alert">Could not load sessions: {errorMessage}</p>
     {:else if entries.length === 0}
       <p class="state">
         {#if showArchived}Nothing has been archived.{:else if topicFilter}No sessions in this topic yet.{:else}No sessions yet. Your first message starts one.{/if}
@@ -303,7 +303,7 @@
                 onclick={() => toggleGroup(entry)}
               >
                 <span class="disclosure" class:open={isExpanded(entry)} aria-hidden="true"><Icon name="chevron" size={0.6875} /></span>
-                <span>{groupCount(entry)} · {latestOutcome(entry)}{hasInterruptionHistory(entry) ? " · an earlier one was interrupted" : ""}</span>
+                <span>{groupCount(entry)} · {latestOutcome(entry)}{hasInterruptionHistory(entry) ? " · earlier run interrupted" : ""}</span>
               </button>
             {/if}
 

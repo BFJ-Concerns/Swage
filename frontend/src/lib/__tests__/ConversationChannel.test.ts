@@ -232,10 +232,10 @@ describe("ConversationChannel thread controls", () => {
 
     const transcript = document.querySelector('[role="region"][aria-label="Conversation messages"]')!;
     expect(transcript.querySelector('[role="status"] > span')?.textContent).toBe(
-      "Some of this session could not be read, so the messages and queued messages shown may be incomplete.",
+      "Some messages in this session could not be loaded, so the history or queue may be incomplete.",
     );
     expect(transcript.textContent).not.toContain("No messages yet");
-    const retry = buttonWithText("Read it again");
+    const retry = buttonWithText("Reload");
     expect(retry).toBeDefined();
     retry!.click();
     expect(store.selectThread).toHaveBeenCalledWith("branch-1");
@@ -486,7 +486,7 @@ describe("ConversationChannel session header controls", () => {
     const store = makeConversationStore([], null);
     component = mountChannel(store, undefined, { onNavigate });
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
-    flushSync(() => buttonWithText("Use its browser yourself")!.click());
+    flushSync(() => buttonWithText("Open its browser")!.click());
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
   });
 
@@ -524,7 +524,7 @@ describe("ConversationChannel session header controls", () => {
     expect(question.textContent).not.toContain("stopped");
     expect(question.textContent).not.toContain("schedule");
     expect(deleteConversation).not.toHaveBeenCalled();
-    flushSync(() => buttonWithText("Keep it")!.click());
+    flushSync(() => buttonWithText("Cancel")!.click());
     expect(deleteConversation).not.toHaveBeenCalled();
     expect(buttonWithText("Delete session")).toBeUndefined();
 

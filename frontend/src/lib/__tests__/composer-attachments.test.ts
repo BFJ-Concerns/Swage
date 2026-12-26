@@ -379,12 +379,12 @@ describe("composer attachments", () => {
 
     failListings(true);
     signal({ type: "session_materials_changed", session_id: "session-one" });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not list this session's files"));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not load this session's files"));
     expect(document.body.textContent).toContain("1 file attached from the folder.");
 
     failListings(false);
     signal({ type: "session_materials_changed", session_id: "session-one" });
-    await vi.waitFor(() => expect(document.body.textContent).not.toContain("Could not list this session's files"));
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain("Could not load this session's files"));
     expect(document.body.textContent).toContain("1 file attached from the folder.");
     expect(removeButton("notes/note.txt")).not.toBeNull();
   });
