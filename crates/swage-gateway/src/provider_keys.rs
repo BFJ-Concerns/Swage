@@ -138,6 +138,48 @@ pub(crate) struct ProviderKeys {
     running: Option<AppState>,
 }
 
+/// A saved destination must still exist even if the installation has
+/// stopped using this credential altogether. A topic or agent can also
+/// have a provider of its own, so check the live layers in that case.
+pub(crate) fn check_key_destination(
+    state: &AppState,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<(), ProviderError> {
+    let source = KeySource::of(provider);
+    let matches = |entry: &swage_config::ProviderEndpointConfig| {
+        crate::settings::same_endpoint(entry, provider)
+    };
+    let running = {
+        let running = state
+            .runtime_config
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let entries = &running.providers.entries;
+        if entries.values().any(matches) {
+            return Ok(());
+        }
+        (!entries.values().any(|entry| KeySource::of(entry) == source)).then(|| running.clone())
+    };
+    if let Some(running) = running
+        && crate::settings::scope_files::scope_layers(&state.config_root)
+            .into_iter()
+            .any(|layer| {
+                swage_config::overlay_scope_configuration(
+                    running.clone(),
+                    &state.config_root,
+                    &layer.scope,
+                    layer.agent.as_deref(),
+                )
+                .is_ok_and(|scope| scope.providers.entries.values().any(matches))
+            })
+    {
+        return Ok(());
+    }
+    Err(ProviderError::InvalidConfig {
+        message: "The provider address or key has changed. Save the provider and try again.".into(),
+    })
+}
+
 impl ProviderKeys {
     /// Keys for a new operation, none read yet.
     pub(crate) fn new(secret_manager: &SecretManager) -> Self {
@@ -200,24 +242,7 @@ impl ProviderKeys {
         if let Some(state) = &self.running
             && key.is_some()
         {
-            let running = state
-                .runtime_config
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut destinations = running
-                .providers
-                .entries
-                .values()
-                .filter(|entry| KeySource::of(entry) == source)
-                .peekable();
-            if destinations.peek().is_some()
-                && !destinations.any(|entry| crate::settings::same_endpoint(entry, provider))
-            {
-                return Err(ProviderError::InvalidConfig {
-                    message: "The provider address has changed. Try again with the saved address."
-                        .into(),
-                });
-            }
+            check_key_destination(state, provider)?;
         }
         Ok(key)
     }
@@ -881,16 +906,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_key_follows_the_saved_topic_or_agent_endpoint() {
+        let (state, home) = gateway();
+        let secret = file_secret(
+            &state.secret_manager,
+            &home.path().join("key"),
+            Some("scoped-key"),
+        )
+        .await;
+        let endpoint = provider(&secret.reference);
+        let keys = ProviderKeys::for_call(&state);
+        for directory in ["topics/orchard", "topics/orchard/agents/coder"] {
+            let path = home.path().join(directory).join("config.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!(
+                "[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://provider.invalid'\napi_key_secret_ref = '{}'\n", secret.reference
+            )).unwrap();
+            assert_eq!(
+                keys.key(&endpoint).await.unwrap().as_deref(),
+                Some("scoped-key")
+            );
+            std::fs::remove_file(path).unwrap();
+            assert!(keys.key(&endpoint).await.is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_and_check_keep_a_replacement_key_off_the_previous_address() {
-        change_address_and_key(false).await;
+        change_address_and_key(false, None).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_and_check_keep_a_later_rotation_off_the_previous_address() {
-        change_address_and_key(true).await;
+        change_address_and_key(true, None).await;
     }
 
-    async fn change_address_and_key(separate_saves: bool) {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotated_key_stays_off_the_old_route_when_its_reference_leaves() {
+        for remove in [false, true] {
+            change_address_and_key(true, Some(remove)).await;
+        }
+    }
+
+    async fn change_address_and_key(separate_saves: bool, remove: Option<bool>) {
         let (state, _home) = gateway();
         let _key = crate::secret::tests::with_secret_env().await;
         let (base_url, seen, server) = capturing_endpoint().await;
@@ -919,7 +977,31 @@ mod tests {
         )
         .await
         .unwrap();
+        if let Some(remove) = remove {
+            let mut document = save("http://127.0.0.1:9/v1", "fixture-three", None);
+            if remove {
+                document.providers.clear();
+                document.models.clear();
+                document.default_model.clear();
+                document.default_provider.clear();
+            }
+            crate::settings::save_settings(&state, document)
+                .await
+                .unwrap();
+        }
         let _ = turn.complete(request()).await;
+        if separate_saves {
+            let listing = crate::settings::list_models(
+                &state,
+                &ProviderKeys::new(&state.secret_manager),
+                "local",
+                &config.providers.entries["local"],
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(listing.to_string().contains("address or key"), "{listing}");
+        }
         let model = &config.models.entries["local:m0"];
         let route = swage_config::ProviderRoute {
             model_key: "local:m0",

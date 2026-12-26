@@ -3019,10 +3019,17 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => keys
-            .key(provider)
-            .await
-            .map_err(|error| ApiError::validation(error.to_string()))?,
+        None => {
+            let key = keys
+                .key(provider)
+                .await
+                .map_err(|error| ApiError::validation(error.to_string()))?;
+            if key.is_some() && provider.api_key_secret_ref.is_some() {
+                crate::provider_keys::check_key_destination(state, provider)
+                    .map_err(|error| ApiError::validation(error.to_string()))?;
+            }
+            key
+        }
     };
     let verdict = swage_provider::PlaintextCredentialVerdict::judge(
         swage_provider::PlaintextExposure::of_request(base_url, api_key.is_some()),
