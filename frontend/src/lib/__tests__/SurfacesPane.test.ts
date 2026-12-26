@@ -895,6 +895,8 @@ describe("changing a library entry from the library page", () => {
     expect(field("Entry description").value).toBe("A plan");
     expect(field("Entry tags").value).toBe("ops");
 
+    // A live rename while editing must survive the change to tags.
+    Object.assign(store.library[0]!, { name: "Updated elsewhere" });
     type("Entry tags", "ops, planning");
     button("Save", form).click();
     await settled();

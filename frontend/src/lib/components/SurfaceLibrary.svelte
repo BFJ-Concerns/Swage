@@ -4,8 +4,7 @@
   Each entry carries the name, description and tags written when it was
   saved; the catalogue never carries content. From a session, an entry is
   added as a new surface of that session (with its saved content inside the
-  entry's origin topic, the bare shape elsewhere). From the front door the
-  catalogue is read-only: an entry needs a session to be added to. Entries
+  entry's origin topic, the bare shape elsewhere). Entries
   can be removed here; removal leaves every surface seeded from the entry
   untouched. An entry's name, description and tags can be changed here too:
   the entry stays the one it was, with what it saved.
@@ -43,7 +42,7 @@
   let pendingRemove = $state<string | null>(null);
   let error = $state<string | null>(null);
   // The entry whose name, description and tags are being changed, if any.
-  let editingId = $state<string | null>(null);
+  let editing = $state.raw<LibraryEntrySummary | null>(null);
   let editName = $state("");
   let editDescription = $state("");
   let editTags = $state("");
@@ -87,7 +86,9 @@
   }
 
   function startEditing(entry: LibraryEntrySummary): void {
-    editingId = entry.id;
+    // Compare the form to what was shown when it opened. A live refresh
+    // while typing must not turn an untouched field into an overwrite.
+    editing = { ...entry, tags: [...entry.tags] };
     editName = entry.name;
     editDescription = entry.description;
     editTags = entry.tags.join(", ");
@@ -97,7 +98,9 @@
 
   // Save the edit as a change to the entry itself. Only what the person
   // altered is sent, so a field somebody else changed meanwhile is kept.
-  async function saveEdit(entry: LibraryEntrySummary): Promise<void> {
+  async function saveEdit(): Promise<void> {
+    const entry = editing;
+    if (!entry) return;
     const name = editName.trim();
     const description = editDescription.trim();
     if (!name || !description) return;
@@ -108,9 +111,9 @@
       await updateLibraryEntry(entry.id, {
         name: name === entry.name ? undefined : name,
         description: description === entry.description ? undefined : description,
-        tags: tags.join("\n") === entry.tags.join("\n") ? undefined : tags,
+        tags: editTags === entry.tags.join(", ") ? undefined : tags,
       });
-      editingId = null;
+      if (editing === entry) editing = null;
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not save change.";
       return;
@@ -178,7 +181,7 @@
     <p class="empty" role="status">Loading library…</p>
   {:else if store.library.length === 0}
     <div class="empty">
-      <p class="empty-title">Nothing is saved yet</p>
+      <p class="empty-title">No saved surfaces yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
     </div>
   {:else if entries.length === 0}
@@ -214,17 +217,17 @@
                   <Icon name="plus" /><span>Add to session</span>
                 </button>
               {/if}
-              <button type="button" class="text-btn" aria-expanded={editingId === entry.id} onclick={() => (editingId === entry.id ? (editingId = null) : startEditing(entry))}>Edit</button>
+              <button type="button" class="text-btn" aria-expanded={editing?.id === entry.id} onclick={() => (editing?.id === entry.id ? (editing = null) : startEditing(entry))}>Edit</button>
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
-          {#if editingId === entry.id}
+          {#if editing?.id === entry.id}
             <form
               class="entry-edit"
               aria-label={`Edit ${entry.name}`}
               onsubmit={(event) => {
                 event.preventDefault();
-                void saveEdit(entry);
+                void saveEdit();
               }}
             >
               <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={editName} /></label>
@@ -233,7 +236,7 @@
               <p class="note">Surfaces already started from this entry are not changed.</p>
               <div class="edit-actions">
                 <button type="submit" class="btn small primary" disabled={busyEntryId === entry.id || !editName.trim() || !editDescription.trim()}>Save</button>
-                <button type="button" class="btn small quiet" onclick={() => (editingId = null)}>Cancel</button>
+                <button type="button" class="btn small quiet" onclick={() => (editing = null)}>Cancel</button>
               </div>
             </form>
           {/if}
