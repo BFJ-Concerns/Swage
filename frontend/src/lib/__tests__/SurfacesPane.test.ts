@@ -1418,6 +1418,30 @@ describe("changing a library entry from the library page", () => {
     expect(document.querySelector('form[aria-label="Edit Plan"]')).toBeNull();
   });
 
+  it("leaves a name somebody else changed alone, on the save after one that left the form open", async () => {
+    const pending = Promise.withResolvers<LibraryEntryResponse>();
+    const update = vi.spyOn(surfacesApi, "updateLibraryEntry")
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({} as LibraryEntryResponse);
+    onTestFinished(() => update.mockRestore());
+    const { form, field, type } = showEntry();
+    type("Tags to add", "daily");
+    button("Save", form).click();
+    flushSync();
+    type("Entry description", "For the morning call");
+    // The entry was renamed elsewhere while the form was open: the save of
+    // its tags left the name alone, and answers with the name it now has.
+    pending.resolve({ name: "Renamed elsewhere", description: "A plan", tags: ["ops", "daily"] } as LibraryEntryResponse);
+    await settled();
+
+    expect(field("Entry name").value).toBe("Renamed elsewhere");
+    expect(field("Entry description").value).toBe("For the morning call");
+
+    button("Save", form).click();
+    await settled();
+    expect(update).toHaveBeenLastCalledWith("saved", { name: undefined, description: "For the morning call", tags: undefined });
+  });
+
   it("closes the edit without saving on Cancel", () => {
     const update = vi.spyOn(surfacesApi, "updateLibraryEntry");
     onTestFinished(() => update.mockRestore());

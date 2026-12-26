@@ -161,8 +161,18 @@
       } else {
         // Something was typed since. It stays, measured from here on
         // against the entry as just saved, so the next save sends it alone.
+        // A field the person has left as the form opened on it takes what
+        // the entry now holds with the measure: somebody else may have
+        // changed it meanwhile, and the next save would otherwise send the
+        // older text back over theirs.
         const from = { name: saved.name, description: saved.description, tags: [...saved.tags] };
-        changeEdit(entryId, { saving: false, from, ...(tagsAsSent ? { tags: from.tags, newTags: "" } : {}) });
+        changeEdit(entryId, {
+          saving: false,
+          from,
+          ...(held.name.trim() === sent.from.name ? { name: from.name } : {}),
+          ...(held.description.trim() === sent.from.description ? { description: from.description } : {}),
+          ...(tagsAsSent ? { tags: from.tags, newTags: "" } : {}),
+        });
       }
     }
     // The change is saved, whatever comes of reading the catalogue again:
