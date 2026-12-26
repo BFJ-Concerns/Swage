@@ -544,19 +544,18 @@ fn browser_journeys(args: impl Iterator<Item = String>) -> Result<()> {
         embed_frontend: true,
     })?;
     // The frontend pins its Playwright version, and with it the Chromium
-    // build the journeys drive. Installing it through that pin registers the
-    // browser to this checkout, so Playwright keeps it while the pin stands;
-    // where it is already present this only checks it.
+    // build the journeys drive (both the headless shell Playwright runs and
+    // full Chromium, which the gateway's own browser tool uses). Installing it
+    // through that pin registers the browser to this checkout, so Playwright
+    // keeps it while the pin stands; where it is already present this only
+    // checks it.
     run_command(
         "Installing the journeys' Chromium",
-        npm_command(
-            FRONTEND_DIR,
-            ["exec", "--", "playwright", "install", "--only-shell", "chromium"],
-        ),
+        npm_command(FRONTEND_DIR, ["exec", "--", "playwright", "install", "chromium"]),
     )
     .map_err(|error| {
         format!(
-            "{error}; the browser journeys need the headless Chromium the frontend's Playwright pins, which `npm --prefix frontend exec -- playwright install --with-deps --only-shell chromium` installs"
+            "{error}; the browser journeys need the Chromium the frontend's Playwright pins, which `npm --prefix frontend exec -- playwright install --with-deps chromium` installs"
         )
     })?;
     // Only Cargo knows where its configuration put the executable it built.

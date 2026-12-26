@@ -1,4 +1,3 @@
-// @ts-expect-error Vitest supplies Node APIs; the application has browser types.
 import { readFileSync } from "node:fs";
 import { compile } from "svelte/compiler";
 

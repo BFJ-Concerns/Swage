@@ -1,0 +1,268 @@
+//! A running turn's work as the views open on its conversation are sent it.
+//!
+//! Two loops read a running agent's events: the coordinator's
+//! (projection.rs) and a delegated child's (delegation.rs). Both show them
+//! through [`LiveTurn`], so a conversation's reasoning, text and calls look
+//! the same as they are written whoever started its turn. What a loop does
+//! besides — records, endings — stays its own.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use swage_agent::AgentEvent;
+use swage_core::secret_masking::StreamMasking;
+use swage_protocol::client::websocket::ServerEvent;
+use swage_storage::Storage;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::state::DEFAULT_MAX_REPLAY_TOOL_BYTES;
+
+pub(crate) struct LiveTurn {
+    events: mpsc::UnboundedSender<ServerEvent>,
+    storage: Arc<dyn Storage>,
+    /// The model the turn asked for, which a wait on its provider names.
+    model_name: String,
+    /// The calls the model is writing, each holding back what could be the
+    /// start of a secret.
+    previews: HashMap<u32, StreamMasking>,
+    preview_bytes_left: usize,
+}
+
+impl LiveTurn {
+    /// Show a turn on `events`, which its conversation's views are sent
+    /// (`turn_queue::deliver_turn_to_session`).
+    pub(crate) fn new(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        storage: Arc<dyn Storage>,
+        model_name: &str,
+    ) -> Self {
+        Self {
+            events,
+            storage,
+            model_name: model_name.to_owned(),
+            previews: HashMap::new(),
+            preview_bytes_left: DEFAULT_MAX_REPLAY_TOOL_BYTES,
+        }
+    }
+
+    /// Show what `event` says of `turn_id`'s work, or hand it back where it
+    /// is something to record or settle rather than to show.
+    pub(crate) fn show(&mut self, turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
+        self.end_discarded_previews(&event);
+        let shown = match event {
+            AgentEvent::ToolPreparing {
+                index,
+                name,
+                arguments,
+            } => {
+                self.show_preparation(index, name, &arguments);
+                return None;
+            }
+            AgentEvent::Reasoning { content } => ServerEvent::Reasoning { content },
+            AgentEvent::Token { content } => ServerEvent::Token { content },
+            AgentEvent::ToolStart {
+                call_id,
+                tool_name,
+                arguments,
+                display_summary,
+            } => ServerEvent::ToolStart {
+                call_id,
+                tool: tool_name,
+                arguments,
+                parent_call_id: None,
+                summary: display_summary,
+            },
+            AgentEvent::ToolEnd {
+                admitted_as,
+                execution,
+                call_id,
+                tool_name,
+                result,
+                status,
+                duration_ms,
+            } => ServerEvent::ToolEnd {
+                admitted_as,
+                execution,
+                call_id,
+                tool: tool_name,
+                result,
+                status,
+                duration_ms: duration_ms.unwrap_or(0),
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+            AgentEvent::OutputSchemaRetry {
+                turn_id,
+                attempt,
+                max_retries,
+                errors,
+            } => ServerEvent::OutputSchemaRetry {
+                turn_id,
+                attempt,
+                max_retries,
+                errors,
+            },
+            // The client displays the provider field as the requested model.
+            // A retry decorator's identity can still name the provider's
+            // default.
+            AgentEvent::ProviderRetryStarted {
+                turn_id,
+                attempt,
+                max_retries,
+                provider: _,
+                wait_ms,
+            } => ServerEvent::ProviderRetryStarted {
+                turn_id,
+                attempt,
+                max_retries,
+                provider: self.model_name.clone(),
+                wait_ms,
+            },
+            AgentEvent::ProviderRetrySettled {
+                turn_id,
+                attempt,
+                max_retries,
+                provider: _,
+                success,
+            } => ServerEvent::ProviderRetrySettled {
+                turn_id,
+                attempt,
+                max_retries,
+                provider: self.model_name.clone(),
+                success,
+            },
+            // The child's own turn does not exist yet, so none is named.
+            AgentEvent::DelegationStarted {
+                target_agent_id,
+                task: _,
+            } => ServerEvent::DelegationStarted {
+                parent_turn_id: turn_id,
+                child_turn_id: None,
+                target_agent_id,
+            },
+            AgentEvent::DelegationCompleted {
+                incomplete_reason,
+                target_agent_id,
+                success,
+            } => ServerEvent::DelegationCompleted {
+                incomplete_reason,
+                parent_turn_id: turn_id,
+                child_turn_id: None,
+                target_agent_id,
+                success,
+            },
+            AgentEvent::ApprovalRequired {
+                approval_id,
+                turn_id,
+                agent_id,
+                subject,
+                offered,
+                tool_name,
+                tool_arguments,
+                hook_name: _, // hook identity is internal — the approval UI doesn't need it
+                prompt,
+                context,
+                timeout_at,
+                timeout_policy,
+            } => ServerEvent::ApprovalRequired {
+                approval_id,
+                owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                agent_id,
+                subject,
+                offered,
+                tool_name,
+                tool_arguments,
+                prompt,
+                context,
+                timeout_at,
+                timeout_policy: timeout_policy.to_string(),
+            },
+            AgentEvent::ApprovalConfirmed {
+                approval_id,
+                decision,
+                reason,
+            } => ServerEvent::ApprovalConfirmed {
+                approval_id,
+                decision: decision.to_string(),
+                reason,
+            },
+            AgentEvent::ApprovalExpired {
+                approval_id,
+                timeout_policy,
+            } => ServerEvent::ApprovalExpired {
+                approval_id,
+                timeout_policy: timeout_policy.to_string(),
+            },
+            event => return Some(event),
+        };
+        let _ = self.events.send(shown);
+        None
+    }
+
+    /// A discarded attempt must never leave a call showing as in progress.
+    fn end_discarded_previews(&mut self, event: &AgentEvent) {
+        let discards = match event {
+            AgentEvent::ProviderRoundSettled { .. } | AgentEvent::ProviderRetryStarted { .. } => {
+                true
+            }
+            AgentEvent::ProviderAttempt { record, .. } => record.ended_at_ms.is_some(),
+            _ => false,
+        };
+        if discards && !self.previews.is_empty() {
+            let _ = self.events.send(ServerEvent::ToolPreparationEnded);
+            self.previews.clear();
+            self.preview_bytes_left = DEFAULT_MAX_REPLAY_TOOL_BYTES;
+        }
+    }
+
+    fn show_preparation(&mut self, index: u32, name: Option<String>, arguments: &str) {
+        if let Some(tool) = name {
+            self.previews.insert(index, StreamMasking::default());
+            let _ = self.events.send(ServerEvent::ToolPreparing {
+                index,
+                tool,
+                began_ms_ago: None,
+            });
+        }
+        if self.preview_bytes_left == 0 || arguments.is_empty() {
+            return;
+        }
+        // Interleaved calls each hold their own possible secret suffix.
+        // Drop any tail at settlement. The complete, structured arguments
+        // travel with the execution event only if the tool actually runs.
+        let Some(mask) = self.previews.get_mut(&index) else {
+            return;
+        };
+        let values = self.storage.registered_secret_values().current();
+        let content = mask.push(arguments, &values);
+        let content = if content.len() > self.preview_bytes_left {
+            self.preview_bytes_left = 0;
+            "… [Preview truncated]".to_owned()
+        } else {
+            self.preview_bytes_left -= content.len();
+            content
+        };
+        if !content.is_empty() {
+            let _ = self.events.send(ServerEvent::ToolArguments {
+                index,
+                content,
+                replace: false,
+            });
+        }
+    }
+}
+
+/// A child's work shown to nobody, for a test of what is recorded of it.
+#[cfg(test)]
+pub(crate) fn unwatched(state: &crate::state::AppState) -> LiveTurn {
+    LiveTurn::new(
+        mpsc::unbounded_channel().0,
+        state.storage.clone(),
+        "test-model",
+    )
+}
+
+#[cfg(test)]
+mod approval_tests;

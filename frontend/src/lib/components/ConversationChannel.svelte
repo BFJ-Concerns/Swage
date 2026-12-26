@@ -12,6 +12,9 @@
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
+  import { webActionStatus } from "../web-actions";
+  import { webActionsFor } from "../web-actions/scope.svelte";
+  import TranscriptDownload from "./TranscriptDownload.svelte";
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
@@ -103,6 +106,9 @@
 
   const scope = $derived(currentTopic ?? general);
   const activeConversation = $derived(conversationStore.activeConversation);
+  const selectedActions = webActionsFor(() => activeConversation);
+  const actions = $derived(selectedActions());
+  const downloadStatus = $derived(webActionStatus(actions, "download_transcript"));
   const sessionAgentLabel = $derived(activeConversation?.agent_display_name);
   const activeStream = $derived(
     streamingStore.streamFor?.(activeConversation?.id ?? null),
@@ -153,6 +159,7 @@
   }
 
   // ---- The session's menu ----------------------------------------------------
+  let downloading = $state(false);
   let menuOpen = $state(false);
   let confirmingDelete = $state(false);
   let deleteError = $state<string | null>(null);
@@ -200,6 +207,9 @@
   $effect(() => {
     // Another session in view never inherits an open menu.
     void activeConversation?.id;
+    void activeConversation?.topic_id;
+    void activeThreadId;
+    downloading = false;
     closeMenu();
     deleteError = null;
   });
@@ -253,7 +263,7 @@
   // What the person had written when the branch in view was set aside, and
   // any message of theirs it would not take, are still theirs: the composer
   // stays to hold them, though nothing can be sent from it there.
-  const ABANDONED = "This branch is abandoned and takes no more messages.";
+  const ABANDONED = "This branch is closed to new messages.";
   const heldDrafts = fromStore(drafts);
   const writtenHere = $derived.by(() => {
     if (!activeConversation) return false;
@@ -392,7 +402,7 @@
             <div class="menu float" onkeydown={(event) => { if (event.key === "Escape") closeMenu(); }}>
               {#if confirmingDelete}
                 <div class="menu-question">
-                  <p>Delete this session and its messages? The folder Swage made for its agent’s files is deleted too, unless something else uses it. Folders you attached are not touched. This cannot be undone.</p>
+                  <p>Delete this session and its messages? Its workspace folder is deleted too unless something else uses it. Attached folders are not touched. This cannot be undone.</p>
                   {#if activeStream?.isStreaming}
                     <p>The work running in it now will be stopped.</p>
                   {/if}
@@ -405,14 +415,14 @@
                 <div class="menu-actions">
                   <!-- Waits for the schedules to be read, so that a yes is to the whole question. -->
                   <button type="button" class="btn small danger" disabled={schedulesHere === undefined} onclick={() => void deleteSession()}>Delete session</button>
-                  <button type="button" class="btn small quiet" onclick={closeMenu}>Keep it</button>
+                  <button type="button" class="btn small quiet" onclick={closeMenu}>Cancel</button>
                 </div>
                 {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}
               {:else}
                 {#if scope}
                   <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
                 {/if}
-                <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Use its browser yourself</span></button>
+                <button type="button" class="menu-item" onclick={() => void useBrowser()}><Icon name="external" /><span>Open its browser</span></button>
                 {#if browserError}<p class="menu-error" role="alert">{browserError}</p>{/if}
                 {#if onNavigate}
                   <button
@@ -422,6 +432,12 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
+                <button type="button" class="menu-item" disabled={downloadStatus !== "ready"}
+                  title={downloadStatus === "pending" ? "Loading transcript options…" : undefined}
+                  onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
+                {#if downloadStatus === "unavailable"}
+                  <p class="menu-error">Transcript downloads are unavailable for this session.</p>
+                {/if}
                 <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -430,6 +446,23 @@
       </div>
     {/if}
   </header>
+
+  {#if actions.status === "failed"}
+    <p class="thread-notice" role="alert">Copy and download are unavailable. Reopen this session to try again.</p>
+  {/if}
+
+  {#if downloading && activeConversation && downloadStatus === "ready"}
+    <TranscriptDownload
+      {actions}
+      sessionId={activeConversation.id}
+      threadId={activeThreadId}
+      branch={activeBranch ? "Branch " + (activeBranchIndex + 1) : "Main thread"}
+      onClose={() => {
+        downloading = false;
+        menuRoot?.querySelector("button")?.focus();
+      }}
+    />
+  {/if}
 
   {#if namingTopic && !activeConversation}
     <form class="new-topic" onsubmit={createTopic}>
@@ -481,6 +514,7 @@
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
   <div class="transcript" style:--question-height={waitingQuestion ? `${questionHeight}px` : undefined}>
   <MessageDisplay
+    {actions}
     store={conversationStore}
     {streamingStore}
     {displayPreferences}
@@ -510,12 +544,12 @@
     {/if}
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">
-        {ABANDONED} Switch to the main thread or another branch to carry on.
-        {#if composerShown}What you wrote here is kept, and goes with you.{/if}
+        {ABANDONED} Switch to the main thread or another branch to continue.
+        {#if composerShown}Your draft is kept and moves with you.{/if}
       </p>
     {/if}
     {#if composerShown}
-      <MessageInput bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <MessageInput {actions} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>
@@ -674,6 +708,12 @@
     padding: 0 var(--space-2) var(--space-2);
     color: var(--error);
     font-size: var(--font-label-md);
+  }
+
+  .new-topic,
+  .thread-bar,
+  .thread-notice {
+    background: var(--ground);
   }
 
   .new-topic,

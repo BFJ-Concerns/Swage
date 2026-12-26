@@ -3,20 +3,15 @@
 //! again" does, and the turn hands the control's request to the plugin's own
 //! hooks, slots and steps.
 
-use std::sync::Arc;
-
 use swage_protocol::client::conversation::CreateConversationBranchRequest;
 use swage_protocol::client::plugin::StartedReply;
 use swage_protocol::plugin::ReplyControlRequest;
 use swage_protocol::plugin::isolate::FreshReply;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::service::ConversationService;
 use crate::state::AppState;
-use crate::subscription::SubscriptionState;
 use crate::turn::TurnInput;
-use crate::websocket::ServerEvent;
 
 /// The person's request the reply answered: the first of its messages, where
 /// the branch is taken, and the input that sends it again. A request a hook
@@ -110,12 +105,6 @@ pub(super) async fn start(
         return Err(reason);
     }
     let owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
-    let events = crate::turn_queue::deliver_turn_to_session(state, session.id, turn_id).await;
-    let _ = events.send(ServerEvent::TurnStarted {
-        turn_id,
-        thread_id,
-        client_id: None,
-    });
     let mut input = input.with_reply_request(request);
     input.step_failure_plan = plan;
     let state = state.clone();
@@ -126,8 +115,7 @@ pub(super) async fn start(
             session_id,
             Some(thread_id),
             input,
-            events,
-            Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+            None,
             None,
             None,
             None,

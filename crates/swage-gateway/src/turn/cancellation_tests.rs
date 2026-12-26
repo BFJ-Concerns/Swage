@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     EmptyPendingProvider, INTERRUPTED_PARTIAL, MockStorage, MultiRoundMockProvider,
     PendingFinalRoundProvider, PendingProvider, make_state_with_tool_provider,

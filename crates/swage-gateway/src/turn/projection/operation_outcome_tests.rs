@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,9 +13,11 @@ use swage_storage::model::{NewThread, TurnState};
 use swage_storage::store::{SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore};
 use swage_tool::session_policy::TurnAttendance;
 use swage_tool::tool::Tool;
+use tokio::sync::Mutex;
 
 use super::*;
 
+use crate::subscription::SubscriptionState;
 use crate::test_support::{
     CapturingMultiRoundProvider, MockProvider, MockStorage, SwageHomeGuard,
     make_state_with_provider_and_root,
@@ -121,8 +124,10 @@ async fn operation_outcome_turn_with_config(
         session.id,
         None,
         "Run the operations".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,

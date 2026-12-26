@@ -1413,8 +1413,10 @@ async fn a_workflows_worker_is_not_sent_what_was_taken_away() {
         conversation.session_id,
         None,
         TurnInput::from("Second").with_origin(swage_storage::MessageOrigin::Workflow),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,

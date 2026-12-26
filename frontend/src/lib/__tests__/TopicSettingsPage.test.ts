@@ -897,6 +897,22 @@ describe("TopicSettingsPage", () => {
     expect(surfacesApi.listTopicDefaultSurfaces).toHaveBeenCalledTimes(2);
   });
 
+  it("withdraws empty library and defaults notices after a refresh fails", async () => {
+    vi.mocked(surfacesApi.listLibrary).mockResolvedValue({ entries: [] });
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("The library is empty.");
+    vi.mocked(surfacesApi.listLibrary).mockRejectedValueOnce(new Error("Library unavailable"));
+    onSessionSignal?.({ type: "library_updated", entry_id: "entry-1" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Library unavailable"));
+    expect(document.body.textContent).not.toContain("The library is empty.");
+    expect(document.body.textContent).not.toContain("start with no surfaces");
+    onSessionSignal?.({ type: "settings_changed" });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("The library is empty."));
+    expect(document.body.textContent).not.toContain("Library unavailable");
+  });
+
   it("tries the tab's first read again at the gateway's next signal when it failed", async () => {
     vi.mocked(surfacesApi.listLibrary).mockRejectedValueOnce(new Error("Library unavailable"))
       .mockResolvedValue({ entries: [] });

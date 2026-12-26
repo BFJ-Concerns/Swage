@@ -60,7 +60,7 @@
       value={text}
       oninput={(event) => (text = event.currentTarget.value)}
     />
-    <button type="submit" class="btn" disabled={!text}>Type it</button>
+    <button type="submit" class="btn" disabled={!text}>Send</button>
   </div>
   <div class="keys" role="group" aria-label="Keys to press on the page">
     {#each KEYS as entry (entry.key)}

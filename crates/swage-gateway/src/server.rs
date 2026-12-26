@@ -388,6 +388,10 @@ fn api_routes() -> Router<AppState> {
                 .put(handlers::plugins::save_plugin_settings_section),
         )
         .route(
+            "/api/conversations/{id}/web-actions",
+            post(handlers::plugins::select_web_actions),
+        )
+        .route(
             "/api/conversations/{id}/reply-controls",
             get(handlers::plugins::list_reply_controls),
         )
@@ -500,7 +504,9 @@ fn api_routes() -> Router<AppState> {
         .route("/api/surface-library", get(surface::list_library_handler))
         .route(
             "/api/surface-library/{entry_id}",
-            get(surface::get_library_entry_handler).delete(surface::delete_library_entry_handler),
+            get(surface::get_library_entry_handler)
+                .put(surface::update_library_entry_handler)
+                .delete(surface::delete_library_entry_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/save",

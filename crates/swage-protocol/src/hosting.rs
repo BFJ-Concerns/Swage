@@ -149,8 +149,22 @@ pub struct OperatorSessionSummary {
     pub parent_session_id: Option<Uuid>,
     /// The schedule or workflow run that opened this session, when applicable.
     pub source: Option<String>,
-    pub workflow_run_id: Option<Uuid>,
+    /// The workflow run this session is a worker of, when it is one.
+    pub workflow_worker: Option<OperatorWorkflowWorker>,
     pub activity: String,
+}
+
+/// The workflow run a session works for, and what the run has it do.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct OperatorWorkflowWorker {
+    pub run_id: Uuid,
+    pub run_name: String,
+    /// What the run was started with, as its own summary gives it.
+    pub run_given: Option<String>,
+    /// What the workflow calls the piece of work the session is doing, or
+    /// did last. Absent where the workflow gave it no name.
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -177,6 +191,10 @@ pub struct OperatorWorkflowRunSummary {
     pub parent_session_id: Option<Uuid>,
     pub parent_run_id: Option<Uuid>,
     pub activity: String,
+    pub started_at: DateTime<Utc>,
+    /// What the run was started with, in a line. Absent where it was started
+    /// with nothing.
+    pub given: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

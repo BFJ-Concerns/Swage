@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::{
     Execution, PluginService, PluginServiceError, ReplyControlTarget,
-    function::{Function, FunctionBinding, FunctionKind},
+    function::{Function, FunctionBinding, FunctionKind, FunctionSelection},
 };
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
@@ -178,7 +178,7 @@ pub async fn list_offered(
     }
     let SessionConfig { config, .. } = session_config(state, &session, &Behind::NOTHING).await?;
     for function in &candidates {
-        if let Ok(Some(binding)) = functions
+        if let Ok(FunctionSelection::Plugin(binding)) = functions
             .select(
                 &state.plugins,
                 state.storage.as_ref(),
@@ -325,6 +325,7 @@ async fn invoke_control(
                     None,
                 )
                 .await?
+                .into_plugin()
                 .ok_or_else(stale)?;
             if selected.reply_token(&state.plugins, session_id, function) != binding {
                 return Err(stale());

@@ -246,6 +246,45 @@ async fn a_surface_made_and_a_note_edited_name_the_agent_that_did_each() {
     assert_recorded(&state, agent, "surface_annotation_updated", &[other]).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_entry_retagged_names_the_agent_that_did_it() {
+    let (state, agent) = sqlite_state_replying(vec![]).await;
+    let other = persons_conversation(&state).await;
+    let surface = call(
+        &state,
+        agent,
+        "surface",
+        json!({"operation": "create_surface", "path": {"session_id": other}, "body": {"title": "Plan"}}),
+    )
+    .await;
+    let saved = call(
+        &state,
+        agent,
+        "surface",
+        json!({"operation": "save_surface_to_library", "path": {"surface_id": surface["id"]},
+               "body": {"name": "Plan", "description": "A plan to work from."}}),
+    )
+    .await;
+
+    let retagged = call(
+        &state,
+        agent,
+        "surface",
+        json!({"operation": "update_library_entry", "path": {"entry_id": saved["id"]},
+               "body": {"tags": ["Planning"]}}),
+    )
+    .await;
+    assert_eq!(retagged["id"], saved["id"], "the entry is changed in place");
+    assert_eq!(retagged["tags"], json!(["planning"]), "{retagged}");
+
+    assert_recorded(&state, agent, "surface_library_entry_updated", &[]).await;
+    let record = the_record(&state, agent, "surface_library_entry_updated").await;
+    assert_eq!(record.entity_id, saved["id"].as_str().unwrap());
+    assert_eq!(record.metadata["author"], "gateway", "{record:?}");
+    assert_eq!(record.metadata["prior"]["tags"], json!([]), "{record:?}");
+    assert_eq!(record.metadata["tags"], json!(["planning"]), "{record:?}");
+}
+
 /// The record of a reading names the conversation that asked for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_validated_is_an_access_of_the_agents() {

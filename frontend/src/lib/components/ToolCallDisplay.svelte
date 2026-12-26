@@ -320,9 +320,9 @@
 
           {#if toolCall.truncated}
             <span class="truncated-notice">
-              Output cut short
+              Output truncated
               {#if toolCall.total_bytes != null}
-                ({(toolCall.total_bytes / 1_024).toFixed(1)} KB in all)
+                ({(toolCall.total_bytes / 1_024).toFixed(1)} KB total)
               {/if}
             </span>
           {/if}
@@ -338,7 +338,7 @@
             }}
             aria-expanded={isExpanded}
           >
-            {isExpanded ? "Show less" : "Show all of the result"}
+            {isExpanded ? "Show less" : "Show full result"}
           </button>
         {/if}
 
@@ -377,7 +377,7 @@
             rememberOpen("original", originalOpen);
           }}
         >
-          <summary>Original request for {toolCall.tool}</summary>
+          <summary>Original arguments ({toolCall.tool})</summary>
           <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
         </details>
       {/if}
