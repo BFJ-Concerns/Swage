@@ -1913,7 +1913,7 @@ async fn selected_model_provider_now(
     }
     create_provider_with_retry(
         config,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
         Some((state, false)),
         state.provider_call_wrapper(),
@@ -2039,7 +2039,7 @@ pub(crate) async fn unretried_provider(
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
     )
     .await?;
     let judgement = crate::provider_credential_exposure::judge(

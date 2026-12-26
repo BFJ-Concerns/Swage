@@ -134,6 +134,8 @@ struct Reads {
 pub(crate) struct ProviderKeys {
     secret_manager: SecretManager,
     read: Arc<Mutex<Reads>>,
+    /// For turns and model checks which can outlive their endpoint.
+    running: Option<AppState>,
 }
 
 impl ProviderKeys {
@@ -142,6 +144,14 @@ impl ProviderKeys {
         Self {
             secret_manager: secret_manager.clone(),
             read: Arc::default(),
+            running: None,
+        }
+    }
+
+    pub(crate) fn for_call(state: &AppState) -> Self {
+        Self {
+            running: Some(state.clone()),
+            ..Self::new(&state.secret_manager)
         }
     }
 
@@ -167,20 +177,48 @@ impl ProviderKeys {
         source: KeySource,
         provider: &swage_config::ProviderEndpointConfig,
     ) -> KeyRead {
-        if let Some(known) = read.known.get(&source) {
-            return Ok(known.key.clone());
-        }
-        let crate::startup::ProviderKeyRead {
-            key,
-            secret_changed_at,
-        } = crate::startup::read_provider_api_key(provider, &self.secret_manager).await?;
-        read.known.insert(
-            source,
-            Known {
-                key: key.clone(),
+        let key = if let Some(known) = read.known.get(&source) {
+            known.key.clone()
+        } else {
+            let crate::startup::ProviderKeyRead {
+                key,
                 secret_changed_at,
-            },
-        );
+            } = crate::startup::read_provider_api_key(provider, &self.secret_manager).await?;
+            read.known.insert(
+                source.clone(),
+                Known {
+                    key: key.clone(),
+                    secret_changed_at,
+                },
+            );
+            key
+        };
+
+        // The address may have moved in an earlier save, with the key
+        // rotated separately. Check after the read, so a rotation while
+        // reading cannot pair the new key with the earlier endpoint.
+        if let Some(state) = &self.running
+            && key.is_some()
+        {
+            let running = state
+                .runtime_config
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut destinations = running
+                .providers
+                .entries
+                .values()
+                .filter(|entry| KeySource::of(entry) == source)
+                .peekable();
+            if destinations.peek().is_some()
+                && !destinations.any(|entry| crate::settings::same_endpoint(entry, provider))
+            {
+                return Err(ProviderError::InvalidConfig {
+                    message: "The provider address has changed. Try again with the saved address."
+                        .into(),
+                });
+            }
+        }
         Ok(key)
     }
 
@@ -840,6 +878,67 @@ mod tests {
 
     async fn save_provider_sending(state: &AppState, reference: &str) {
         save_providers(state, "http://127.0.0.1:9/v1", reference, None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_and_check_keep_a_replacement_key_off_the_previous_address() {
+        change_address_and_key(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_and_check_keep_a_later_rotation_off_the_previous_address() {
+        change_address_and_key(true).await;
+    }
+
+    async fn change_address_and_key(separate_saves: bool) {
+        let (state, _home) = gateway();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let (base_url, seen, server) = capturing_endpoint().await;
+        let save = |url: &str, key: &str, reference: Option<String>| {
+            serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {"local": { "protocol": "openai", "base_url": url, "api_key": key, "api_key_secret_ref": reference }},
+            "default_model": "local:m0",
+            "models": {"local:m0": {"provider_id": "local", "model_id": "m0", "aliases": []}},
+            "generation_presets": {},
+        })).unwrap()
+        };
+        let first = crate::settings::save_settings(&state, save(&base_url, "fixture-one", None))
+            .await
+            .unwrap();
+        let config = state.active_config();
+        let turn = crate::startup::selected_model_provider(&state, &config).await;
+        turn.complete(request()).await.unwrap();
+        let reference = first.providers["local"].api_key_secret_ref.clone();
+        if separate_saves {
+            save_provider_sending(&state, reference.as_deref().unwrap()).await;
+        }
+        crate::settings::save_settings(
+            &state,
+            save("http://127.0.0.1:9/v1", "fixture-two", reference),
+        )
+        .await
+        .unwrap();
+        let _ = turn.complete(request()).await;
+        let model = &config.models.entries["local:m0"];
+        let route = swage_config::ProviderRoute {
+            model_key: "local:m0",
+            provider_id: "local",
+            endpoint: &config.providers.entries["local"],
+            model,
+        };
+        if let Ok(check) = crate::startup::unretried_provider(&state, &config, route, |p| p).await {
+            let _ = check.complete(request()).await;
+        }
+        server.abort();
+        let received = seen.lock().unwrap();
+        assert!(!received.is_empty());
+        assert!(
+            received
+                .iter()
+                .all(|key| key.as_deref() == Some("Bearer fixture-one")),
+            "unexpected authorisation in {received:?}"
+        );
     }
 
     fn running_built(state: &AppState, provider_id: &str) -> BuiltKey {

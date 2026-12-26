@@ -1802,16 +1802,32 @@ pub(super) async fn change_catalogue_on_publish(
     }
     let mut credentials = Vec::new();
     for (provider_id, provider) in &requested_providers {
-        let named_by_another = provider
-            .api_key_secret_ref
-            .as_deref()
-            .is_some_and(|reference| {
-                requested_providers.iter().any(|(other, named)| {
-                    other != provider_id && named.api_key_secret_ref.as_deref() == Some(reference)
-                })
-            });
+        // A turn or model check already under way keeps its endpoint and
+        // resolves its reference again. Rotating that reference for another
+        // address would give the old endpoint the new key.
+        let needs_own_key = |id| {
+            let shared = |other: &str, named: &swage_config::ProviderEndpointConfig| {
+                other != provider_id
+                    && named
+                        .api_key_secret_ref
+                        .as_deref()
+                        .and_then(|name| parse_secret_reference(name).ok())
+                        == Some(id)
+            };
+            !previous_config
+                .providers
+                .entries
+                .get(provider_id)
+                .is_some_and(|before| same_endpoint(before, &providers[provider_id]))
+                || providers.iter().any(|(other, named)| shared(other, named))
+                || previous_config
+                    .providers
+                    .entries
+                    .iter()
+                    .any(|(other, named)| shared(other, named))
+        };
         let Some(write) =
-            provider_credential_write(state, provider_id, provider, named_by_another).await?
+            provider_credential_write(state, provider_id, provider, needs_own_key).await?
         else {
             continue;
         };
@@ -2920,16 +2936,16 @@ fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String,
 }
 
 /// What a provider's pasted key asks to store: a rotation of the managed
-/// credential it names, or a new managed credential. A credential another
-/// provider names too (`named_by_another`) is left as it is and the pasted
-/// key stored as this provider's own, so that a key pasted for one provider
-/// never changes the key another sends. A key pasted over a credential read
+/// credential it names, or a new managed credential. Only rotate a key
+/// used solely by this provider at the same endpoint. A new endpoint or a
+/// shared credential needs a separate key so an earlier address cannot
+/// receive the replacement. A key pasted over a credential read
 /// from elsewhere is refused, naming where it is read from.
 async fn provider_credential_write(
     state: &AppState,
     provider_id: &str,
     provider: &SaveProviderSettings,
-    named_by_another: bool,
+    needs_own_key: impl FnOnce(uuid::Uuid) -> bool,
 ) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
@@ -2951,7 +2967,7 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
-        if !named_by_another {
+        if !needs_own_key(id) {
             crate::secret::validate_resolved_material(&existing.material_kind, value)?;
             return Ok(Some(CredentialWrite::Rotate {
                 id,

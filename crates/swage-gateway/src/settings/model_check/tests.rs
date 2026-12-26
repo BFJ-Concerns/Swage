@@ -792,13 +792,13 @@ async fn a_persons_own_answer_is_not_asked_at_a_use_and_wins_over_a_check() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relay_echoing_the_key_does_not_name_an_upstream() {
-    let _key = crate::secret::tests::with_secret_env().await;
     let endpoint = running(Endpoint {
         upstreams: vec!["fixture-echo"],
         ..CARRIES
     })
     .await;
     let gateway = Gateway::on(&endpoint, "openrouter", json!({})).await;
+    let _key = crate::secret::tests::with_secret_env().await;
     let mut saved = crate::settings::saved_document(
         &crate::settings::load_settings(&gateway.state)
             .await
