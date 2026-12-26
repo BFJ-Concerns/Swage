@@ -65,7 +65,7 @@ pub struct PermissionConfig {
     /// A bundle name here expands to all tools in the bundle.
     pub allow: Vec<String>,
 
-    /// Tool names or glob patterns denied even when an `allow` or
+    /// Tool names, bundles or glob patterns denied even when an `allow` or
     /// `require_approval` entry matches.
     pub deny: Vec<String>,
 
@@ -73,7 +73,7 @@ pub struct PermissionConfig {
     ///
     /// e.g. `"filesystem" → ["file_read", "file_write", "file_list", "file_search"]`
     ///
-    /// A bundle name in `allow` or `require_approval` expands to its
+    /// A bundle name in any list expands to its
     /// constituent tools at resolution time.
     pub bundles: HashMap<String, Vec<String>>,
 
@@ -129,11 +129,16 @@ pub fn allows_name(
     })
 }
 
-/// Whether a deny list withholds a tool, by its name or by a glob pattern
+/// Whether a deny list withholds a tool, by its name, by a bundle or by a glob pattern
 /// that matches it.
-pub fn denies_name(deny: &[String], tool_name: &str) -> bool {
+pub fn denies_name(
+    deny: &[String],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str) -> bool,
+) -> bool {
     deny.iter().any(|entry| {
         entry == tool_name
+            || bundle_contains(entry)
             || (entry.contains(['*', '?', '['])
                 && glob::Pattern::new(entry).is_ok_and(|pattern| pattern.matches(tool_name)))
     })
@@ -147,7 +152,7 @@ pub fn denies_name(deny: &[String], tool_name: &str) -> bool {
 ///
 /// Resolution rules (applied in strict order):
 ///
-/// 1. **Deny wins**: a name or glob pattern matching `tool_name` returns
+/// 1. **Deny wins**: a name, bundle or glob pattern matching `tool_name` returns
 ///    `ExplicitlyDenied`.
 /// 2. **Establish grant**: wildcard, direct, and bundle-expanded `allow`
 ///    entries grant the tool. If none match, return `NotAllowed`.
@@ -158,22 +163,20 @@ pub fn check_permission(
     config: &PermissionConfig,
     tool_name: &str,
 ) -> Result<PermissionCheckResult, ToolError> {
-    // Rule 1: deny list is absolute — overrides both allow and require_approval.
-    if denies_name(&config.deny, tool_name) {
+    let in_bundle = |entry: &str| {
+        config
+            .bundles
+            .get(entry)
+            .is_some_and(|members| members.iter().any(|name| name == tool_name))
+    };
+    if denies_name(&config.deny, tool_name, in_bundle) {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
             reason: PermissionDeniedReason::ExplicitlyDenied,
         });
     }
 
-    // Rule 2: approval is subordinate to a grant, so establish the effective
-    // allow before consulting require_approval.
-    let granted = allows_name(&config.allow, tool_name, |entry| {
-        config
-            .bundles
-            .get(entry)
-            .is_some_and(|tools| tools.iter().any(|tool| tool == tool_name))
-    });
+    let granted = allows_name(&config.allow, tool_name, in_bundle);
     if !granted {
         return Err(ToolError::PermissionDenied {
             name: tool_name.to_string(),
@@ -316,6 +319,17 @@ mod tests {
             permissions.allow.push(name.into());
             assert!(check_permission(&permissions, name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn denied_bundles_withhold_their_members_even_under_a_wildcard() {
+        let config = PermissionConfig {
+            allow: vec!["*".into()],
+            deny: vec!["local".into()],
+            bundles: [("local".into(), vec!["shell".into()])].into(),
+            ..Default::default()
+        };
+        assert!(check_permission(&config, "shell").is_err());
     }
 
     #[test]

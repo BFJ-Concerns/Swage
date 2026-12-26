@@ -160,8 +160,8 @@ A complete creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic; omit
 it for a global definition. The `tool_permissions` object carries `allow`,
-`deny`, and `bundles`. `bundles` says which tools a bundle name in this
-`allow` list stands for. The bundles in **Settings → Tools** are not read
+`deny`, and `bundles`. `bundles` says which tools a bundle name in either
+`allow` or `deny` stands for. The bundles in **Settings → Tools** are not read
 here, so with `"bundles": {}` name each tool. An explicit `require_approval`
 field is refused before saving, including an empty list. Set approval
 requirements in the config files. Optional fields not shown above are
@@ -771,12 +771,15 @@ it does, and each tool says what it does beside its name. The arrow keys move
 through the matches and Enter takes the one marked.
 
 A list also takes what no tool is called. Type it and choose the entry that
-adds it as typed: a `*` or a bundle's name in **Tool allow rules**, or a
-pattern such as `browser_*` in **Tool deny rules**. An entry that names no
+adds it as typed, or leave the field. Both lists take bundle names.
+Use `*` in **Tool allow rules** or a pattern such as `browser_*` in
+**Tool deny rules**. An entry that names no
 tool the installation has, such as a tool of a plugin since removed, stays in
 its list and says so until you remove it.
 
-A bundle can be renamed, and **Tool allow rules** follow the new name. A
+A bundle can be renamed. Both allow and deny rules follow the new name.
+Where a tool has the same name as the bundle, the rule covers both and the
+tool stays on the list under its own name when the bundle moves. A
 bundle whose tools wait for your yes, because **Settings → Security** names
 it among the tools that ask first, keeps its name and cannot be removed here:
 that rule would not follow a new name, and its tools would stop asking. Take
@@ -817,7 +820,7 @@ The dispatcher combines the turn's deny list with the install's current
 deny list. Changes saved in Settings apply to new turns. The dispatcher
 checks permissions in this order:
 
-1. **Deny list.** A tool name or glob pattern in `deny` rejects every
+1. **Deny list.** A tool name, bundle or glob pattern in `deny` rejects every
    matching call.
 2. **Allow gate.** The tool must appear in `allow`, either by direct name,
    the `"*"` wildcard, or through a named bundle that expands to include it.
@@ -891,8 +894,8 @@ Dispatch-bound intersection also handles approval requirements:
 ### Audit record
 
 After applying all bounds, the gateway records the effective `allow`,
-`deny` and `require_approval` lists. It expands bundle labels in `allow` and
-`require_approval` and retains the names and patterns in `deny`. The
+`deny` and `require_approval` lists. It expands bundle labels in all three lists
+and retains deny patterns. The
 `require_approval` list shows which calls the turn reviews under its
 session preset. It is empty under unrestricted or with questions skipped.
 Where a workspace turn meant to run sandboxed runs without the sandbox, it

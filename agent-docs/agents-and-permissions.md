@@ -136,8 +136,8 @@ creation request:
 
 `description` is required. `topic_id` scopes the definition to one topic;
 omit it for a global definition. `tool_permissions` is a JSON object with
-`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in this
-`allow` list stands for: the configuration's bundles are not read here, so
+`allow`, `deny`, and `bundles`. `bundles` defines what a bundle name in either
+`allow` or `deny` stands for: the configuration's bundles are not read here, so
 with `"bundles": {}` name each tool.
 
 Fields not shown
@@ -869,7 +869,7 @@ The dispatcher unions the resolved turn's `deny` list with the install's
 current `deny` list. Changes saved in Settings apply to new turns.
 `check_permission` (`swage-tool/src/permission.rs`) evaluates in this order:
 
-1. **Deny wins.** A tool name or glob pattern matching the tool returns
+1. **Deny wins.** A tool name, bundle containing the tool or matching glob returns
    `PermissionDenied(ExplicitlyDenied)`.
 2. **Allow gate.** The tool must match the `allow` list — by direct name,
    `"*"` wildcard, or bundle expansion. `"*"` never matches a tool in
@@ -940,7 +940,7 @@ change before the agent has the tool:
 | `reason` | Withheld by | Changed in |
 |---|---|---|
 | `not_allowed` | The installation's `allow` | Settings → Tools, **Tool allow rules** |
-| `denied` | The installation's `deny`, by name or pattern | Settings → Tools, **Tool deny rules** |
+| `denied` | The installation's `deny`, by name, bundle or pattern | Settings → Tools, **Tool deny rules** |
 | `withheld_by_file` | `[tools]` in the topic's or the agent's `config.toml` | That file |
 | `installation_bundle` | Nothing: the name is an installation bundle, which a definition does not read | The definition, naming the tools one by one |
 
@@ -1001,8 +1001,8 @@ preventing a shared bundle label from smuggling a wider definition):
 
 ### Audit record
 
-`effective_tool_permissions_record` expands bundle labels in `allow` and
-`require_approval` and retains the names and patterns in `deny`.
+`effective_tool_permissions_record` expands bundle labels in all three lists
+and retains deny patterns.
 `ToolDispatcher::enforced_approvals` supplies both the record's
 `require_approval` list and the security record's approval list. It includes
 registered tools whose calls the turn reviews, with their timers, and
