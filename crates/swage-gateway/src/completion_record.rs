@@ -2139,8 +2139,12 @@ mod tests {
     #[test]
     fn a_call_records_the_model_sent_by_a_wrapper_or_named_in_the_response() {
         // Streaming: wrapper rewrites request body model, then response witness names served model.
-        let mut streamed =
-            CompletionAccount::new(&CutOffProvider::default(), Some("requested-model"), None, true);
+        let mut streamed = CompletionAccount::new(
+            &CutOffProvider::default(),
+            Some("requested-model"),
+            None,
+            true,
+        );
         streamed.take_chunk(&StreamChunk::ProviderRequestSent {
             request: json!({ "body": { "model": "wrapper-model" } }),
             destination: None,

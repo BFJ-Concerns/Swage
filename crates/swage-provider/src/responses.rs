@@ -1251,6 +1251,13 @@ impl ResponsesStreamWitness {
         let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
             return true;
         };
+        if let Some(model) = payload
+            .pointer("/response/model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.trim().is_empty())
+        {
+            self.witness.model = Some(model.to_owned());
+        }
         let item_type = |item: &Value| {
             item.get("type")
                 .and_then(Value::as_str)
@@ -1274,26 +1281,10 @@ impl ResponsesStreamWitness {
                     tally.bytes = tally.bytes.max(content_bytes(item));
                 }
             }
-            "response.created" => {
-                if let Some(model) = payload
-                    .pointer("/response/model")
-                    .and_then(Value::as_str)
-                    .filter(|model| !model.is_empty())
-                {
-                    self.witness.model = Some(model.to_owned());
-                }
-            }
             "response.completed" | "response.incomplete" | "response.failed" => {
                 let Some(response) = payload.get("response") else {
                     return true;
                 };
-                if let Some(model) = response
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|model| !model.is_empty())
-                {
-                    self.witness.model = Some(model.to_owned());
-                }
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
                     for (index, item) in items.iter().enumerate() {
                         let item_type = item_type(item);

@@ -1122,14 +1122,14 @@ impl GeminiStream {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
         })?;
 
-        if let Some(model) = response.model_version.filter(|model| !model.is_empty()) {
-            self.model_version = Some(model);
-        }
         if let Some(reason) = response.stop_reason() {
             if response.candidates.is_empty() {
                 self.finish_reason = Some(FinishReason::ContentFilter);
             }
             self.stop_reason = Some(reason);
+        }
+        if let Some(model) = response.model_version.filter(|model| !model.is_empty()) {
+            self.model_version = Some(model);
         }
         if let Some(usage) = &response.usage_metadata {
             self.usage = Some(usage.into());

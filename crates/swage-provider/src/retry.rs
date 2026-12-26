@@ -1688,6 +1688,10 @@ mod tests {
                     StreamChunk::Delta {
                         content: "answer".into(),
                     },
+                    StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
+                        model: Some("serving-model".into()),
+                        ..Default::default()
+                    }),
                     StreamChunk::Usage(TokenUsage::new(0, 20)),
                     StreamChunk::Done {
                         finish_reason: None,
@@ -1711,6 +1715,7 @@ mod tests {
             })
             .next_back()
             .expect("the attempt is recorded");
+        assert_eq!(settled.model_id, "serving-model");
         let usage = settled.usage.as_ref().expect("the attempt reported usage");
         assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 20));
         assert_eq!(usage.cache_read_input_tokens, Some(800));

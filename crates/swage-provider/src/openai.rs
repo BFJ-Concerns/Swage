@@ -735,6 +735,7 @@ impl Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    model: Option<String>,
     /// Absent from an error frame, which carries `error` alone.
     #[serde(default)]
     choices: Vec<StreamingChoice>,
@@ -1449,55 +1450,7 @@ impl OpenAiProvider {
         .next()
     }
 
-    /// `refused` carries across a stream's events: once a refusal's words
-    /// have arrived, the stream ends as a refusal whatever its finish reason.
-    /// `reasoning` gathers the stream's reasoning in the form it is sent
-    /// back in, and `inline` reads reasoning the server leaves in the reply's
-    /// text out of it.
-    /// What an event after the finish event adds to the reply: the
-    /// reasoning the finished choice sends late, usage, or the provider's
-    /// failure, which ends the read without undoing the reply. Its content,
-    /// tool calls and any further finish are not the reply's, and a frame
-    /// that cannot be read adds nothing.
-    fn parse_late_event_chunks(
-        event: &SseEvent,
-        reasoning: &mut ChatReasoning,
-        inline: &mut InlineThinking,
-    ) -> Vec<StreamChunk> {
-        let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) else {
-            return match serde_json::from_str(&event.data) {
-                Ok(ErrorFrame {
-                    error: Some(reason),
-                    usage,
-                }) if !reason.is_null() => {
-                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    error_frame_chunks(&reason, usage.as_ref())
-                }
-                _ => Vec::new(),
-            };
-        };
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
-        }
-        let mut chunks = Vec::new();
-        if let Some(choice) = chunk.choices.first() {
-            reasoning.observe(&choice.delta);
-            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
-                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
-                chunks.push(late);
-            }
-        }
-        chunks.extend(chunk.usage.as_ref().map(stream_usage));
-        chunks
-    }
-
-    fn parse_stream_event_chunks(
-        event: &SseEvent,
-        tool_acc: &mut ToolCallAccumulator,
-        refused: &mut bool,
-        reasoning: &mut ChatReasoning,
-        inline: &mut InlineThinking,
-    ) -> Vec<StreamChunk> {
+    fn decode_event(event: &SseEvent, late: bool) -> Result<StreamingChunk, Vec<StreamChunk>> {
         let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
             Ok(chunk) => chunk,
             Err(error) => {
@@ -1511,20 +1464,74 @@ impl OpenAiProvider {
                     && !reason.is_null()
                 {
                     let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    return error_frame_chunks(&reason, usage.as_ref());
+                    return Err(error_frame_chunks(&reason, usage.as_ref()));
                 }
-                return vec![StreamChunk::Error {
+                if late {
+                    return Err(Vec::new());
+                }
+                return Err(vec![StreamChunk::Error {
                     message: format!("failed to parse OpenAI SSE payload: {error}"),
-                }];
+                }]);
             }
         };
 
         // An error frame ends the stream with the provider's reason, whatever
         // else it carries: a choice beside it finishes as an error, not a reply.
         if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
+            return Err(error_frame_chunks(error, chunk.usage.as_ref()));
         }
 
+        Ok(chunk)
+    }
+
+    /// What an event after the finish event adds to the reply: the
+    /// reasoning the finished choice sends late, usage, or the provider's
+    /// failure, which ends the read without undoing the reply. Its content,
+    /// tool calls and any further finish are not the reply's, and a frame
+    /// that cannot be read adds nothing.
+    fn parse_late_event_chunks(
+        chunk: StreamingChunk,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
+        let mut chunks = Vec::new();
+        if let Some(choice) = chunk.choices.first() {
+            reasoning.observe(&choice.delta);
+            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
+                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
+                chunks.push(late);
+            }
+        }
+        chunks.extend(chunk.usage.as_ref().map(stream_usage));
+        chunks
+    }
+
+    #[cfg(test)]
+    fn parse_stream_event_chunks(
+        event: &SseEvent,
+        tool_acc: &mut ToolCallAccumulator,
+        refused: &mut bool,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
+        match Self::decode_event(event, false) {
+            Ok(chunk) => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
+            Err(chunks) => chunks,
+        }
+    }
+
+    /// `refused` carries across a stream's events: once a refusal's words
+    /// have arrived, the stream ends as a refusal whatever its finish reason.
+    /// `reasoning` gathers the stream's reasoning in the form it is sent
+    /// back in, and `inline` reads reasoning the server leaves in the reply's
+    /// text out of it.
+    fn reply_chunks(
+        chunk: StreamingChunk,
+        tool_acc: &mut ToolCallAccumulator,
+        refused: &mut bool,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
         // Usage information may arrive in a chunk with empty choices (e.g. the
         // final chunk from OpenAI when stream_options.include_usage is set), or
         // alongside the terminal choice.
@@ -1991,6 +1998,7 @@ impl LlmProvider for OpenAiProvider {
             let mut inline_thinking = InlineThinking::default();
             let mut output = ModelOutputWitness::default();
 
+            let mut serving_model = None;
             let mut finish = None;
             let mut usage = crate::provider::ReportedUsage::default();
 
@@ -2016,20 +2024,46 @@ impl LlmProvider for OpenAiProvider {
                         ended = true;
                         reply_pieces(inline_thinking.finish()).collect()
                     }
-                    // The provider's last word is in: what follows it adds
-                    // the finished choice's late reasoning and usage alone.
-                    Some(Ok(event)) if finish.is_some() => OpenAiProvider::parse_late_event_chunks(
-                        &event,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
-                    Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
-                        &event,
-                        &mut tool_acc,
-                        &mut refused,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
+                    Some(Ok(event)) => match Self::decode_event(&event, finish.is_some()) {
+                        Ok(mut chunk) => {
+                            // A router may name the model only on the final usage
+                            // frame. Keep the last name it actually supplied.
+                            if let Some(model) =
+                                chunk.model.take().filter(|name| !name.trim().is_empty())
+                                && serving_model.as_ref() != Some(&model)
+                            {
+                                serving_model = Some(model);
+                                let witness = swage_core::ProviderResponseWitness {
+                                    model: serving_model.clone(),
+                                    http_status: metadata.status,
+                                    request_id: metadata.request_id.clone(),
+                                    ..Default::default()
+                                };
+                                if tx
+                                    .send(StreamChunk::ProviderResponseWitness(witness))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if finish.is_some() {
+                                OpenAiProvider::parse_late_event_chunks(
+                                    chunk,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            } else {
+                                OpenAiProvider::reply_chunks(
+                                    chunk,
+                                    &mut tool_acc,
+                                    &mut refused,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            }
+                        }
+                        Err(chunks) => chunks,
+                    },
                     Some(Err(error)) => vec![crate::http::failure_chunk(error)],
                     None => {
                         ended = true;
@@ -2284,6 +2318,24 @@ mod tests {
         let chunks = provider.stream(empty_completion_request()).collect().await;
         drop(server);
         chunks
+    }
+
+    #[tokio::test]
+    async fn chat_stream_keeps_the_serving_model_even_on_a_late_usage_frame() {
+        let chunks = streamed(&[
+            "data: {\"model\":\"router\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            "data: {\"model\":\"served\",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n".into(),
+        ]).await;
+        let models: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(witness) => witness.model.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["router", "served"]);
+        assert_eq!(reply_of(&chunks), "hello");
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
     }
 
     fn reply_of(chunks: &[StreamChunk]) -> String {

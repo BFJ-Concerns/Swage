@@ -199,6 +199,7 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         for response in &mut visible.responses {
             let witness = &mut response.witness;
             optional(&mut witness.request_id);
+            optional(&mut witness.model);
             optional(&mut witness.terminal_event);
             optional(&mut witness.stop_reason);
             for block in &mut witness.content_blocks {

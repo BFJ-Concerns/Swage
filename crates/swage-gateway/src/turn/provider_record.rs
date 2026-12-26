@@ -245,13 +245,18 @@ pub(crate) async fn apply_provider_snapshot_event(
         AgentEvent::ProviderResponseCaptured {
             round, mut witness, ..
         } => {
-            if let Some(mut reason) = witness.stop_reason.take() {
+            if witness.stop_reason.is_some() || witness.model.is_some() {
                 match known_secret_values(state).await {
                     Ok(secrets) => {
-                        mask_text(&mut reason, &secrets);
-                        witness.stop_reason = Some(reason);
+                        for text in witness.stop_reason.iter_mut().chain(&mut witness.model) {
+                            mask_text(text, &secrets);
+                        }
                     }
-                    Err(_) => append_provider_visible_capture_error(report_json, round),
+                    Err(_) => {
+                        witness.stop_reason = None;
+                        witness.model = None;
+                        append_provider_visible_capture_error(report_json, round);
+                    }
                 }
             }
             append_provider_visible_response(report_json, round, witness);

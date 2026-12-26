@@ -191,6 +191,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         round: 1,
         witness: swage_core::ProviderResponseWitness {
             http_status: 200,
+            model: Some(format!("served-{secret}")),
             stop_reason: Some(format!("blocked because of {secret}")),
             ..Default::default()
         },
@@ -245,6 +246,10 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     )
     .await;
     assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["model"],
+        "served-[REDACTED_SECRET]"
+    );
+    assert_eq!(
         visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
         "blocked because of [REDACTED_SECRET]"
     );
@@ -258,6 +263,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         ProviderSnapshotCapturePath::Ordinary,
     )
     .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["model"].is_null());
     assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
     assert_eq!(
         visible["provider_visible"]["capture_errors"][0]["kind"],
