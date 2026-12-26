@@ -341,7 +341,9 @@ pub(super) async fn launch_turn_runtime(
         .request_judge(Arc::new(crate::request_judge::GatewayRequestJudge::new(
             state.clone(),
         )))
-        .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+        .delegation_handler(Arc::new(
+            GatewayDelegationHandler::new(state.clone()).with_stop(admission.authority_stop()),
+        ))
         .failure_explanation(Arc::new(failure_wording.clone()))
         .interruption(Arc::clone(&state.turn_interruption))
         .restart_completing_turn(Arc::clone(&state.restart_completing_turn))

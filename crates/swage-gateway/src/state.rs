@@ -280,6 +280,7 @@ fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
     if let ServerEvent::TurnStarted { began_ms_ago, .. }
     | ServerEvent::QueueDrained { began_ms_ago, .. }
     | ServerEvent::ToolPreparing { began_ms_ago, .. }
+    | ServerEvent::ToolStart { began_ms_ago, .. }
     | ServerEvent::ContextCompaction {
         active: true,
         began_ms_ago,
@@ -1580,6 +1581,14 @@ mod tests {
                 tool: "file_read".into(),
                 began_ms_ago: None,
             },
+            ServerEvent::ToolStart {
+                call_id: "read".into(),
+                tool: "file_read".into(),
+                arguments: serde_json::json!({}),
+                parent_call_id: None,
+                summary: None,
+                began_ms_ago: None,
+            },
         ];
         let half_a_minute = std::time::Duration::from_secs(30);
         for frame in &began {
@@ -1602,7 +1611,14 @@ mod tests {
             serde_json::json!({ "type": "context_compaction", "active": false })
         );
         let replay: Vec<ServerEvent> = turn.replay().collect();
-        assert_eq!(replay.len(), 5);
+        assert_eq!(replay.len(), began.len() + 1);
+        assert!(replay.iter().any(|frame| matches!(
+            frame,
+            ServerEvent::ToolStart {
+                began_ms_ago: Some(_),
+                ..
+            }
+        )));
         assert!(matches!(
             replay[0],
             ServerEvent::TurnStarted {
@@ -1641,6 +1657,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {

@@ -349,6 +349,7 @@ mod tests {
             arguments: serde_json::json!({}),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         };
         assert!(state.should_deliver(&tool_start));
 
@@ -515,6 +516,7 @@ mod tests {
             arguments: serde_json::json!({}),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         };
         assert!(!state.should_deliver(&event));
     }
@@ -528,6 +530,7 @@ mod tests {
             arguments: serde_json::json!({}),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         };
         assert!(state.should_deliver(&event));
     }
@@ -579,6 +582,7 @@ mod tests {
             arguments: serde_json::json!({}),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         };
         assert!(!state.should_deliver(&event));
     }

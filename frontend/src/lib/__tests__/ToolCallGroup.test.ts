@@ -140,7 +140,7 @@ describe("ToolCallGroup", () => {
       makeCall({ tool: "search", status: "error" }),
     ] })]);
     expect(header).toHaveTextContent("1 did not run: write");
-    expect(header).toHaveTextContent("Problem: search");
+    expect(header).toHaveTextContent("1 problem: search");
     expect(header).toHaveAccessibleName(/Ran delegate once; 1 did not run: write; 1 problem: search/);
   });
 
@@ -186,5 +186,148 @@ describe("ToolCallGroup", () => {
     const foldedHeader = renderGroup(recordedCalls, { context });
     expect(foldedHeader).toHaveAttribute("aria-expanded", "false");
     expect(controlledPanel(foldedHeader)).toBeNull();
+  });
+});
+
+describe("what the folded line says of a fault", () => {
+  it("says the run's only call failed when the fault is that call's own", () => {
+    const header = renderGroup([makeCall({ status: "error", result: "Permission denied" })]);
+
+    expect(header.querySelector(".problems")).toHaveTextContent(/^Problem: read_file$/);
+    expect(header.closest(".tool-run")).toHaveAttribute("data-state", "failed");
+  });
+
+  it("lays a fault inside a call that succeeded on the call that failed", () => {
+    const header = renderGroup([makeCall({ tool: "delegate", sub_calls: [
+      makeCall({ call_id: "search-1", tool: "search", status: "error" }),
+    ] })]);
+
+    // "Failed: search" beside "Ran delegate" would read as the outer call's failure.
+    expect(header.querySelector(".problems")).toHaveTextContent(/^1 problem: search$/);
+    expect(header).toHaveTextContent(/Ran delegate/);
+  });
+});
+
+describe("a run whose turn was stopped", () => {
+  const stopped = makeCall({
+    call_id: "py-1",
+    tool: "python_execute",
+    status: "cancelled",
+    result: "tool call was cancelled when its turn was stopped",
+    duration_ms: 14_400,
+    execution: { outcome: "cancelled", stage: "started", completion: "unknown" },
+  });
+
+  it("says the call was stopped, and draws nothing of it as a fault", () => {
+    const header = renderGroup([stopped]);
+
+    expect(header).toHaveTextContent(/Stopped\s+python_execute.*14\.4s/);
+    expect(header).not.toHaveTextContent(/failed|went wrong|did not run/i);
+    expect(header.querySelector(".problems")).toBeNull();
+    expect(header.closest(".tool-run")).toHaveAttribute("data-state", "done");
+    expect(header).toHaveAccessibleName(/Tool calls\. Stopped python_execute\./);
+  });
+
+  it("names the calls that finished before the stop as run", () => {
+    const header = renderGroup([makeCall(), stopped]);
+
+    expect(header).toHaveTextContent(/Ran\s+read_file.*Stopped\s+python_execute/);
+    expect(header).toHaveAccessibleName(/Ran read_file once; Stopped python_execute/);
+  });
+
+  it("shows the stopped call, when opened, as stopped and not as failed", () => {
+    const header = renderGroup([stopped]);
+    flushSync(() => header.click());
+
+    const call = controlledPanel(header)!.querySelector(".tool-call")!;
+    expect(call).toHaveTextContent("Stopped part-way. It may not have finished.");
+    expect(call).not.toHaveClass("error");
+  });
+});
+
+describe("a running call's time", () => {
+  it("is counted from when the call began, not from when the run was drawn", () => {
+    vi.useFakeTimers();
+    const header = renderGroup([
+      makeCall({
+        call_id: "shell-1", tool: "shell", status: null, result: null, duration_ms: null,
+        started_at_ms: Date.now() - 30_000,
+      }),
+    ], { live: true });
+    flushSync();
+
+    expect(header).toHaveTextContent(/Running shell.*30s/);
+
+    flushSync(() => vi.advanceTimersByTime(2_000));
+
+    expect(header).toHaveTextContent(/Running shell.*32s/);
+    flushSync(() => header.click());
+    expect(controlledPanel(header)!.querySelector(".elapsed")).toHaveTextContent("32s");
+  });
+});
+
+describe("what the reader opens inside a run that opened by itself", () => {
+  const thought = (text: string) => ({ type: "reasoning" as const, text });
+  const made = (call: ToolCallView) => ({ type: "tool_call" as const, call });
+
+  function renderThinking(
+    entries: ReturnType<typeof thought | typeof made>[],
+    openGroups: Map<string, boolean>,
+    thinking: boolean,
+  ): HTMLButtonElement {
+    if (component) void unmount(component);
+    component = mount(ToolCallGroup, {
+      target: document.body,
+      props: { entries, thinking, live: thinking, foldKey: "turn-1/0" },
+      context: new Map<symbol, unknown>([[TOOL_GROUP_OPEN_CONTEXT, openGroups]]),
+    });
+    return document.querySelector<HTMLButtonElement>("button[aria-expanded][aria-controls]")!;
+  }
+
+  const entries = [thought("First, the file."), made(makeCall()), thought("Now the answer.")];
+
+  it("closes with the thinking that opened it while the reader has opened nothing in it", () => {
+    const openGroups = new Map<string, boolean>();
+    expect(renderThinking(entries, openGroups, true)).toHaveAttribute("aria-expanded", "true");
+
+    expect(renderThinking(entries, openGroups, false)).toHaveAttribute("aria-expanded", "false");
+    expect(openGroups.has("turn-1/0")).toBe(false);
+  });
+
+  it("stays open around a call whose details the reader opened", () => {
+    const openGroups = new Map<string, boolean>();
+    const thinkingHeader = renderThinking(entries, openGroups, true);
+    const row = controlledPanel(thinkingHeader)!.querySelector<HTMLButtonElement>(".tool-header")!;
+
+    flushSync(() => row.click());
+
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(openGroups.get("turn-1/0")).toBe(true);
+    // Answer text arrives and the thinking is over: the run is still open.
+    const settledHeader = renderThinking(entries, openGroups, false);
+    expect(settledHeader).toHaveAttribute("aria-expanded", "true");
+    expect(controlledPanel(settledHeader)).toHaveTextContent("read_file");
+  });
+
+  it("stays open around a reasoning passage the reader opened", () => {
+    const openGroups = new Map<string, boolean>();
+    const thinkingHeader = renderThinking(entries, openGroups, true);
+    const earlier = controlledPanel(thinkingHeader)!.querySelector<HTMLElement>("details summary")!;
+
+    flushSync(() => earlier.click());
+
+    expect(openGroups.get("turn-1/0")).toBe(true);
+    expect(renderThinking(entries, openGroups, false)).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("leaves a run the reader closed as closed, whatever they had opened in it", () => {
+    const openGroups = new Map<string, boolean>();
+    const header = renderThinking(entries, openGroups, true);
+    flushSync(() => controlledPanel(header)!.querySelector<HTMLButtonElement>(".tool-header")!.click());
+
+    flushSync(() => header.click());
+
+    expect(header).toHaveAttribute("aria-expanded", "false");
+    expect(openGroups.get("turn-1/0")).toBe(false);
   });
 });
