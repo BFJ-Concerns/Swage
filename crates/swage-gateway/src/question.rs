@@ -224,6 +224,7 @@ pub(crate) async fn forget_remembered_answer(
         | QuestionSubject::Skill { .. }
         | QuestionSubject::Secret { .. }
         | QuestionSubject::Resource { .. }
+        | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unrestricted => {}
     }
     Ok(axum::http::StatusCode::NO_CONTENT)
@@ -366,6 +367,7 @@ impl SessionAnswers {
                 | QuestionSubject::Site { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted => None,
             })

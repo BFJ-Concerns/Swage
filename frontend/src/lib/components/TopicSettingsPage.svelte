@@ -33,6 +33,7 @@
   } from "../api/surfaces";
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
+  import { nameOrKey } from "../model-names";
   import type { TopicSettingsTab } from "../router";
   import type { Topic, ConversationSummary, ServerEvent, WorkspaceAttachment } from "../types";
 
@@ -47,9 +48,11 @@
     // also tells the person what the gateway says went with it or was kept,
     // since this page is left as soon as the topic is gone.
     deleteTopic?: (topicId: string) => Promise<unknown>;
+    /** What each model is called in place of its catalogue key. */
+    modelNames?: Record<string, string>;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway }: Props = $props();
+  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {} }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -525,7 +528,7 @@
         <dl class="facts">
           <div>
             <dt>Model</dt>
-            <dd>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ?? "No model is set"}</dd>
+            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "No model is set"}</dd>
           </div>
           <div><dt>Folders</dt><dd>{workspaces.length}</dd></div>
           <div><dt>Sessions</dt><dd>{sessionCount}</dd></div>

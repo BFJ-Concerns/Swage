@@ -796,7 +796,7 @@ async fn coordinate_turn(
     heap_future::build(|| reauthorise_worker_placement_for_turn(state, &mut session)).await?;
 
     let (
-        config,
+        mut config,
         effective_model_source,
         selected_model_id,
         task_defines_output_retries,
@@ -962,6 +962,24 @@ async fn coordinate_turn(
         || cancel_token.clone(),
         |owned| owned.provider_withdrawal().clone(),
     );
+
+    // What the model has to be asked before it is first used is asked while
+    // the turn holds the session, so a Stop reaches the wait.
+    let model_key = config.models.default.clone();
+    let found = tokio::select! {
+        () = provider_withdrawal.cancelled() => None,
+        found = heap_future::build(|| {
+            crate::settings::model_check::before_use(
+                state,
+                &config,
+                &model_key,
+                Some(session_id),
+            )
+        }) => found,
+    };
+    if let Some(found) = found {
+        config = found;
+    }
 
     // A session settles its preset at its first turn, which this one is
     // where the copy read above has none.

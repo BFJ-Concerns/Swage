@@ -209,6 +209,13 @@ async function handle(request, response) {
   let raw = "";
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
+  if (!body.stream) {
+    // The gateway asks a model it has not used before what it does, once no
+    // turn is running. It is no part of a journey, so it goes unrecorded.
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "This endpoint only streams" } }));
+    return;
+  }
   if (process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
     await appendFile(
       process.env.SWAGE_E2E_PROVIDER_REQUESTS,

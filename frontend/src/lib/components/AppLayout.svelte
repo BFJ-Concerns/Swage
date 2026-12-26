@@ -18,6 +18,8 @@
   import HostSandboxNotice from "./HostSandboxNotice.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import ActivityPage from "./ActivityPage.svelte";
+  import BrowserPages from "./BrowserPages.svelte";
+  import PersonBrowserPage from "./PersonBrowserPage.svelte";
   import SessionIndex from "./SessionIndex.svelte";
   import SettingsIndex from "./SettingsIndex.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
@@ -30,7 +32,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { conversationThreadPath } from "../router";
+  import { shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
@@ -222,6 +224,7 @@
     };
   });
 
+  const browser = $derived(route?.browser ?? null);
   const settingsTab = $derived(route?.settingsTab ?? null);
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
@@ -242,7 +245,7 @@
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
   // Cards name surfaces even before the pane and its library are opened.
-  const sessionInView = $derived(place === "sessions" && !workflowRunId && !libraryMode && !openingConversation
+  const sessionInView = $derived(place === "sessions" && !workflowRunId && !browser && !libraryMode && !openingConversation
     ? activeConversation?.id : undefined);
   const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
   $effect(() => {
@@ -264,7 +267,7 @@
   /** The address of the session in view, or of a new one. */
   function sessionPath(surfaceId: string | null = null): string {
     return activeConversation
-      ? conversationThreadPath(activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
+      ? shownThreadPath(route, activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
       : "/";
   }
 
@@ -399,7 +402,7 @@
         {/if}
         {#if settingsTopicSlug}
           {#key settingsTopic?.id}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
+            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>
@@ -426,6 +429,16 @@
             loadState={workflowRunLoadState}
             errorMessage={workflowRunError}
           />
+        </main>
+      {:else if browser}
+        <main class="scroll-page reading-band" use:fieldClearing>
+          {#if browser.pageId}
+            <PersonBrowserPage pageId={browser.pageId} {onNavigate} />
+          {:else}
+            {#key route}
+              <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />
+            {/key}
+          {/if}
         </main>
       {:else if libraryMode}
         <!-- The shared library's catalogue: what is saved, described and
@@ -467,6 +480,7 @@
             {agentDefinitions}
             bind:selectedAgentId
             {onNavigate}
+            {route}
             {topics}
             {currentTopic}
             {general}

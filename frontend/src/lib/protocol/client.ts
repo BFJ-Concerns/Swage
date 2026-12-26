@@ -10,11 +10,17 @@ import type { ApprovalDecisionRequest } from "./ApprovalDecisionRequest";
 import type { ApprovalDecisionResponse } from "./ApprovalDecisionResponse";
 import type { ApprovalListResponse } from "./ApprovalListResponse";
 import type { AttachedMaterialsResponse } from "./AttachedMaterialsResponse";
+import type { BrowserPageInputRequest } from "./BrowserPageInputRequest";
+import type { BrowserPageListResponse } from "./BrowserPageListResponse";
+import type { BrowserPageSummary } from "./BrowserPageSummary";
+import type { BrowserPageView } from "./BrowserPageView";
 import type { ChangeSecretRequest } from "./ChangeSecretRequest";
 import type { ChannelLinkCodeListResponse } from "./ChannelLinkCodeListResponse";
 import type { ChannelLinkCodeResponse } from "./ChannelLinkCodeResponse";
 import type { ChannelLinkListResponse } from "./ChannelLinkListResponse";
 import type { ChannelStatusListResponse } from "./ChannelStatusListResponse";
+import type { CheckModelRequest } from "./CheckModelRequest";
+import type { CloseBrowserPageRequest } from "./CloseBrowserPageRequest";
 import type { ConversationBranchListResponse } from "./ConversationBranchListResponse";
 import type { ConversationBranchResponse } from "./ConversationBranchResponse";
 import type { ConversationDeletionResponse } from "./ConversationDeletionResponse";
@@ -54,8 +60,10 @@ import type { MemoryInstructionRequest } from "./MemoryInstructionRequest";
 import type { MemoryInstructionResponse } from "./MemoryInstructionResponse";
 import type { MemoryPageListResponse } from "./MemoryPageListResponse";
 import type { MemoryPageResponse } from "./MemoryPageResponse";
+import type { ModelCheckResponse } from "./ModelCheckResponse";
 import type { ModelDiscoveryResponse } from "./ModelDiscoveryResponse";
 import type { MoveSurfaceModuleRequest } from "./MoveSurfaceModuleRequest";
+import type { OpenBrowserPageRequest } from "./OpenBrowserPageRequest";
 import type { PageTokenResponse } from "./PageTokenResponse";
 import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
@@ -98,6 +106,7 @@ import type { SetConversationModelRequest } from "./SetConversationModelRequest"
 import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsChangeRequest } from "./SettingsChangeRequest";
+import type { SettingsChoicesResponse } from "./SettingsChoicesResponse";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { SkillListResponse } from "./SkillListResponse";
 import type { SkillSwitchRequest } from "./SkillSwitchRequest";
@@ -763,6 +772,11 @@ export async function changeSettings(body: SettingsChangeRequest): Promise<Setti
   return request<SettingsResponse>("POST", `/api/settings/changes`, body);
 }
 
+/** Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does. */
+export async function getSettingsChoices(): Promise<SettingsChoicesResponse> {
+  return request<SettingsChoicesResponse>("GET", `/api/settings/choices`);
+}
+
 /** Whether the gateway gates this connection and whether it is admitted. */
 export async function accessStatus(): Promise<AccessStatusResponse> {
   return request<AccessStatusResponse>("GET", `/api/access`);
@@ -823,6 +837,34 @@ export async function forgetRememberedAnswer(id: string): Promise<void> {
   return request<void>("DELETE", `/api/remembered-answers/${encodeURIComponent(id)}`);
 }
 
+/** List the pages of the browser the person has open. */
+export async function listBrowserPages(): Promise<BrowserPageListResponse> {
+  return request<BrowserPageListResponse>("GET", `/api/browser-pages`);
+}
+
+/** Show the person a page of the browser to use themselves: the one a conversation's agent has open, or one at an address. The agent is kept from it until it is closed. */
+export async function openBrowserPage(body: OpenBrowserPageRequest): Promise<BrowserPageSummary> {
+  return request<BrowserPageSummary>("POST", `/api/browser-pages`, body);
+}
+
+/** Read what a page the person has open shows. With `seen`, wait for it to change. */
+export async function viewBrowserPage(id: string, seen?: string | null): Promise<BrowserPageView> {
+  const query = new URLSearchParams();
+  if (seen != null) query.set("seen", seen);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<BrowserPageView>("GET", `/api/browser-pages/${encodeURIComponent(id)}/view${suffix}`);
+}
+
+/** Click, type and move about on a page the person has open. */
+export async function useBrowserPage(id: string, body: BrowserPageInputRequest): Promise<void> {
+  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/input`, body);
+}
+
+/** Finish with a page: hand it back to the conversation's agent, or close it undone. */
+export async function closeBrowserPage(id: string, body: CloseBrowserPageRequest): Promise<void> {
+  return request<void>("POST", `/api/browser-pages/${encodeURIComponent(id)}/close`, body);
+}
+
 /** List the questions sessions are waiting on the person to answer, optionally those one agent asked. */
 export async function listPendingQuestions(agentId?: string | null): Promise<ApprovalListResponse> {
   const query = new URLSearchParams();
@@ -865,6 +907,11 @@ export async function discoverDraftProviderModels(id: string, body: SaveProvider
   if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
+}
+
+/** Ask a configured provider's model what it does, with a few small requests, and keep what is found. */
+export async function checkProviderModel(id: string, body: CheckModelRequest): Promise<ModelCheckResponse> {
+  return request<ModelCheckResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models/check`, body);
 }
 
 /** Answer what a turn does with a provider's model rows, saved or draft. */

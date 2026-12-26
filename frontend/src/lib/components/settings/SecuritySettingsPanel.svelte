@@ -10,6 +10,7 @@
   import type { PermissionPreset } from "../../protocol/PermissionPreset";
   import ApprovalToolPicker from "./ApprovalToolPicker.svelte";
   import RememberedAnswers from "./RememberedAnswers.svelte";
+  import WebsiteSignIn from "./WebsiteSignIn.svelte";
   import { CHECK_LABELS, relaxedBy, topicsWithOwnChecks, type TopicOwnChecks } from "../../security-settings";
   import { listTopics } from "../../api/topics";
   import { listed } from "../../utils/listed";
@@ -310,6 +311,7 @@
 </section>
 
 <RememberedAnswers {topicId} />
+{#if !topicId}<WebsiteSignIn {onNavigate} />{/if}
 
 <style>
   .in-force {

@@ -44,6 +44,10 @@ export type TopicSettingsTab = "agents" | "overview" | "workspaces" | "sessions"
 export interface Route {
   path: string;
   conversationId: string | null;
+  // Set with `conversationId` when the URL says which thread to show.
+  // Without it the conversation opens where something last happened in it.
+  namesThread: boolean;
+  // The branch the URL names; null where it names the main thread or none.
   branchId: string | null;
   // Set with `conversationId` when the URL names one of the session's
   // surfaces, so a surface is a place the address bar can point at.
@@ -58,6 +62,8 @@ export interface Route {
   // Set when the URL names a workflow run, so the run's recorded journal
   // and terminal account can be read back on its own surface.
   workflowRunId: string | null;
+  // Set when the URL is that of the gateway's browser, used by the person.
+  browser: BrowserAddress | null;
   settingsTab: SettingsTab | null;
   settingsTopicSlug: string | null;
   settingsTopicTab: TopicSettingsTab | null;
@@ -82,12 +88,14 @@ function rootRoute(pathname = "/", notFound = false, deleted = false): Route {
   return {
     path: pathname,
     conversationId: null,
+    namesThread: false,
     branchId: null,
     surfaceId: null,
     library: false,
     place: null,
     modelCalls: null,
     workflowRunId: null,
+    browser: null,
     settingsTab: null,
     settingsTopicSlug: null,
     settingsTopicTab: null,
@@ -120,6 +128,8 @@ export interface RouterOptions {
     readonly activeThreadId?: string | null;
     checkConversationExists(id: string): Promise<void>;
     clearActiveConversation(): void;
+    // Opens the conversation on `sourceThread`: a branch by its id, the main
+    // thread for null, and left out, the thread something last happened on.
     selectConversation(id: string, isCurrent: () => boolean, sourceThread?: string | null): Promise<void>;
   };
   onRouteChange?: (route: Route, threadReplaced: boolean) => void;
@@ -157,19 +167,36 @@ function modelCallsAddress(query: URLSearchParams): ModelCallsAddress | null {
 }
 
 /**
+ * A page of the gateway's browser the person has open, or, with no `pageId`,
+ * the form that opens one: for a session and with a website filled in, where
+ * the link names them.
+ */
+export interface BrowserAddress {
+  pageId: string | null;
+  sessionId: string | null;
+  website: string | null;
+}
+
+/**
  * Derive a Route from a URL path, optionally carrying a query string.
  *
  * Recognised patterns:
  *   /                                   → root, no active conversation
- *   /conversations/:id                  → load conversation with that ID
+ *   /conversations/:id                  → that conversation, on the thread something last
+ *                                         happened on (with a message's fragment, on the
+ *                                         main thread, whose message it is)
  *   /conversations/:id?branch=:thread   → read that conversation on the named branch
+ *   /conversations/:id?branch=main      → read that conversation on its main thread
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
- *                                         (also accepts ?branch=:thread)
+ *                                         (also accepts ?branch=)
  *   /library                            → the shared surface library's catalogue
  *   /activity                           → what is running and waiting across every session
  *   /activity?calls=:id                 → the model calls that session caused (`none`: those of no session)
  *   /schedules                          → the schedules, and their runs
  *   /workflow-runs/:id                  → read back that run's record and terminal account
+ *   /browser                            → open a website in the gateway's browser yourself
+ *                                         (accepts ?session=:id and ?website=:address)
+ *   /browser/:id                        → a page of that browser you have open
  *   /settings/memory?reference=:ref     → the memory settings tab with that page open
  *   /settings/providers?provider=:id    → the providers settings tab with that provider in view
  *   anything else                       → treated as root (unrecognised paths get SPA fallback)
@@ -181,10 +208,12 @@ export function parseRoute(location: string): Route {
   const query = new URLSearchParams(queryStart === -1 ? "" : address.slice(queryStart + 1));
   const match = pathname.match(/^\/conversations\/([^/]+)(?:\/surfaces\/([^/]+))?$/);
   if (match) {
+    const thread = query.get("branch");
     return {
       ...rootRoute(pathname),
       conversationId: match[1],
-      branchId: query.get("branch"),
+      namesThread: Boolean(thread),
+      branchId: thread && thread !== MAIN_THREAD ? thread : null,
       surfaceId: match[2] === undefined ? null : decodeURIComponent(match[2]),
     };
   }
@@ -202,6 +231,17 @@ export function parseRoute(location: string): Route {
     return {
       ...rootRoute(pathname),
       workflowRunId: decodeURIComponent(workflowRunMatch[1]),
+    };
+  }
+  const browserMatch = pathname.match(/^\/browser(?:\/([^/]+))?$/);
+  if (browserMatch) {
+    return {
+      ...rootRoute(pathname),
+      browser: {
+        pageId: browserMatch[1] === undefined ? null : decodeURIComponent(browserMatch[1]),
+        sessionId: query.get("session"),
+        website: query.get("website"),
+      },
     };
   }
   const topicSettingsMatch = pathname.match(
@@ -247,15 +287,57 @@ export function messageAnchor(position: number, branchId?: string | null): strin
   return branchId ? `branch-${branchId}-message-${position}` : `message-${position}`;
 }
 
-/** The address of a conversation thread, optionally beside an open surface. */
+// What `?branch=` carries for the main thread, which the thread switcher
+// calls by this name. A branch is named by its thread's id.
+const MAIN_THREAD = "main";
+
+// The fragment of a recorded message, as `messageAnchor` writes it.
+const MESSAGE_ANCHOR = /#(?:branch-.+-)?message-[0-9]+$/;
+
+/**
+ * The address of one thread of a conversation, optionally beside an open
+ * surface: a branch by its id, the main thread for null. It always says
+ * which thread, so it opens there whatever has happened on another since.
+ */
 export function conversationThreadPath(
   conversationId: string, branchId: string | null, surfaceId?: string | null,
 ): string {
   const path = conversationPath(conversationId, surfaceId);
-  return branchId === null ? path : `${path}?branch=${encodeURIComponent(branchId)}`;
+  return `${path}?branch=${encodeURIComponent(branchId ?? MAIN_THREAD)}`;
 }
 
-/** The address of a conversation, or of one of its surfaces. */
+/**
+ * What `?branch=` says in the addresses of a page showing `branchId` of a
+ * conversation, or null where they name no thread. A branch is always
+ * named. The main thread is named only where `route`, the address the page
+ * has now, already says which thread is shown: a person who chose the main
+ * thread comes back to it on a reload, and a conversation nobody switched
+ * threads in keeps its plain address.
+ */
+export function addressedThread(
+  route: Route | undefined, conversationId: string, branchId: string | null,
+): string | null {
+  if (branchId !== null) return branchId;
+  return route?.conversationId === conversationId && route.namesThread ? MAIN_THREAD : null;
+}
+
+/**
+ * The address a page showing `branchId` of a conversation gives itself,
+ * optionally beside an open surface, naming the thread as `addressedThread`
+ * says.
+ */
+export function shownThreadPath(
+  route: Route | undefined, conversationId: string, branchId: string | null, surfaceId?: string | null,
+): string {
+  return addressedThread(route, conversationId, branchId) === null
+    ? conversationPath(conversationId, surfaceId)
+    : conversationThreadPath(conversationId, branchId, surfaceId);
+}
+
+/**
+ * The address of a conversation, or of one of its surfaces. It names no
+ * thread: the conversation opens where something last happened in it.
+ */
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
   return surfaceId ? `${base}/surfaces/${encodeURIComponent(surfaceId)}` : base;
@@ -300,7 +382,7 @@ export function createRouter(options?: RouterOptions): Router {
     const id = store?.activeConversationId;
     if (!id) return "/";
     const surfaceId = currentRoute.conversationId === id ? currentRoute.surfaceId : null;
-    return conversationThreadPath(id, store.activeThreadId ?? null, surfaceId);
+    return shownThreadPath(currentRoute, id, store.activeThreadId ?? null, surfaceId);
   }
 
   function restoreAddress(path: string): void {
@@ -309,12 +391,37 @@ export function createRouter(options?: RouterOptions): Router {
     updateRoute(parseRoute(path));
   }
 
+  // The thread an address says to show: a branch by its id, null for the
+  // main thread, and undefined where it names none. A message's fragment
+  // with no thread named is a message of the main thread.
+  function threadNamedBy(route: Route, location: string): string | null | undefined {
+    if (route.namesThread) return route.branchId;
+    return MESSAGE_ANCHOR.test(location) ? null : undefined;
+  }
+
+  // Whether an address asks for a thread other than the one in view, or for
+  // a message, which is brought into view again even on the thread shown.
   function addressesThread(route: Route, location: string): boolean {
+    const named = threadNamedBy(route, location);
+    if (named === undefined) return false;
     const branchInView = store?.activeConversationId === route.conversationId
       ? store.activeThreadId ?? null
       : null;
-    return route.branchId !== branchInView ||
-      /#(?:branch-.+-)?message-[0-9]+$/.test(location);
+    return named !== branchInView || MESSAGE_ANCHOR.test(location);
+  }
+
+  // An address that names no thread, for the conversation in view, is the
+  // address of the thread shown there: going to it leaves the person where
+  // they are, and the address goes on saying where that is, the main
+  // thread included once the address has named it.
+  function addressInView(path: string): string {
+    const route = parseRoute(path);
+    const id = route.conversationId;
+    if (!id || id !== store?.activeConversationId || threadNamedBy(route, path) !== undefined) return path;
+    const branch = store.activeThreadId ?? null;
+    return addressedThread(currentRoute, id, branch) === null
+      ? path
+      : conversationThreadPath(id, branch, route.surfaceId);
   }
 
   // Called on every URL change (pushState + popstate).
@@ -327,15 +434,12 @@ export function createRouter(options?: RouterOptions): Router {
     if (route.conversationId && store) {
       const isActiveConversation = route.conversationId === store.activeConversationId;
       try {
-        if (selectThread) {
-          await store.selectConversation(
-            route.conversationId, () => generation === navigationGeneration, route.branchId,
-          );
-        } else if (isActiveConversation) {
+        if (isActiveConversation && !selectThread) {
           await store.checkConversationExists(route.conversationId);
         } else {
           await store.selectConversation(
             route.conversationId, () => generation === navigationGeneration,
+            threadNamedBy(route, location),
           );
         }
       } catch (error) {
@@ -367,7 +471,10 @@ export function createRouter(options?: RouterOptions): Router {
         }
         return;
       }
-      if (generation === navigationGeneration && selectThread &&
+      // The address follows the thread that came into view: the branch a
+      // conversation opened on with none named, or the main thread where
+      // the branch named could not be opened.
+      if (generation === navigationGeneration &&
           store.activeConversationId === route.conversationId &&
           (store.activeThreadId ?? null) !== route.branchId) {
         restoreAddress(activeThreadPath());
@@ -391,16 +498,17 @@ export function createRouter(options?: RouterOptions): Router {
     },
 
     replaceConversationThread(conversationId, branchId) {
-      const { conversationId: addressedId, surfaceId, branchId: addressedBranch } = currentRoute;
-      if (addressedId !== conversationId || addressedBranch === branchId) return;
+      const { conversationId: addressedId, surfaceId, branchId: addressedBranch, namesThread } = currentRoute;
+      if (addressedId !== conversationId || (namesThread && addressedBranch === branchId)) return;
       const path = conversationThreadPath(conversationId, branchId, surfaceId);
       navigationGeneration += 1;
       writeAddress(path, true);
       updateRoute(parseRoute(path), true);
     },
 
-    async navigate(path, { keepPreviousOnMissing = false, replace = false } = {}): Promise<void> {
+    async navigate(destination, { keepPreviousOnMissing = false, replace = false } = {}): Promise<void> {
       navigationGeneration += 1;
+      const path = addressInView(destination);
       if (currentLocation() !== path) writeAddress(path, replace);
       const route = parseRoute(path);
       if (

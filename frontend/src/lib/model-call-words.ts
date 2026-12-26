@@ -15,6 +15,7 @@ const PURPOSES: Readonly<Record<ModelCallPurpose, string>> = {
   judge: "Judging a request",
   schedule_check: "Schedule's check before a run",
   workflow_wake_check: "Workflow run's wake check",
+  model_check: "Finding out what a model does",
   plugin: "Plugin's own call",
 };
 

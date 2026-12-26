@@ -567,7 +567,7 @@
             "https",
             "data"
           ],
-          "description": "Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
+          "description": "The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
           "items": {
             "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
             "type": "string"
@@ -581,7 +581,8 @@
             "Global",
             "Topic",
             "Agent"
-          ]
+          ],
+          "x-settings-offers": "image_reference_scheme"
         }
       },
       "required": [
@@ -662,6 +663,792 @@
       ],
       "type": "string"
     },
+    "BrowserPageDialog": {
+      "description": "A message a page is showing through the browser.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/BrowserPageDialogKind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "suggestion": {
+          "description": "What the page suggests as the answer, for a `prompt`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "BrowserPageDialogKind": {
+      "oneOf": [
+        {
+          "const": "alert",
+          "description": "Says something and waits to be closed.",
+          "type": "string"
+        },
+        {
+          "const": "confirm",
+          "description": "Asks a question answered yes or no.",
+          "type": "string"
+        },
+        {
+          "const": "prompt",
+          "description": "Asks for a line of text.",
+          "type": "string"
+        },
+        {
+          "const": "leaving",
+          "description": "The page is being left with something on it unsent.",
+          "type": "string"
+        }
+      ]
+    },
+    "BrowserPageInput": {
+      "description": "One thing the person does on a page.",
+      "oneOf": [
+        {
+          "description": "The main button of a pointer, or a finger, at a point of the picture.",
+          "properties": {
+            "kind": {
+              "const": "pointer",
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/BrowserPointerPhase"
+            },
+            "x": {
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "phase",
+            "x",
+            "y"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Turn a wheel at a point of the picture.",
+          "properties": {
+            "across": {
+              "format": "double",
+              "type": "number"
+            },
+            "down": {
+              "format": "double",
+              "type": "number"
+            },
+            "kind": {
+              "const": "scroll",
+              "type": "string"
+            },
+            "x": {
+              "format": "double",
+              "type": "number"
+            },
+            "y": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "kind",
+            "x",
+            "y",
+            "across",
+            "down"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.",
+          "properties": {
+            "alt": {
+              "default": false,
+              "type": "boolean"
+            },
+            "control": {
+              "default": false,
+              "type": "boolean"
+            },
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "key",
+              "type": "string"
+            },
+            "meta": {
+              "default": false,
+              "type": "boolean"
+            },
+            "shift": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Type where the page's cursor is.",
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Use a link, a button or a checkbox.",
+          "properties": {
+            "kind": {
+              "const": "press",
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Put `text` in a field in place of what is there.",
+          "properties": {
+            "kind": {
+              "const": "fill",
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Choose the entry at `position`, counted from 0, of a list.",
+          "properties": {
+            "kind": {
+              "const": "choose",
+              "type": "string"
+            },
+            "position": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "position"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Open an address.",
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "open",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "address"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "back",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "reload",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Close the window the page opened, back to the page.",
+          "properties": {
+            "kind": {
+              "const": "close_popup",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer the message the page is showing.",
+          "properties": {
+            "accept": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "answer_dialog",
+              "type": "string"
+            },
+            "text": {
+              "description": "The line of text a `prompt` asks for.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "accept"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The size of the space the client shows the page in, so that the page\nlays itself out to fit.",
+          "properties": {
+            "height": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "resize",
+              "type": "string"
+            },
+            "scale": {
+              "description": "How many of the screen's pixels make one of `width`'s.",
+              "format": "double",
+              "type": "number"
+            },
+            "width": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "width",
+            "height",
+            "scale"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrowserPageInputRequest": {
+      "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`.",
+      "properties": {
+        "inputs": {
+          "items": {
+            "$ref": "#/$defs/BrowserPageInput"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "inputs"
+      ],
+      "type": "object"
+    },
+    "BrowserPageListResponse": {
+      "description": "The pages the person has open, oldest first.",
+      "properties": {
+        "pages": {
+          "items": {
+            "$ref": "#/$defs/BrowserPageSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "pages"
+      ],
+      "type": "object"
+    },
+    "BrowserPageOption": {
+      "properties": {
+        "chosen": {
+          "type": "boolean"
+        },
+        "disabled": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "chosen",
+        "disabled"
+      ],
+      "type": "object"
+    },
+    "BrowserPagePart": {
+      "description": "One part of a page. A `reference` names a control for the inputs that act\non it, and holds for as long as the control is on the page.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "heading",
+              "type": "string"
+            },
+            "level": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "level",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Text the page marks as news to announce, such as an error.",
+          "properties": {
+            "kind": {
+              "const": "alert",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "link",
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "disabled": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "button",
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "text",
+            "disabled"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something to type in.",
+          "properties": {
+            "autocomplete": {
+              "description": "What it is for, as HTML's `autocomplete` names it, such as\n`username` or `one-time-code`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disabled": {
+              "type": "boolean"
+            },
+            "filled": {
+              "description": "Whether anything is in it, for one that hides what is typed.",
+              "type": "boolean"
+            },
+            "focused": {
+              "description": "Whether typing on the page goes to it now.",
+              "type": "boolean"
+            },
+            "hint": {
+              "description": "The page's own further description of the field.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_mode": {
+              "description": "The keyboard that suits it, as HTML's `inputmode` names it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_type": {
+              "description": "The kind of text it takes, as HTML's input types name it, such as\n`email`, `tel` or `text`.",
+              "type": "string"
+            },
+            "invalid": {
+              "description": "Whether the page says that what is in it is wrong.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "field",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "multiline": {
+              "type": "boolean"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "required": {
+              "type": "boolean"
+            },
+            "secret": {
+              "description": "Whether it hides what is typed.",
+              "type": "boolean"
+            },
+            "value": {
+              "description": "What is in it. Absent for a field that hides what is typed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "label",
+            "filled",
+            "secret",
+            "input_type",
+            "multiline",
+            "required",
+            "disabled",
+            "invalid",
+            "focused"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something that is on or off.",
+          "properties": {
+            "checked": {
+              "type": "boolean"
+            },
+            "disabled": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "check",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "single": {
+              "description": "Whether it is one of a group of which one is chosen.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "label",
+            "checked",
+            "single",
+            "disabled"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A list one entry is chosen from.",
+          "properties": {
+            "disabled": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/BrowserPageOption"
+              },
+              "type": "array"
+            },
+            "reference": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "label",
+            "options",
+            "disabled"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrowserPagePicture": {
+      "description": "The page as it is drawn, whole: a point at (`x`, `y`) of an input is that\nfar across and down it, measured in `width` by `height`.",
+      "properties": {
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "jpeg_base64": {
+          "description": "A JPEG, in base 64.",
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "jpeg_base64",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "BrowserPageSummary": {
+      "description": "A page the person has open.",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "opened_at": {
+          "description": "When the person opened it, ISO 8601.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The conversation whose agent gets the page back.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The origin of the page it was on when last looked at, such as\n`https://example.org`. Absent before a page of a website has opened.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "opened_at"
+      ],
+      "type": "object"
+    },
+    "BrowserPageView": {
+      "description": "What a page shows.",
+      "properties": {
+        "address": {
+          "description": "The address of the page shown.",
+          "type": "string"
+        },
+        "dialog": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserPageDialog"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A message the page is showing, which waits for an answer before\nanything else on the page can be used."
+        },
+        "parts": {
+          "description": "The page's content and controls in reading order.",
+          "items": {
+            "$ref": "#/$defs/BrowserPagePart"
+          },
+          "type": "array"
+        },
+        "parts_missing": {
+          "description": "Whether part of the page is in the picture alone: a frame of another\nsite, whose content cannot be read, or the end of a very long page.",
+          "type": "boolean"
+        },
+        "picture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserPagePicture"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The page as a picture. Absent while it cannot be drawn, as when it is\nwaiting on a `dialog`."
+        },
+        "popup": {
+          "description": "Whether this is a window the page opened, over the page itself.",
+          "type": "boolean"
+        },
+        "problem": {
+          "description": "Why the last address asked for did not open.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stamp": {
+          "description": "Names this view: two with the same stamp show the same.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stamp",
+        "address",
+        "title",
+        "popup",
+        "parts",
+        "parts_missing"
+      ],
+      "type": "object"
+    },
+    "BrowserPageViewQuery": {
+      "description": "The query of `GET /api/browser-pages/{id}/view`.",
+      "properties": {
+        "seen": {
+          "description": "The `stamp` of the view the client has. The answer waits until the\npage looks different, and comes after some seconds in any case.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "BrowserPointerPhase": {
+      "enum": [
+        "down",
+        "move",
+        "up"
+      ],
+      "type": "string"
+    },
     "BrowserScreenshotPolicy": {
       "description": "Which browser actions keep a screenshot.",
       "enum": [
@@ -724,11 +1511,16 @@
       "type": "object"
     },
     "CapabilitySource": {
-      "description": "Where the value a model is served with comes from.",
+      "description": "Where the value a model is served with comes from. The first of these\nto give a value decides it: a person's own answer wins over anything\nSwage found, a listing's statement over a check, and a check over what\nis known of the protocol.",
       "oneOf": [
         {
           "const": "model",
-          "description": "The model's own settings.",
+          "description": "The model's own settings: what a person, or an agent they allow,\nset for it.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "The provider's own settings: what a person set for every model it\nserves.",
           "type": "string"
         },
         {
@@ -737,8 +1529,18 @@
           "type": "string"
         },
         {
+          "const": "check",
+          "description": "What a check of the model on its provider found\n([`CheckedCapabilities`]).",
+          "type": "string"
+        },
+        {
           "const": "protocol_default",
-          "description": "The default for the provider's protocol, where neither says.",
+          "description": "What Swage knows of the provider's protocol, where none of the\nothers says.",
+          "type": "string"
+        },
+        {
+          "const": "not_known",
+          "description": "Not known: a check of the model ran and could not tell, and nothing\nabove it says. The value beside this source is the one Swage acts\non meanwhile, which is the protocol's; it is not a finding, and is\nshown as not known.",
           "type": "string"
         }
       ]
@@ -914,6 +1716,160 @@
         "status",
         "route_count",
         "delivery_count"
+      ],
+      "type": "object"
+    },
+    "CheckModelRequest": {
+      "additionalProperties": false,
+      "description": "Which of a provider's models to ask what it does.",
+      "properties": {
+        "model_id": {
+          "description": "The provider's own id for the model.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_id"
+      ],
+      "type": "object"
+    },
+    "CheckedCapabilities": {
+      "description": "What checks of one model on its provider found: requests Swage sent the\nmodel to see what it does, where neither a person nor the provider's\nlisting says. Each answer is unset until a check has asked for it, and\nkeeps what the last check to ask found.",
+      "properties": {
+        "accepts_supplied_reasoning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the model is given reasoning written elsewhere and supplied\nwith a reply ([`ModelCapabilitiesConfig::accepts_supplied_reasoning`])."
+        },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which of OpenAI's APIs answered for the model, on a provider that\nspeaks one of them ([`OpenAiApi`])."
+        },
+        "asked_over": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The API the other answers here were asked over, on such a provider.\nThey say nothing of the model over the other one."
+        },
+        "drops_earlier_reasoning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message ([`ModelCapabilitiesConfig::drops_earlier_reasoning`])."
+        },
+        "reads_images": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "several_tool_calls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the model makes several tool calls in one reply when it is\nlet. A turn asks for one at a time whatever this says."
+        },
+        "supports_tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checked_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "through": {
+          "description": "The upstream providers a relay named as answering, where the\nanswers here were found through them. Where there are several, an\nanswer is one they all gave.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Checked_OpenAiApi": {
+      "description": "What a check of a model on its provider found for one answer, and when.\n\nThe schema names each kind of answer's own type (`Checked_boolean`), so\nthat a second kind of answer takes a name of its own beside it.",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the check found. Unset where the check ran and could not tell:\nthe answer is then held as not known, and no guess is kept in its\nplace."
+        },
+        "checked_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "failed": {
+          "description": "Whether the answer is unset because the check's requests failed,\nrather than because what came back could not tell. A failure is\nusually passing, so the model is asked again later.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "checked_at"
+      ],
+      "type": "object"
+    },
+    "Checked_boolean": {
+      "description": "What a check of a model on its provider found for one answer, and when.\n\nThe schema names each kind of answer's own type (`Checked_boolean`), so\nthat a second kind of answer takes a name of its own beside it.",
+      "properties": {
+        "answer": {
+          "description": "What the check found. Unset where the check ran and could not tell:\nthe answer is then held as not known, and no guess is kept in its\nplace.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checked_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "failed": {
+          "description": "Whether the answer is unset because the check's requests failed,\nrather than because what came back could not tell. A failure is\nusually passing, so the model is asked again later.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "checked_at"
       ],
       "type": "object"
     },
@@ -1096,6 +2052,19 @@
           "type": "object"
         }
       ]
+    },
+    "CloseBrowserPageRequest": {
+      "description": "The person is done with a page: `POST /api/browser-pages/{id}/close`.",
+      "properties": {
+        "finished": {
+          "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands. Otherwise the page closes\nand the agent is told that it was not done.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "finished"
+      ],
+      "type": "object"
     },
     "CommunicationConfig": {
       "additionalProperties": false,
@@ -1289,6 +2258,33 @@
         }
       ]
     },
+    "ConnectionsConfig": {
+      "additionalProperties": false,
+      "description": "The connections Swage opens to other servers.",
+      "properties": {
+        "old_servers": {
+          "default": [],
+          "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+          "items": {
+            "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
+            "type": "string"
+          },
+          "title": "Old servers",
+          "type": "array",
+          "x-input-label": "Old servers",
+          "x-item-rule": "a server's name or address, with a colon and its port where that is not 443",
+          "x-settings-levels": [
+            "Global"
+          ]
+        }
+      },
+      "required": [
+        "old_servers"
+      ],
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
+    },
     "ContextConfig": {
       "additionalProperties": false,
       "description": "How a turn's context is assembled and when it is compacted. A field\nwithout a label has no Settings control: the file sets it and a\ngeneral save carries it unchanged.",
@@ -1312,7 +2308,8 @@
             "Global",
             "Topic",
             "Agent"
-          ]
+          ],
+          "x-settings-offers": "context_assembly"
         },
         "budget": {
           "default": null,
@@ -1631,6 +2628,11 @@
           },
           "type": "array"
         },
+        "most_recent_thread_id": {
+          "description": "The thread with the most recent activity, among the root and the\nbranches not abandoned: where a view that was told no thread opens\nthe conversation. It is the root where nothing newer was said, made\nor run on a branch.",
+          "format": "uuid",
+          "type": "string"
+        },
         "permission_preset": {
           "$ref": "#/$defs/PermissionPreset",
           "description": "How much the session asks before it acts."
@@ -1677,6 +2679,7 @@
         "created_at",
         "last_activity",
         "root_thread_id",
+        "most_recent_thread_id",
         "messages"
       ],
       "type": "object"
@@ -3654,6 +4657,11 @@
           "type": "string"
         },
         {
+          "const": "provider_refused_key",
+          "description": "An upstream model provider refused the key it was sent, or asked for\none where none was sent: a new key is what mends it.",
+          "type": "string"
+        },
+        {
           "const": "sign_in_unsupported",
           "description": "The selected provider offers no sign-in flow of the requested kind.",
           "type": "string"
@@ -4292,13 +5300,14 @@
       "properties": {
         "model": {
           "default": "",
-          "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+          "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.",
           "title": "Judge model",
           "type": "string",
           "x-input-label": "Judge model",
           "x-settings-levels": [
             "Global"
-          ]
+          ],
+          "x-settings-offers": "offered_model"
         }
       },
       "required": [
@@ -5573,18 +6582,18 @@
       ],
       "type": "object"
     },
-    "ModelAnswer": {
-      "description": "One answer about a model, with where it comes from and why it is so.",
+    "ModelAnswer_OpenAiApi": {
+      "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
       "properties": {
         "answer": {
-          "type": "boolean"
+          "$ref": "#/$defs/OpenAiApi",
+          "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found."
         },
         "source": {
-          "$ref": "#/$defs/CapabilitySource",
-          "description": "The model's own settings, its provider's model listing, or the\ndefault for its provider's protocol."
+          "$ref": "#/$defs/CapabilitySource"
         },
         "why": {
-          "description": "Why, in a sentence a plugin may show a person: the model's own\nsetting, the provider's listing, or what the default for its\nprovider's protocol rests on.",
+          "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
           "type": "string"
         }
       },
@@ -5592,6 +6601,76 @@
         "answer",
         "source",
         "why"
+      ],
+      "type": "object"
+    },
+    "ModelAnswer_boolean": {
+      "description": "One answer about a model as things stand, with where it comes from and\nwhy it is so. Most answers are yes or no; one that is not, such as\nwhich levels of effort a model takes, carries its own type the same\nway, so every answer is read with its source in one shape.\n\nThe schema names each kind of answer's own type (`ModelAnswer_boolean`).",
+      "properties": {
+        "answer": {
+          "description": "The answer Swage acts on. Where `source` is `not_known` it is what\nSwage does until a check can tell, and not something it found.",
+          "type": "boolean"
+        },
+        "source": {
+          "$ref": "#/$defs/CapabilitySource"
+        },
+        "why": {
+          "description": "Why, in a sentence that may be shown to a person: which source\ndecided, and for the protocol's answer what that rests on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "source",
+        "why"
+      ],
+      "type": "object"
+    },
+    "ModelAnswers": {
+      "description": "What a model on its provider does, each answer as every reader of it\ntakes it: a turn, the provider's adapter, a plugin and the Settings\npage read these and never weigh the sources for themselves.",
+      "properties": {
+        "accepts_supplied_reasoning": {
+          "$ref": "#/$defs/ModelAnswer_boolean",
+          "description": "Whether the model is given reasoning a plugin's step supplies with\na reply."
+        },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer_OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which of OpenAI's APIs the model is spoken to in; unset on a\nprovider that speaks neither."
+        },
+        "drops_earlier_reasoning": {
+          "$ref": "#/$defs/ModelAnswer_boolean",
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it."
+        },
+        "reads_images": {
+          "$ref": "#/$defs/ModelAnswer_boolean"
+        },
+        "several_tool_calls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswer_boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the model makes several tool calls in one reply when it is\nlet; unset until a check has asked. A turn asks for one at a time\nwhatever this says."
+        },
+        "supports_tools": {
+          "$ref": "#/$defs/ModelAnswer_boolean"
+        }
+      },
+      "required": [
+        "accepts_supplied_reasoning",
+        "drops_earlier_reasoning",
+        "reads_images",
+        "supports_tools"
       ],
       "type": "object"
     },
@@ -5689,6 +6768,18 @@
       "additionalProperties": false,
       "description": "One model row: the model the provider serves, and the effort control the\nrow declares, if it declares one.",
       "properties": {
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The API the row is spoken to in, on an `openai` provider; Chat\nCompletions where none is named."
+        },
         "effort": {
           "anyOf": [
             {
@@ -5806,6 +6897,35 @@
       ],
       "type": "object"
     },
+    "ModelCheckResponse": {
+      "description": "How a check of a model went. What it found is on the model's row\n(`checked`, and `answers` with its source).",
+      "properties": {
+        "failed": {
+          "description": "Why the model could not be asked, where it could not. Its answers\nare left as they were, or not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requests": {
+          "description": "How many requests were sent. Each is among the recorded model calls\nwith its cost.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "through": {
+          "description": "The upstream provider a relay named as answering, which is what the\nfindings are kept for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "requests"
+      ],
+      "type": "object"
+    },
     "ModelDiscoveryQuery": {
       "description": "Optional search text for a saved or draft provider's model listing.",
       "properties": {
@@ -5919,10 +7039,25 @@
           },
           "type": "array"
         },
+        "answers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswers"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the model does as things stand, each answer with its source.\nUnset where the model's provider is not configured, so that there\nis no protocol to answer by. The gateway reports it; a save ignores\nit."
+        },
         "capabilities": {
           "$ref": "#/$defs/ModelCapabilitiesConfig",
           "default": {},
           "description": "The model's own settings, each of which overrides what its\nprovider's model listing declares."
+        },
+        "checked": {
+          "$ref": "#/$defs/CheckedCapabilities",
+          "description": "What checks of the model on its provider found, with when each\nanswer was checked. The gateway reads it from its saved findings; a\nsave ignores it."
         },
         "context_window": {
           "format": "uint32",
@@ -5941,6 +7076,17 @@
               "type": "null"
             }
           ]
+        },
+        "found": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelAnswers"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What stands for each answer with nothing of a person's own set on\nthe model: what Swage found, and what clearing a person's answer\nreturns the model to. It differs from `answers` only where\n`capabilities` sets the answer. Unset where `answers` is. The\ngateway reports it; a save ignores it."
         },
         "from_listing": {
           "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it unless it is the owner's default. The gateway reports it; a save ignores it.",
@@ -6128,6 +7274,26 @@
       "x-settings-panel": "none",
       "x-settings-save-route": "general"
     },
+    "OfferedCatalogue": {
+      "additionalProperties": false,
+      "description": "One catalogue and what it offers now.",
+      "properties": {
+        "catalogue": {
+          "$ref": "#/$defs/SettingsCatalogue"
+        },
+        "choices": {
+          "items": {
+            "$ref": "#/$defs/SettingsChoice"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "catalogue",
+        "choices"
+      ],
+      "type": "object"
+    },
     "OfferedReplyControl": {
       "description": "A reply control offered to a conversation, with an opaque binding to its serving revision.",
       "properties": {
@@ -6147,6 +7313,41 @@
         "binding",
         "control"
       ],
+      "type": "object"
+    },
+    "OpenAiApi": {
+      "description": "Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own\nendpoint answers both, and an endpoint compatible with OpenAI's may\nanswer either alone, or one for some of its models and the other for the\nrest.",
+      "oneOf": [
+        {
+          "const": "chat_completions",
+          "description": "`POST /chat/completions`.",
+          "type": "string"
+        },
+        {
+          "const": "responses",
+          "description": "`POST /responses`.",
+          "type": "string"
+        }
+      ]
+    },
+    "OpenBrowserPageRequest": {
+      "description": "Show a page to the person: `POST /api/browser-pages`.\n\nWith `session_id`, the page is the one that conversation's agent uses,\nand the agent is kept from it until it is handed back. Without one, the\npage belongs to no conversation and closes when the person is done; the\nsite's sign-in stays in the browser either way.",
+      "properties": {
+        "address": {
+          "description": "Where to go when there is no page to show yet: always for a page of\nno conversation, and for a conversation whose browser has none open.\nA page that is already open is shown as it stands.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "OpeningAccount": {
@@ -6966,12 +8167,13 @@
         "selector": {
           "anyOf": [
             {
-              "$ref": "#/$defs/PluginSettingSelector"
+              "$ref": "#/$defs/SettingsCatalogue"
             },
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "The catalogue the field's value is chosen from: a text field that\nholds one of the values the installation offers there, or nothing.\nWhat nothing means is the plugin's to say; for a completion model it\nis the conversation's own model."
         }
       },
       "required": [
@@ -6979,16 +8181,6 @@
         "default"
       ],
       "type": "object"
-    },
-    "PluginSettingSelector": {
-      "description": "A choice of values for a plugin setting.",
-      "oneOf": [
-        {
-          "const": "completion_model",
-          "description": "An offered completion model's catalogue key, or empty for the conversation model.",
-          "type": "string"
-        }
-      ]
     },
     "PluginSettingValue": {
       "anyOf": [
@@ -7661,7 +8853,6 @@
       "oneOf": [
         {
           "enum": [
-            "openai",
             "anthropic",
             "google",
             "openrouter",
@@ -7670,8 +8861,13 @@
           "type": "string"
         },
         {
+          "const": "openai",
+          "description": "OpenAI, or an endpoint compatible with it. Which of OpenAI's APIs\neach model is spoken to in is the provider's `api` where a person\nset it, and is otherwise found by asking.",
+          "type": "string"
+        },
+        {
           "const": "openai-responses",
-          "description": "The OpenAI Responses API — the envelope GPT-family models are\naddressed with by their native harness.",
+          "description": "OpenAI, or an endpoint compatible with it, always spoken to in the\nResponses API: how a provider was given that API before `api`.",
           "type": "string"
         },
         {
@@ -7810,6 +9006,18 @@
             "string",
             "null"
           ]
+        },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which of OpenAI's APIs every model on the provider is spoken to in,\nwhere a person set it; unset, each model is asked. Only for the\n`openai` protocol."
         },
         "api_key_env": {
           "type": [
@@ -7981,7 +9189,7 @@
         "tools_withheld": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ModelAnswer"
+              "$ref": "#/$defs/ModelAnswer_boolean"
             },
             {
               "type": "null"
@@ -8260,6 +9468,30 @@
           "required": [
             "kind",
             "resource"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Using a page of the agent's browser themselves, to do something there\nthat is theirs alone to do, such as signing in. Allowing it says that\nit is done and gives the page back to the agent.",
+          "properties": {
+            "kind": {
+              "const": "sign_in",
+              "type": "string"
+            },
+            "session_id": {
+              "description": "The session whose page it is, which a client asks for the page by\n(`browser_page::OpenBrowserPageRequest`).",
+              "format": "uuid",
+              "type": "string"
+            },
+            "site": {
+              "description": "The origin of the page: its scheme, host and any port of its own,\nsuch as `https://example.org`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "site",
+            "session_id"
           ],
           "type": "object"
         },
@@ -9398,6 +10630,18 @@
             "null"
           ]
         },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OpenAiApi"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Which of OpenAI's APIs every model on the provider is spoken to in,\nwhere a person set it; unset, each model is asked. Only for the\n`openai` protocol."
+        },
         "api_key": {
           "default": null,
           "type": [
@@ -9591,6 +10835,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/CommunicationConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "connections": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConnectionsConfig"
             },
             {
               "type": "null"
@@ -12624,6 +13879,46 @@
         }
       ]
     },
+    "SettingsCatalogue": {
+      "description": "A kind of thing the installation keeps a list of, which a setting can\ndraw its choices from.",
+      "oneOf": [
+        {
+          "const": "tool",
+          "description": "A tool an agent can be offered, by its name.",
+          "type": "string"
+        },
+        {
+          "const": "offered_model",
+          "description": "A model of the catalogue that is switched on, by its key.",
+          "type": "string"
+        },
+        {
+          "const": "completion_model",
+          "description": "A switched-on model that Swage itself sends requests to, by its key:\nevery such model but those that run in a maker's installed program.",
+          "type": "string"
+        },
+        {
+          "const": "context_assembly",
+          "description": "A context assembly some scope of the installation resolves, by its\nname, with the built-in one.",
+          "type": "string"
+        },
+        {
+          "const": "voice_provider",
+          "description": "A provider whose endpoint serves speech, by its id.",
+          "type": "string"
+        },
+        {
+          "const": "voice_model",
+          "description": "A model the voice provider's listing names, by the provider's id for\nit.",
+          "type": "string"
+        },
+        {
+          "const": "image_reference_scheme",
+          "description": "A URI scheme an image reference can arrive under, without its colon.",
+          "type": "string"
+        }
+      ]
+    },
     "SettingsChangeRequest": {
       "additionalProperties": false,
       "description": "A change to the install's Settings, naming only what it changes.\n\n`change` is a JSON merge patch (RFC 7396) over the document as a save\ntakes it. That reads as `get_settings` answers, but for what the reading\nreports and a save cannot set: `revision`, `listed_model_counts`,\n`model_effort_choices`, `agent_set_addresses`, `restart_required`,\n`can_restart`, a provider's `has_credential`, a model's `listed`,\n`missing_from_listing` and `from_listing`, and `sandbox` and the security\nchecks, which are changed through their own routes. Naming one to set it,\nor a name that is no setting, is refused. A field given a value takes it;\nan object is merged into the object it names, so\n`{\"sessions\": {\"archive_after_days\": 30}}` changes that one setting and\nkeeps the rest of its section, and `{\"generation_presets\": {\"careful\":\n{\"temperature\": 0.2}}}` adds or changes one preset; `null` removes an\nentry from a map, such as a preset or a provider, or clears a setting\nthat can be unset. Where a setting is one of several choices, naming\nanother choice replaces the first: `{\"context\": {\"compaction_threshold\":\n{\"tokens\": 90000}}}` leaves nothing of a threshold in messages. A list is\nreplaced whole. Everything the change does\nnot name stays as it stands, read when the change is applied, so a\nchange made meanwhile by someone else is kept. The changed document is\nchecked, saved and applied as a save of the whole is.",
@@ -12636,6 +13931,57 @@
       },
       "required": [
         "change"
+      ],
+      "type": "object"
+    },
+    "SettingsChoice": {
+      "additionalProperties": false,
+      "description": "One thing a catalogue offers.",
+      "properties": {
+        "description": {
+          "description": "What the choice is or does, in a sentence, for someone who has never\nseen its name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "description": "The heading the choice is listed under, such as the plugin a tool\ncomes from.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "What the choice is called, where that is not its value.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "What the setting holds when this is chosen.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "SettingsChoicesResponse": {
+      "additionalProperties": false,
+      "description": "Every catalogue, as the installation stands when it is read.",
+      "properties": {
+        "catalogues": {
+          "items": {
+            "$ref": "#/$defs/OfferedCatalogue"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "catalogues"
       ],
       "type": "object"
     },
@@ -12657,6 +14003,9 @@
         },
         "communication": {
           "$ref": "#/$defs/CommunicationConfig"
+        },
+        "connections": {
+          "$ref": "#/$defs/ConnectionsConfig"
         },
         "context": {
           "$ref": "#/$defs/ContextConfig"
@@ -12765,6 +14114,7 @@
         "memory",
         "attachments",
         "logins",
+        "connections",
         "voice",
         "observability",
         "context",
@@ -15665,7 +17015,8 @@
           "x-input-label": "Voice provider",
           "x-settings-levels": [
             "Global"
-          ]
+          ],
+          "x-settings-offers": "voice_provider"
         },
         "speech_model": {
           "default": null,
@@ -15678,7 +17029,8 @@
           "x-input-label": "Speech model",
           "x-settings-levels": [
             "Global"
-          ]
+          ],
+          "x-settings-offers": "voice_model"
         },
         "transcription_model": {
           "default": null,
@@ -15691,7 +17043,8 @@
           "x-input-label": "Transcription model",
           "x-settings-levels": [
             "Global"
-          ]
+          ],
+          "x-settings-offers": "voice_model"
         }
       },
       "type": "object",
@@ -19168,6 +20521,18 @@
     "attachment_list": {
       "$ref": "#/$defs/AttachmentListResponse"
     },
+    "browser_page_input": {
+      "$ref": "#/$defs/BrowserPageInputRequest"
+    },
+    "browser_page_view": {
+      "$ref": "#/$defs/BrowserPageView"
+    },
+    "browser_page_view_query": {
+      "$ref": "#/$defs/BrowserPageViewQuery"
+    },
+    "browser_pages": {
+      "$ref": "#/$defs/BrowserPageListResponse"
+    },
     "change_secret_request": {
       "$ref": "#/$defs/ChangeSecretRequest"
     },
@@ -19186,8 +20551,14 @@
     "channel_status_list": {
       "$ref": "#/$defs/ChannelStatusListResponse"
     },
+    "check_model_request": {
+      "$ref": "#/$defs/CheckModelRequest"
+    },
     "client_event": {
       "$ref": "#/$defs/ClientEvent"
+    },
+    "close_browser_page": {
+      "$ref": "#/$defs/CloseBrowserPageRequest"
     },
     "conversation": {
       "$ref": "#/$defs/ConversationResponse"
@@ -19339,6 +20710,9 @@
     "message_response": {
       "$ref": "#/$defs/MessageResponse"
     },
+    "model_check": {
+      "$ref": "#/$defs/ModelCheckResponse"
+    },
     "model_discovery": {
       "$ref": "#/$defs/ModelDiscoveryResponse"
     },
@@ -19347,6 +20721,9 @@
     },
     "move_surface_module_request": {
       "$ref": "#/$defs/MoveSurfaceModuleRequest"
+    },
+    "open_browser_page": {
+      "$ref": "#/$defs/OpenBrowserPageRequest"
     },
     "orientation_find": {
       "$ref": "#/$defs/OrientationFindResponse"
@@ -19512,6 +20889,9 @@
     },
     "settings_change": {
       "$ref": "#/$defs/SettingsChangeRequest"
+    },
+    "settings_choices": {
+      "$ref": "#/$defs/SettingsChoicesResponse"
     },
     "skill_list_query": {
       "$ref": "#/$defs/SkillListQuery"
@@ -19793,8 +21173,15 @@
     "turn_graph_diff",
     "save_settings",
     "settings_change",
+    "settings_choices",
     "security_settings",
     "remembered_answers",
+    "browser_pages",
+    "open_browser_page",
+    "browser_page_view_query",
+    "browser_page_view",
+    "browser_page_input",
+    "close_browser_page",
     "pending_questions",
     "answer_pending_question",
     "pending_question_answer",
@@ -19813,6 +21200,8 @@
     "save_security_settings",
     "model_discovery_query",
     "model_discovery",
+    "check_model_request",
+    "model_check",
     "workflow_capabilities",
     "provider_capabilities_request",
     "provider_capabilities",

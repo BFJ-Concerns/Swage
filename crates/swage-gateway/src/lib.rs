@@ -78,6 +78,7 @@ pub mod material;
 pub mod memory;
 pub mod memory_curation;
 pub mod model_calls;
+mod old_servers;
 pub mod onboarding;
 pub mod operator;
 pub mod page_token;

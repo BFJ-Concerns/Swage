@@ -39,7 +39,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     title: "Tools and safety",
     pages: [
-      { tab: "tools", title: "Tools", summary: "Web search, the tools agents are offered, how long a question waits, and what a turn is given." },
+      { tab: "tools", title: "Tools", summary: "Web search, the tools agents are offered, how long a question waits, what a turn is given, and old servers Swage may connect to." },
       { tab: "security", title: "Security", summary: "The sandbox, and what an agent must ask before doing." },
       { tab: "logins", title: "Logins", summary: "The passwords, codes and keys Swage keeps for you, and which agents may use each." },
       { tab: "recovery", title: "Recovery", summary: "Exports of this install's records, for restoring it elsewhere." },

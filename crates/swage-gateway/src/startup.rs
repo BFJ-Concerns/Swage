@@ -123,6 +123,7 @@ pub async fn run_gateway(
             .await
             .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
         init_logging(&config);
+        crate::old_servers::allow_configured(&config);
         launch.reading_store();
         let prepared = swage_storage::SqliteStorage::prepare_in_data_root(
             &db_path,
@@ -733,15 +734,20 @@ async fn run_admitted(
         )
     };
     let browser_idle_handle = {
-        let browser_runtime = Arc::clone(&state.browser_runtime);
+        let state = state.clone();
         crate::background_loop::spawn_periodic_loop(
             std::time::Duration::from_secs(30),
             background_shutdown.clone(),
             "browser idle sweep failed",
             move || {
-                let browser_runtime = Arc::clone(&browser_runtime);
+                let state = state.clone();
                 async move {
-                    browser_runtime.sweep_idle().await;
+                    crate::handlers::browser_pages::close_unseen_pages(
+                        &state,
+                        std::time::Instant::now(),
+                    )
+                    .await;
+                    state.browser_runtime.sweep_idle().await;
                     Ok(())
                 }
             },
@@ -756,6 +762,8 @@ async fn run_admitted(
         startup_keys,
         background_shutdown.clone(),
     );
+
+    state.model_checks.start();
 
     // Step 12: Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
@@ -772,6 +780,7 @@ async fn run_admitted(
             _ = state_for_shutdown.shutdown_signal.cancelled() => false,
         };
         background_for_shutdown.cancel();
+        state_for_shutdown.model_checks.stop();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
         if signalled {
             state_for_shutdown.shutdown_signal.cancel();
@@ -789,6 +798,7 @@ async fn run_admitted(
     if let Err(error) = model_listing_handle.await {
         warn!(%error, "background model listing loop did not shut down cleanly");
     }
+    state.model_checks.drained().await;
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;
 
@@ -1095,7 +1105,7 @@ pub(crate) fn voice_endpoint_chosen_by(
 }
 
 /// Whether `protocol` speaks OpenAI's audio API.
-fn serves_audio(protocol: &swage_config::Protocol) -> bool {
+pub(crate) fn serves_audio(protocol: &swage_config::Protocol) -> bool {
     matches!(
         protocol,
         swage_config::Protocol::OpenAi
@@ -1211,10 +1221,35 @@ fn log_level_to_directive(level: &LogLevel) -> &'static str {
 ///
 /// Accepts an explicit override rather than reading the env directly so that
 /// unit tests can exercise the logic without mutating process environment.
+///
+/// Whatever is asked for, the browser's connection never logs what passes
+/// over it: the libraries that carry it do so below `info`, a password typed
+/// on a page among it.
 fn build_log_filter(config_level: &LogLevel, override_directive: Option<&str>) -> EnvFilter {
-    override_directive
+    const CARRIES_WHAT_IS_TYPED: [&str; 3] = ["chromiumoxide", "tungstenite", "tokio_tungstenite"];
+    // A directive for part of one of them would outweigh the one added below.
+    let override_directive = override_directive.map(|directives| {
+        directives
+            .split(',')
+            .filter(|directive| {
+                !CARRIES_WHAT_IS_TYPED
+                    .iter()
+                    .any(|target| directive.trim_start().starts_with(target))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let filter = override_directive
+        .filter(|directives| !directives.is_empty())
         .and_then(|d| EnvFilter::try_new(d).ok())
-        .unwrap_or_else(|| EnvFilter::new(log_level_to_directive(config_level)))
+        .unwrap_or_else(|| EnvFilter::new(log_level_to_directive(config_level)));
+    CARRIES_WHAT_IS_TYPED.iter().fold(filter, |filter, target| {
+        filter.add_directive(
+            format!("{target}=info")
+                .parse()
+                .expect("a log directive naming a crate"),
+        )
+    })
 }
 
 fn select_log_override<'a>(
@@ -1850,6 +1885,15 @@ pub(crate) async fn selected_model_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
+    let found = Box::pin(crate::settings::model_check::before_use(
+        state,
+        config,
+        &config.models.default,
+        None,
+    ))
+    .await
+    .map(Box::new);
+    let config = found.as_deref().unwrap_or(config);
     let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
     let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
@@ -1954,6 +1998,42 @@ pub(crate) async fn pinned_completion_provider(
     config: &swage_config::ResolvedConfig,
     route: swage_config::ProviderRoute<'_>,
 ) -> Result<Arc<dyn swage_provider::LlmProvider>, swage_core::ProviderError> {
+    let found = Box::pin(crate::settings::model_check::before_use(
+        state,
+        config,
+        route.model_key,
+        None,
+    ))
+    .await
+    .map(Box::new);
+    let config = found.as_deref().unwrap_or(config);
+    let route = swage_config::ProviderRoute {
+        model: config
+            .models
+            .entries
+            .get(route.model_key)
+            .unwrap_or(route.model),
+        ..route
+    };
+    let provider = unretried_provider(state, config, route, |provider| provider).await?;
+    Ok(build_provider_chain(
+        vec![provider],
+        swage_provider::retry::RetryConfig::default(),
+        &state.storage,
+        &state.secret_manager,
+    ))
+}
+
+/// The recorded adapter for `route`, sending each request once, with the
+/// adapter's configuration as `adjusted`: what a completion adapter is
+/// built from, and all a check of a model needs, which reads a failure as
+/// an answer and never repeats a request to be rid of one.
+pub(crate) async fn unretried_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    route: swage_config::ProviderRoute<'_>,
+    adjusted: impl FnOnce(swage_provider::ProviderConfig) -> swage_provider::ProviderConfig,
+) -> Result<Box<dyn swage_provider::LlmProvider>, swage_core::ProviderError> {
     use swage_core::ProviderError;
 
     if route.endpoint.protocol.runs_installed_program() {
@@ -1977,13 +2057,15 @@ pub(crate) async fn pinned_completion_provider(
         provider_config.plaintext_credential_verdict(route.endpoint.plaintext_credentials),
     )
     .await;
-    let provider = recorded_completion_adapter(
+    Ok(recorded_completion_adapter(
         route,
         judgement.map(|()| {
-            provider_config.with_call_wrapper(swage_provider::endpoint_reach::around_calls(
-                config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
-                state.provider_call_wrapper(),
-            ))
+            adjusted(provider_config).with_call_wrapper(
+                swage_provider::endpoint_reach::around_calls(
+                    config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
+                    state.provider_call_wrapper(),
+                ),
+            )
         }),
         &state.secret_manager,
         &state.storage,
@@ -1991,13 +2073,7 @@ pub(crate) async fn pinned_completion_provider(
         config,
         Some(&limits),
     )
-    .await;
-    Ok(build_provider_chain(
-        vec![provider],
-        swage_provider::retry::RetryConfig::default(),
-        &state.storage,
-        &state.secret_manager,
-    ))
+    .await)
 }
 
 fn runtime_serves_selected_route(
@@ -2081,8 +2157,11 @@ fn runtime_serves_route(
 /// What a catalogue entry's provider is built with beyond its connection
 /// and upstream model id. Two entries may share both and still differ
 /// here, so an entry reuses another's provider only when these agree.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct EntryServing {
+    /// The protocol the entry's requests are made in, which on an `openai`
+    /// provider can differ between two of its models.
+    protocol: swage_config::Protocol,
     /// Translations resolve per-model settings by the selected catalogue key.
     adapter_model_key: Option<String>,
     reasoning_replay: Option<swage_config::ReasoningReplay>,
@@ -2104,6 +2183,7 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
+            protocol: model.served_over(&provider.protocol),
             adapter_model_key: (provider.protocol == swage_config::Protocol::Plugin)
                 .then(|| key.to_owned()),
             reasoning_replay: model.declared_reasoning_replay(),
@@ -2379,6 +2459,7 @@ async fn recorded_completion_adapter(
             model_key,
             config.provider_endpoint_chosen_by(provider_id, endpoint),
             endpoint,
+            &serving.protocol,
             provider_config
                 .with_provider_id(provider_id)
                 .with_reasoning_replay(serving.reasoning_replay)
@@ -2426,8 +2507,8 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
-/// The adapter for `endpoint`'s protocol, serving the catalogue model
-/// `model_key`. A `plugin` entry resolves its adapter from the gateway's
+/// The adapter for `protocol`, which serves the catalogue model `model_key`
+/// on `endpoint` ([`swage_config::ModelEndpointConfig::served_over`]). A `plugin` entry resolves its adapter from the gateway's
 /// installed functions when a round starts, and translates under the
 /// settings saved for that key, handed no granted secret where an agent
 /// chose the endpoint's address (`address_chosen_by`).
@@ -2435,12 +2516,13 @@ fn concrete_provider(
     model_key: &str,
     address_chosen_by: swage_config::EndpointChosenBy,
     endpoint: &swage_config::ProviderEndpointConfig,
+    protocol: &swage_config::Protocol,
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
     limits: Option<Arc<swage_provider::anthropic::StatedOutputLimits>>,
 ) -> Box<dyn swage_provider::LlmProvider> {
-    match endpoint.protocol {
+    match protocol {
         swage_config::Protocol::Anthropic => {
             let provider =
                 swage_provider::anthropic::AnthropicProvider::from_config(provider_config);
@@ -2450,19 +2532,15 @@ fn concrete_provider(
             })
         }
         swage_config::Protocol::OpenAi => {
-            let cache = swage_provider::ChatPromptCache::for_endpoint(
-                &endpoint.protocol,
-                &provider_config.base_url,
-            );
+            let cache =
+                swage_provider::ChatPromptCache::for_endpoint(protocol, &provider_config.base_url);
             Box::new(swage_provider::openai::OpenAiProvider::from_config(
                 provider_config.with_chat_prompt_cache(cache),
             ))
         }
         swage_config::Protocol::OpenRouter => {
-            let cache = swage_provider::ChatPromptCache::for_endpoint(
-                &endpoint.protocol,
-                &provider_config.base_url,
-            );
+            let cache =
+                swage_provider::ChatPromptCache::for_endpoint(protocol, &provider_config.base_url);
             Box::new(swage_provider::openai::OpenAiProvider::from_config(
                 provider_config
                     .with_own_reasoning_switch(true)
@@ -3517,6 +3595,33 @@ mod tests {
         );
     }
 
+    // What a person types on a page passes through these libraries, which
+    // write it out at the levels held back here.
+    #[test]
+    fn no_log_level_writes_what_passes_to_the_browser() {
+        for filter in [
+            build_log_filter(&LogLevel::Trace, None),
+            build_log_filter(&LogLevel::Info, Some("trace")),
+            build_log_filter(
+                &LogLevel::Info,
+                Some("info,chromiumoxide::handler=trace,tungstenite=debug"),
+            ),
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    !tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::DEBUG)
+                );
+                assert!(!tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE));
+                assert!(!tracing::enabled!(target: "tungstenite::protocol", tracing::Level::DEBUG));
+                assert!(tracing::enabled!(target: "chromiumoxide::handler", tracing::Level::WARN));
+            });
+        }
+    }
+
     // An unparseable override should fall back to the config level.
     #[test]
     fn build_log_filter_falls_back_on_invalid_override() {
@@ -3607,6 +3712,7 @@ mod tests {
                             command: None,
                             state_dir: None,
                             plaintext_credentials: Default::default(),
+                            api: None,
                         },
                     ),
                     (
@@ -3622,6 +3728,7 @@ mod tests {
                             command: None,
                             state_dir: None,
                             plaintext_credentials: Default::default(),
+                            api: None,
                         },
                     ),
                 ]
@@ -3737,6 +3844,7 @@ mod tests {
                         command: None,
                         state_dir: None,
                         plaintext_credentials: Default::default(),
+                        api: None,
                     },
                 )]
                 .into_iter()
@@ -3842,6 +3950,7 @@ mod tests {
             command: None,
             state_dir: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = model("provider", "test-model");
         let telegram = TelegramChannelConfig {
@@ -3936,6 +4045,7 @@ mod tests {
                             command: None,
                             state_dir: None,
                             plaintext_credentials: Default::default(),
+                            api: None,
                         },
                     ),
                     (
@@ -3951,6 +4061,7 @@ mod tests {
                             command: None,
                             state_dir: None,
                             plaintext_credentials: Default::default(),
+                            api: None,
                         },
                     ),
                 ]
@@ -3985,9 +4096,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         }
     }
 
@@ -4003,6 +4116,7 @@ mod tests {
             command: None,
             state_dir: None,
             plaintext_credentials: Default::default(),
+            api: None,
         }
     }
 
@@ -5537,9 +5651,11 @@ mod tests {
                 default_effort: None,
                 capabilities: swage_config::ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
 
@@ -5607,6 +5723,7 @@ mod tests {
             command: None,
             state_dir: None,
             plaintext_credentials: Default::default(),
+            api: None,
         };
         let model = swage_config::ModelEndpointConfig {
             provider_id: "anthropic".into(),
@@ -5617,9 +5734,11 @@ mod tests {
             default_effort: None,
             capabilities: swage_config::ModelCapabilitiesConfig::default(),
             listed: Default::default(),
+            checked: Default::default(),
             missing_from_listing: false,
             offered: true,
             from_listing: false,
+            served_api: None,
         };
 
         let config = resolve_provider_config(

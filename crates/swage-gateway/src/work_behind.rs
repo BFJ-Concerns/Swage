@@ -56,7 +56,8 @@ const MAX_SESSIONS: usize = 64;
 pub(crate) struct HeldBy {
     pub session: Uuid,
     /// The preset it had as the work was recorded, which counts once the
-    /// session is deleted. `None` where 0.1.0 recorded the work.
+    /// session is deleted. `None` where 0.2.0 or an earlier release
+    /// recorded the work.
     pub preset: Option<PermissionPreset>,
 }
 
@@ -93,8 +94,9 @@ impl Behind {
         }
     }
 
-    /// The sessions whose presets hold this work. 0.1.0 recorded none, and
-    /// what it recorded is held by the session nearest to it.
+    /// The sessions whose presets hold this work. 0.2.0 and the
+    /// releases before it recorded none, and what they recorded is held by
+    /// the session nearest to it.
     pub(crate) fn held_by(&self) -> Vec<HeldBy> {
         match self.sessions.first() {
             Some(session) if self.held_by.is_empty() => vec![HeldBy {

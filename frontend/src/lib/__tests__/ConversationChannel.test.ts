@@ -29,6 +29,7 @@ vi.mock("../protocol/client", async (importOriginal) => ({
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
   listLoginRequests: async () => ({ requests: [] }),
+  openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
 
 // The delete question reads the schedules to name those that run in the
@@ -487,6 +488,15 @@ describe("ConversationChannel session header controls", () => {
     flushSync(() => buttonWithText("Add a login…")!.click());
     expect(document.querySelector('[role="dialog"][aria-label="Add a login"]')).not.toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
+  });
+
+  it("leads to the session's browser page from its actions", async () => {
+    const onNavigate = vi.fn();
+    const store = makeConversationStore([], null);
+    component = mountChannel(store, undefined, { onNavigate });
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Use its browser yourself")!.click());
+    await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
   });
 
   it("opens the record of the session's model calls from the session actions", () => {

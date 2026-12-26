@@ -103,6 +103,16 @@ fn typescript_bindings_are_regenerated() {
     client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
+    client::browser_page::BrowserPageListResponse::export_all(&cfg).expect("export browser pages");
+    client::browser_page::OpenBrowserPageRequest::export_all(&cfg)
+        .expect("export opening a browser page");
+    client::browser_page::BrowserPageViewQuery::export_all(&cfg)
+        .expect("export browser page view query");
+    client::browser_page::BrowserPageView::export_all(&cfg).expect("export browser page view");
+    client::browser_page::BrowserPageInputRequest::export_all(&cfg)
+        .expect("export browser page input");
+    client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
+        .expect("export closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
@@ -207,6 +217,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
+    client::settings_choices::SettingsChoicesResponse::export_all(&cfg)
+        .expect("export settings choices");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
     client::settings::SettingsChangeRequest::export_all(&cfg).expect("export settings change");
@@ -214,6 +226,8 @@ fn typescript_bindings_are_regenerated() {
     client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
         .expect("export workflow capabilities");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
+    client::settings::CheckModelRequest::export_all(&cfg).expect("export model check request");
+    client::settings::ModelCheckResponse::export_all(&cfg).expect("export model check");
     client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
         .expect("export provider capabilities request");
     client::settings::ProviderCapabilitiesResponse::export_all(&cfg)

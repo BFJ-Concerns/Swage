@@ -3,6 +3,7 @@
 
 pub mod access;
 pub mod approval;
+pub mod browser_page;
 pub mod channel;
 pub mod context;
 pub mod conversation;
@@ -28,6 +29,7 @@ pub mod schedule;
 pub mod security_settings;
 pub mod settings;
 pub mod settings_change;
+pub mod settings_choices;
 pub mod settings_labels;
 pub mod settings_section;
 pub mod skill;
@@ -162,8 +164,15 @@ pub struct ClientSurface {
     turn_graph_diff: turn_graph::TurnGraphDiff,
     save_settings: settings::SaveSettingsRequest,
     settings_change: settings::SettingsChangeRequest,
+    settings_choices: settings_choices::SettingsChoicesResponse,
     security_settings: security_settings::SecuritySettingsResponse,
     remembered_answers: question::RememberedAnswerListResponse,
+    browser_pages: browser_page::BrowserPageListResponse,
+    open_browser_page: browser_page::OpenBrowserPageRequest,
+    browser_page_view_query: browser_page::BrowserPageViewQuery,
+    browser_page_view: browser_page::BrowserPageView,
+    browser_page_input: browser_page::BrowserPageInputRequest,
+    close_browser_page: browser_page::CloseBrowserPageRequest,
     pending_questions: crate::hosting::ApprovalListResponse,
     answer_pending_question: crate::hosting::ApprovalDecisionRequest,
     pending_question_answer: crate::hosting::ApprovalDecisionResponse,
@@ -182,6 +191,8 @@ pub struct ClientSurface {
     save_security_settings: security_settings::SaveSecuritySettingsRequest,
     model_discovery_query: settings::ModelDiscoveryQuery,
     model_discovery: settings::ModelDiscoveryResponse,
+    check_model_request: settings::CheckModelRequest,
+    model_check: settings::ModelCheckResponse,
     workflow_capabilities: host::WorkflowCapabilitiesResponse,
     provider_capabilities_request: settings::ProviderCapabilitiesRequest,
     provider_capabilities: settings::ProviderCapabilitiesResponse,

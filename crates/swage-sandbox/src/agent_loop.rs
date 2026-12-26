@@ -381,7 +381,9 @@ pub async fn run_sandboxed_command(args: Vec<std::ffi::OsString>) -> Result<i32,
         command.envs(bridge.environment());
     }
     // Without a sandbox's process namespace nothing else would end the
-    // program with the governor that whoever started it holds.
+    // program with the governor that whoever started it holds. Linux sends
+    // this as the thread that started the program ends: here the governor's
+    // main thread, which its caller blocks on this function.
     #[cfg(target_os = "linux")]
     // Safety: prctl is async-signal-safe; this runs between fork and exec in
     // the child process.

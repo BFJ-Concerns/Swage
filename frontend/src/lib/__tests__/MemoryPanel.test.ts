@@ -146,7 +146,7 @@ describe("MemoryPanel", () => {
     const links = memoryPageBody("general/profile")!.querySelectorAll("a");
     expect(links).toHaveLength(1);
     expect(links[0]?.textContent).toBe("I label beds north to south.");
-    expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677#message-12");
+    expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677?branch=main#message-12");
   });
 
   it("links and labels two sources at the same position on different threads", async () => {
@@ -176,7 +176,7 @@ describe("MemoryPanel", () => {
       "I take Fridays off.", "I take Mondays off.",
     ]));
     expect(links().map(link => link.getAttribute("href"))).toEqual([
-      `/conversations/${conversationId}#message-12`,
+      `/conversations/${conversationId}?branch=main#message-12`,
       `/conversations/${conversationId}?branch=${branchId}#branch-${branchId}-message-12`,
     ]);
   });
