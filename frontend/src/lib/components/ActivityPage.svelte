@@ -10,17 +10,18 @@
   import { cancelWorkflowRun } from "../api/workflow-runs";
   import { stopConversationTurn } from "../api/conversations";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
-  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction } from "../api/operator";
+  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction, stopScheduleScript } from "../api/operator";
   import { channelName } from "../channel-names";
   import { messagePreview } from "../message-preview";
   import { takeSessionPage } from "../browser-page";
   import { allowLabel, refuseLabel } from "../question-words";
   import { conversationPath, type ModelCallsAddress } from "../router";
-  import { momentWords, scriptTrouble } from "../schedule-words";
+  import { momentWords, scheduleName, scriptRunning, scriptTrouble } from "../schedule-words";
   import { relativeTime } from "../utils/relative-time";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
   import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
+  import type { Schedule } from "../protocol/Schedule";
   import type { OperatorOverview } from "../types";
   import ActivityRecord from "./ActivityRecord.svelte";
   import Icon from "./Icon.svelte";
@@ -60,7 +61,8 @@
   const settled = $derived((overview?.sessions ?? []).filter((session) => !session.has_running_turn));
   const activeRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "running") ?? []);
   const parkedRuns = $derived(overview?.workflow_runs.filter((run) => run.state === "parked") ?? []);
-  const runningCount = $derived(running.length + activeRuns.length);
+  const scripts = $derived((overview?.schedules.schedules ?? []).filter(scriptRunning));
+  const runningCount = $derived(running.length + activeRuns.length + scripts.length);
   const sessionsById = $derived(new Map(overview?.sessions.map((session) => [session.id, session])));
 
   // A slow read must not overwrite a later one.
@@ -206,18 +208,40 @@
         link: "Channels",
       });
     }
-    const stuck = overview.schedules.schedules.filter((schedule) => schedule.status !== "completed" && scriptTrouble(schedule) !== null);
-    if (stuck.length > 0) {
-      const name = messagePreview(stuck[0].message);
+    const tellOfSchedules = (stuck: Schedule[], one: (name: string) => string, many: string): void => {
+      if (stuck.length === 0) return;
       found.push({
-        words: stuck.length === 1
-          ? `The script for the schedule “${name.length > 80 ? `${name.slice(0, 79).trimEnd()}…` : name}” is failing.`
-          : `The scripts for ${stuck.length} schedules are failing.`,
+        words: stuck.length === 1 ? one(scheduleName(stuck[0], 80)) : `${stuck.length} ${many}`,
         href: "/schedules",
         link: "Schedules",
       });
-    }
+    };
+    const { schedules } = overview.schedules;
+    tellOfSchedules(
+      schedules.filter((schedule) => schedule.agent_missing),
+      (name) => `The schedule “${name}” does not run, because its agent has been deleted.`,
+      "schedules do not run, because their agents have been deleted.",
+    );
+    tellOfSchedules(
+      schedules.filter((schedule) => scriptTrouble(schedule) !== null),
+      (name) => `The script for the schedule “${name}” is failing.`,
+      "schedules have a script that is failing.",
+    );
+    tellOfSchedules(
+      schedules.filter((schedule) => schedule.undelivered),
+      (name) => `What the schedule “${name}” last sent did not arrive.`,
+      "schedules last sent something that did not arrive.",
+    );
     return found;
+  });
+
+  // What the gateway is working on now, in one line.
+  const workingLine = $derived.by(() => {
+    const turns = overview?.gateway.active_turn_count ?? 0;
+    return [
+      turns > 0 ? count(turns, "turn") : null,
+      scripts.length > 0 ? count(scripts.length, "script") : null,
+    ].filter(Boolean).join(" and ") || "Nothing";
   });
 
   const scheduleLine = $derived.by(() => {
@@ -338,14 +362,14 @@
       <p class="gateway">
         <StatusBadge register={health.register} label={health.words} />
         <span>
-          {overview.gateway.active_turn_count === 0 ? "Nothing" : count(overview.gateway.active_turn_count, "turn")} running ·
+          {workingLine} running ·
           {count(overview.gateway.active_connection_count, "window")} open
         </span>
       </p>
       {#if overview.gateway.shutdown_requested}
         <p class="notice warning" role="status"><span>The gateway is shutting down.</span></p>
       {/if}
-      {#each troubles as trouble (trouble.href)}
+      {#each troubles as trouble (trouble.words)}
         <p class="notice warning">
           <span>{trouble.words}</span>
           <a href={trouble.href} onclick={follow}>{trouble.link}</a>
@@ -406,6 +430,23 @@
           <ul class="ruled-list">
             {#each activeRuns as run (run.id)}
               {@render workflowRow(run)}
+            {/each}
+            {#each scripts as schedule (schedule.id)}
+              <li class="row">
+                <div class="row-text">
+                  <a class="row-title" href="/schedules" onclick={follow}>{scheduleName(schedule)}</a>
+                  <p class="row-meta"><span>Script of a schedule</span></p>
+                </div>
+                <StatusBadge register="in-motion" label="Running" />
+                <button
+                  type="button"
+                  class="btn small"
+                  disabled={actionBusy(`script-${schedule.id}`)}
+                  onclick={() => runAction(`script-${schedule.id}`, () => stopScheduleScript(schedule.id))}
+                >
+                  <Icon name="stop" /><span>Stop the script</span>
+                </button>
+              </li>
             {/each}
             {#each running as session (session.id)}
               <li class="row">

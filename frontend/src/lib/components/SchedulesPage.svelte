@@ -4,6 +4,8 @@
   runs did.
 -->
 <script lang="ts">
+  import DOMPurify from "dompurify";
+  import { Marked } from "marked";
   import { onMount } from "svelte";
   import "./settings/controls.css";
   import Icon from "./Icon.svelte";
@@ -15,20 +17,26 @@
     listSchedules,
     pauseSchedule,
     resumeSchedule,
+    sendScheduleRunAgain,
     stopScheduleScript,
     triggerSchedule,
     updateSchedule,
   } from "../api/operator";
   import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
+  import { listChannelLinks } from "../api/channels";
   import { listRecentSessions } from "../api/sessions";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
+  import { LINKED_BY_CODE } from "../channel-names";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { originLabel } from "../session-origin-label";
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
+    agentMissingWords,
     atItsScript,
+    deliveryWords,
+    destinationWords,
     INTERVAL_UNITS,
     intervalParts,
     intervalText,
@@ -38,15 +46,21 @@
     runNowWords,
     runStateWords,
     runTriggerWords,
+    scheduleDestinations,
+    scheduleName,
     scheduleRegister,
     scheduleStatusWords,
+    scriptRunning,
     scriptRunWords,
     scriptTrouble,
     scriptWords,
     scriptWrote,
+    undeliveredWords,
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
+  import type { DeliveryRoutingRequest } from "../protocol/DeliveryRoutingRequest";
+  import type { DeliveryTarget } from "../protocol/DeliveryTarget";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { GateConfig } from "../protocol/GateConfig";
   import type { RecentSession } from "../protocol/RecentSession";
@@ -192,6 +206,14 @@
     });
   }
 
+  function sendAgain(schedule: Schedule, runId: string): Promise<void> {
+    return act(schedule, async () => {
+      await sendScheduleRunAgain(schedule.id, runId);
+      if (openRunsId === schedule.id) await readRuns(schedule.id);
+      return "Sent again, and this time it arrived.";
+    });
+  }
+
   function setPaused(schedule: Schedule, paused: boolean): Promise<void> {
     return act(schedule, async () => {
       await (paused ? pauseSchedule(schedule.id) : resumeSchedule(schedule.id));
@@ -237,6 +259,17 @@
     return session.policy === "fresh"
       ? `A new session each time, in ${topicName(session.topic_id)}, as ${agentName(session.agent_id, session.topic_id)}`
       : "Continues a session";
+  }
+
+  function destinationsWords(schedule: Schedule): string {
+    return scheduleDestinations(schedule).map(destinationWords).join(", ") || "Nowhere; it is kept with its runs";
+  }
+
+  // An agent writes its reply in Markdown. The reply may quote anything, so
+  // what it renders to is sanitised.
+  const replyMarkdown = new Marked({ async: false });
+  function renderReply(text: string): string {
+    return DOMPurify.sanitize(replyMarkdown.parse(text) as string);
   }
 
   function gateWords(gate: GateConfig): string {
@@ -286,6 +319,19 @@
   // One workspace-relative path to a line: what the check reads before deciding.
   let gateFiles = $state("");
 
+  // The chats linked to Swage that a message can be sent to.
+  let linkedChats = $state<DeliveryTarget[]>([]);
+  let linksError = $state<string | null>(null);
+  // Where the schedule being changed already sends, so that a destination
+  // which is no linked chat stays unless the person takes it off.
+  let keptTargets = $state<DeliveryTarget[]>([]);
+  // The chosen destinations, by `targetKey`.
+  let chosenTargets = $state<string[]>([]);
+  let webAddress = $state("");
+  const offeredTargets = $derived(
+    [...new Map([...keptTargets, ...linkedChats].map((target) => [targetKey(target), target])).entries()],
+  );
+
   let sessions = $state<RecentSession[]>([]);
   let sessionsError = $state<string | null>(null);
 
@@ -313,6 +359,27 @@
     }
     return () => { current = false; };
   });
+
+  /** The same for two descriptions of one destination, however their fields are ordered. */
+  function targetKey(target: DeliveryTarget): string {
+    if (target.kind === "channel") return JSON.stringify([target.kind, target.integration, target.account, target.conversation]);
+    if (target.kind === "surface") return JSON.stringify([target.kind, target.surface_id]);
+    if (target.kind === "webhook") return JSON.stringify([target.kind, target.url]);
+    return JSON.stringify([target.kind]);
+  }
+
+  async function loadLinkedChats(): Promise<void> {
+    try {
+      const links = await listChannelLinks();
+      linkedChats = links.flatMap(({ integration, account, conversation }) => {
+        const known = LINKED_BY_CODE.find((candidate) => candidate === integration);
+        return known ? [{ kind: "channel" as const, integration: known, account, conversation }] : [];
+      });
+      linksError = null;
+    } catch (err) {
+      linksError = reasonFrom(err, "The linked chats could not be read.");
+    }
+  }
 
   let sessionGeneration = 0;
   async function loadSessions(): Promise<void> {
@@ -378,6 +445,18 @@
     scriptLimit = script?.timeout_secs ?? null;
   }
 
+  function fillDestinations(schedule: Schedule | null): void {
+    const targets = schedule ? scheduleDestinations(schedule) : [];
+    const web = targets.find((target) => target.kind === "webhook");
+    webAddress = web?.url ?? "";
+    keptTargets = targets.filter((target) => target !== web);
+    chosenTargets = keptTargets.map(targetKey);
+  }
+
+  function destinationFields(): string {
+    return JSON.stringify([chosenTargets.toSorted(), webAddress.trim()]);
+  }
+
   function timingFields(): string {
     if (kind === "interval") return intervalText(everyCount, everyUnit);
     if (kind === "cron") return cron.trim();
@@ -395,6 +474,7 @@
   let initialTiming = "";
   let initialGate = "";
   let initialScript = "";
+  let initialDestinations = "";
 
   function openForm(schedule: Schedule | null): void {
     editing = schedule;
@@ -402,6 +482,8 @@
     message = schedule?.message ?? "";
     fillGate(schedule?.gate);
     fillScript(schedule?.script);
+    fillDestinations(schedule);
+    void loadLinkedChats();
     if (schedule) {
       const spec = schedule.spec;
       kind = spec.kind;
@@ -422,6 +504,7 @@
     initialTiming = timingFields();
     initialGate = gateFields();
     initialScript = scriptFields();
+    initialDestinations = destinationFields();
     formOpen = true;
     // The form opens above the list, which may be scrolled out of sight.
     queueMicrotask(() => {
@@ -487,6 +570,26 @@
     return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
   }
 
+  function routingFromForm(): DeliveryRoutingRequest | null {
+    const targets = offeredTargets.filter(([key]) => chosenTargets.includes(key)).map(([, target]) => target);
+    const address = webAddress.trim();
+    if (address) {
+      if (!URL.canParse(address) || !/^https?:$/.test(new URL(address).protocol)) {
+        throw new Error("Give the web address in full, starting with https:// or http://, or leave it empty.");
+      }
+      targets.push({ kind: "webhook", url: address });
+    }
+    if (!editing && targets.length === 0) return null;
+    const before = editing?.routing;
+    const logged = !before || before.store_local_output || before.explicit_targets?.some(({ kind }) => kind === "local_storage");
+    return {
+      deliver_to_origin: false,
+      explicit_targets: targets,
+      // Something has to take the output, so one sent nowhere is logged.
+      store_local_output: targets.length === 0 || Boolean(logged),
+    };
+  }
+
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     formError = null;
@@ -512,6 +615,7 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
+        if (destinationFields() !== initialDestinations) patch.routing = routingFromForm();
         if (Object.keys(patch).length === 0) {
           closeForm();
           return;
@@ -520,7 +624,7 @@
         notice = "Schedule changed.";
       } else {
         const created = await createSchedule({
-          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
+          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: routingFromForm(), gate: gateFromForm(),
           script: scriptFromForm(),
         });
         notice = created.next_run_at
@@ -536,6 +640,12 @@
     }
   }
 </script>
+
+{#snippet sendAgainControl(schedule: Schedule, runId: string)}
+  <button type="button" class="btn small" onclick={() => sendAgain(schedule, runId)} disabled={busyId === schedule.id}>
+    <Icon name="retry" /><span>Send again</span>
+  </button>
+{/snippet}
 
 {#snippet stopControl(schedule: Schedule)}
   <button type="button" class="btn small" onclick={() => stopScript(schedule)} disabled={busyId === schedule.id}>
@@ -699,7 +809,7 @@
                 <code>{'{"wakeAgent": false}'}</code> and the agent is not woken.
               </p>
             {:else}
-              <p class="setting-note">What the script writes is sent as it stands and no model is called. If it writes nothing, nothing is sent.</p>
+              <p class="setting-note">What the script writes is sent as it stands and no model is called. If it writes nothing, or ends with the line <code>{'{"wakeAgent": false}'}</code>, nothing is sent.</p>
             {/if}
             <p class="setting-note">A script that ends with an error or runs out of time is reported as failed, never taken for nothing to do.</p>
             <label class="under">
@@ -744,6 +854,30 @@
         </div>
       {/if}
 
+      <div class="setting">
+        <span class="setting-text" id="schedule-destinations">
+          Where its output goes
+          <small>Every run’s output is kept on this page. Choose where else to send it.</small>
+        </span>
+        <div class="setting-control stack" role="group" aria-labelledby="schedule-destinations">
+          {#each offeredTargets as [key, target] (key)}
+            <label class="choice"><input type="checkbox" value={key} bind:group={chosenTargets} /> {destinationWords(target)}</label>
+          {/each}
+          {#if linksError}
+            <p class="setting-error" role="alert">{linksError}</p>
+          {:else if linkedChats.length === 0}
+            <p class="setting-note">
+              No chat is linked to Swage. <a href="/settings/channels" onclick={follow}>Link one</a> to have the output sent to it.
+            </p>
+          {/if}
+          <label class="under">
+            <span>Web address</span>
+            <input class="input" type="text" inputmode="url" bind:value={webAddress} placeholder="https://example.com/hook" spellcheck="false" />
+            <small>Swage posts the output there. Leave it empty to post nothing.</small>
+          </label>
+        </div>
+      </div>
+
       {#if formError}
         <p class="notice error" role="alert"><span>{formError}</span></p>
       {/if}
@@ -772,14 +906,24 @@
         {@const runs = runsById[schedule.id] ?? []}
         {@const lastScript = schedule.last_script_run}
         {@const trouble = scriptTrouble(schedule)}
+        {@const name = scheduleName(schedule)}
+        {@const agentMissing = agentMissingWords(schedule)}
+        {@const undelivered = undeliveredWords(schedule)}
         <li class="schedule">
           <div class="schedule-top">
-            <p class="instruction">{schedule.message}</p>
+            <p class="instruction">{name}</p>
             <StatusBadge
               register={reported ? runRegister(reported) : scheduleRegister(schedule)}
               label={reported ? runStateWords(reported) : scheduleStatusWords(schedule)}
             />
           </div>
+
+          {#if name !== schedule.message.trim()}
+            <details>
+              <summary>Read the whole instruction</summary>
+              <p class="whole-instruction">{schedule.message}</p>
+            </details>
+          {/if}
 
           <dl class="schedule-facts">
             <div><dt>When</dt><dd>{whenWords(schedule.spec)}</dd></div>
@@ -799,7 +943,7 @@
                 <dt>Script last ran</dt>
                 <dd class="with-control">
                   {lastScript ? scriptRunWords(lastScript) : "Not yet"}
-                  {#if lastScript && !lastScript.result}
+                  {#if scriptRunning(schedule)}
                     {@render stopControl(schedule)}
                   {/if}
                 </dd>
@@ -808,6 +952,7 @@
             {#if schedule.gate}
               <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
             {/if}
+            <div><dt>Output goes to</dt><dd>{destinationsWords(schedule)}</dd></div>
             {#if schedule.status === "active" && schedule.next_run_at}
               <div><dt>Next run</dt><dd>{momentWords(schedule.next_run_at)}</dd></div>
             {/if}
@@ -820,6 +965,15 @@
             </div>
           </dl>
 
+          {#if agentMissing}
+            <p class="notice error" role="note"><span>{agentMissing}</span></p>
+          {/if}
+          {#if undelivered && schedule.undelivered}
+            <p class="notice error" role="note">
+              <span>{undelivered}</span>
+              {@render sendAgainControl(schedule, schedule.undelivered.run_id)}
+            </p>
+          {/if}
           {#if trouble}
             <p class="notice error" role="note"><span>The script failed. {trouble}</span></p>
           {/if}
@@ -882,9 +1036,10 @@
             </p>
           {/if}
           {#if openRunsId === schedule.id}
-            <ol class="runs" aria-label={`Runs of “${schedule.message}”, newest first`}>
+            <ol class="runs" aria-label={`Runs of “${name}”, newest first`}>
               {#each runs as run (run.id)}
-                {@const outcome = runOutcomeWords(run)}
+                {@const reply = run.state === "completed" || run.state === "failed" ? (run.output_text ?? "").trim() : ""}
+                {@const outcome = run.state === "completed" ? "" : runOutcomeWords(run)}
                 <li class="run">
                   <div class="run-head">
                     <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
@@ -903,10 +1058,24 @@
                   {#if outcome}
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
-                  {#if run.script?.result === "wake_agent"}
+                  {#if reply && run.script?.script.then === "deliver_output"}
+                    <p class="run-outcome">{reply}</p>
+                  {:else if reply}
+                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                    <div class="run-reply prose-tables">{@html renderReply(reply)}</div>
+                  {/if}
+                  {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
+                    {#if delivery.target.kind !== "local_storage" || delivery.status === "failed"}
+                      <p class="run-check" class:failed={delivery.status === "failed"}>{deliveryWords(delivery)}</p>
+                    {/if}
+                  {/each}
+                  {#if run.deliveries?.some(({ status }) => status === "failed")}
+                    <div>{@render sendAgainControl(schedule, run.id)}</div>
+                  {/if}
+                  {#if run.script?.result === "wake_agent" && run.session_id}
                     <p class="run-check">The script ran first and handed on to the agent.</p>
                   {/if}
-                  {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== outcome.trim()}
+                  {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== reply}
                     <details>
                       <summary>What the script wrote</summary>
                       <pre>{scriptWrote(run.script)}</pre>
@@ -995,6 +1164,14 @@
     max-width: 24rem;
   }
 
+  .choice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
   .under small {
     color: var(--ink-mute);
   }
@@ -1047,6 +1224,16 @@
     font-size: var(--font-body-md);
     font-weight: 500;
     line-height: 1.45;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .whole-instruction {
+    max-width: var(--measure);
+    margin-top: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    line-height: 1.5;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
   }
@@ -1182,5 +1369,34 @@
   .run-check {
     color: var(--ink-mute);
     font-size: var(--font-label-md);
+  }
+
+  .run-check.failed {
+    color: var(--error);
+  }
+
+  .run-reply {
+    max-width: var(--measure);
+    color: var(--ink-soft);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .run-reply :global(> * + *) {
+    margin-top: var(--space-2);
+  }
+
+  .run-reply :global(:is(h1, h2, h3, h4)) {
+    color: var(--ink);
+    font-size: var(--font-body-md);
+    font-weight: 600;
+  }
+
+  .run-reply :global(:is(ul, ol)) {
+    padding-left: var(--space-5);
+  }
+
+  .run-reply :global(code) {
+    font-family: var(--font-mono);
   }
 </style>

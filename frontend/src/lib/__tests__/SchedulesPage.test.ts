@@ -7,7 +7,9 @@ import SchedulesPage from "../components/SchedulesPage.svelte";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
+import * as channelsApi from "../api/channels";
 import * as sessionsApi from "../api/sessions";
+import type { ChannelLinkResponse } from "../protocol/ChannelLinkResponse";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
@@ -39,6 +41,7 @@ vi.mock("../api/operator", () => ({
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
   stopScheduleScript: vi.fn(),
+  sendScheduleRunAgain: vi.fn(),
   fetchScheduleRuns: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
@@ -46,6 +49,10 @@ vi.mock("../api/operator", () => ({
 
 vi.mock("../api/agent-definitions", () => ({
   listEffectiveAgentDefinitions: vi.fn(),
+}));
+
+vi.mock("../api/channels", () => ({
+  listChannelLinks: vi.fn(),
 }));
 
 vi.mock("../api/sessions", () => ({
@@ -142,6 +149,18 @@ const RUN: ScheduleRun = {
   completed_at: "2026-01-01T00:30:05Z",
 };
 
+const LINK: ChannelLinkResponse = {
+  integration: "telegram",
+  account: "bot",
+  conversation: "42",
+  topic_id: "topic-1",
+  agent_id: "gateway",
+  linked_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const TELEGRAM = { kind: "channel", integration: "telegram", account: "bot", conversation: "42" } as const;
+
 const EMPTY_RUN: ScheduleRun = {
   ...RUN,
   id: "run-empty",
@@ -162,6 +181,8 @@ describe("SchedulesPage", () => {
     vi.mocked(operatorApi.resumeSchedule).mockResolvedValue(undefined);
     vi.mocked(operatorApi.updateSchedule).mockResolvedValue(undefined);
     vi.mocked(operatorApi.deleteSchedule).mockResolvedValue(undefined);
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockResolvedValue(undefined);
+    vi.mocked(channelsApi.listChannelLinks).mockResolvedValue([LINK]);
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
       makeAgentDefinition("gateway", "built_in"),
     ]);
@@ -886,7 +907,7 @@ describe("SchedulesPage", () => {
     const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop the script");
     expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
     vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
-      list(stopped, { state: "failed", error_message: "You stopped the script before it finished." });
+      list(stopped, { state: "stopped", error_message: "You stopped the script before it finished." });
     });
     controls()[1].click();
     await flushUi();
@@ -899,6 +920,162 @@ describe("SchedulesPage", () => {
     expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);
     expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, was stopped before it finished`);
     expect(item.querySelector(".notice.error")).toBeNull();
+  });
+
+  it("sends a new schedule's output to the linked chat and web address chosen for it", async () => {
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render();
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Report the disk.");
+    fieldLabelled("Telegram · 42").click();
+    setFieldValue(fieldLabelled("Web address"), "hooks.example.com");
+    await flushUi();
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Give the web address in full");
+
+    setFieldValue(fieldLabelled("Web address"), "https://hooks.example.com/in");
+    buttonContaining("Make the schedule").click();
+    await flushUi();
+    expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0].routing).toEqual({
+      deliver_to_origin: false,
+      explicit_targets: [TELEGRAM, { kind: "webhook", url: "https://hooks.example.com/in" }],
+      store_local_output: true,
+    });
+  });
+
+  it("shows where a schedule's output goes, and changes that alone", async () => {
+    const surface = { kind: "surface", surface_id: "surface-1" } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false } }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Output goes to")).toBe("Telegram · 42, a surface in the session it continues");
+
+    buttonIn(item, "Change")!.click();
+    await flushUi();
+    const chat = fieldLabelled("Telegram · 42") as HTMLInputElement;
+    expect(chat.checked).toBe(true);
+    chat.click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
+    });
+  });
+
+  it("says how to link a chat where none is linked", async () => {
+    vi.mocked(channelsApi.listChannelLinks).mockResolvedValue([]);
+    render();
+    await flushUi();
+    expect(fact(scheduleItem(SCHEDULE.message), "Output goes to")).toBe("Nowhere; it is kept with its runs");
+    buttonContaining("New schedule").click();
+    await flushUi();
+    expect(document.querySelector('form a[href="/settings/channels"]')?.textContent).toBe("Link one");
+  });
+
+  it("says that output did not arrive, on the schedule and its run, and sends it again", async () => {
+    const missed = { target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
+    });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed] }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(item.querySelector(".notice.error")?.textContent).toContain("What it last sent did not reach Telegram · 42");
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    const run = item.querySelector("ol li")!;
+    expect(run.textContent).toContain("Could not be sent to Telegram · 42: Telegram could not be reached.");
+    // What was to be sent is still there to read.
+    expect(run.textContent).toContain("did the thing");
+
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, deliveries: [{ target: TELEGRAM, status: "sent", at: RUN.created_at }] }],
+      });
+    });
+    buttonIn(run, "Send again")!.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id);
+    expect(item.querySelector(".notice.error")).toBeNull();
+    expect(item.querySelector("ol li")?.textContent).toContain("Sent to Telegram · 42");
+    expect(buttonIn(item, "Send again")).toBeUndefined();
+  });
+
+  it("says that a schedule's agent was deleted and what to do", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, agent_missing: true }] });
+    render();
+    await flushUi();
+    expect(scheduleItem(SCHEDULE.message).querySelector(".notice.error")?.textContent).toContain(
+      "The agent this schedule runs as, “gateway”, has been deleted",
+    );
+  });
+
+  it("heads a schedule by the opening of a long instruction, with the whole a click away", async () => {
+    const long = `Read the inbox folder. ${"Summarise each new message in a line. ".repeat(10)}`.trim();
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, message: long }] });
+    render();
+    await flushUi();
+    const item = scheduleItem("Read the inbox folder.");
+    expect(item.querySelector(".instruction")?.textContent?.length).toBeLessThanOrEqual(120);
+    expect(item.querySelector("details .whole-instruction")?.textContent).toBe(long);
+  });
+
+  it("formats an agent's reply and leaves a script's output as it was written", async () => {
+    const script = { command: "./report.sh", then: "deliver_output" } as const;
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        {
+          ...RUN, id: "run-script", session_id: null, output_text: "**2** files",
+          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "**2** files", errors: "" },
+        },
+        { ...RUN, id: "run-agent", output_text: "**Three** items <img src=x onerror=alert(1)>" },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    const [agentRun, scriptRun] = item.querySelectorAll("ol li.run");
+    expect(agentRun.querySelector("strong")?.textContent).toBe("Three");
+    expect(agentRun.querySelector("[onerror]")).toBeNull();
+    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("**2** files");
+  });
+
+  it("does not say a run woke the agent where the check turned it down", async () => {
+    const script = { command: "./check.sh", then: "wake_agent" } as const;
+    const woke: ScriptRun = {
+      script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "wake_agent", exit_code: 0, output: "", errors: "",
+    };
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        {
+          ...RUN, id: "run-skipped", state: "skipped", skip_reason: "gate", session_id: null, output_text: null, script: woke,
+          gate: { model: "cheap", verdict: "skip", reasoning: "Nothing new." },
+        },
+        { ...RUN, id: "run-woke", script: woke },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show its runs")!.click();
+    await flushUi();
+    const [wokeRun, skippedRun] = item.querySelectorAll("ol li.run");
+    expect(wokeRun.textContent).toContain("handed on to the agent");
+    expect(skippedRun.textContent).not.toContain("handed on to the agent");
   });
 
   it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {

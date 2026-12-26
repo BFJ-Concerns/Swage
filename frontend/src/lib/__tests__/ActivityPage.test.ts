@@ -26,6 +26,7 @@ vi.mock("../api/operator", () => ({
   rejectPendingAction: vi.fn(),
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
+  stopScheduleScript: vi.fn(),
   triggerSchedule: vi.fn(),
 }));
 
@@ -569,6 +570,60 @@ describe("ActivityPage", () => {
       entry.textContent?.includes("The script for the schedule “Watch the inbox.” is failing."),
     );
     expect(notice?.querySelector("a")?.getAttribute("href")).toBe("/schedules");
+  });
+
+  it("names a finished one-off whose script failed, a schedule without its agent and one whose output did not arrive", async () => {
+    const script = { command: "./check.sh", then: "wake_agent" } as const;
+    const target = { kind: "channel", integration: "telegram", account: "bot", conversation: "42" } as const;
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValueOnce(
+      makeOverview({ schedules: { schedules: [
+        makeSchedule({
+          id: "once", message: "Move the files.", status: "completed", script,
+          last_script_run: {
+            script, started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T00:00:01Z",
+            result: "failed", exit_code: 2, output: "", errors: "", problem: "It ended with exit status 2.",
+          },
+        }),
+        makeSchedule({ id: "gone", message: "Read the news.", agent_missing: true }),
+        makeSchedule({
+          id: "unsent", message: "Report the disk.",
+          undelivered: { run_id: "run-1", deliveries: [{ target, status: "failed", at: "2026-01-01T00:00:00Z" }] },
+        }),
+      ] } }),
+    );
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    const notices = [...document.querySelectorAll(".notice.warning")].map((entry) => entry.textContent);
+    for (const words of [
+      "The script for the schedule “Move the files.” is failing.",
+      "The schedule “Read the news.” does not run, because its agent has been deleted.",
+      "What the schedule “Report the disk.” last sent did not arrive.",
+    ]) {
+      expect(notices.some((notice) => notice?.includes(words))).toBe(true);
+    }
+  });
+
+  it("lists a schedule's running script, counts it and stops it", async () => {
+    const script = { command: "./long.sh", then: "deliver_output" } as const;
+    const overview = makeOverview({ sessions: [], workflow_runs: [], schedules: { schedules: [
+      makeSchedule({
+        message: "Report the disk.", script,
+        last_script_run: { script, started_at: "2026-01-01T00:00:00Z", output: "", errors: "" },
+      }),
+    ] } });
+    overview.gateway.active_turn_count = 0;
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+    component = mount(ActivityPage, { target: document.body });
+    await settleUi();
+
+    expect(document.querySelector(".gateway")?.textContent).toContain("1 script running");
+    const section = sectionHeaded("Running");
+    expect(section.textContent).toContain("Report the disk.");
+    expect(section.textContent).not.toContain("Nothing is running.");
+    flushSync(() => buttonNamed("Stop the script", section)!.click());
+    await settleUi();
+    expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith("schedule-1");
   });
 
   it("says why the activity could not be read and reads it again on request", async () => {
