@@ -667,8 +667,8 @@
     const open = conversationStore.activeConversation;
     if (deletingSessions.has(id)) return;
     if (open?.id === id && open.topic_id && deletingTopics.has(open.topic_id)) return;
-    // One out of view may belong to the topic being deleted here: that
-    // deletion clears what is kept for every session it finds gone.
+    // One out of view may belong to the topic being deleted here, and its
+    // words go with it. What is kept is looked for again once that is done.
     if (open?.id !== id && deletingTopics.size > 0) return;
     const inViewHere = open?.id === id || currentRoute.conversationId === id;
     let rescuedCount = 0;
@@ -721,43 +721,49 @@
     deletingTopics.add(topicId);
     let answer;
     try {
+      // Asked before the topic goes: afterwards the gateway can say that a
+      // session is gone, and not whether it went with this topic.
+      const holdingUnsent = await sessionsHoldingUnsent(topicId);
       answer = await topicStore.deleteTopic(topicId);
-      const forgotten = new Set<string>();
       const clearDeleted = (id: string) => {
-        if (forgotten.has(id)) return;
-        forgotten.add(id);
         forgetSession(id);
         discardDraft(id);
       };
-      for (const id of answer.conversations_stopped) clearDeleted(id);
+      const deleted = new Set([...answer.conversations_stopped, ...holdingUnsent]);
       if (scopeLoadedFor === topicId) {
-        for (const summary of conversationStore.conversations) clearDeleted(summary.id);
+        for (const summary of conversationStore.conversations) deleted.add(summary.id);
       }
       const open = conversationStore.activeConversation;
-      if (open?.topic_id === topicId) {
-        clearDeleted(open.id);
+      if (open?.topic_id === topicId) deleted.add(open.id);
+      for (const id of deleted) clearDeleted(id);
+      if (open && deleted.has(open.id)) {
         scopeGeneration += 1;
         connectionStore.deselect?.();
         conversationStore.clearActiveConversation();
       }
-      // Idle sessions in the deleted topic may also hold kept sends or drafts:
-      // check any remaining kept conversations so no notice points to a gone session.
-      const candidates = new Set<string>([
-        ...streamingStore.keptConversationIds(),
-        ...draftConversationIds(),
-      ]);
-      await Promise.all([...candidates].filter((id) => !forgotten.has(id)).map(async (id) => {
-        try {
-          await getConversation(id);
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 404) clearDeleted(id);
-        }
-      }));
     } finally {
       deletingTopics.delete(topicId);
+      // A session found gone meanwhile that was not the topic's was deleted
+      // somewhere else, and what was unsent in it is still the person's.
+      if (deletingTopics.size === 0) lookForWhatIsKept();
     }
     tellDeletionOutcome("topic", answer);
     await leaveDeletedScope(false);
+  }
+
+  // The sessions of a topic with a message or a draft kept here for them. One
+  // that cannot be read is left out: if it proves to be gone, its words move
+  // to the next session's box, where the person can clear them, and not away.
+  async function sessionsHoldingUnsent(topicId: string): Promise<string[]> {
+    const holding = new Set([...streamingStore.keptConversationIds(), ...draftConversationIds()]);
+    const inTopic = await Promise.all([...holding].map(async (id) => {
+      try {
+        return (await getConversation(id)).topic_id === topicId ? [id] : [];
+      } catch {
+        return [];
+      }
+    }));
+    return inTopic.flat();
   }
 
   async function deleteAndNavigate(id: string): Promise<void> {

@@ -1461,6 +1461,39 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.has(`sent:${clientId}`)).toBe(false);
     });
 
+    it("keeps the words of another session deleted elsewhere when a topic is deleted here", async () => {
+      const inOtherTopic = (id: string) => ({ ...detail(id), ...(id === "conv-3" ? { topic_id: "topic-2" } : {}) });
+      vi.mocked(getConversation).mockImplementation(async (id: string) => inOtherTopic(id));
+      onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id)); });
+      const shelf = await mountWith({
+        "draft-text:conv-2": "Half written in this topic",
+        "draft-text:conv-3": "Half written in another topic",
+      });
+      flushSync(() => document.querySelector<HTMLButtonElement>('button[title="Open this topic\'s settings"]')!.click());
+      await vi.waitFor(() => expect(button("Delete topic…")).toBeTruthy());
+      const answer = Promise.withResolvers<Awaited<ReturnType<typeof deleteTopic>>>();
+      vi.mocked(deleteTopic).mockReturnValueOnce(answer.promise);
+      flushSync(() => button("Delete topic…")!.click());
+      flushSync(() => button(`Delete ${topic.name}`)!.click());
+      await vi.waitFor(() => expect(deleteTopic).toHaveBeenCalled());
+
+      // While this topic goes, another tab deletes the session in the other one.
+      vi.mocked(getConversation).mockImplementation(async () => {
+        throw new ApiError(404, "not_found", "Conversation missing");
+      });
+      answer.resolve({
+        conversations_deleted: 2, conversations_stopped: [], workflow_runs_stopped: [],
+        folders_removed: [], folders_kept: [], schedules_deleted: [],
+      });
+
+      await vi.waitFor(() => expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      ));
+      expect(shelf.kept.get("draft-text:unstarted")).toBe("Half written in another topic");
+      expect(shelf.kept.has("draft-text:conv-2")).toBe(false);
+      expect(shelf.kept.has("draft-text:conv-3")).toBe(false);
+    });
+
     it("says of a message that did not go in another session, and opens that session", async () => {
       await mountWith({
         "sent:elsewhere": {
