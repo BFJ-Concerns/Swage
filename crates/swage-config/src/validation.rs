@@ -3255,6 +3255,22 @@ offered = false
     }
 
     #[test]
+    fn a_saved_google_default_remains_readable_when_only_zero_was_declared() {
+        use swage_core::{Effort, EffortCapability};
+        let problems = problems_for_default_effort(
+            crate::Protocol::Google,
+            "gemini-2.5-flash",
+            Effort::Minimal,
+            Some(EffortCapability::Budget {
+                min_tokens: 0,
+                max_tokens: 0,
+                can_disable: false,
+            }),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
     fn off_only_accepts_only_an_off_default() {
         use swage_core::{Effort, EffortCapability};
         for level in Effort::ALL {

@@ -12,7 +12,6 @@
   } = $props();
 
   const installed = $derived(["codex", "antigravity", "claude-subscription"].includes(protocol));
-  const canOfferOffOnly = $derived(!installed && protocol !== "google");
   const canSwitch = $derived(protocol === "plugin" || protocol === "openrouter" ||
     (protocol === "openai" && model.answers?.api?.answer !== "responses" &&
       !!(model.capabilities?.effort_parameters ?? model.listed?.effort_parameters)?.switch));
@@ -67,7 +66,7 @@
         <option value="none">No effort setting</option>
         {#if protocol !== "google"}<option value="levels">Named levels</option>{/if}
         {#if protocol === "google" || protocol === "plugin"}<option value="budget">Token budget</option>{/if}
-        {#if canOfferOffOnly}<option value="off_only">Off only</option>{/if}
+        {#if !installed}<option value="off_only">Off only</option>{/if}
         {#if canSwitch}<option value="switch">On or off</option>{/if}
       </select>
     </label>
@@ -81,7 +80,11 @@
     {:else if kind === "budget"}
       <label>Minimum tokens <input class="input" type="number" min="0" bind:value={minimum} /></label>
       <label>Maximum tokens <input class="input" type="number" min="0" bind:value={maximum} /></label>
-      {#if !draft}<small>Enter a whole number for each limit. The maximum must be at least the minimum.</small>{/if}
+      {#if !draft}
+        <small>Enter a whole number for each limit. The maximum must be at least the minimum.</small>
+      {:else if protocol === "google" && minimum === 0}
+        <small>Google uses zero tokens to switch reasoning off. Swage uses only positive budgets for reasoning levels.</small>
+      {/if}
     {:else if clearsDefault(kind)}
       <small>Applying this clears the saved default effort.</small>
     {/if}

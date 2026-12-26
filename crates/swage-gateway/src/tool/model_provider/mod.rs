@@ -604,6 +604,11 @@ mod tests {
             None,
             home.path().to_path_buf(),
         );
+        let fast_control = if protocol == "google" {
+            json!({"control":"budget", "min_tokens":1, "max_tokens":24576, "can_disable":true})
+        } else {
+            json!({"control":"levels", "levels":["low","medium","high"], "can_disable":false})
+        };
         let document = serde_json::from_value(json!({
             "default_provider": "local",
             "providers": {
@@ -612,7 +617,7 @@ mod tests {
             },
             "default_model": "local:fast",
             "models": {
-                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}},
+                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": fast_control}},
                 "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
                 "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}}
             },
@@ -646,6 +651,46 @@ mod tests {
             .into_iter()
             .filter(|event| event.entity_kind == NAME && event.metadata["source"] == NAME)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn google_budget_reports_the_positive_range_used_for_named_efforts() {
+        let (context, _, _, _home) = configured_session_on("google").await;
+        let update = |max_tokens| {
+            json!({
+                "action":"update","provider":"local","model":"local:plain",
+                "effort":{"control":"budget","min_tokens":0,"max_tokens":max_tokens,"can_disable":false},
+                "default_effort":"minimal"
+            })
+        };
+        assert!(
+            ModelProviderTool
+                .execute(update(0), &context)
+                .await
+                .is_err()
+        );
+        let changed = ModelProviderTool
+            .execute(update(24576), &context)
+            .await
+            .unwrap();
+        let listed = ModelProviderTool
+            .execute(json!({"action":"list"}), &context)
+            .await
+            .unwrap();
+        for row in [
+            &changed,
+            &listed["providers"]["local"]["models"]["local:plain"],
+        ] {
+            assert_eq!(row["capabilities"]["effort"]["min_tokens"], 0);
+            assert_eq!(row["effort"]["min_tokens"], 1);
+            assert_eq!(row["default_effort"], "minimal");
+            assert!(
+                !row["effort_levels"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("off"))
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

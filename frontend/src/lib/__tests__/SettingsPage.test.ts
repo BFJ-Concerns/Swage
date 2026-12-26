@@ -641,6 +641,32 @@ describe("SettingsPage", () => {
     expect(modelSetting("proxy:MixedCase-Model", "Prompt cache after an effort change")).toBeNull();
   });
 
+  it("explains Google's zero budget and keeps permission to turn reasoning off separate", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "google";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    choose(modelSetting(key, "Reasoning control"), "budget");
+    await flushUi();
+    const [minimum, maximum] = document.querySelectorAll<HTMLInputElement>('.effort-control input[type="number"]');
+    type(minimum, "0");
+    type(maximum, "24576");
+    await flushUi();
+    expect(document.body.textContent).toContain("Swage uses only positive budgets for reasoning levels.");
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.effort).toEqual({
+      control: "budget", min_tokens: 0, max_tokens: 24576, can_disable: false,
+    });
+  });
+
   it("offers only Off and the model default when the listing names no On mode", async () => {
     const settings = configuredProvider("stored");
     const key = "proxy:MixedCase-Model";

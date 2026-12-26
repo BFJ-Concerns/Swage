@@ -474,11 +474,16 @@ impl ModelEndpointConfig {
             return None;
         }
         let declared = self.capabilities.effort.clone()?;
-        Some(protocol.served_effort_capability(
-            &self.model_id,
-            Some(declared),
-            self.capabilities.effort_parameters.as_ref(),
-        ))
+        // Validate the owner's declaration independently of the provider's
+        // current budget floor. An existing default stays readable if that
+        // floor leaves no usable level. New defaults are checked on save.
+        Some(
+            if protocol.carries_effort(&declared, self.capabilities.effort_parameters.as_ref()) {
+                declared
+            } else {
+                swage_core::EffortCapability::None
+            },
+        )
     }
 
     /// The effort control a request on `protocol` carries for the model,
@@ -807,7 +812,7 @@ impl Protocol {
                 Self::Anthropic | Self::OpenAi | Self::OpenAiResponses | Self::OpenRouter,
                 EffortCapability::OffOnly,
             ) => true,
-            (Self::Google, EffortCapability::Budget { .. }) => true,
+            (Self::Google, EffortCapability::Budget { .. } | EffortCapability::OffOnly) => true,
             (
                 Self::Codex | Self::Antigravity | Self::ClaudeSubscription,
                 EffortCapability::Levels { can_disable, .. },

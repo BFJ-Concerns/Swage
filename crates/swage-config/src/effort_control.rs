@@ -39,6 +39,31 @@ impl Protocol {
         declared: Option<EffortCapability>,
         parameters: Option<&crate::EffortParameters>,
     ) -> EffortCapability {
+        // Google's zero is the disable command, never a reasoning level.
+        // Listings and saved ranges may include it. Keep the positive part
+        // for named efforts and let only can_disable offer Off.
+        if let (
+            Self::Google,
+            Some(EffortCapability::Budget {
+                min_tokens: 0,
+                max_tokens,
+                can_disable,
+            }),
+        ) = (self, &declared)
+        {
+            let min_tokens = google_budget_floor(model).unwrap_or(1);
+            return if min_tokens <= *max_tokens {
+                EffortCapability::Budget {
+                    min_tokens,
+                    max_tokens: *max_tokens,
+                    can_disable: *can_disable,
+                }
+            } else if *can_disable {
+                EffortCapability::OffOnly
+            } else {
+                EffortCapability::None
+            };
+        }
         match declared {
             Some(declared) if self.carries_effort(&declared, parameters) => Some(declared),
             Some(_) => None,
@@ -190,21 +215,50 @@ pub fn openai_model_effort_capability(model: &str) -> Option<EffortCapability> {
 /// zero through 24,576 tokens. The adapter vouches only for that family;
 /// catalogue declarations govern every other Google model.
 pub fn google_effort_capability(model: &str) -> Option<EffortCapability> {
+    Some(EffortCapability::Budget {
+        min_tokens: google_budget_floor(model)?,
+        max_tokens: 24_576,
+        can_disable: true,
+    })
+}
+
+fn google_budget_floor(model: &str) -> Option<u32> {
     let model = model.trim().to_ascii_lowercase();
     if model.starts_with("gemini-2.5-flash-lite") {
-        Some(EffortCapability::Budget {
-            min_tokens: 512,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
+        Some(512)
     } else if model.starts_with("gemini-2.5-flash") {
-        Some(EffortCapability::Budget {
-            min_tokens: 1,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
+        Some(1)
     } else {
         None
+    }
+}
+
+#[test]
+fn google_reserves_zero_for_off_in_listed_and_saved_budgets() {
+    use crate::ModelEndpointConfig;
+    for can_disable in [false, true] {
+        for max_tokens in [0, 1, 511, 512, 24576] {
+            let budget = EffortCapability::Budget {
+                min_tokens: 0,
+                max_tokens,
+                can_disable,
+            };
+            for own in [false, true] {
+                let mut row = ModelEndpointConfig {
+                    model_id: "gemini-2.5-flash-lite".into(),
+                    ..Default::default()
+                };
+                if own {
+                    row.capabilities.effort = Some(budget.clone());
+                } else {
+                    row.listed.effort = Some(budget.clone());
+                }
+                let choices = row.effort_choices(&Protocol::Google);
+                assert_eq!(choices.serves(Effort::Off), can_disable);
+                assert_eq!(choices.serves(Effort::Minimal), max_tokens >= 512);
+                assert_eq!(row.served_effort(&Protocol::Plugin), budget);
+            }
+        }
     }
 }
 
