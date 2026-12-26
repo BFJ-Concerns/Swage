@@ -3329,7 +3329,7 @@ describe("App", () => {
 
     setPath("/settings/topic/default/workspaces");
     component = mount(App, { target: document.body });
-    await waitForText("This folder is no longer at that path.");
+    await waitForText("This folder is no longer at this path.");
 
     const relinkInput = document.querySelector<HTMLInputElement>(
       'input[aria-label="Replacement path for Codebase, last at /missing/codebase"]',
@@ -3427,7 +3427,7 @@ describe("App", () => {
 
     expect(window.location.pathname).toBe("/settings/voice");
     expect(labelledControl("Transcription model")).not.toBeNull();
-    expect(document.body.textContent).toContain("OpenAI protocol");
+    expect(document.body.textContent).toContain("OpenAI-compatible provider");
   });
 
   // ---- Deletion -------------------------------------------------------------

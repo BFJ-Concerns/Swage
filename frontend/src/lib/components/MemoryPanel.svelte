@@ -171,7 +171,7 @@
       const position = Number(match[3]);
       if (position > 2_147_483_647) continue;
       parts.push({ text: body.slice(offset, match.index) }, {
-        text: "Open source conversation",
+        text: "Open source session",
         source: {
           conversationId: match[1]!.toLowerCase(),
           branchId: match[2]?.toLowerCase() ?? null,

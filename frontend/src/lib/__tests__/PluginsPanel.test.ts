@@ -431,7 +431,7 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="sealing details"]')).not.toBeNull());
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("sealed");
-    expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("provider-calls.toml");
+    expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("Provider call wrappers on the Providers page");
     expect(document.querySelector('[aria-label="sealing details"] [aria-label="Where the plugin is enabled"]')).toBeNull();
 
     const plainButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("plain"))!;
@@ -554,7 +554,7 @@ describe("PluginsPanel", () => {
     const toggle = document.querySelector<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]')!;
     toggle.checked = true;
     toggle.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("out-of-date outcomes"));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("stale status"));
     // Only the change's own answer carries revision 2.
     expect(document.querySelector('[aria-label="echo details"]')?.textContent).toContain("revision 2");
   });
@@ -807,7 +807,7 @@ describe("PluginsPanel", () => {
       return jsonResponse({ revision: 1, values: { helper: "web_search" } });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("could not be read"));
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
     await vi.waitFor(() => expect(notice()).toBeDefined());
     expect(notice()!.textContent).toContain("The gateway is restarting.");
     // Until the offer is read, nothing is said against the choice already saved.

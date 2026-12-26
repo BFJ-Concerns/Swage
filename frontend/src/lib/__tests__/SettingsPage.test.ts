@@ -1294,7 +1294,7 @@ describe("SettingsPage", () => {
     expect([...adapter.options].map((option) => option.value)).toEqual(["", "catalogue-provider/catalogue", "ledger-provider/ledger", "providers.archive"]);
     type(document.querySelector<HTMLInputElement>("#compatible-base-url")!, "http://127.0.0.1:9000/v1");
     buttonContaining("Add this provider").click(); await flushUi();
-    expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose the adapter that translates this endpoint's requests.");
+    expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose an adapter for this endpoint.");
     choose(adapter, "providers.archive");
     type(document.querySelector<HTMLInputElement>("#compatible-name")!, "Archive endpoint");
     await flushUi();
@@ -1508,12 +1508,12 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')).toBeNull();
-    const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("The installed plugins could not be listed"));
-    expect(note?.textContent).toContain("The installed plugins could not be listed, so plugin adapters are not offered.");
+    const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
+    expect(note?.textContent).toContain("Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable.");
     // Where the listing fails, what stands around provider calls is unknown,
     // and the page says so rather than show nothing there.
-    expect(note?.textContent).toContain("provider calls");
-    buttonNamed("Try again").click();
+    expect(note?.textContent).toContain("provider call wrappers");
+    buttonNamed("Reload").click();
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(2);
@@ -1717,8 +1717,8 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
 
-    expect(document.body.textContent).toContain("The installed plugins could not be listed");
-    buttonNamed("Try again").click();
+    expect(document.body.textContent).toContain("Could not load installed plugins");
+    buttonNamed("Reload").click();
     await flushUi();
     buttonContaining("Add provider").click();
     await flushUi();
@@ -1815,12 +1815,12 @@ describe("SettingsPage", () => {
     const adapter = () => document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!;
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue-provider/catalogue");
     expect(document.body.textContent).not.toContain("not installed");
-    expect(document.body.textContent).toContain("The installed plugins could not be listed");
+    expect(document.body.textContent).toContain("Could not load installed plugins");
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
-    buttonNamed("Try again").click();
+    buttonNamed("Reload").click();
     await flushUi();
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue — catalogue-provider");
-    expect(document.body.textContent).not.toContain("The installed plugins could not be listed");
+    expect(document.body.textContent).not.toContain("Could not load installed plugins");
   });
 
   it("replaces the provider's own stored key with a pasted one", async () => {
@@ -1903,7 +1903,7 @@ describe("SettingsPage", () => {
       // Until the saved keys can be read, nothing says whether a pasted key
       // would replace this provider's own or be stored beside one kept elsewhere.
       expect(input.disabled).toBe(true);
-      expect(document.body.textContent).toContain("The saved keys could not be read, so a key in use cannot be replaced until they can.");
+      expect(document.body.textContent).toContain("Could not load saved keys, so keys in use cannot be replaced until they load.");
       flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Use no key for Homelab proxy"]')!.click());
       await flushUi();
       expect(input.disabled).toBe(false);
@@ -1946,10 +1946,10 @@ describe("SettingsPage", () => {
     await openProvider();
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(input.disabled).toBe(true);
-    expect(document.body.textContent).toContain("The saved keys could not be read");
-    buttonNamed("Try again").click();
+    expect(document.body.textContent).toContain("Could not load saved keys");
+    buttonNamed("Reload").click();
     await flushUi();
-    expect(document.body.textContent).not.toContain("The saved keys could not be read");
+    expect(document.body.textContent).not.toContain("Could not load saved keys");
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.disabled).toBe(false);
   });
 
@@ -2062,7 +2062,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(document.querySelector(".listing-note")?.textContent).toBe("The provider's list of models could not be read: model discovery at https://proxy.example failed: the address did not answer");
+    expect(document.querySelector(".listing-note")?.textContent).toBe("Could not load models from this provider: model discovery at https://proxy.example failed: the address did not answer");
   });
 
   function nameField(key: string): HTMLInputElement {
@@ -2284,7 +2284,7 @@ describe("SettingsPage", () => {
     settings.default_model_automatic = true;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
-    expect(document.querySelector(".automatic-default")?.textContent).toBe("Swage picked this from the models on offer, and picks again if it stops being offered. Choose a model to make the choice yours.");
+    expect(document.querySelector(".automatic-default")?.textContent).toBe("Chosen automatically from available models. Select a model to keep your own choice.");
 
     choose(document.querySelector<HTMLSelectElement>("#default-model")!, settings.default_model);
     await waitForSaveCall();
@@ -2301,7 +2301,7 @@ describe("SettingsPage", () => {
     const light = document.querySelector<HTMLSelectElement>("#light-model")!;
     expect(light.labels[0]?.textContent).toBe("Light work model");
     expect(light.value).toBe("");
-    expect(light.selectedOptions[0].textContent).toBe("None: use the conversation's model");
+    expect(light.selectedOptions[0].textContent).toBe("None (use the session's model)");
 
     choose(light, settings.default_model);
     await waitForSaveCall();
@@ -2670,7 +2670,7 @@ describe("SettingsPage", () => {
     ] }] });
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
-    expect(document.body.textContent).toContain("There are no bundles.");
+    expect(document.body.textContent).toContain("No bundles yet.");
     addBundle("reading");
     // Found by what it does, by someone who does not know its name.
     pick("Add to Tools in reading", "web address");
@@ -3085,7 +3085,7 @@ describe("SettingsPage", () => {
 
     const added = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.codex;
     expect(added).toMatchObject({ protocol: "codex", command: "codex", base_url: null });
-    expect(document.body.textContent).toContain("This provider uses a ChatGPT sign-in in place of a key.");
+    expect(document.body.textContent).toContain("Uses a ChatGPT sign-in instead of an API key.");
     expect(document.querySelector('input[aria-label^="API key"]')).toBeNull();
   });
 
@@ -3914,8 +3914,8 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettingsChoices).mockRejectedValue(new Error("The gateway is restarting."));
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
-    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("could not be read"));
-    expect(notice()?.textContent).toContain("list nothing. A name can still be typed. The gateway is restarting.");
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
+    expect(notice()?.textContent).toContain("option lists show nothing. You can still type a name. The gateway is restarting.");
 
     type(finder("Judge model"), "local/typed");
     await waitForSaveCall();
@@ -4164,7 +4164,7 @@ describe("SettingsPage", () => {
     });
     await flushUi();
 
-    expect(document.body.textContent).toContain("OpenAI protocol");
+    expect(document.body.textContent).toContain("OpenAI-compatible provider");
     expect(document.body.textContent).not.toContain("Non-functional");
     const transcription = document.querySelector<HTMLInputElement>(
       'input[aria-label="Transcription model"]',

@@ -72,7 +72,7 @@
       {:else if schema.type === "array" && schema["x-settings-offers"]}
         <ChoiceList id={fieldId} {disabled} label={schema["x-input-label"] ?? schema.title}
           values={Array.isArray(value) ? value : []} choices={choicesOf(choices, schema["x-settings-offers"])} known={choices !== null}
-          allowOther emptyWords="Nothing is chosen." invalid={!!problem} describedBy={describedBy}
+          allowOther emptyWords="None selected." invalid={!!problem} describedBy={describedBy}
           onchange={(values) => change(control, values)}
         />
       {:else if schema.type === "array"}

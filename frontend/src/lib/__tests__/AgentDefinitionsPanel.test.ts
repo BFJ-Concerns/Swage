@@ -140,7 +140,7 @@ describe("AgentDefinitionsPanel", () => {
     if (!detail) throw new Error("Expected the first agent's configuration");
     expect(configurationFacts(detail)).toEqual([
       ["Instructions", "None"],
-      ["Model", "None of its own: the default model, or when delegated the conversation's"],
+      ["Model", "Default model (or the parent session's model when delegated)"],
       ["Tool permissions", "Installation default"],
       ["Skills", "None"],
       ["Output schema", "None"],

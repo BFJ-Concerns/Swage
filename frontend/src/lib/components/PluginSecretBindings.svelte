@@ -47,7 +47,7 @@
 {#if loading}
   <p role="status">Loading secrets…</p>
 {:else if inventoryError}
-  <p role="alert">{inventoryError} <button type="button" class="text-btn" onclick={loadInventory}>Try again</button></p>
+  <p role="alert">{inventoryError} <button type="button" class="text-btn" onclick={loadInventory}>Reload</button></p>
 {:else if canGrant && eligible.length === 0}
   <p>No secrets available to grant to this plugin.</p>
 {/if}

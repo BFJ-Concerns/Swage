@@ -205,7 +205,7 @@
         <span class="none" role="status">Loading…</span>
       {/if}
       {#if problem}
-        <p class="problem" role="alert">{problem} {#if !held}<button type="button" class="text-btn" onclick={() => void load()}>Try again</button>{/if}</p>
+        <p class="problem" role="alert">{problem} {#if !held}<button type="button" class="text-btn" onclick={() => void load()}>Reload</button>{/if}</p>
       {/if}
     </div>
   </div>

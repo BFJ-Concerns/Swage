@@ -136,7 +136,7 @@ describe("Devices settings", () => {
     expect(panel).not.toHaveTextContent("Loading devices…");
     expect(panel).not.toHaveTextContent("No devices attached");
     const retry = alert()!.querySelector("button")!;
-    expect(retry).toHaveAccessibleName("Try again");
+    expect(retry).toHaveAccessibleName("Reload");
     expect(retry).toBeEnabled();
     retry.click();
     expect(fetchOverview).toHaveBeenCalledTimes(2);

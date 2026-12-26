@@ -480,7 +480,7 @@
     {#if displayedError}
       <p class="notice error" role="alert">
         <span>{displayedError}</span>
-        <button type="button" class="text-btn" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Try again</button>
+        <button type="button" class="text-btn" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Reload</button>
       </p>
     {:else if isLoading}
       <p class="settings-empty" aria-live="polite">Loading topic settings…</p>
@@ -521,7 +521,7 @@
         <dl class="facts">
           <div>
             <dt>Model</dt>
-            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "No model is set"}</dd>
+            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "Configuration error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "None"}</dd>
           </div>
           <div><dt>Folders</dt><dd>{workspaces.length}</dd></div>
           <div><dt>Sessions</dt><dd>{sessionCount}</dd></div>
@@ -536,7 +536,7 @@
           {#if pendingDelete}
             <div class="row-actions">
               <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
-              <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
+              <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Cancel</button>
             </div>
           {:else}
             <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
@@ -727,7 +727,7 @@
         {#if sessionError}
           <p class="notice error" role="alert">
             <span>{sessionError}</span>
-            <button type="button" class="text-btn" onclick={() => { sessionRetry += 1; }}>Try again</button>
+            <button type="button" class="text-btn" onclick={() => { sessionRetry += 1; }}>Reload</button>
           </p>
         {:else if sessionListLoading}
           <p class="settings-empty" aria-live="polite">Loading sessions…</p>

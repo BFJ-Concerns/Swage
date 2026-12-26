@@ -46,7 +46,7 @@
   const tools = $derived(choicesOf(choices, "tool"));
   // What the allow list can hold beside a tool: everything, or a bundle.
   const allowChoices = $derived<SettingsChoice[]>([
-    { value: "*", description: "Every tool, but the few that are offered only where named.", group: "Everything" },
+    { value: "*", description: "All standard tools (excludes sensitive tools that must be named explicitly).", group: "Everything" },
     ...Object.entries(settings.tools.bundles).sort(([a], [b]) => a.localeCompare(b)).map(([name, held]) => ({
       value: name,
       description: held.length > 0 ? `Stands for ${held.join(", ")}.` : "Stands for no tool yet.",
@@ -70,7 +70,7 @@
 </script>
 
 {#snippet kindTimersNote(path: string)}
-  {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="setting-note kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}
+  {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="setting-note kind-timers">When blank, questions wait until answered, except {kindsKeepingTimers.join(", ")}, which keep their own timers from config.toml.</small>{/if}
 {/snippet}
 
 <section class="settings-group">
@@ -104,7 +104,7 @@
     <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security</a>.
   </p>
   <div class="setting">
-    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>The tools and bundles agents are offered. A * offers every tool but the few that change what Swage allows or act in your place, such as settings and channel. An agent gets one of those only where it is named here and, if the agent lists its own tools, there too.</small></div>
+    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small id={`${id}-allow-hint`}>Tools and bundles offered to agents. Use * for all standard tools. Sensitive tools that change permissions or act on your behalf (such as settings and channel) must be named explicitly here, and in the agent's own tool list if it has one.</small></div>
     <div class="setting-control">
       <ChoiceList id={`${id}-allow`} label={settingsLabels["tools.allow"]} values={settings.tools.allow} choices={allowChoices} known={choices !== null}
         allowOther emptyWords="Agents are offered no tool." addWords="Find a tool or bundle to offer…" describedBy={`${id}-allow-hint`}

@@ -92,7 +92,7 @@ function overviewValue(term: string): string | undefined {
     ?.nextElementSibling?.textContent?.trim();
 }
 
-const folderLabel = "Folder Browse for it on the machine the gateway runs on, or type its full path there.";
+const folderLabel = "Folder Browse or enter the full path on the gateway machine.";
 const writeAccessLabel = "Agents may change files in it";
 
 const topic: Topic = {
@@ -161,11 +161,8 @@ describe("TopicSettingsPage", () => {
     const group = Array.from(document.querySelectorAll("section"))
       .find((section) => section.querySelector("h2")?.textContent === "Delete this topic")!;
     const lead = group.querySelector(".settings-group-lead")!.textContent;
-    expect(lead).toContain("deletes its sessions and their surfaces, and stops any work running in them");
-    expect(lead).toContain("The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it.");
-    expect(lead).toContain("Schedules that run in this topic are deleted.");
-    expect(lead).toContain("Folders you attached stay as they are");
-    expect(lead).toContain("surfaces saved from the topic to the library are kept");
+    expect(lead).toContain("stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders");
+    expect(lead).toContain("Attached folders and surfaces saved to the library are kept.");
   });
 
   it("deletes the topic the way its owner gives, then leaves for another place", async () => {
@@ -355,7 +352,7 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     expect(document.body.textContent).toContain("Workspace load failed");
-    const retry = buttonNamed("Try again", document.querySelector('[role="alert"]')!);
+    const retry = buttonNamed("Reload", document.querySelector('[role="alert"]')!);
     let finish!: (value: Awaited<ReturnType<typeof topicsApi.listTopicWorkspaces>>) => void;
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     retry.click();
@@ -388,7 +385,7 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain("Refresh failed");
-    const retry = buttonNamed("Try again", document.querySelector('[role="alert"]')!);
+    const retry = buttonNamed("Reload", document.querySelector('[role="alert"]')!);
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce([]);
     retry.click();
     await flushUi();
@@ -523,8 +520,8 @@ describe("TopicSettingsPage", () => {
 
     expect(document.body.textContent).toContain("Source");
     expect(document.body.textContent).toContain("/work/source");
-    expect(document.body.textContent).toContain("Attaching a folder trusts it");
-    expect(document.body.textContent).toContain("Taking trust away takes the folder from them, files and instructions both");
+    expect(document.body.textContent).toContain("Attached folders are trusted by default");
+    expect(document.body.textContent).toContain("Untrusting a folder blocks access to both until you trust it again");
     const row = listItemNamed("Source");
     expect(buttonNamed("Stop trusting", row).disabled).toBe(false);
     expect(buttonNamed("Detach", row).disabled).toBe(false);
@@ -671,7 +668,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([replaced]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/elsewhere, which is not the folder you attached");
+    expect(listItemNamed("Source").textContent).toContain("This path now points to /srv/elsewhere, not the folder you attached");
     buttonNamed("Use this path", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/srv/elsewhere");
@@ -698,7 +695,7 @@ describe("TopicSettingsPage", () => {
     // Any change made on the page reads the folders again.
     buttonNamed("Stop trusting", listItemNamed("Source")).click();
     await flushUi();
-    expect(listItemNamed("Source").textContent).toContain("now leads to /srv/second");
+    expect(listItemNamed("Source").textContent).toContain("This path now points to /srv/second");
     expect(place("Source").value).toBe("/srv/second");
     expect(place("Notes").value).toBe("/work/typed");
     expect(listItemNamed("Source").textContent).toContain("Files there stay read-only.");
@@ -728,7 +725,7 @@ describe("TopicSettingsPage", () => {
     expect(surfacesApi.listLibrary).toHaveBeenCalledOnce();
     expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Library unavailable");
-    buttonNamed("Try again", document.querySelector('[role="alert"]')!).click();
+    buttonNamed("Reload", document.querySelector('[role="alert"]')!).click();
     await flushUi();
     expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(2);
     expect(document.querySelector('ul[aria-label="Surface library"] > li')?.textContent).toContain(entry.name);

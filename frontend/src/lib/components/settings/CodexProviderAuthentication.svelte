@@ -20,7 +20,7 @@
 </script>
 
 <div class="setting">
-  <div class="setting-text">ChatGPT account<small>This provider uses a ChatGPT sign-in in place of a key. Codex keeps the sign-in fresh.</small></div>
+  <div class="setting-text">ChatGPT account<small>Uses a ChatGPT sign-in instead of an API key. Codex refreshes the session automatically.</small></div>
   <div class="setting-control stack">
     {#if state?.status === "signed_in"}
       <div class="signed-in">
@@ -38,14 +38,14 @@
         <button type="button" class="btn small secondary" disabled={!saved} onclick={() => onbegin(providerId, "device_code")}>Use device code</button>
         <button type="button" class="btn small quiet secondary" disabled={!saved} onclick={() => oncheck(providerId)}>Check now</button>
       </div>
-      {#if !saved}<small class="setting-note">Sign-in opens once this provider has been saved, which takes a moment.</small>{/if}
+      {#if !saved}<small class="setting-note">Sign-in is available once this provider finishes saving.</small>{/if}
       {#if deviceCode}
         <div class="device-code-instruction">
           <span>Enter this code on the page that opened in your browser:</span>
           <div class="opt-row">
             <label><span class="sr-only">Device code</span><input class="input mono device-code" readonly value={deviceCode.code} /></label>
             <button type="button" class="btn small secondary" onclick={oncopy}>Copy code</button>
-            <a href={deviceCode.verificationUrl} target="_blank" rel="noreferrer">Open the page again</a>
+            <a href={deviceCode.verificationUrl} target="_blank" rel="noreferrer">Open page again</a>
           </div>
         </div>
       {/if}

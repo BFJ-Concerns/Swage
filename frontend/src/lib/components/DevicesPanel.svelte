@@ -46,7 +46,7 @@
 
 <section class="settings-group" aria-label="Attached devices">
   {#if error}
-    <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" disabled={reading} onclick={() => void load()}>Try again</button></div>
+    <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" disabled={reading} onclick={() => void load()}>Reload</button></div>
   {/if}
   {#if devices === null && !error}
     <p class="settings-empty">Loading devices…</p>

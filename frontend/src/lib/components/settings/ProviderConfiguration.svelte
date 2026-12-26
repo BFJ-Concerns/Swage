@@ -177,7 +177,7 @@
   // one kept elsewhere, which it leaves alone.
   const canPaste = $derived(!provider.api_key_secret_ref || !!selectedSecret || secretsReading === "read");
   const pasteGuidance = $derived(!canPaste
-    ? "A new key can be pasted once the saved keys have been read."
+    ? "A new key can be pasted once saved keys finish loading."
     : !provider.api_key_secret_ref && !provider.api_key_env
       ? "Paste the key from your provider's account."
       : replaceable || replaced
@@ -326,7 +326,7 @@
                 {#if hasKeyChoice}<button type="button" class="btn small quiet" aria-label={`Use no key for ${displayName}`} onclick={removeKey}>Use no key</button>{/if}
               </div>
             {/if}
-            {#if secretsError}<p class="setting-note" role="status">{secretsError} <button type="button" class="text-btn" onclick={onretrysecrets}>Try again</button></p>{/if}
+            {#if secretsError}<p class="setting-note" role="status">{secretsError} <button type="button" class="text-btn" onclick={onretrysecrets}>Reload</button></p>{/if}
           </div>
         </div>
         <details class="advanced" open={advancedSet || undefined}>
@@ -377,14 +377,14 @@
       {:else}
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
-      {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
+      {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}
           <p role="alert">Remove {displayName}? Its key reference and everything set on its {models.length} {models.length === 1 ? "model" : "models"} go with it.</p>
           <button type="button" class="btn small danger" aria-label={`Remove provider ${displayName}`} onclick={() => onremoveprovider(id)}>Remove provider</button>
-          <button type="button" class="btn small quiet" onclick={() => (confirmingRemoval = false)}>Keep it</button>
+          <button type="button" class="btn small quiet" onclick={() => (confirmingRemoval = false)}>Cancel</button>
         {:else}
           <button type="button" class="btn small danger provider-remove" onclick={() => (confirmingRemoval = true)}><Icon name="trash" /><span>Remove this provider…</span></button>
         {/if}

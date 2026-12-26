@@ -62,7 +62,7 @@
   {#if loading}
     <p class="settings-empty" role="status">Loading channels…</p>
   {:else if error}
-    <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" onclick={load}>Try again</button></div>
+    <div class="notice error" role="alert"><span>{error}</span><button type="button" class="btn small" onclick={load}>Reload</button></div>
   {:else}
     <section class="settings-group" aria-label="Channel statuses">
       <div class="settings-group-head">

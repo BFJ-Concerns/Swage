@@ -108,7 +108,7 @@
     } catch {
       if (request === secretsRequest) {
         secretsReading = "failed";
-        secretsError = "The saved keys could not be read, so a key in use cannot be replaced until they can.";
+        secretsError = "Could not load saved keys, so keys in use cannot be replaced until they load.";
       }
     }
   }
@@ -342,14 +342,14 @@
       error = null;
     } catch (err) {
       if (request === discoveryRequest && source === discoverySource(selectedProvider)) {
-        const reason = err instanceof Error ? err.message : "The provider's list of models could not be read.";
+        const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
         const wantsKey = err instanceof ApiError && err.is("provider_refused_key");
         // A refused key is said at the key's field, where a new one goes.
         if (wantsKey && hasKey(provider)) keyRefusedAt[selectedProvider] = source;
         // An address that wants a key and has none yet is a step not taken.
         else if (wantsKey) listingRefusal = "This address asks for a key. Enter the API key and this provider's models are listed here.";
         else if (hasKey(provider)) error = reason;
-        else listingRefusal = `The provider's list of models could not be read: ${reason}`;
+        else listingRefusal = `Could not load models from this provider: ${reason}`;
       }
     }
   }
@@ -382,7 +382,7 @@
       if (signInChecks.get(id) !== check) return;
       // What an installed program said before may no longer hold.
       if (installedProgram(provider.protocol)?.signInArguments) delete signInByProvider[id];
-      error = err instanceof Error ? err.message : "The provider's sign-in state could not be read.";
+      error = err instanceof Error ? err.message : "Could not load sign-in status.";
     }
   }
 
@@ -416,7 +416,7 @@
       signInByProvider[id] = { status: "signing_in", account: null };
       pollSignInState(id);
     } catch (err) {
-      error = err instanceof Error ? err.message : "The sign-in could not be started.";
+      error = err instanceof Error ? err.message : "Could not start sign-in.";
     }
   }
 
@@ -429,7 +429,7 @@
       signInByProvider[id] = await signOutProvider(id);
       deviceCode = null;
     } catch (err) {
-      error = err instanceof Error ? err.message : "The sign-out did not go through.";
+      error = err instanceof Error ? err.message : "Could not sign out.";
     }
   }
 
@@ -498,11 +498,11 @@
 
   function commitEndpointProvider(kind: ProviderKindDefinition, draft: EndpointDraft): string | null {
     if (kind.id === "Plugin" && !draft.adapter) {
-      return "Choose the adapter that translates this endpoint's requests.";
+      return "Choose an adapter for this endpoint.";
     }
     const baseUrl = draft.baseUrl.trim();
     if (!baseUrl) {
-      return "Enter the base URL, so Swage knows where to send requests.";
+      return "Enter a base URL.";
     }
     const urlError = providerBaseUrlError(baseUrl);
     if (urlError) return urlError;
@@ -538,7 +538,7 @@
   function addManualModel(providerId: string, value: string): string | null {
     const modelId = value.trim();
     if (!modelId) {
-      error = "Enter the model's id.";
+      error = "Enter a model ID.";
       return error;
     }
     const id = `${providerId}:${modelId}`;
@@ -628,7 +628,7 @@
     {/each}
     <ProviderCreation kinds={offeredKinds} {adapters} hasProviders={providerIds.length > 0} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
     {#if adapterListing === "failed"}
-      <p class="setting-note" role="status">The installed plugins could not be listed, so plugin adapters are not offered. Whether a plugin stands around provider calls is not known either. <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Try again</button></p>
+      <p class="setting-note" role="status">Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable. <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
     {/if}
   </section>
 

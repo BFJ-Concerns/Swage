@@ -606,8 +606,8 @@
 {#snippet choicesNotice()}
   {#if choicesProblem}
     <div class="notice warning" role="status">
-      <span>What this installation offers could not be read, so the fields that choose from it list {choices ? "what they last held" : "nothing"}. A name can still be typed. {choicesProblem}</span>
-      <button type="button" class="btn small" onclick={readChoices}>Try again</button>
+      <span>Could not load available options, so option lists show {choices ? "their last loaded values" : "nothing"}. You can still type a name. {choicesProblem}</span>
+      <button type="button" class="btn small" onclick={readChoices}>Reload</button>
     </div>
   {/if}
 {/snippet}

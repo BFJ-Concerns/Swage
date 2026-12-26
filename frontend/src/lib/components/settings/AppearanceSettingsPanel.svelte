@@ -61,7 +61,7 @@
     {
       key: "density",
       label: "Spacing",
-      help: "Compact fits more of a conversation on the screen.",
+      help: "Compact fits more of a session on screen.",
       options: [
         { value: "comfortable", label: "Comfortable" },
         { value: "compact", label: "Compact" },

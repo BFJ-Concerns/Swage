@@ -345,7 +345,7 @@
 
           {/if}
           {#if choicesProblem && choosesFromCatalogue(selected)}
-            <p class="notice warning" role="status"><span>What this installation offers could not be read, so the settings chosen from it list {choices ? "what they last held" : "nothing"}. {choicesProblem}</span><button type="button" class="btn small" onclick={readChoices}>Try again</button></p>
+            <p class="notice warning" role="status"><span>Could not load available options, so option lists show {choices ? "their last loaded values" : "nothing"}. {choicesProblem}</span><button type="button" class="btn small" onclick={readChoices}>Reload</button></p>
           {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
