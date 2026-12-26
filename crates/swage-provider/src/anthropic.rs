@@ -556,6 +556,8 @@ struct MessageStartPayload {
 
 #[derive(Deserialize)]
 struct MessageStartInfo {
+    #[serde(default)]
+    model: Option<String>,
     usage: Option<ApiUsage>,
 }
 
@@ -627,18 +629,21 @@ impl AnthropicStreamWitness {
         let event_type = event.event_type.as_deref();
         match event_type {
             Some("message_start") => {
-                if let Ok(payload) = serde_json::from_str::<MessageStartPayload>(&event.data)
-                    && let Some(usage) = payload.message.usage
-                {
-                    self.input_counts = [
-                        Some(usage.input_tokens),
-                        usage.cache_creation_input_tokens,
-                        usage.cache_read_input_tokens,
-                    ];
-                    self.hour_writes = usage
-                        .cache_creation
-                        .and_then(|creation| creation.ephemeral_1h_input_tokens);
-                    self.witness.usage = Some(self.usage(usage.output_tokens));
+                if let Ok(payload) = serde_json::from_str::<MessageStartPayload>(&event.data) {
+                    if let Some(model) = payload.message.model.filter(|model| !model.is_empty()) {
+                        self.witness.model = Some(model);
+                    }
+                    if let Some(usage) = payload.message.usage {
+                        self.input_counts = [
+                            Some(usage.input_tokens),
+                            usage.cache_creation_input_tokens,
+                            usage.cache_read_input_tokens,
+                        ];
+                        self.hour_writes = usage
+                            .cache_creation
+                            .and_then(|creation| creation.ephemeral_1h_input_tokens);
+                        self.witness.usage = Some(self.usage(usage.output_tokens));
+                    }
                 }
             }
             Some("content_block_start") => {

@@ -1583,6 +1583,7 @@ async fn provider_anomaly_fails_before_output_schema_retry() {
         StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-empty".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(TokenUsage::new(11, 0)),

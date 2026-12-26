@@ -182,6 +182,9 @@ struct CompletionAccount {
     cost: Option<f64>,
     error: Option<String>,
     interrupted: bool,
+    /// The caller's withdrawal token, captured when the call began so a
+    /// `CallStopped` caused by withdrawal records as `interrupted`.
+    withdrawn: Option<tokio_util::sync::CancellationToken>,
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
@@ -231,6 +234,7 @@ impl CompletionAccount {
             cost: None,
             error: None,
             interrupted: false,
+            withdrawn: swage_provider::withdrawal::current(),
             provider_witness: None,
             sent_request: None,
             departure: None,
@@ -242,12 +246,28 @@ impl CompletionAccount {
         }
     }
 
+    fn is_withdrawn(&self) -> bool {
+        self.withdrawn
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+
+    fn sent_model(request: &Value) -> Option<&str> {
+        request["body"]["model"]
+            .as_str()
+            .or_else(|| request["model_id"].as_str())
+            .filter(|model| !model.is_empty())
+    }
+
     /// Judge the call against the cache it could expect, whether or not its
     /// provider reported its usage; `None` for a call that failed having
     /// reported nothing, which no provider can be said to have read.
     fn judge_prompt_cache(&mut self) -> Option<PromptCacheAccount> {
         let (input_tokens, output_tokens) = self.reported_tokens();
-        if self.error.is_some() && input_tokens.is_none() && output_tokens.is_none() {
+        if (self.error.is_some() || self.interrupted)
+            && input_tokens.is_none()
+            && output_tokens.is_none()
+        {
             return None;
         }
         let mut usage = self.cache_usage.clone();
@@ -382,7 +402,11 @@ impl CompletionAccount {
                 if !sent {
                     self.sent_request = None;
                 }
-                self.error = Some(message.clone());
+                if self.is_withdrawn() {
+                    self.interrupted = true;
+                } else {
+                    self.error = Some(message.clone());
+                }
             }
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
@@ -402,9 +426,15 @@ impl CompletionAccount {
                 "arguments": arguments,
             })),
             StreamChunk::ProviderResponseWitness(witness) => {
+                if let Some(model) = witness.model.as_deref().filter(|model| !model.is_empty()) {
+                    self.model = model.to_owned();
+                }
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderRequestSent { request, .. } => {
+                if let Some(model) = Self::sent_model(request) {
+                    self.model = model.to_owned();
+                }
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
@@ -425,7 +455,9 @@ impl CompletionAccount {
     fn observe_call(&mut self, observation: &CallObservation) {
         match observation {
             CallObservation::RequestSent { model, request } => {
-                self.model.clone_from(model);
+                self.model = Self::sent_model(request)
+                    .unwrap_or(model.as_str())
+                    .to_owned();
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
@@ -765,7 +797,7 @@ impl Stream for RecordingStream {
             Poll::Ready(Some(chunk)) => {
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
-                    if account.error.is_some() {
+                    if account.error.is_some() || account.interrupted {
                         this.pending.finish();
                     }
                 }
@@ -861,7 +893,12 @@ impl LlmProvider for RecordingProvider {
                     if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
                         account.sent_request = None;
                     }
-                    account.error = Some(error.to_string());
+                    if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
+                    {
+                        account.interrupted = true;
+                    } else {
+                        account.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -913,7 +950,12 @@ impl LlmProvider for RecordingProvider {
                     if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
                         account.sent_request = None;
                     }
-                    account.error = Some(error.to_string());
+                    if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
+                    {
+                        account.interrupted = true;
+                    } else {
+                        account.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -936,6 +978,9 @@ impl LlmProvider for RecordingProvider {
         // its adapter builds is the one sent: the call's record keeps it, and
         // a conversation's call is judged by it.
         let built = self.inner.provider_request_snapshot(&request, true);
+        if let Some(model) = CompletionAccount::sent_model(&built) {
+            account.model = model.to_owned();
+        }
         if account.attribution.is_some() {
             account.opening = RequestOpening::of(&built["body"]);
         }
@@ -2060,5 +2105,66 @@ mod tests {
             };
             assert_eq!(kinds, expected, "refused: {refused}");
         }
+    }
+
+    #[test]
+    fn a_withdrawn_call_is_recorded_as_interrupted_not_failed() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut account = swage_provider::withdrawal::withdrawn_with(&token, || {
+            CompletionAccount::new(&CutOffProvider::default(), None, None, true)
+        });
+        token.cancel();
+        account.take_chunk(&StreamChunk::ProviderCallStopped {
+            message: "the call was withdrawn".into(),
+            sent: false,
+        });
+        let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.outcome, "interrupted");
+        assert_eq!(event.metadata["outcome"], "interrupted");
+        assert!(event.metadata["error"].is_null());
+
+        // A wrapper stop when the caller did not withdraw still records as failed.
+        let mut stopped = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+        stopped.take_chunk(&StreamChunk::ProviderCallStopped {
+            message: "blocked by wrapper".into(),
+            sent: false,
+        });
+        let (event, call) = stopped.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.outcome, "failed");
+        assert_eq!(event.metadata["error"], "blocked by wrapper");
+    }
+
+    #[test]
+    fn a_call_records_the_model_sent_by_a_wrapper_or_named_in_the_response() {
+        // Streaming: wrapper rewrites request body model, then response witness names served model.
+        let mut streamed =
+            CompletionAccount::new(&CutOffProvider::default(), Some("requested-model"), None, true);
+        streamed.take_chunk(&StreamChunk::ProviderRequestSent {
+            request: json!({ "body": { "model": "wrapper-model" } }),
+            destination: None,
+        });
+        assert_eq!(streamed.model, "wrapper-model");
+        streamed.take_chunk(&StreamChunk::ProviderResponseWitness(
+            swage_core::ProviderResponseWitness {
+                model: Some("served-model".into()),
+                ..Default::default()
+            },
+        ));
+        let (_, call) = streamed.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.model, "served-model");
+
+        // Non-streaming: wrapper rewrites body model while adapter still reports its original model.
+        let mut non_streamed = CompletionAccount::new(
+            &CutOffProvider::default(),
+            Some("requested-model"),
+            None,
+            false,
+        );
+        non_streamed.observe_call(&CallObservation::RequestSent {
+            model: "requested-model".into(),
+            request: json!({ "body": { "model": "wrapper-model" } }),
+        });
+        let (_, call) = non_streamed.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.model, "wrapper-model");
     }
 }

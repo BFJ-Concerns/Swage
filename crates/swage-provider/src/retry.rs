@@ -407,6 +407,21 @@ impl LlmProvider for RetryProvider {
                                 return;
                             }
                         }
+                        StreamChunk::ProviderResponseWitness(witness) => {
+                            if attempt_record.ended_at_ms.is_none()
+                                && let Some(model) =
+                                    witness.model.as_deref().filter(|model| !model.is_empty())
+                                && attempt_record.model_id != model
+                            {
+                                attempt_record.model_id = model.to_owned();
+                                if tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }

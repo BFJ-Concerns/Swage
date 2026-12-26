@@ -490,6 +490,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                 http_status: 200,
                 request_id: Some("delegated-diagnostics".into()),
+                model: None,
                 terminal_event: Some("message_stop".into()),
                 stop_reason: Some("end_turn".into()),
                 usage: Some(swage_core::TokenUsage::new(9, 2)),

@@ -5,4 +5,4 @@ import type { TokenUsage } from "./TokenUsage";
 /**
  * Content-free evidence describing one provider streaming response.
  */
-export type ProviderResponseWitness = { http_status: number, request_id?: string | null, terminal_event?: string | null, stop_reason?: string | null, usage?: TokenUsage | null, content_blocks?: Array<ProviderContentBlockWitness>, };
+export type ProviderResponseWitness = { http_status: number, request_id?: string | null, model?: string | null, terminal_event?: string | null, stop_reason?: string | null, usage?: TokenUsage | null, content_blocks?: Array<ProviderContentBlockWitness>, };

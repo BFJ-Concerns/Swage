@@ -1092,6 +1092,7 @@ struct GeminiStream {
     saw_tool_call: bool,
     finish_reason: Option<FinishReason>,
     stop_reason: Option<String>,
+    model_version: Option<String>,
     usage: Option<TokenUsage>,
 }
 
@@ -1121,6 +1122,9 @@ impl GeminiStream {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
         })?;
 
+        if let Some(model) = response.model_version.filter(|model| !model.is_empty()) {
+            self.model_version = Some(model);
+        }
         if let Some(reason) = response.stop_reason() {
             if response.candidates.is_empty() {
                 self.finish_reason = Some(FinishReason::ContentFilter);
@@ -1460,6 +1464,7 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
+                        model: stream.model_version.clone(),
                         usage: stream.usage.clone(),
                         ..ProviderResponseWitness::default()
                     },
@@ -1479,6 +1484,7 @@ impl LlmProvider for GoogleProvider {
                 let _ = tx.send(StreamChunk::ProviderResponseWitness(
                     ProviderResponseWitness {
                         http_status,
+                        model: stream.model_version.clone(),
                         stop_reason: Some(GoogleProvider::redact_api_key(
                             &reason,
                             api_key.as_deref(),

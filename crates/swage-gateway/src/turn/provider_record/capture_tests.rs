@@ -29,6 +29,7 @@ fn provider_response_witness_is_appended_without_content_fields() {
         swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 0)),
@@ -60,6 +61,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     let witness = swage_core::ProviderResponseWitness {
         http_status: 200,
         request_id: Some("request-3".into()),
+        model: None,
         terminal_event: Some("message_stop".into()),
         stop_reason: Some("end_turn".into()),
         usage: Some(swage_core::TokenUsage::new(11, 7)),

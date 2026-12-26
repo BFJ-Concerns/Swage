@@ -286,6 +286,7 @@ fn reply_chunks(exchange: Exchange) -> Vec<StreamChunk> {
         ProviderResponseWitness {
             http_status,
             request_id,
+            model: None,
             terminal_event: None,
             stop_reason: reply.provider_stop_reason,
             usage: reply.usage.clone(),

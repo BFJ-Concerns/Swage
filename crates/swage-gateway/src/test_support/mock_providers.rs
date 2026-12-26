@@ -20,6 +20,7 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
         StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 2)),
