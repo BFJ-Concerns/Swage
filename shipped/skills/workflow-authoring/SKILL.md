@@ -143,7 +143,7 @@ worker exists.
   for the value at the end of the reply, with nothing of the same shape after
   it. Give the schema an object at its top level: if `null` is itself a valid
   reply, a `null` result no longer tells you the worker failed.
-- **With `identity: true`**: `{ label, phase, output, failure }`. A completed
+- **With `identity: true`**: `{ label, phase, output, failure, answeredBy }`. A completed
   call has `failure: null`, so `output: null` beside it is a real null
   result. A call whose schema attempts ran out has `output: null` and
   `failure: { message }`.
@@ -279,7 +279,7 @@ Two things separate one `null` slot from another:
   that carries them, naming it, though workers already dispatched carry on.
 - A worker that failed and a worker whose schema-valid reply was `null` look
   the same in a slot. With `identity: true` they do not: a failed leg's slot
-  holds `{ label, phase, output: null, failure: { message } }`, and in a
+  holds `{ label, phase, output: null, failure: { message }, answeredBy: null }`, and in a
   pipeline that envelope ends the item's remaining stages.
 
 The run's budget sets how many workers run at once, so a wide fan-out queues

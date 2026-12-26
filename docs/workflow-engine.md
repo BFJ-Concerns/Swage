@@ -130,15 +130,22 @@ The shipped workflows name no `defaultModel`, so each starts whatever your
 models are called. To put a role on a model of your choice, name it in the
 arguments the workflow's opening comment lists, usually `models`. A workflow
 that checks one reader's work with another says in its result which model
-and family each ran on: name models of two families to have the check cross
-families. `grounding` clears nothing to shed unless its two readers are of
-different families.
+and family answered each side's calls, and how many of those calls answered:
+name models of two families to have the check cross families. Its
+`cross_family` is `true` only where both sides' work came back, from models
+of known families that differ, so a reader whose calls all failed, or whose
+model another family's stood in for, does not make it true. `grounding`
+clears a candidate to shed only where the models that answered as its finder
+and its verifier were of different families.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
 without a model, including in a defaults header. `workerFamily(role)` reads
-the vendor family (`claude`, `gpt` or `gemini`) of the model the role runs on,
-or `null` where its name shows none.
+the vendor family (`claude`, `gpt` or `gemini`) of the model the role is set
+up on as the run starts, or `null` where its name shows none. Both say what
+the run started with, which is what a script can choose by before any worker
+has run, such as an effort level. Neither says which model did the work: see
+[Saying which model did the work](#saying-which-model-did-the-work).
 The run records those keys separately from the original arguments and reuses
 them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
@@ -156,12 +163,74 @@ the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
 
+### Saying which model did the work
+
+A role's model is what the run was set up with. The model that answers a call
+can be another: a `fallbackModel` that stood in, or the conversation's own
+model for a role given none. A script that reports what its workers ran on,
+or claims that a second model family checked the first one's work, makes that
+claim from the calls themselves.
+
+Pass `role` in place of `model` to `agent()`, `agentStart()` or `session()`.
+The call runs on that role's model, as `model: workerModel(role)` would, and
+is counted as the role's work. Giving `role` and `model` together throws
+`InvalidAgentOptionError`, as does a role this run does not have. A `role` in
+the defaults header applies to every call that names neither a role nor a
+model of its own. A held worker opened with a `role` counts each `send()` as
+that role's work.
+
+`roleWork(role)` returns what the role's calls have come to so far:
+
+```js
+{
+  calls: 3,              // calls made as this role's work
+  answered: 2,           // those that came back with an answer
+  models: ["opus"],      // the distinct models that answered, by catalogue key
+  families: ["claude"],  // their distinct families
+  model: "opus",         // the one model, or null
+  family: "claude",      // the one family, or null
+}
+```
+
+A call that failed, or whose schema attempts ran out, is counted in `calls`
+and not in `answered`. `model` is `null` where no call answered, more than
+one model did, or one could not be named; `family` likewise, and where a
+model that answered is of no known family. Read it once the work is done.
+
+`familiesDiffer(a, b)` is `true` only where both sides answered, every answer
+on both came from a model of a known family, and no family answered on both.
+Each side is a role name, the `answeredBy` of a single call, or an array of
+either. Use a role name to compare everything two roles did, and `answeredBy`
+values to compare the particular calls a claim rests on:
+
+```js
+const finder = agentStart(findPrompt, { role: "first", schema: findingSchema });
+const finding = await finder.result;
+const verifier = agentStart(verifyPrompt(finding), { role: "second", schema: verdictSchema });
+const verdict = await verifier.result;
+return { finding, verdict, cross_family: familiesDiffer(finder.answeredBy, verifier.answeredBy) };
+```
+
+`answeredBy` is `{ model, family }`: the catalogue key of the model that
+answered and its family, either `null` where it is not known. It is on an
+`agentStart()` handle once the call completes, on an `identity: true`
+envelope, and on a held worker for its latest turn. It is `null` for a call
+that failed or whose schema attempts ran out.
+
+`isModelFamily(word)` says whether a string is the name of a family, for a
+script that is told a family by its caller. Compare such a word only where
+this is `true`: any other word would differ from every family.
+
+The counts are kept in the script's own memory and written nowhere. A resumed
+run executes the script again against the journalled reply to each call, so it
+arrives at the same counts.
+
 ### Agent calls
 
 Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call
 and returns a handle immediately. Await its `.result` promise to get the same
 result as `agent()`. On success the handle sets `.done` and updates
-`.session` and `.workingDirectory` from the response. The latter is the
+`.session`, `.answeredBy` and `.workingDirectory` from the response. The latter is the
 host-resolved directory where the child ran, including a provisioned isolated
 worktree. `wait({ watches, timerMs })` races a set of handles against a
 journalled timer and reports the first handle to complete or the timer
@@ -181,6 +250,7 @@ Every option may be left out:
 | `agent` | agent id | none: a bare worker | Runs the call as this agent |
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
 | `model` | catalogue key or alias | see [Choosing worker models](#choosing-worker-models) | The model to run on |
+| `role` | model role name | none | Runs the call on that role's model and counts it as the role's work; given in place of `model`. See [Saying which model did the work](#saying-which-model-did-the-work) |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
@@ -193,7 +263,7 @@ Every option may be left out:
 | `maxAttempts` | number | `3` | Attempts at a valid answer, the first included |
 | `label` | string | none | Name shown in the run detail |
 | `phase` | string | none | Groups calls in the journal and the run detail |
-| `identity` | boolean | `false` | Returns `{ label, phase, output, failure }` in place of the answer, so that a failed worker inside `parallel()` or `pipeline()` still says which call it was |
+| `identity` | boolean | `false` | Returns `{ label, phase, output, failure, answeredBy }` in place of the answer, so that a failed worker inside `parallel()` or `pipeline()` still says which call it was |
 | `session` | an earlier handle's `.session` | none | Continues that worker's conversation |
 | `worker` | held worker id | none | Names the [held worker](#held-workers) the turn belongs to. `send()` sets it for you, so a script has no need to |
 | `elements` | array of names | every element found | Loads only these context elements |
@@ -208,7 +278,7 @@ given.
 
 Use `session()` when several stages should return to the same worker and keep
 its accumulated conversation. Creation fixes the worker's agent, tools,
-skills, model, effort, working directory, and isolation. The model and effort
+skills, model or role, effort, working directory, and isolation. The model and effort
 are resolved when the worker opens, so a later settings change cannot move the
 conversation to another route. Per-turn controls remain separate:
 
@@ -253,7 +323,8 @@ tolerates surrounding text and intermediate candidates rather than requiring
 the response to be pure JSON. When no value passes validation after the
 configured attempts (`maxAttempts`, counting the first), `await agent(...)`
 and `await handle.result` both yield `null` by default. With `identity: true`,
-they yield an envelope with `output: null` and a `failure` message. Provider,
+they yield an envelope with `output: null`, a `failure` message and
+`answeredBy: null`. Provider,
 turn, budget and other call failures reject the promise.
 
 ### Model fallback
@@ -264,7 +335,8 @@ of the worker's execution envelope. It is used only when the requested model
 is unavailable or the provider refuses or fails it before output; schema
 exhaustion and failures after output still return the established `null` result
 or throw. The completed call record's `served_model` names the model that
-actually served the call. Continuation calls ignore `fallbackModel` and never
+actually served the call, and its `served_family` that model's family where
+it is known. Continuation calls ignore `fallbackModel` and never
 make a fallback attempt. A continued worker stays on the model it opened on,
 or on the fallback that served it, whatever its task, its agent or the
 Default names by then. If that model has since been switched off or removed,

@@ -148,14 +148,60 @@ of that catalogue is switched off (`ensure_any_model_offered`,
 
 `workerModel(role)` returns a captured key, or `null` for a role with none,
 which on a call also overrides a model the defaults header gives.
-`workerFamily(role)` returns the captured family or `null`. Both are defined
-before the defaults header is evaluated, so the header may call them. A name
+`workerFamily(role)` returns the captured family or `null`. Both say what the
+run started with and never which model did the work (*Role work*). Both are
+defined before the defaults header is evaluated, so the header may call them. A name
 that is not a string or not captured throws `InvalidAgentOptionError`
 ("no model role '<name>' applied when this run started"). The bindings are
 read as `run.models` in the run detail response, where the two scopes are
 `catalogue_topic_id`, `catalogue_agent_id`, `inherited_topic_id` and
 `inherited_agent_id`, and as `metadata.models` in the `workflow_run` start
 event.
+
+### Role work
+
+What a role is set up on and what answered its calls are kept apart. The
+captured bindings above are the first. The second is built in the script's
+own memory from each call's result: `AgentCallResult` carries `served_model`
+and `served_family` (`ModelFamily::from_model_id` over the turn's effective
+model id, in `workflow/agent_call.rs`), `host_calls.rs` returns them to the
+shim as `answered_by: { model, family }`, and the role prelude in
+`swage-workflow/src/engine.rs` tallies them for each call made with `role`.
+Nothing is stored: a resumed run executes the script again against the
+journalled result of every call, which holds both fields, so the tally is
+rebuilt identically. A journal entry written before `served_family` existed
+reads as a family that is not known.
+
+`role` on `agent()`, `agentStart()` or `session()` stands for
+`model: workerModel(role)` and counts the call, or every `send()` to the
+worker, as the role's work. `role` and `model` in one call's options, or
+both in the defaults header, throw `InvalidAgentOptionError`, as does a role
+the run did not capture. A call's own options decide before the header's: a call naming its
+own `model` is not the header role's work, and a call naming its own `role`
+does not run on the header's `model`.
+
+- `roleWork(role)` returns `{ calls, answered, models, families, model,
+  family }`: the calls made as the role's work, those that answered, the
+  distinct catalogue keys and families that answered in the order first
+  seen, and the single model and family where there is exactly one and no
+  answer lacked it, else `null`. A call that failed or exhausted its schema
+  attempts is in `calls` only.
+- `familiesDiffer(a, b)` is the one definition of a check by a second
+  family: `true` only where both sides answered, every answer on both came
+  from a model of a known family, and no family answered on both. A side is
+  a role name, one call's `answeredBy`, or an array of either; a `null`
+  `answeredBy` is a call that did not answer and adds nothing.
+- `isModelFamily(word)` is `true` for a string naming a family
+  (`ModelFamily::names`, passed in `RoleModels.family_names` from
+  `workflow/engine_supervision.rs`).
+- `answeredBy` is `{ model, family }`, either part `null` where unknown, and
+  `null` itself for a call that failed or exhausted its schema attempts. It
+  is set on an `agentStart()` handle when the call completes, carried by
+  the identity envelope, and read on a held worker for its latest turn.
+
+The shipped workflows that report `readers` or `staffing` and `cross_family`
+build them from these, and log a `[staffing]` line as they start only where
+the roles are not set up on two families.
 
 ### Defaults header
 
@@ -167,13 +213,16 @@ override, but `undefined` at the call site falls back to the default.
 
 | Function | Returns | Notes |
 |---|---|---|
-| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
-| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory` and a `.result` promise. On success it sets `.done` and updates the continuation token and host-resolved working directory from the response. Accepts the same options as `agent()`. |
-| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
+| `agent(prompt, options?)` | `Promise<Value>` | Await the agent's output. Every option is optional: a worker needs no `agent` or `task` definition (model, effort and prompt suffice; `agent` given but empty is refused with `AgentRequiredError`). Accepted options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `minEffort`, `timeoutMs`, `cwd`, `isolation`, `schema`, `maxAttempts`, `label`, `phase`, `identity`, `session`, `worker`, `elements`, `variables`, `assembly`; any other key whose value is not `undefined` throws `UnknownAgentOptionError` before a worker spawns. Shapes and defaults are in *`agent()` options* below. |
+| `agentStart(prompt, options?)` | Handle | Returns immediately with `.label`, `.done`, `.session`, `.workingDirectory`, `.answeredBy` and a `.result` promise. On success it sets `.done` and updates the continuation token, the host-resolved working directory and who answered (*Role work*) from the response. Accepts the same options as `agent()`. |
+| `session(options?)` | `Promise<HeldWorker>` | Opens a held worker. Creation options: `agent`, `task`, `tools`, `skills`, `model`, `role`, `fallbackModel`, `effort`, `cwd`, `isolation`, `label`. |
 | `send(worker, prompt, options?)` | `Promise<Value>` | Runs the held worker's next sequential turn. Turn options: `schema`, `maxAttempts`, `timeoutMs`, `label`. |
 | `staleness(worker)` | `Promise<StalenessReading>` | Returns `{stale, idleMs, thresholdMs, route}` from a journalled reading. |
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
 | `wait({ watches?, timerMs? })` | `Promise<WakeResult>` | Races handle completions against a journalled timer. Returns `{wake: "completion", handle, value/error}` or `{wake: "timer"}`. |
+| `roleWork(role)` | `{calls, answered, models, families, model, family}` | What answered the calls made as a role's work so far. Synchronous. See *Role work*. |
+| `familiesDiffer(a, b)` | `boolean` | Whether two sides' answers came from known, separate model families. Synchronous. See *Role work*. |
+| `isModelFamily(word)` | `boolean` | Whether a string names a model family. |
 | `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Present in every run but a child run. |
 | `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present where the script has a `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`). `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
@@ -208,6 +257,7 @@ with `String()`, so `tools: [42]` requests the name `"42"`. A non-array
 | `tools` | array of tool names | the worker's grants | Call-scoped allow-list, intersected with the dispatching context's and agent's grants: it narrows, never widens. |
 | `skills` | array of skill names | none | Skills resolved before the child starts; they add context, not tool authority. |
 | `model` | catalogue id or alias | the task's or agent's own model, else the Light work model where the agent is marked light and one is chosen, else the starting conversation's model, else (no conversation) the Default of the topic's workflow catalogue | Model to run on. |
+| `role` | model role name | none | Runs the call on that role's model and counts it as the role's work; refused beside `model` (*Role work*). |
 | `fallbackModel` | catalogue id or alias | none | Used only when `model` cannot begin the call. |
 | `effort` | `off` `minimal` `low` `medium` `high` `xhigh` `max` | the continued session's recorded effort, else the model's default | Requested effort, mapped to what the model serves. |
 | `minEffort` | an effort level | none | The call is refused before spawning if the model would serve it below this. |
@@ -233,7 +283,7 @@ the worker's execution envelope. The host uses it only when the requested model
 is unavailable or the provider refuses or fails it before any output; schema
 exhaustion and failures after output do not fall back. A completed `agent_call`
 result records `served_model`, the catalogue model that actually served the
-call. Continuation calls ignore `fallbackModel` and never make a fallback
+call, and `served_family`, that model's family where it is known. Continuation calls ignore `fallbackModel` and never make a fallback
 attempt. A continuation runs on the model the worker's session records: the
 one it opened on, or the fallback that served it.
 
@@ -288,7 +338,8 @@ values before delivering its result, so extraction tolerates surrounding
 text and intermediate candidates. When no value passes validation after
 `maxAttempts` attempts (including the first), `await agent(...)` and
 `await handle.result` yield `null` by default. With `identity: true`, they
-yield the identified envelope with `output: null` and `failure.message`.
+yield the identified envelope with `output: null`, `failure.message` and
+`answeredBy: null`.
 
 ### Held workers
 
@@ -310,7 +361,7 @@ if (reading.stale !== true) {
 await close(reviewer);
 ```
 
-`session()` fixes `agent`, `tools`, `skills`, `model`, `effort`,
+`session()` fixes `agent`, `tools`, `skills`, `model` or `role`, `effort`,
 `cwd`, and `isolation` at creation. The host resolves an omitted model and
 effort at that point, so later configuration changes do not move the worker to
 a different route. Script defaults contribute only creation fields when
@@ -349,12 +400,13 @@ not a run-ending path: a parked run retains its workers for replay and resume.
 
 Setting `identity: true` on an `agent()` or `agentStart()` call opts it
 into an envelope that preserves the call's identity through fan-in. The
-envelope has four fields, with `failure` distinguishing its two forms:
+envelope has five fields, with `failure` distinguishing its two forms:
 
 ```js
-{ label, phase, output, failure }
-// success: failure === null; output is the worker's value (which may itself be null)
-// failure: failure === { message }; output === null
+{ label, phase, output, failure, answeredBy }
+// success: failure === null; output is the worker's value (which may itself be null);
+//          answeredBy is { model, family }, the model that answered
+// failure: failure === { message }; output === null; answeredBy === null
 // label and phase are the call's own options, or null when it set none
 ```
 
