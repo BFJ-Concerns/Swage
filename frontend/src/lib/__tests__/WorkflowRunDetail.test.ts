@@ -360,7 +360,7 @@ describe("WorkflowRunDetail", () => {
     let attempts = document.querySelector(".attempts")!.textContent!;
     expect(attempts).toContain("attempt 2 — dispatched again after a gateway interruption");
     expect(attempts).toContain("attempt 1's outcome is unknown");
-    expect(attempts).toContain("attempt 3 — dispatched again after a recorded provider failure (provider unavailable)");
+    expect(attempts).toContain("attempt 3 — dispatched again after a provider failure (provider unavailable)");
     expect(attempts).toContain("may have been applied twice");
     expect(attempts).not.toContain("fallback");
 

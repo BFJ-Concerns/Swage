@@ -140,13 +140,13 @@
     return value;
   }
 
-  function sentEffort(control: EffortControl): string {
+  function sentEffort(control: EffortControl, sent: boolean): string {
     switch (control.kind) {
       case "level": return control.level;
       case "budget": return `${control.tokens} thinking tokens`;
       case "disabled": return "Disabled";
       case "enabled": return "Switched on";
-      case "omitted": return "No effort control sent";
+      case "omitted": return sent ? "No effort control sent" : "No effort control prepared";
     }
   }
 
@@ -199,35 +199,39 @@
   );
   const toolTokens = $derived(toolDefinitions.reduce((sum, tool) => sum + tool.token_count, 0));
   const opening = $derived(report?.opening ?? null);
+  const openingSent = $derived(attempts.some((attempt) => attempt.outcome !== "not_sent"));
 
-  function openingStatement(opening: OpeningAccount): string {
+  function openingStatement(opening: OpeningAccount, sent: boolean): string {
     if (opening.first_sent_by !== turnId) {
-      return "The instructions and tools sent ahead of the conversation are the ones an earlier turn sent, so the provider can reuse what it has already read.";
+      return sent
+        ? "System instructions and tool definitions were reused from an earlier turn so the provider can use its prompt cache."
+        : "System instructions and tool definitions were prepared from an earlier turn so the provider can use its prompt cache.";
     }
+    const lead = sent ? "were resent" : "were prepared fresh";
     switch (opening.opened_for) {
       case "first":
-        return "This turn was the first to send the instructions and tools ahead of the conversation.";
+        return `System instructions and tool definitions ${sent ? "were sent fresh" : "were prepared fresh"} because there was no earlier opening to reuse.`;
       case "model":
-        return "The instructions and tools ahead of the conversation were sent afresh, because another model answered this turn.";
+        return `System instructions and tool definitions ${lead} because a different model was selected for this turn.`;
       case "tools":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a tool was added or changed.";
+        return `System instructions and tool definitions ${lead} because a tool was added or changed.`;
       case "compaction":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a summary took the place of its earlier messages, or some of those were left out.";
+        return `System instructions and tool definitions ${lead} because earlier messages were summarised or omitted.`;
       case "assembly":
-        return "The instructions and tools ahead of the conversation were sent afresh, because what composes the context leaves out different parts than before.";
+        return `System instructions and tool definitions ${lead} because context assembly changed which elements were included.`;
       case "taken_away":
-        return "The instructions and tools ahead of the conversation were sent afresh, because a folder or reference material they drew on is no longer the agent's to use.";
+        return `System instructions and tool definitions ${lead} because a folder or reference file they drew on is no longer available to the agent.`;
       case "secret":
-        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before, or a change to them, held a value you have stored as a secret.";
+        return `System instructions and tool definitions ${lead} because an earlier version or change contained a stored secret.`;
       case "unrecoverable":
-        return "The instructions and tools ahead of the conversation were sent afresh, because the ones sent before could not be read back.";
+        return `System instructions and tool definitions ${lead} because the previous opening could not be verified or updated in place.`;
     }
   }
 
   function fillerLabel(filler: StepFiller): string {
     switch (filler.kind) {
       case "builtin":
-        return "the kernel's own";
+        return "built-in";
       case "plugin":
         return `plugin ${filler.name}`;
       case "workflow":
@@ -252,7 +256,7 @@
 
   <div class="body">
   {#if loadState === "loading"}
-    <p class="status">Reading what this turn was given…</p>
+    <p class="status">Loading turn context…</p>
   {:else if loadState === "absent"}
     <p class="status">
       No context report was recorded for this turn. Reports exist for turns
@@ -302,7 +306,7 @@
             <td>tool definitions</td>
             <td>
               <details>
-                <summary>{toolDefinitions.length} {toolDefinitions.length === 1 ? "tool" : "tools"} sent with each request</summary>
+                <summary>{toolDefinitions.length} {toolDefinitions.length === 1 ? "tool" : "tools"} {openingSent ? "sent with each request" : "prepared for each request"}</summary>
                 <table class="tool-definitions">
                   <thead>
                     <tr>
@@ -330,9 +334,9 @@
     {#if opening}
       <section aria-label="Opening">
         <h3>Opening</h3>
-        <p>{openingStatement(opening)}</p>
+        <p>{openingStatement(opening, openingSent)}</p>
         {#if opening.told?.length}
-          <p>Changes this turn told the model of: {opening.told.join(", ")}</p>
+          <p>{openingSent ? "Changes this turn told the model of" : "Changes prepared for the model"}: {opening.told.join(", ")}</p>
         {/if}
       </section>
     {/if}
@@ -350,7 +354,7 @@
         {/if}
         {#if effort}
           <p>Effort: {effort.requested} → {effort.clamped_to ?? effort.requested}{effort.clamped_to ? " (clamped)" : ""}</p>
-          <p>Sent effort: {sentEffort(effort.control)}</p>
+          <p>{openingSent ? "Sent effort" : "Prepared effort"}: {sentEffort(effort.control, openingSent)}</p>
           {#if effort.note}<p>{effort.note}</p>{/if}
         {/if}
         {#if report.budget != null}<p>Configured budget: {report.budget} tokens</p>{/if}
@@ -401,7 +405,7 @@
             <li>Round {attempt.round}, attempt {attempt.attempt}: {outcomeLabel(attempt.outcome)}
               <div>{attempt.provider} · {attempt.model_id} · route {attempt.route_id}</div>
               <div>Started: {new Date(attempt.started_at_ms).toISOString()}</div>
-              <div>Ended: {attempt.ended_at_ms == null ? "Outstanding" : new Date(attempt.ended_at_ms).toISOString()}</div>
+              <div>Ended: {attempt.ended_at_ms == null ? "In progress" : new Date(attempt.ended_at_ms).toISOString()}</div>
               {#if attempt.usage}
                 {@const cached = cachedInputWords(attempt.usage.cache_read_input_tokens, attempt.usage.cache_write_input_tokens)}
                 <div>Usage: {attempt.usage.input_tokens} in, {attempt.usage.output_tokens} out</div>
@@ -426,15 +430,15 @@
       <p>{sandboxStatement(isolation)}</p>
       {#if toolPermissions}
         {#if toolPermissions.sent}
-          <p>Sent to the model: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
+          <p>{openingSent ? "Sent to the model" : "Prepared for the model"}: {toolPermissions.sent.length ? toolPermissions.sent.join(", ") : "No tools"}</p>
         {/if}
         {#if toolPermissions.without_effect?.length}
-          <p>Named by the agent but not given to it:</p>
+          <p>Requested by agent, not granted:</p>
           <ToolsWithoutEffect tools={toolPermissions.without_effect} />
         {/if}
         <p>Allowed: {names(toolPermissions.allow)}</p>
         <p>Denied: {names(toolPermissions.deny)}</p>
-        <p>Need approval: {names(toolPermissions.require_approval)}</p>
+        <p>May require approval: {names(toolPermissions.require_approval)}</p>
       {/if}
       {#if toolRoot}<p>Workspace root: {toolRoot}</p>{/if}
     </section>
@@ -532,7 +536,7 @@
 
     {#if (report.declared_omissions ?? []).length > 0}
       <section>
-        <h3>Declared omissions</h3>
+        <h3>Omitted from context</h3>
         <ul>
           {#each report.declared_omissions ?? [] as omission}
             <li>

@@ -24,6 +24,7 @@ fn reading_observes_and_every_change_acts() {
     for operation in [
         "update_surface_annotation",
         "delete_surface_annotation",
+        "update_library_entry",
         "delete_library_entry",
     ] {
         assert_eq!(
@@ -35,7 +36,7 @@ fn reading_observes_and_every_change_acts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_edits_and_deletes_a_note_and_deletes_a_library_entry() {
+async fn an_agent_edits_and_deletes_a_note_and_retags_and_deletes_a_library_entry() {
     let (state, session_id) = sqlite_state_with_session().await;
     let tool = resource_tool("surface");
     let context = context(&state, session_id);
@@ -105,6 +106,23 @@ async fn an_agent_edits_and_deletes_a_note_and_deletes_a_library_entry() {
     .await
     .expect("the surface is saved");
     let entry_id = saved["id"].as_str().expect("an entry id").to_owned();
+    let retagged = call(json!({
+        "operation": "update_library_entry",
+        "path": {"entry_id": entry_id},
+        "body": {"tags": ["Planning"]},
+    }))
+    .await
+    .expect("the entry is retagged");
+    assert_eq!(retagged["tags"], json!(["planning"]), "{retagged}");
+    assert_eq!(retagged["name"], "Plan", "{retagged}");
+    let library = call(json!({"operation": "list_library"}))
+        .await
+        .expect("the library reads");
+    assert_eq!(
+        library["entries"].as_array().map(Vec::len),
+        Some(1),
+        "retagging makes no second entry: {library}"
+    );
     call(json!({
         "operation": "delete_library_entry",
         "path": {"entry_id": entry_id},

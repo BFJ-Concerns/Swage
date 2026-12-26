@@ -208,11 +208,12 @@ async fn execute_workflow_agent_turn(
         session_id,
         Some(thread_id),
         crate::turn::TurnInput::text(prompt).with_origin(swage_storage::MessageOrigin::Workflow),
-        event_tx,
         // Workflow fallback decisions must see tool dispatches as output
-        // activity. Force delivery to this private channel so the normal
-        // client subscription policy cannot hide them.
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        // activity, so this reads every event whatever a view subscribes to.
+        Some(crate::turn_queue::TurnEventReader::new(
+            event_tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         schema,
         schema_retries,
         effort,

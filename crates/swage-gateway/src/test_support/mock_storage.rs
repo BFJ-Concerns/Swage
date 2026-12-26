@@ -3265,6 +3265,14 @@ impl swage_storage::SurfaceStore for MockStorage {
     ) -> Result<Vec<swage_storage::LibraryEntryModule>, StorageError> {
         unimplemented!()
     }
+    async fn update_library_entry(
+        &self,
+        _: Uuid,
+        _: swage_storage::LibraryEntryChange,
+        _: swage_storage::NewAuditEvent,
+    ) -> Result<Option<swage_storage::LibraryEntryUpdate>, StorageError> {
+        Ok(None)
+    }
     async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {
         Ok(false)
     }
@@ -3960,15 +3968,11 @@ impl MessageStore for MockStorage {
                     }
                 }
             }
-            swage_storage::QueuedInputAdmission::Refused => {
-                for message in db.messages.iter_mut().filter(|message| awaiting(message)) {
-                    message.attachments.clear();
-                }
-            }
             swage_storage::QueuedInputAdmission::Discarded => {
                 db.messages.retain(|message| !awaiting(message));
             }
-            swage_storage::QueuedInputAdmission::Unreached => {}
+            swage_storage::QueuedInputAdmission::Refused
+            | swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -4075,7 +4079,6 @@ impl MessageStore for MockStorage {
                 swage_storage::QueuedMessageRefusal::Kept => {
                     if let Some(row) = db.messages.iter_mut().find(|row| row.id == message_id) {
                         row.turn_id = Some(refused.id);
-                        row.attachments.clear();
                     }
                 }
                 swage_storage::QueuedMessageRefusal::Discarded => {

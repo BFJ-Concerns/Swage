@@ -298,12 +298,22 @@ const MESSAGE_ANCHOR = /#(?:branch-.+-)?message-[0-9]+$/;
  * The address of one thread of a conversation, optionally beside an open
  * surface: a branch by its id, the main thread for null. It always says
  * which thread, so it opens there whatever has happened on another since.
+ *
+ * `rest` is what an address being given its thread already carried: its
+ * query, whose other parameters are kept in their order with the thread
+ * named among them, and its fragment, `#` included.
  */
 export function conversationThreadPath(
   conversationId: string, branchId: string | null, surfaceId?: string | null,
+  rest: { query?: string; fragment?: string } = {},
 ): string {
   const path = conversationPath(conversationId, surfaceId);
-  return `${path}?branch=${encodeURIComponent(branchId ?? MAIN_THREAD)}`;
+  const thread = branchId ?? MAIN_THREAD;
+  const fragment = rest.fragment ?? "";
+  if (!rest.query) return `${path}?branch=${encodeURIComponent(thread)}${fragment}`;
+  const query = new URLSearchParams(rest.query);
+  query.set("branch", thread);
+  return `${path}?${query}${fragment}`;
 }
 
 /**

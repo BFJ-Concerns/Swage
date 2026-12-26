@@ -346,9 +346,17 @@ Swage looks for quiet conversations as it starts, and again a minute after
 it finishes each time, and begins at most three passes each time, one after
 another. A gateway started over many conversations with something unread works
 through them a few at a time, the ones you spoke in last first. Each pass runs
-on the model the curator is configured to use at that moment. That is your
-default model unless the topic or the curator's own agent configuration names
-another, so changing the default changes it wherever neither does. A pass that
+on the model the conversation it reads would use for its next reply, so
+choosing another model for a conversation changes it for the passes after
+that. To give memory a model of its own, set `default` under `[models]` in the
+curator's own `config.toml`, which is in
+`general/agents/memory-curator/` for conversations in General and
+`topics/<slug>/agents/memory-curator/` for a topic's. A topic's default model
+and your own are not models for memory. If the conversation's model is switched
+off or no longer offered, the pass fails as a message sent there would, and
+nothing is sent to another model. An instruction you give in the **Memory**
+tab belongs to no conversation. It runs on the model in the curator's own
+`config.toml`, or else on the topic's default or yours. A pass that
 fails is not tried again for at least five minutes, and that wait doubles with
 each further failure, up to six hours. An archived conversation gets no pass.
 When a new turn brings it back, the next pass reads whatever was left unread.
@@ -662,14 +670,24 @@ it:
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
 - **not sent** beside a message means it was written to a connection that
-  was lost, and Swage has no record of it. **Send again** sends it, and
-  **Clear** removes it.
-- Where this happens in a session you have since left, a notice says that
-  a message there did not go, and **Open the session** takes you to it.
+  was lost (including during a gateway shutdown), or that its turn was
+  stopped or failed before Swage had stored it, and Swage has no record of
+  it. The text and pictures are all there: **Send again** sends them, and
+  **Clear** removes them.
+- Where this happens in a session or branch you have since left, a notice
+  says that a message there did not go, and **Open the session** or **Open
+  the branch** takes you to it. Each given-back message has its own notice,
+  so dismissing one does not hide another.
+- Where the session itself has been deleted, in another window or by an
+  agent, a message that did not go there and anything you had written in its
+  message box move to the message box of a new session, and a notice says so.
 
 After a reload, a message that had not gone is back in the message box
 with the reason, and is not sent for you. One that may have gone is looked
-for in the session's record, which says whether it arrived.
+for in the session's record, which says whether it arrived. A browser may
+not have finished keeping a picture of several megabytes if you reload in the
+moments after **Send**: the text is still given back, with a note that its
+pictures did not come back and need attaching again.
 
 ## Commands and skills
 
@@ -2110,6 +2128,12 @@ in each of the topic's new person-opened sessions (sessions with origin
 surfaces. General has its own defaults. Any other entry is
 added on demand.
 
+A topic's tags, set on its settings page, order the catalogue for agents in
+the topic's sessions: an agent is shown the whole library, with the entries
+carrying one of the topic's tags first. When it asks for the entries
+carrying one tag, it is told how many others the library holds. A tag gives
+access to nothing.
+
 When a topic is deleted, the entries saved from it remain in the catalogue —
 marked with `origin_topic_deleted` — and other topics' default designations
 of those entries stay intact. A surface seeded from an entry whose origin
@@ -2122,7 +2146,12 @@ The web UI shows the catalogue on the **Library** page, reachable from the
 surfaces pane of any session and at `/library`.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
-to add an entry as a surface. A save or removal — from any session, by the
+to add an entry as a surface. **Edit** on an entry changes its name, its
+description and its tags. The entry stays the one it was, with the content
+it saved, and surfaces already started from it are not changed; an agent
+makes the same change through the `surface` tool when asked to. The audit
+trail records a `surface_library_entry_updated` event holding what the
+entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
 
 ### Annotations

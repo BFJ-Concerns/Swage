@@ -78,6 +78,18 @@ describe("parseRoute", () => {
     });
   });
 
+  it("names the thread in an address that already has a query and a fragment, keeping both", () => {
+    const rest = { query: "?tab=plot&zoom=2", fragment: "#legend" };
+    expect(conversationThreadPath("conv", "branch+1", "chart", rest))
+      .toBe("/conversations/conv/surfaces/chart?tab=plot&zoom=2&branch=branch%2B1#legend");
+    expect(conversationThreadPath("conv", null, "chart", { fragment: "#legend" }))
+      .toBe("/conversations/conv/surfaces/chart?branch=main#legend");
+    // A thread the address already named is replaced where it stood.
+    const renamed = conversationThreadPath("conv", "second", null, { query: "?branch=first&tab=plot" });
+    expect(renamed).toBe("/conversations/conv?branch=second&tab=plot");
+    expect(parseRoute(renamed)).toMatchObject({ conversationId: "conv", namesThread: true, branchId: "second" });
+  });
+
   it("maps '/workflow-runs/:id' to that run's own surface", () => {
     expect(parseRoute("/workflow-runs/run-42")).toEqual({
       path: "/workflow-runs/run-42",

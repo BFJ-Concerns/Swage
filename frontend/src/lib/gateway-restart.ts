@@ -19,5 +19,5 @@ export async function restartAndWait(): Promise<SettingsResponse> {
     const settings = await fetchSettings().catch(() => null);
     if (settings && settings.revision.gateway_run !== before) return settings;
   }
-  throw new Error("Swage was asked to restart and has not started again yet. Reload this page in a while; if it still does not answer, its log says why.");
+  throw new Error("Swage is taking longer than expected to restart. Reload this page shortly; if it still does not respond, check the gateway log.");
 }

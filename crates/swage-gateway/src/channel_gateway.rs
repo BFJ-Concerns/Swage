@@ -14,10 +14,9 @@
 //! - `dev_thread` models thread-or-topic routing keyed by
 //!   `(account, channel_id/thread_id)`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, Role};
@@ -27,7 +26,6 @@ use swage_storage::{
 };
 
 use crate::state::AppState;
-use crate::subscription::SubscriptionState;
 use crate::thread_selection::resolve_thread_for_session;
 
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -687,18 +685,12 @@ async fn run_channel_turn(
     text: String,
 ) -> Result<ChannelTurnAnswer, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-
-    tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
-
     Box::pin(crate::turn::process_turn_with_existing_turn(
         state,
         session_id,
         Some(thread.id),
         text,
-        ws_tx,
-        subscription,
+        None,
         None,
         None,
         None,
@@ -1027,6 +1019,8 @@ fn parse_delivery_target(target: serde_json::Value) -> Option<DeliveryTarget> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::test_support::make_state_with_session;
     use swage_core::{FinishReason, StreamChunk};
@@ -2155,6 +2149,22 @@ mod tests {
 
         assert!(error.is_timeout(), "unexpected request error: {error}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_view_opened_on_a_channel_turn_is_given_the_turn_so_far() {
+        let (state, session_id) = crate::test_support::make_state_with_tool_provider(
+            crate::test_support::half_written_turn("echo"),
+        )
+        .await;
+        let running = tokio::spawn({
+            let state = state.clone();
+            async move { run_channel_turn(&state, session_id, "Sort the entries".into()).await }
+        });
+
+        crate::test_support::open_half_written_turn(&state, session_id).await;
+        crate::turn::cancel_turn(&state, session_id).await.unwrap();
+        let _ = running.await.unwrap();
     }
 
     #[tokio::test]

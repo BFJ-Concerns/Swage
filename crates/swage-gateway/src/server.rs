@@ -500,7 +500,9 @@ fn api_routes() -> Router<AppState> {
         .route("/api/surface-library", get(surface::list_library_handler))
         .route(
             "/api/surface-library/{entry_id}",
-            get(surface::get_library_entry_handler).delete(surface::delete_library_entry_handler),
+            get(surface::get_library_entry_handler)
+                .put(surface::update_library_entry_handler)
+                .delete(surface::delete_library_entry_handler),
         )
         .route(
             "/api/surfaces/{surface_id}/save",

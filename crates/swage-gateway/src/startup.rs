@@ -205,6 +205,7 @@ pub async fn run_gateway(
     .await;
     let result = match result {
         Ok(RunEnd::ToRestart { .. }) if crate::shutdown::stop_signalled_by_now(&stop).await => {
+            crate::shutdown::clear_pending_restart_notice(&io_root);
             Ok(RunEnd::Stopped)
         }
         result => result,
@@ -544,6 +545,15 @@ async fn run_admitted(
         }
     }
 
+    // Step 8d: If the previous run restarted because an agent was asked for it,
+    // record the one confirmation line on that conversation's thread now that
+    // the fresh gateway is up.
+    match crate::shutdown::announce_completed_restart(&state, &state.config_root).await {
+        Ok(true) => info!("Recorded restart confirmation in the conversation that requested it"),
+        Ok(false) => {}
+        Err(error) => warn!(%error, "Failed to record restart confirmation"),
+    }
+
     // The Codex CLI's auth store lives under a Swage-owned state directory;
     // registering it as file-backed secrets brings the harness's own tokens
     // under governance — audited resolution and redaction — without moving
@@ -789,6 +799,12 @@ async fn run_admitted(
                 .send(crate::websocket::ServerEvent::Shutdown {
                     reason: "gateway shutdown signal".into(),
                 });
+        } else if state_for_shutdown.restart_asked() {
+            let _ = state_for_shutdown
+                .broadcast
+                .send(crate::websocket::ServerEvent::Shutdown {
+                    reason: "the gateway is restarting".into(),
+                });
         }
     })
     .await;
@@ -843,6 +859,9 @@ async fn run_admitted(
     }
     served.map_err(|error| format!("Gateway server failed: {error}"))?;
     Ok(if state.restart_asked() {
+        if let Some(requester) = state.restart_requester() {
+            crate::shutdown::save_pending_restart_notice(&state.config_root, &requester);
+        }
         RunEnd::ToRestart { port: gateway_port }
     } else {
         RunEnd::Stopped
@@ -2716,6 +2735,53 @@ mod tests {
         std::fs::remove_file(&named).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &named).unwrap();
         refused("no longer leads to");
+    }
+
+    /// A stop asked for while a restart an agent wants is still being
+    /// prepared stands: the gateway stops, and does not start again.
+    #[tokio::test]
+    async fn a_stop_asked_for_while_a_restart_is_prepared_stays_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let mut state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all([]),
+            None,
+            root.clone(),
+        );
+        state.fresh_start = Some(Arc::new(FreshStart {
+            program: std::env::current_exe().unwrap(),
+            port: None,
+            host: None,
+            named_root: root.clone(),
+            root_identity: directory_identity(&root),
+            key_from_environment: true,
+        }));
+        let agent = crate::config_change::AgentCaller {
+            tool: "settings",
+            session_id: uuid::Uuid::new_v4(),
+            agent_id: "default".into(),
+            policy: None,
+            turn_id: Some(uuid::Uuid::new_v4()),
+        };
+
+        // The store is busy, so the restart waits to read the turn that asked.
+        let busy = storage.db.lock().await;
+        let restarting = tokio::spawn({
+            let state = state.clone();
+            async move { crate::settings::restart_gateway(&state, Some(&agent)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!restarting.is_finished());
+        state.end_run("the gateway is stopping".to_owned(), false);
+        drop(busy);
+
+        assert!(restarting.await.unwrap().is_err());
+        assert!(!state.restart_asked());
     }
 
     /// A 0.0.7 store names a skill's directory beneath the data root as

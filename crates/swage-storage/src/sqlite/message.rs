@@ -328,7 +328,7 @@ impl MessageStore for SqliteStorage {
                 QueuedInputAdmission::Refused => {
                     tx.execute(
                         &format!(
-                            "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                            "UPDATE messages SET branch_input_source_id = NULL
                              WHERE ({AWAITING}) OR branch_input_source_id IN
                                  (SELECT id FROM messages WHERE {AWAITING})"
                         ),
@@ -480,11 +480,11 @@ impl MessageStore for SqliteStorage {
             match refusal {
                 QueuedMessageRefusal::Kept => {
                     tx.execute(
-                        "UPDATE messages SET turn_id = ?2, attachments = '[]' WHERE id = ?1",
+                        "UPDATE messages SET turn_id = ?2 WHERE id = ?1",
                         params![message_id.to_string(), refused_turn_id.to_string()],
                     )?;
                     tx.execute(
-                        "UPDATE messages SET attachments = '[]', branch_input_source_id = NULL
+                        "UPDATE messages SET branch_input_source_id = NULL
                          WHERE branch_input_source_id = ?1",
                         params![message_id.to_string()],
                     )?;

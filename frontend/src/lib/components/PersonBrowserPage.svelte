@@ -44,7 +44,7 @@
   const queue = $derived(new InputQueue(
     (inputs) => generated.useBrowserPage(pageId, { inputs }),
     (error) => {
-      refused = error instanceof ApiError ? error.message : "That did not reach the page. Try again.";
+      refused = error instanceof ApiError ? error.message : "Could not send input to the page. Try again.";
     },
   ));
 
@@ -155,7 +155,7 @@
       onNavigate?.(sessionId ? conversationPath(sessionId) : newBrowserPagePath());
     } catch (error) {
       if (error instanceof ApiError && error.is("not_found")) ended = error.message;
-      else refused = error instanceof ApiError ? error.message : "That did not reach Swage. Try again.";
+      else refused = error instanceof ApiError ? error.message : "Could not reach Swage. Try again.";
     } finally {
       closing = false;
     }
@@ -186,7 +186,7 @@
       <div class="way-out">
         {#if sessionId}
           <p id="before-handing-back" class="lead">Finish the step before you hand the page back: the agent may read a password or a code that the page itself still shows.</p>
-          <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={closing} onclick={() => void close(true)}>Hand it back to the agent</button>
+          <button type="button" class="btn primary" aria-describedby="before-handing-back" disabled={closing} onclick={() => void close(true)}>Hand back to agent</button>
           <button type="button" class="btn" disabled={closing} onclick={() => void close(false)}>Close without finishing</button>
         {:else}
           <button type="button" class="btn primary" disabled={closing} onclick={() => void close(true)}>Done</button>
@@ -199,7 +199,7 @@
     <p class="notice warning" role="alert"><span>{ended}</span></p>
     <p class="way-out">
       {#if sessionId}
-        <button type="button" class="btn" onclick={() => onNavigate?.(conversationPath(sessionId!))}>Go to the session</button>
+        <button type="button" class="btn" onclick={() => onNavigate?.(conversationPath(sessionId!))}>Go to session</button>
       {/if}
       <button type="button" class="btn" onclick={() => onNavigate?.(newBrowserPagePath(sessionId))}>Open a website</button>
     </p>
@@ -213,8 +213,8 @@
     <p class="sr-only" role="status">{view ? `The page is now ${view.title || view.address}` : "Opening the page…"}</p>
 
     <form class="address" onsubmit={go}>
-      <button type="button" class="icon-btn" aria-label="Back to the page before" title="Back to the page before" onclick={() => void act({ kind: "back" })}><Icon name="back" /></button>
-      <button type="button" class="icon-btn" aria-label="Load the page again" title="Load the page again" onclick={() => void act({ kind: "reload" })}><Icon name="retry" /></button>
+      <button type="button" class="icon-btn" aria-label="Back" title="Back" onclick={() => void act({ kind: "back" })}><Icon name="back" /></button>
+      <button type="button" class="icon-btn" aria-label="Reload" title="Reload" onclick={() => void act({ kind: "reload" })}><Icon name="retry" /></button>
       <input
         class="input" type="text" inputmode="url" aria-label="Address"
         autocomplete="off" autocapitalize="none" spellcheck="false"
@@ -226,7 +226,7 @@
     {#if view?.popup}
       <p class="notice">
         <span>The website opened this in a window of its own.</span>
-        <button type="button" class="btn small" onclick={() => void act({ kind: "close_popup" })}>Close the window</button>
+        <button type="button" class="btn small" onclick={() => void act({ kind: "close_popup" })}>Close window</button>
       </p>
     {/if}
     {#if view?.dialog}

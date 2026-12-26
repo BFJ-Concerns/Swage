@@ -80,18 +80,36 @@
   }
 
   function describeTermination(worker: WorkflowWorkerAccount): string {
-    if (!worker.termination) return "settled on its own account";
+    if (!worker.termination) return "finished";
     switch (worker.termination.termination) {
       case "outstanding":
         return "still working";
       case "settled":
-        return "settled on its own account";
+        return "finished";
       case "failed":
         return worker.termination.message;
       case "cut_short":
-        return worker.termination.detail ?? "cut short by the run's ending";
+        return worker.termination.detail ?? "stopped when the run ended";
       case "unsettled":
         return "never settled";
+    }
+  }
+
+  function describeCancellationSource(cancellation: { source: string; actor?: string | null }): string {
+    const actor = cancellation.actor ?? null;
+    switch (cancellation.source) {
+      case "agent request":
+        return actor ? `Cancelled by agent ${actor}` : "Cancelled by an agent";
+      case "API request":
+        return actor ? `Cancelled by ${actor}` : "Cancelled";
+      case "topic deletion":
+        return actor ? `Cancelled when its topic was deleted by agent ${actor}` : "Cancelled when its topic was deleted";
+      case "parent run cancelled":
+        return "Cancelled because its parent run was cancelled";
+      case "turn graph step ended":
+        return "Cancelled when its turn graph step ended";
+      default:
+        return `Cancelled (${cancellation.source}${actor ? `, ${actor}` : ""})`;
     }
   }
 
@@ -151,9 +169,9 @@
 
 <article class="run">
   {#if loadState === "loading"}
-    <p class="run-note" aria-live="polite">Reading the run…</p>
+    <p class="run-note" aria-live="polite">Loading workflow run…</p>
   {:else if loadState === "absent"}
-    <p class="run-note">There is no run at this address.</p>
+    <p class="run-note">Workflow run not found.</p>
   {:else if loadState === "error"}
     <p class="notice error" role="alert"><span>{errorMessage}</span></p>
   {:else if run}
@@ -162,12 +180,12 @@
       <p class="state">{cancelling ? "Cancelling…" : run.state}</p>
       <p class="identity">Run {run.id}</p>
       {#if run.state === "running" || run.state === "parked"}
-        <button type="button" class="btn small" onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel the run"}</button>
+        <button type="button" class="btn small" onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel run"}</button>
       {/if}
       {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
       <p>Started {@render recordedTime(run.created_at)}{#if run.completed_at} · Ended {@render recordedTime(run.completed_at)}{/if}</p>
       {#if run.dispatching_session_id}
-        <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>The session that started it</a>
+        <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>Parent session</a>
       {/if}
     </header>
 
@@ -187,7 +205,11 @@
         <h3>Ending</h3>
         <p class="ending-line">{describeEnding(account.ending)}</p>
         {#if account.cancellation}
-          <p>Cancelled by {account.cancellation.source} at {@render recordedTime(account.cancellation.requested_at)}{account.cancellation.actor ? ` (${account.cancellation.actor})` : ""}{account.cancellation.session_id ? ` in session ${account.cancellation.session_id}` : ""}</p>
+          <p>
+            {describeCancellationSource(account.cancellation)} at {@render recordedTime(account.cancellation.requested_at)}{#if account.cancellation.session_id}
+              {" "}from <a href={conversationPath(account.cancellation.session_id)} onclick={(event) => navigate(event, conversationPath(account.cancellation!.session_id!))}>its session</a>
+            {/if}.
+          </p>
         {/if}
         {#if account.ending.ending === "threw" && account.ending.error.includes("\n")}
           <details><summary>Error details</summary><pre>{account.ending.error}</pre></details>
@@ -279,7 +301,7 @@
           {/if}
         </section>
       {/if}
-      <p class="run-note">This run has not ended, so there is no account of how it ended yet.</p>
+      <p class="run-note">This run is still in progress.</p>
     {/if}
     {#if run.final_output != null}
       <section class="result" aria-label="Run result">

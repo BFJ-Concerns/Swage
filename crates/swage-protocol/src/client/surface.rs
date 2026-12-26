@@ -33,6 +33,26 @@ pub struct SaveSurfaceToLibraryRequest {
     pub tags: Vec<String>,
 }
 
+/// Change a library entry's name, description or tags. A field left out
+/// stays as it is, and so do the modules the entry saved and every surface
+/// already started from it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct UpdateLibraryEntryRequest {
+    /// The entry's new name, which cannot be blank.
+    pub name: Option<String>,
+    /// The entry's new description, which cannot be blank. An agent later
+    /// chooses the entry by it: say what the surface does and when to use
+    /// it.
+    pub description: Option<String>,
+    /// The entry's whole list of tags, replacing the one it has: to add a
+    /// tag, send those to keep along with it. Absent leaves the tags as they
+    /// are; an empty list clears them. Each is trimmed and lower-cased, and
+    /// a repeated one is kept once. Agents in a topic with one of these tags
+    /// are shown the entry ahead of those that carry none of the topic's.
+    pub tags: Option<Vec<String>>,
+}
+
 /// A library entry as the catalogue shows it: what it is, what it is for and
 /// how it is labelled. Module content is not part of the catalogue.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -81,6 +101,8 @@ pub struct LibraryEntryModuleView {
 #[ts(optional_fields = nullable)]
 pub struct LibraryListResponse {
     pub entries: Vec<LibraryEntrySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_not_shown: Option<usize>,
 }
 
 /// Designate a library entry as one of a topic's defaults — the surfaces
