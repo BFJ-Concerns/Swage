@@ -138,6 +138,9 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
+    /// When each of `frames` was kept, in step with them: a call's start
+    /// sent again says how long ago the call began.
+    kept_at: Vec<std::time::Instant>,
     // Only unfinished calls have previews. Keep a prefix for a view which
     // expands part-way through the call, never the history of its deltas.
     argument_previews: HashMap<u32, String>,
@@ -154,10 +157,20 @@ impl RunningTurn {
         Self {
             turn_id,
             frames: Vec::new(),
+            kept_at: Vec::new(),
             argument_previews: HashMap::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
         }
+    }
+
+    /// The turn's frames as a view attached now is sent them, in the order
+    /// kept.
+    fn replay(&self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.frames
+            .iter()
+            .zip(&self.kept_at)
+            .map(|(frame, kept_at)| replayed(frame, kept_at.elapsed()))
     }
 
     fn previews(&self) -> impl Iterator<Item = ServerEvent> + '_ {
@@ -229,6 +242,7 @@ impl RunningTurn {
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
         self.frames.push(kept_event);
+        self.kept_at.push(std::time::Instant::now());
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -245,6 +259,18 @@ impl RunningTurn {
             _ => false,
         }
     }
+}
+
+/// `frame` as it is sent again, `kept_for` after it was first sent: as it
+/// was, but that a call's start says how long ago the call began, since a
+/// view reading the frame now would otherwise count the call's time from
+/// the moment it attached.
+fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
+    let mut frame = frame.clone();
+    if let ServerEvent::ToolStart { began_ms_ago, .. } = &mut frame {
+        *began_ms_ago = Some(u64::try_from(kept_for.as_millis()).unwrap_or(u64::MAX));
+    }
+    frame
 }
 
 fn estimate_json_bytes(value: &serde_json::Value) -> usize {
@@ -931,8 +957,8 @@ impl AppState {
         if let Some(turn) = running {
             let turn_id = turn.turn_id;
             let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
-            for frame in &turn.frames {
-                let _ = sender.send(frame.clone());
+            for frame in turn.replay() {
+                let _ = sender.send(frame);
             }
             for preview in turn.previews() {
                 let _ = sender.send(preview);
@@ -1460,6 +1486,56 @@ mod tests {
     }
 
     #[test]
+    fn a_call_start_sent_again_says_how_long_ago_the_call_began() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let start = ServerEvent::ToolStart {
+            call_id: "call-1".into(),
+            tool: "shell".into(),
+            arguments: serde_json::json!({ "command": "sleep 40" }),
+            parent_call_id: None,
+            summary: None,
+            began_ms_ago: None,
+        };
+        turn.keep(&start);
+        turn.keep(&ServerEvent::Token {
+            content: "Waiting.".into(),
+        });
+
+        // The frame is kept as it was sent, which is as the call began.
+        assert!(matches!(
+            &turn.frames[0],
+            ServerEvent::ToolStart {
+                began_ms_ago: None,
+                ..
+            }
+        ));
+        let again: Vec<ServerEvent> = turn.replay().collect();
+        assert_eq!(again.len(), 2);
+        assert!(
+            matches!(
+                &again[0],
+                ServerEvent::ToolStart { call_id, began_ms_ago: Some(_), .. } if call_id == "call-1"
+            ),
+            "{again:?}"
+        );
+        assert!(matches!(&again[1], ServerEvent::Token { content } if content == "Waiting."));
+
+        let half_a_minute = std::time::Duration::from_secs(30);
+        assert!(matches!(
+            replayed(&start, half_a_minute),
+            ServerEvent::ToolStart {
+                began_ms_ago: Some(30_000),
+                ..
+            }
+        ));
+        // Nothing but a call's start has a beginning to count from.
+        assert_eq!(
+            serde_json::to_value(replayed(&again[1], half_a_minute)).unwrap(),
+            serde_json::json!({ "type": "token", "content": "Waiting." })
+        );
+    }
+
+    #[test]
     fn running_turn_bounds_tool_payloads_without_dropping_frames() {
         let mut turn = RunningTurn::with_tool_payload_limit(Uuid::new_v4(), 512);
         let first_payload = "a".repeat(380);
@@ -1488,6 +1564,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {

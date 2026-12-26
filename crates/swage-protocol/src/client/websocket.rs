@@ -61,7 +61,8 @@
 //! A `tool_start` ends the passage
 //! and begins a call, which the next `tool_end` carrying its `call_id`
 //! settles. A call that carries a `parent_call_id` was made by the call it
-//! names and is drawn with it. The reply the turn records holds the same
+//! names and is drawn with it. A `tool_start` sent again in a replay says
+//! how long ago its call began (`began_ms_ago`). The reply the turn records holds the same
 //! passages and calls, in the same order, as its parts
 //! ([`MessagePart`](super::conversation::MessagePart)), so a view that
 //! drew the turn as it ran and a view that reads it afterwards show the
@@ -382,6 +383,13 @@ pub enum ServerEvent {
         /// hints. Omitted when the tool declares none.
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// How long ago the call began, in milliseconds, on a frame sent again
+        /// in a replay of the running turn, so that a view opened part-way
+        /// through a call counts its time from when it began. Absent on the
+        /// frame sent as the call begins, which a view reads as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {

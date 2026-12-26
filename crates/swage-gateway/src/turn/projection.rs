@@ -496,6 +496,7 @@ pub(super) async fn project_agent_events<T>(
                     arguments,
                     parent_call_id: None,
                     summary: display_summary,
+                    began_ms_ago: None,
                 };
                 if subscription.lock().await.should_deliver(&tool_start) {
                     let _ = ws_tx.send(tool_start);

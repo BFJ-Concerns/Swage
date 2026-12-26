@@ -98,6 +98,7 @@ fn tool_start(call_id: &str) -> ServerEvent {
         arguments: serde_json::json!({"path": "."}),
         parent_call_id: None,
         summary: None,
+        began_ms_ago: None,
     }
 }
 

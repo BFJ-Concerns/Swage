@@ -53,7 +53,14 @@ parent_call_id?: string | null,
  * One-line headline for the call, from the tool's declared display
  * hints. Omitted when the tool declares none.
  */
-summary?: string | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
+summary?: string | null,
+/**
+ * How long ago the call began, in milliseconds, on a frame sent again
+ * in a replay of the running turn, so that a view opened part-way
+ * through a call counts its time from when it began. Absent on the
+ * frame sent as the call begins, which a view reads as it happens.
+ */
+began_ms_ago?: number | null, } | { "type": "tool_end", admitted_as?: ToolInvocation | null, execution?: ToolExecution | null, call_id: string, tool: string, result: unknown,
 /**
  * "success" or "error".
  */
