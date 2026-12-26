@@ -1880,6 +1880,14 @@ pub enum QueuedInputAdmission {
 /// Transcript account of an inbound veto.
 pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
 
+/// A message an inbound veto removed from its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VetoedMessage {
+    pub id: Uuid,
+    /// The id the client that sent it knows it by, where it gave one.
+    pub client_id: Option<Uuid>,
+}
+
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

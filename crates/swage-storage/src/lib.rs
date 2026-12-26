@@ -51,8 +51,8 @@ pub use model::{
     SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule,
     TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn,
     TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
-    WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowModelIdentity,
-    WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
+    VetoedMessage, WorkflowCatalogueScope, WorkflowHoldSettlement, WorkflowJournalRecord,
+    WorkflowModelIdentity, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };

@@ -914,7 +914,10 @@ mod tests {
     async fn a_veto_notice_failure_rolls_back_the_ending_and_queue_account() {
         let (storage, session, thread) = session_and_thread().await;
         storage
-            .enqueue_turn_input(queued(session, thread, "private input"))
+            .enqueue_turn_input(NewQueuedTurnInput {
+                client_id: Some(Uuid::new_v4()),
+                ..queued(session, thread, "private input")
+            })
             .await
             .unwrap();
         let batch = storage
@@ -970,12 +973,25 @@ mod tests {
             .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_veto_notice"))
             .await
             .unwrap();
-        for _ in 0..2 {
+        let removed = storage
+            .fail_inbound_veto(batch.turn.id, "blocked at intake")
+            .await
+            .unwrap();
+        assert_eq!(
+            removed,
+            [crate::model::VetoedMessage {
+                id: batch.messages[0].id,
+                client_id: batch.messages[0].client_id,
+            }]
+        );
+        assert!(
             storage
                 .fail_inbound_veto(batch.turn.id, "blocked at intake")
                 .await
-                .unwrap();
-        }
+                .unwrap()
+                .is_empty(),
+            "a turn vetoed already has nothing left to remove"
+        );
         let turn = storage.get_turn(batch.turn.id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Failed);
         assert_eq!(turn.failure_message.as_deref(), Some("blocked at intake"));

@@ -3947,26 +3947,32 @@ impl MessageStore for MockStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<swage_storage::VetoedMessage>, StorageError> {
         let Some(turn) = self.get_turn(turn_id).await? else {
             return Ok(Vec::new());
         };
         if turn.state.is_terminal() {
             return Ok(Vec::new());
         }
-        let removed = self
-            .db
-            .lock()
-            .await
-            .turn_input_accounts
-            .iter()
-            .filter(|(batch, account)| {
-                *batch == turn_id
-                    && account.outcome
-                        == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
-            })
-            .map(|(_, account)| account.message_id)
-            .collect();
+        let removed = {
+            let db = self.db.lock().await;
+            db.turn_input_accounts
+                .iter()
+                .filter(|(batch, account)| {
+                    *batch == turn_id
+                        && account.outcome
+                            == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
+                })
+                .map(|(_, account)| swage_storage::VetoedMessage {
+                    id: account.message_id,
+                    client_id: db
+                        .messages
+                        .iter()
+                        .find(|message| message.id == account.message_id)
+                        .and_then(|message| message.client_id),
+                })
+                .collect()
+        };
         self.fail_turn(turn_id, reason).await?;
         self.settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Discarded)
             .await?;

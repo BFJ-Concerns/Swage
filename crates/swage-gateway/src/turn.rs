@@ -1432,13 +1432,7 @@ async fn coordinate_turn(
     }
     for (message, refusal) in &refused {
         if let Some(refused_turn) = heap_future::build(|| {
-            turn_release::refuse_queued_message(
-                state,
-                session_id,
-                message.id,
-                refusal,
-                &cancel_token,
-            )
+            turn_release::refuse_queued_message(state, session_id, message, refusal, &cancel_token)
         })
         .await?
         {

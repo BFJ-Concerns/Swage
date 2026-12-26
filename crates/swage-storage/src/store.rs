@@ -29,7 +29,7 @@ use crate::model::{
     SourceCapture, SourceObservation, StoredRememberedAnswer, Surface, SurfaceAnnotation,
     SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState, ToolCallRecord, Topic,
     TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord,
-    TurnState, UpdateSchedule, WorkflowHoldSettlement, WorkflowJournalRecord,
+    TurnState, UpdateSchedule, VetoedMessage, WorkflowHoldSettlement, WorkflowJournalRecord,
     WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
     WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
     WorkspaceAttachment,
@@ -1083,11 +1083,12 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    /// Returns the messages it removed.
     async fn fail_inbound_veto(
         &self,
         _turn_id: Uuid,
         _reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         Err(StorageError::QueryFailed(
             "atomic inbound veto is unsupported".into(),
         ))

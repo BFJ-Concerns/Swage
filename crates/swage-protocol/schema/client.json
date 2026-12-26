@@ -12066,7 +12066,7 @@
           "type": "object"
         },
         {
-          "description": "Messages the conversation no longer holds — queued input an inbound\nhook vetoed, which is not kept — so the views showing them drop them.",
+          "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, or that a stop returned to the queue. The\nviews showing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
           "properties": {
             "message_ids": {
               "items": {
@@ -12587,7 +12587,7 @@
           "type": "object"
         },
         {
-          "description": "A message this client sent neither started a turn nor joined the\nqueue, and nothing of it was recorded: the view gives its text and\nattachments back to the composer and shows why. Any running turn\ncarries on.",
+          "description": "A message this client sent did not reach the agent, and the\nconversation does not hold it: it neither started a turn nor joined\nthe queue, or it waited there and a plugin refused it as its turn\nbegan. The view gives its text and attachments back to the composer\nand shows why, so it keeps its copy of a queued message until its turn\nanswers. Any running turn carries on.",
           "properties": {
             "client_id": {
               "description": "The client id the message was sent with, when it carried one.",

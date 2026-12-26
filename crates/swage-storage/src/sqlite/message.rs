@@ -8,7 +8,7 @@ use swage_core::{Role, StorageError};
 
 use crate::model::{
     AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, QueuedInputAdmission,
-    QueuedMessageRefusal,
+    QueuedMessageRefusal, VetoedMessage,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
@@ -359,7 +359,7 @@ impl MessageStore for SqliteStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         let mut reason = reason.to_owned();
         self.mask(&mut reason);
         let mut notice = crate::model::INBOUND_VETO_NOTICE.to_owned();
@@ -379,9 +379,15 @@ impl MessageStore for SqliteStorage {
                 {
                     let mut statement = tx.prepare(
                         "DELETE FROM messages WHERE turn_id = ?1 AND id IN
-                         (SELECT message_id FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'awaiting') RETURNING id",
+                         (SELECT message_id FROM turn_input_accounts WHERE batch_turn_id = ?1 AND outcome = 'awaiting') RETURNING id, client_id",
                     )?;
-                    removed = statement.query_map(params![id], |row| read_uuid(row.get(0)?))?
+                    removed = statement
+                        .query_map(params![id], |row| {
+                            Ok(VetoedMessage {
+                                id: read_uuid(row.get(0)?)?,
+                                client_id: row.get::<_, Option<String>>(1)?.map(read_uuid).transpose()?,
+                            })
+                        })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                 }
                 tx.execute(
