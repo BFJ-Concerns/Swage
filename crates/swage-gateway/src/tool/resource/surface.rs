@@ -37,6 +37,7 @@ pub(super) const SURFACE: ResourceRoutes = ResourceRoutes {
         "save_surface_to_library",
         "list_library",
         "get_library_entry",
+        "update_library_entry",
         "delete_library_entry",
     ],
     admits: &[],

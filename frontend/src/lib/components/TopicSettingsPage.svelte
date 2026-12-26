@@ -92,7 +92,7 @@
   let workspaceCanWrite = $state(true);
   let isMutating = $state(false);
   // The surface library and this topic's defaults from it, with the tags
-  // that narrow the catalogue for the topic's sessions.
+  // whose entries an agent in the topic's sessions is shown first.
   let library = $state<LibraryEntrySummary[]>([]);
   let defaultSurfaces = $state<LibraryEntrySummary[]>([]);
   let tagsDraft = $state("");

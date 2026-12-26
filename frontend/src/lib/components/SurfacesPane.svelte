@@ -10,6 +10,7 @@
   the pane opens the one the URL names and reports the one the person opens.
 -->
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
@@ -48,8 +49,14 @@
   // session has none: making the first is then the only thing to do here.
   let creating = $state(false);
   let createError = $state<string | null>(null);
+  // Counts the views a creation can be asked from: another session, or the
+  // pane gone, and a creation asked for before then opens nothing.
   let sessionRevision = 0;
   let adding = $state(false);
+  // A list that was read and is empty, as distinct from one not read yet or
+  // one whose read failed: only the first means the session has no surfaces.
+  const noSurfaces = $derived(store.surfaces.length === 0 && store.listRead === "read");
+  const listUnread = $derived(store.surfaces.length === 0 && store.listRead === "failed");
 
   let newTitle = $state("");
   let renamingSurfaceId = $state<string | null>(null);
@@ -113,6 +120,13 @@
     saveNotice = null;
     adding = false;
     void store.loadSurfaces(sessionId);
+  });
+
+  // The person left the pane, for the library or Settings or by closing it.
+  // A creation still on its way finishes and is listed when they come back;
+  // it does not take them out of where they went.
+  onDestroy(() => {
+    sessionRevision++;
   });
 
   // The URL names a surface: open it, unless it is already the open one. A
@@ -435,7 +449,7 @@
           >{surface.title}</button>
         </li>
       {/each}
-      {#if store.surfaces.length > 0}
+      {#if store.surfaces.length > 0 || listUnread}
         <li>
           <button type="button" class="surface-tab add" aria-expanded={adding} disabled={creating} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
         </li>
@@ -443,7 +457,20 @@
     </ul>
   </nav>
 
-  {#if adding || store.surfaces.length === 0}
+  {#if listUnread}
+    <div class="list-state">
+      <p class="notice error" role="alert">
+        <span>Could not load this session's surfaces.</span>
+        <button type="button" class="text-btn" onclick={() => void store.loadSurfaces(sessionId)}>Try again</button>
+      </p>
+    </div>
+  {:else if store.surfaces.length === 0 && store.listRead === "pending"}
+    <div class="list-state">
+      <p class="create-lead" role="status">Loading surfaces…</p>
+    </div>
+  {/if}
+
+  {#if adding || noSurfaces}
     <form
       class="create"
       aria-label="New surface"
@@ -452,7 +479,7 @@
         void createSurface();
       }}
     >
-      {#if store.surfaces.length === 0}
+      {#if noSurfaces}
         <p class="create-lead">This session has no surfaces yet. A surface is a page you and the agent both write: a plan, a checklist, a draft.</p>
       {/if}
       <label class="stack">
@@ -469,11 +496,16 @@
             {/each}
           </select>
         </label>
+      {:else if store.libraryRead === "failed"}
+        <p class="hint">
+          Could not load the library, so this surface will start blank.
+          <button type="button" class="text-btn" onclick={() => void store.refreshLibrary().catch(() => {})}>Try again</button>
+        </p>
       {/if}
       {#if createError}<p class="notice error" role="alert">{createError}</p>{/if}
       <div class="row">
         <button type="submit" class="btn small primary" disabled={creating || !newTitle.trim()}>{creating ? "Creating…" : "Create"}</button>
-        {#if store.surfaces.length > 0}
+        {#if !noSurfaces}
           <button type="button" class="btn small quiet" disabled={creating} onclick={() => (adding = false)}>Cancel</button>
         {/if}
       </div>
@@ -759,6 +791,11 @@
 
   .save-form {
     padding-inline: 0;
+  }
+
+  .list-state {
+    padding: var(--space-4);
+    border-bottom: var(--border);
   }
 
   .create-lead,

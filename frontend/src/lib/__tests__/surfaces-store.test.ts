@@ -7,7 +7,7 @@
 // direct event entry point, so a test cannot reach past the wiring: if the
 // store stopped subscribing, every live test here would fail.
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, onTestFinished } from "vitest";
 import { createSurfacesStore } from "../stores/surfaces";
 import type { WorkSurfaceChannel } from "../api/work-surface";
 import type { ServerEvent } from "../types";
@@ -244,7 +244,10 @@ describe("surfaces store", () => {
       .mockResolvedValueOnce(jsonResponse(listBody))
       .mockResolvedValueOnce(jsonResponse(libraryBody))
       .mockResolvedValueOnce(jsonResponse(surfaceBody("before disconnect")))
-      .mockResolvedValueOnce(jsonResponse(surfaceBody("written while disconnected")));
+      // Reconnecting reads the surface, the list and the catalogue again.
+      .mockResolvedValueOnce(jsonResponse(surfaceBody("written while disconnected")))
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(jsonResponse(libraryBody));
     vi.stubGlobal("fetch", fetchMock);
 
     const channel = fakeChannel();
@@ -550,11 +553,141 @@ describe("surfaces store", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const store = createSurfacesStore({ channelFactory: fakeChannel });
+    // A list read that failed is tried again later: not after this test.
+    onTestFinished(() => store.stopListening());
     const created = await store.createSurface(SESSION_ID, "Standup", ENTRY_ID);
 
     expect(created?.id).toBe(SURFACE_ID);
     expect(store.activeSurface?.id).toBe(SURFACE_ID);
     expect(store.surfaces.map((surface) => surface.id)).toEqual([SURFACE_ID]);
+  });
+
+  it("keeps a created surface listed when an older read of the list settles after the refresh that failed", async () => {
+    const older = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", vi.fn()
+      // The titles read, begun before the surface exists.
+      .mockReturnValueOnce(older.promise)
+      // The creation, then the list refresh that follows it and fails.
+      .mockResolvedValueOnce(jsonResponse(surfaceBody("")))
+      .mockRejectedValueOnce(new Error("List unavailable")));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    onTestFinished(() => store.stopListening());
+    const titles = store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+
+    await store.createSurface(SESSION_ID, "Planning");
+    expect(store.surfaces.map((surface) => surface.id)).toEqual([SURFACE_ID]);
+
+    older.resolve(jsonResponse({ surfaces: [] }));
+    await titles;
+    expect(store.surfaces.map((surface) => surface.id)).toEqual([SURFACE_ID]);
+  });
+
+  it("tells a list that could not be read from an empty one, and reads it again unasked", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse(listBody));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    onTestFinished(() => store.stopListening());
+    expect(store.listRead).toBe("pending");
+
+    // The load reports the failure in the list's state and does not reject.
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.listRead).toBe("failed");
+    expect(store.surfaces).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Nothing signals and nobody opens the pane: the titles are read again.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(store.listRead).toBe("read"));
+    expect(store.surfaces[0].title).toBe("Planning");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask again for a list the gateway refused", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(
+      JSON.stringify({ code: "not_found", message: "Conversation not found" }),
+      { status: 404, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    onTestFinished(() => store.stopListening());
+
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.listRead).toBe("failed");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the last list read when a later read of it fails", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    onTestFinished(() => store.stopListening());
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.listRead).toBe("read");
+    expect(store.surfaces[0].title).toBe("Planning");
+  });
+
+  it("reads each of the list and the catalogue though the other cannot be read", async () => {
+    const refused = () => new Response(
+      JSON.stringify({ code: "validation_error", message: "Refused" }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    );
+    let failing = "list";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const isList = url === `/api/sessions/${SESSION_ID}/surfaces`;
+      if (isList === (failing === "list")) return refused();
+      return jsonResponse(isList ? listBody : libraryBody);
+    }));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+
+    await store.loadSurfaces(SESSION_ID);
+    expect([store.listRead, store.libraryRead]).toEqual(["failed", "read"]);
+    expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
+
+    // Asking again is how a view retries; this time the catalogue fails.
+    failing = "library";
+    await store.loadSurfaces(SESSION_ID);
+    expect([store.listRead, store.libraryRead]).toEqual(["read", "read"]);
+    expect(store.surfaces[0].title).toBe("Planning");
+    await expect(store.refreshLibrary()).rejects.toThrow("Refused");
+  });
+
+  it("says the catalogue could not be read when its first read fails", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({ code: "validation_error", message: "Refused" }),
+      { status: 400, headers: { "Content-Type": "application/json" } },
+    )));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    expect(store.libraryRead).toBe("pending");
+    await expect(store.refreshLibrary()).rejects.toThrow("Refused");
+    expect(store.libraryRead).toBe("failed");
+  });
+
+  it("reads the session's titles again when the signal connection comes back, with no surface open", async () => {
+    const renamed = { surfaces: [{ ...listBody.surfaces[0], title: "Renamed while away" }] };
+    let lists = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === `/api/sessions/${SESSION_ID}/surfaces`) return jsonResponse(lists++ === 0 ? listBody : renamed);
+      if (url === "/api/surface-library") return jsonResponse(libraryBody);
+      throw new Error(`unexpected request: ${url}`);
+    }));
+    const channel = fakeChannel();
+    const store = createSurfacesStore({ channelFactory: () => channel });
+    // The pane is closed: only the titles reply cards show were read.
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    expect(store.surfaces[0].title).toBe("Planning");
+
+    channel.reconnect();
+    await vi.waitFor(() => expect(store.surfaces[0].title).toBe("Renamed while away"));
   });
 
   it("saves the open surface to the library with its description and tags, then refreshes the catalogue", async () => {

@@ -15,6 +15,7 @@ import type { UpdateSurfaceAnnotationRequest } from "../protocol/UpdateSurfaceAn
 import type { LibraryListResponse } from "../protocol/LibraryListResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
 import type { SaveSurfaceToLibraryRequest } from "../protocol/SaveSurfaceToLibraryRequest";
+import type { UpdateLibraryEntryRequest } from "../protocol/UpdateLibraryEntryRequest";
 import * as generated from "../protocol/client";
 
 export function setBaseUrl(url: string): void {
@@ -53,6 +54,14 @@ export async function saveSurfaceToLibrary(
   body: SaveSurfaceToLibraryRequest,
 ): Promise<LibraryEntryResponse> {
   return generated.saveSurfaceToLibrary(surfaceId, body);
+}
+
+/** Change an entry's name, description or tags; a field left out stays as it is. */
+export async function updateLibraryEntry(
+  entryId: string,
+  body: UpdateLibraryEntryRequest,
+): Promise<LibraryEntryResponse> {
+  return generated.updateLibraryEntry(entryId, body);
 }
 
 export async function deleteLibraryEntry(entryId: string): Promise<void> {

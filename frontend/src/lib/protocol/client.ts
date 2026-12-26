@@ -122,6 +122,7 @@ import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
 import type { TurnPollResponse } from "./TurnPollResponse";
+import type { UpdateLibraryEntryRequest } from "./UpdateLibraryEntryRequest";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
@@ -579,6 +580,11 @@ export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
 /** Read a library entry with its module rows. */
 export async function getLibraryEntry(entryId: string): Promise<LibraryEntryResponse> {
   return request<LibraryEntryResponse>("GET", `/api/surface-library/${encodeURIComponent(entryId)}`);
+}
+
+/** Change a library entry's name, description or tags. What it saved, and surfaces seeded from it, are untouched. */
+export async function updateLibraryEntry(entryId: string, body: UpdateLibraryEntryRequest): Promise<LibraryEntryResponse> {
+  return request<LibraryEntryResponse>("PUT", `/api/surface-library/${encodeURIComponent(entryId)}`, body);
 }
 
 /** Remove an entry from the library. Surfaces seeded from it are untouched. */

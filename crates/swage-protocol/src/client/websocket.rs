@@ -423,7 +423,8 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         module_id: Option<Uuid>,
     },
-    /// The shared surface library changed: an entry was saved or removed.
+    /// The shared surface library changed: an entry was saved, changed or
+    /// removed.
     /// Clients showing the catalogue refetch it — the event is the signal,
     /// not the content.
     LibraryUpdated { entry_id: Uuid },

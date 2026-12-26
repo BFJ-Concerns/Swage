@@ -10,8 +10,9 @@
 //!   module, or save a surface to the library. Every write lands in the
 //!   surface's provenance trail and refreshes open surfaces live.
 //! - **`surface_library`** — browse the library's catalogue (names,
-//!   descriptions and tags, never module content) and add an entry to the
-//!   session as a new surface.
+//!   descriptions and tags, never module content), the entries carrying one
+//!   of the session's topic tags first, and add an entry to the session as a
+//!   new surface.
 //!
 //! All are host-only (`requires_device_execution`): they reach live gateway
 //! state. Surface content and annotations are shared work product — treat
@@ -23,8 +24,9 @@ use uuid::Uuid;
 
 use swage_core::ToolError;
 use swage_protocol::client::surface::{
-    CreateSurfaceAnnotationRequest, CreateSurfaceRequest, MoveSurfaceModuleRequest,
-    RenameSurfaceRequest, SaveSurfaceToLibraryRequest, WriteSurfaceModuleRequest,
+    CreateSurfaceAnnotationRequest, CreateSurfaceRequest, LibraryEntrySummary,
+    MoveSurfaceModuleRequest, RenameSurfaceRequest, SaveSurfaceToLibraryRequest,
+    WriteSurfaceModuleRequest,
 };
 use swage_storage::Session;
 use swage_tool::context::ToolContext;
@@ -767,20 +769,16 @@ impl Tool for SurfaceLibraryTool {
     }
 
     fn description(&self) -> &str {
-        "Find a reusable surface in the shared library, or add one to this session. Without arguments, returns the catalogue narrowed to this session's topic tags — each entry's name, its description of what it does and when to use it, and its tags; no module content is loaded. With no tags set the whole library is visible. Pass all: true to see the whole library regardless of topic tags, or tag to narrow to entries carrying that tag. Choose by reading the descriptions; a tag match is a hint, not a choice. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app."
+        "Find a reusable surface in the shared library, or add one to this session. Without arguments, returns every entry in the library — each entry's name, its description of what it does and when to use it, and its tags; no module content is loaded. Entries carrying one of this session's topic tags come first, each marked carries_topic_tag; topic_tags gives those tags. Pass tag to list only the entries carrying that tag; entries_not_shown is then the number of entries left out. Choose by reading the descriptions; a tag match is a hint, not a choice. Pass add with an entry id (and optionally title) to add that surface to this session as a new surface of its own — saved content comes with it only when the entry was saved from this session's own scope (its topic, or the general scope for a topicless session); from any other scope the shape comes over and the content starts empty for this session's own data. The result of add carries view_url, the address of the new surface's page in the app."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "all": {
-                    "type": "boolean",
-                    "description": "Show the whole library instead of the topic-narrowed catalogue."
-                },
                 "tag": {
                     "type": "string",
-                    "description": "Narrow the catalogue to entries carrying this tag."
+                    "description": "List only the entries carrying this tag."
                 },
                 "add": {
                     "type": "string",
@@ -841,35 +839,52 @@ impl Tool for SurfaceLibraryTool {
             return Ok(naming_surface_page(result, ctx, response.id));
         }
 
-        // The session's tags narrow the catalogue unless the caller selects
-        // a specific tag or asks for everything.
-        let tags = if let Some(tag) = params.get("tag").and_then(Value::as_str) {
-            vec![tag.to_string()]
-        } else if params.get("all").and_then(Value::as_bool).unwrap_or(false) {
-            Vec::new()
-        } else {
+        // What the Tags setting tells the person: every entry is listed, and
+        // those carrying one of the session's topic tags come first. `tag`
+        // lists one tag's entries alone, and the result then says how many
+        // entries it left out, so a short list is never read as the library.
+        let topic_tags = swage_core::tags::canonical_tags(
             state
                 .topic_store
                 .get(session.topic_id)
                 .await
                 .map_err(|error| failed(LIBRARY_TOOL, error))?
                 .map(|topic| topic.tags)
-                .unwrap_or_default()
-        };
-        let catalogue = surface::library_catalogue(state, &tags)
+                .unwrap_or_default(),
+        );
+        let asked = params
+            .get("tag")
+            .and_then(Value::as_str)
+            .and_then(swage_core::tags::canonical_tag);
+        let catalogue = surface::library_catalogue(state, &[])
             .await
             .map_err(|error| failed(LIBRARY_TOOL, error))?;
-        Ok(json!({
-            "narrowed_by_tags": tags,
-            "entries": catalogue.entries.iter().map(|entry| json!({
+        let in_library = catalogue.entries.len();
+        let (carrying, others): (Vec<_>, Vec<_>) = catalogue
+            .entries
+            .into_iter()
+            .filter(|entry| asked.as_ref().is_none_or(|tag| entry.tags.contains(tag)))
+            .partition(|entry| entry.tags.iter().any(|tag| topic_tags.contains(tag)));
+        let listed = |entry: &LibraryEntrySummary, carries_topic_tag: bool| {
+            json!({
                 "id": entry.id,
                 "name": entry.name,
                 "description": entry.description,
                 "tags": entry.tags,
+                "carries_topic_tag": carries_topic_tag,
                 "origin_topic_id": entry.origin_topic_id,
                 "origin_topic_deleted": entry.origin_topic_deleted,
                 "updated_at": entry.updated_at,
-            })).collect::<Vec<_>>(),
+            })
+        };
+        Ok(json!({
+            "topic_tags": topic_tags,
+            "entries_not_shown": in_library - carrying.len() - others.len(),
+            "entries": carrying
+                .iter()
+                .map(|entry| listed(entry, true))
+                .chain(others.iter().map(|entry| listed(entry, false)))
+                .collect::<Vec<_>>(),
         }))
     }
 }

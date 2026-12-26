@@ -13,9 +13,9 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use crate::model::{
-    LibraryEntry, LibraryEntryModule, LibrarySeeding, ModuleDelivery, ModuleSourceReplacement,
-    NewAuditEvent, NewLibraryEntry, NewLibraryEntryModule, NewSurface, NewSurfaceModule,
-    RemovedSurfaceModule, Surface, SurfaceModule,
+    LibraryEntry, LibraryEntryChange, LibraryEntryModule, LibrarySeeding, ModuleDelivery,
+    ModuleSourceReplacement, NewAuditEvent, NewLibraryEntry, NewLibraryEntryModule, NewSurface,
+    NewSurfaceModule, RemovedSurfaceModule, Surface, SurfaceModule,
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::surface_annotation::{COLUMNS as ANNOTATION_COLUMNS, row_to_annotation};
@@ -570,6 +570,61 @@ impl SurfaceStore for SqliteStorage {
             ))?;
             let rows = stmt.query_map(params![entry_id.to_string()], row_to_entry_module)?;
             rows.collect()
+        })
+        .await
+    }
+
+    async fn update_library_entry(
+        &self,
+        id: Uuid,
+        change: LibraryEntryChange,
+        mut audit: NewAuditEvent,
+    ) -> Result<Option<LibraryEntry>, StorageError> {
+        self.with_conn(move |conn| {
+            // The entry's new catalogue line and the event that records it
+            // commit together.
+            let tx = conn.unchecked_transaction()?;
+            let prior = tx
+                .query_row(
+                    &format!("SELECT {ENTRY_COLUMNS} FROM surface_library_entries WHERE id = ?1"),
+                    params![id.to_string()],
+                    row_to_entry,
+                )
+                .optional()?;
+            let Some(prior) = prior else {
+                return Ok(None);
+            };
+            audit.metadata["prior"] = serde_json::json!({
+                "name": &prior.name,
+                "description": &prior.description,
+                "tags": &prior.tags,
+            });
+            let now = Utc::now();
+            let entry = LibraryEntry {
+                name: change.name.unwrap_or(prior.name),
+                description: change.description.unwrap_or(prior.description),
+                tags: change.tags.unwrap_or(prior.tags),
+                updated_at: now,
+                id: prior.id,
+                origin_topic_id: prior.origin_topic_id,
+                saved_from_surface_id: prior.saved_from_surface_id,
+                created_at: prior.created_at,
+            };
+            tx.execute(
+                "UPDATE surface_library_entries
+                    SET name = ?1, description = ?2, tags = ?3, updated_at = ?4
+                  WHERE id = ?5",
+                params![
+                    &entry.name,
+                    &entry.description,
+                    encode_tags(&entry.tags),
+                    now.to_rfc3339(),
+                    id.to_string(),
+                ],
+            )?;
+            super::audit::insert_audit_event(&tx, audit)?;
+            tx.commit()?;
+            Ok(Some(entry))
         })
         .await
     }
@@ -1327,6 +1382,99 @@ mod tests {
         let defaults = storage.list_topic_default_entries(topic_id).await.unwrap();
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].id, first.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_an_entry_replaces_the_parts_named_and_records_what_it_had() {
+        use crate::store::AuditStore;
+
+        let (storage, topic_id, session) = make_session().await;
+        let surface = surface_with_modules(&storage, session, &["## Yesterday"]).await;
+        let entry = save(&storage, &surface, topic_id, &["standup"]).await;
+        let change_audit = |entry_id: Uuid| NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "surface_library_entry".into(),
+            entity_id: entry_id.to_string(),
+            event_kind: "surface_library_entry_updated".into(),
+            summary: "library entry changed".into(),
+            metadata: serde_json::json!({ "tags": ["ops", "daily"] }),
+        };
+
+        let changed = storage
+            .update_library_entry(
+                entry.id,
+                LibraryEntryChange {
+                    tags: Some(vec!["ops".into(), "daily".into()]),
+                    ..LibraryEntryChange::default()
+                },
+                change_audit(entry.id),
+            )
+            .await
+            .unwrap()
+            .expect("the entry exists");
+        assert_eq!(changed.tags, vec!["ops", "daily"]);
+        assert_eq!(changed.name, "Standup", "a part not named stays");
+
+        let stored = storage.get_library_entry(entry.id).await.unwrap().unwrap();
+        assert_eq!(stored.tags, vec!["ops", "daily"]);
+        assert_eq!(stored.name, entry.name);
+        assert_eq!(stored.description, entry.description);
+        assert_eq!(stored.origin_topic_id, topic_id);
+        assert_eq!(
+            storage.list_library_entry_modules(entry.id).await.unwrap()[0].source,
+            "## Yesterday",
+            "what was saved stays saved"
+        );
+
+        let renamed = storage
+            .update_library_entry(
+                entry.id,
+                LibraryEntryChange {
+                    name: Some("Morning standup".into()),
+                    description: Some("Notes for the morning call.".into()),
+                    tags: None,
+                },
+                change_audit(entry.id),
+            )
+            .await
+            .unwrap()
+            .expect("the entry exists");
+        assert_eq!(renamed.name, "Morning standup");
+        assert_eq!(renamed.description, "Notes for the morning call.");
+        assert_eq!(renamed.tags, vec!["ops", "daily"]);
+
+        assert!(
+            storage
+                .update_library_entry(
+                    Uuid::new_v4(),
+                    LibraryEntryChange::default(),
+                    change_audit(Uuid::new_v4()),
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "an entry that is not there is not changed"
+        );
+        let events = storage.list_audit_events().await.unwrap();
+        let recorded: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_kind == "surface_library_entry_updated")
+            .collect();
+        assert_eq!(recorded.len(), 2, "nothing is recorded for a missing entry");
+        let first = recorded
+            .iter()
+            .find(|event| event.metadata["prior"]["name"] == "Standup")
+            .expect("the first change records the entry as it was saved");
+        assert_eq!(first.entity_id, entry.id.to_string());
+        assert_eq!(
+            first.metadata["prior"]["tags"],
+            serde_json::json!(["standup"])
+        );
+        assert_eq!(
+            first.metadata["prior"]["description"],
+            serde_json::json!(entry.description)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
