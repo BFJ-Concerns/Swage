@@ -3,8 +3,9 @@
   opened, its connection, its models, and its removal. The address comes
   first, since it says where the key is sent. The key is one control: it says
   which key the provider uses now, takes a pasted one, and offers the other
-  keys Swage holds and having none. What to do about plain HTTP, which few
-  people set, sits behind "More connection options".
+  keys Swage holds and having none. Which of OpenAI's APIs to use and what to
+  do about plain HTTP, which few people set, sit behind "More connection
+  options".
 -->
 <script lang="ts">
   import { untrack } from "svelte";
@@ -16,6 +17,7 @@
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
+  import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import type { SecretResponse } from "../../protocol/SecretResponse";
@@ -76,6 +78,7 @@
     protocol: provider.protocol,
     models: Object.fromEntries(models.map(([key, model]) => [key, {
       model_id: model.model_id,
+      api: provider.protocol === "openai" ? provider.api ?? model.answers?.api?.answer ?? null : null,
       effort: model.capabilities?.effort ?? null,
       effort_parameters: model.capabilities?.effort_parameters ?? null,
       listed_effort: model.listed?.effort ?? null,
@@ -186,7 +189,16 @@
   // The other keys Swage holds that this provider could use in place of its own.
   const otherSecrets = $derived(secrets.filter((secret) => secret.reference !== provider.api_key_secret_ref
     && (secret.scope_kind === "global" || (secret.scope_kind === "provider" && secret.scope_id === id))));
-  const advancedSet = $derived((provider.plaintext_credentials ?? "warn") !== "warn");
+  // Which of OpenAI's APIs a person set the provider to; "" leaves Swage to
+  // find it for each model. A provider stored with the Responses protocol was
+  // set to that API before this was a setting of its own.
+  const speaksOpenAi = $derived(provider.protocol === "openai" || provider.protocol === "openai-responses");
+  const apiByHand = $derived<OpenAiApi | "">(provider.protocol === "openai-responses" ? "responses" : provider.api ?? "");
+  function setApi(value: OpenAiApi | ""): void {
+    provider.protocol = "openai";
+    provider.api = value || undefined;
+  }
+  const advancedSet = $derived((speaksOpenAi && apiByHand !== "") || (provider.plaintext_credentials ?? "warn") !== "warn");
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
@@ -319,6 +331,28 @@
         </div>
         <details class="advanced" open={advancedSet || undefined}>
           <summary><Icon name="chevron" size={0.75} /><span>More connection options</span></summary>
+          {#if speaksOpenAi}
+            <div class="setting">
+              <div class="setting-text">
+                <label for={`provider-${id}-api`}>{settingsLabels["providers.*.api"]}</label>
+                <small id={`provider-${id}-api-help`}>Swage asks each model which of OpenAI's two APIs it answers before it is first used. Choose one here to use it for every model on this provider without asking.</small>
+              </div>
+              <div class="setting-control">
+                <select
+                  id={`provider-${id}-api`}
+                  class="input"
+                  aria-label={`${settingsLabels["providers.*.api"]} for ${displayName}`}
+                  aria-describedby={`provider-${id}-api-help`}
+                  value={apiByHand}
+                  onchange={(event) => setApi(event.currentTarget.value as OpenAiApi | "")}
+                >
+                  <option value="">Find out for each model (default)</option>
+                  <option value="chat_completions">Chat Completions</option>
+                  <option value="responses">Responses</option>
+                </select>
+              </div>
+            </div>
+          {/if}
           <div class="setting">
             <div class="setting-text">
               <label for={`provider-${id}-plaintext`}>{settingsLabels["providers.*.plaintext_credentials"]}</label>
@@ -344,7 +378,7 @@
         <CodexProviderAuthentication providerId={id} {saved} state={signInState} {deviceCode} {onbegin} {oncheck} {oncopy} {onend} />
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">The provider's list of models is read as soon as these changes are saved.</p>{/if}
-      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {selected} {query} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onselect} {onquery} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}

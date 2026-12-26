@@ -804,9 +804,8 @@ matches your endpoint:
 
 | Settings kind | Configuration protocol | Use it for |
 |---|---|---|
-| OpenAI Responses | `openai-responses` | GPT-family models through the Responses API |
-| OpenAI | `openai` | OpenAI Chat Completions |
-| OpenAI compatible | `openai` | Proxies and other Chat-Completions-shaped endpoints |
+| OpenAI | `openai` | OpenAI's own models |
+| OpenAI compatible | `openai` | A proxy, a local server or another service that offers an OpenAI-style API |
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google's generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
@@ -818,12 +817,11 @@ matches your endpoint:
 For **OpenAI compatible**, enter **Provider name** and **Base URL** in the
 creation form, then choose **Connect** to open the provider fields.
 
-For GPT-family models over Responses, choose **OpenAI Responses**. The
-**OpenAI compatible** kind selects Chat Completions, even when the endpoint
-also serves Responses. For an OpenAI-family proxy, set **Base URL** to its API root,
-including any prefix such as `/v1`; Swage appends `/responses` or
-`/chat/completions` according to the protocol. The native OpenAI kinds use
-`https://api.openai.com/v1` unless overridden. Anthropic and Google base URLs
+For an OpenAI-family proxy, set **Base URL** to its API root, including any
+prefix such as `/v1`; Swage appends `/responses` or `/chat/completions`. The
+**OpenAI** kind uses `https://api.openai.com/v1` unless overridden. You are not
+asked which of OpenAI's two APIs to use: Swage [finds out by asking each
+model](#what-swage-finds-out-by-asking-a-model). Anthropic and Google base URLs
 come before the `/v1/messages` and `/v1beta/models/...` paths their adapters
 append; do not copy an OpenAI `/v1` suffix into those routes.
 
@@ -897,14 +895,15 @@ Swage does not silently answer from another configured provider. Setting
 
 Register a governed secret through the [secret API](#registering-a-file-backed-secret)
 first. Copy the returned `reference` into the provider entry and bind a model
-to it. For example, the placeholders below describe a GPT-family Responses
-route; replace the secret reference and upstream model ID with your own:
+to it. For example, the placeholders below describe a GPT-family model; replace
+the secret reference and upstream model ID with your own:
 
 ```toml
 [providers.entries.gpt]
-protocol = "openai-responses"
+protocol = "openai"
 api_key_secret_ref = "secret://file/<returned-id>"
-# base_url = "https://api.example.com/v1" # only for a Responses-serving proxy
+# base_url = "https://api.example.com/v1" # only for a proxy
+# api = "responses" # or "chat_completions"; unset, each model is asked
 
 [models]
 default = "gpt"
@@ -951,7 +950,7 @@ moves to another model sends that model none of the earlier model's
 reasoning. Reasoning sent back takes up room in every request that carries
 it, and counts towards the context budget and the compaction threshold.
 
-On `openai-responses`, a provider returns reasoning in a form that can be
+Over OpenAI's Responses API, a provider returns reasoning in a form that can be
 sent back only when the request asks for it. Under the provider default,
 Swage asks for it only from a model it recognises as one that reasons or
 one with an effort set. **Sent back** or **Within a turn only** asks for it
@@ -1020,13 +1019,15 @@ what such a plugin can do, and a plugin reads both with `swage.model()`:
 | `openrouter` | No | `reasoning_content` on the assistant message | Yes |
 | `codex`, `antigravity`, `claude-subscription`, `plugin` | No | Not sent; a plugin adapter is handed it only where the model accepts it | Yes |
 
-These are defaults for the protocol. A model whose endpoint behaves
-otherwise, such as an Anthropic-compatible server that takes unsigned
-thinking, sets either answer on its row in **Settings → Providers**:
-**Supplied reasoning** (Accepted or Not accepted) and **Reasoning before
-the last message** (Dropped or Kept). Each control's first choice,
-**Protocol default**, names the answer the protocol gives, and its tooltip
-says what that rests on; choosing it again clears the model's own answer.
+A model on an `openai` provider that Swage speaks to over the Responses API
+takes the `openai-responses` line. These are defaults for the protocol, and
+Swage goes by them until it has [asked the
+model](#what-swage-finds-out-by-asking-a-model). You can set either answer
+yourself on the model's row in **Settings → Providers**: **Supplied
+reasoning** (Accepted or Not accepted) and **Reasoning before the last
+message** (Dropped or Kept). Each control's first choice names the answer
+in force without a setting of your own and where it came from; choosing it
+again clears your answer.
 In `config.toml` the two are `accepts_supplied_reasoning` and
 `drops_earlier_reasoning` under `[models.entries.<model>.capabilities]`. An
 agent granted `model_provider` can also read and change both.
@@ -1063,19 +1064,68 @@ whether the protocol's adapter can carry an image at all:
 
 A model whose provider's listing says whether it reads images takes that
 answer before the protocol's (see
-[What a model listing declares](#what-a-model-listing-declares)). A
+[What a model listing declares](#what-a-model-listing-declares)), and where the
+listing does not say, Swage [asks the
+model](#what-swage-finds-out-by-asking-a-model). A
 text-only model behind an endpoint that carries images, the common case
 behind a Chat Completions server, can also say so on its row in **Settings →
 Providers**: **Reads images** (Reads images or Text only). Its first choice
 names the answer the row takes without a setting of its own: **From
-listing** where the listing declares one, else **Protocol default**, with
-what that rests on. The
+listing** where the listing declares one, **Found by a check** where asking the
+model told, else **Protocol default**, with what that rests on. The
 control appears only for a provider whose adapter carries images: the
 adapter is the ceiling, so a model on a `codex`, `antigravity`,
 `claude-subscription` or `plugin` provider reads none whatever its setting says, and configuration validation refuses
 `reads_images = true` for one. In `config.toml` the setting is
 `reads_images` under `[models.entries.<model>.capabilities]`, and an agent
 granted `model_provider` can read and change it too.
+
+### What Swage finds out by asking a model
+
+Some things about a model are in no listing and differ from one provider to
+the next. Swage finds them by sending the model a few small requests:
+
+- **Which of OpenAI's two APIs it answers**, Chat Completions or Responses, on
+  an `openai` provider. This is asked model by model, before a model is first
+  used. OpenAI's own endpoint is asked over Responses first and any other over
+  Chat Completions first, and the first to answer is used.
+- **Whether it sees reasoning a plugin supplies**, and **whether its provider
+  drops reasoning from before your latest message**.
+- **Whether it reads images, takes tools, and makes several tool calls in one
+  reply**, where its listing does not say. Swage still asks for one tool call
+  at a time, whatever the last one says.
+
+The rest is asked soon after the first use, or after you switch a model on, add
+it or make it a default, and waits until no turn is running. Taking on more than
+three models in one change asks about none of them until each is used, so a
+whole listing is never asked. A question your own setting or the listing
+answers is not asked.
+
+A model's row in **Settings → Providers** says what was found and where each
+answer came from. **Check again** asks everything afresh, for example after a
+server was upgraded. Your own answer always wins over what a check found.
+
+A check never guesses. Where the requests failed, or the replies could not
+settle a question, the answer reads **Not known**, beside the one Swage goes by
+meanwhile. A server that reports no token counts, for one, can leave the
+reasoning questions open. Questions whose requests failed are asked again when
+the model is used half an hour or more later; the rest wait for **Check again**.
+
+Every request is in the record as any model call is, with its tokens and, where
+the model has prices, its cost, under **Finding out what a model does**. Through a relay such as OpenRouter, what was found is kept
+for each upstream provider that answered, and where several have, the row states
+only what they agree on.
+
+To choose the API yourself, open the provider's **More connection options** and
+set **OpenAI API**. In `config.toml` this is `api = "responses"` or
+`api = "chat_completions"` on an `openai` provider. A provider an earlier release
+stored with `protocol = "openai-responses"` goes on using Responses for every
+model, as if set by hand.
+
+Nothing is asked of a model that Codex, Antigravity, Claude subscription or a
+plugin's adapter serves: Swage sends it no earlier reasoning, and the program or
+the plugin settles the rest. Nor is a provider that only a topic's own
+`config.toml` describes asked anything but which API it answers.
 
 ### What a model listing declares
 
@@ -1155,7 +1205,9 @@ row takes without a setting of its own, and names its source: **From
 listing** or **Protocol default**. Choosing it again clears the row's own
 setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
-each value beside its source (`model`, `listing` or `protocol_default`;
+each value beside its source (`model`, `listing` or `protocol_default`,
+and for an answer Swage can find by asking the model, `check` where it
+found one and `not_known` where it could not tell;
 an output limit the model's endpoint stated, lower than the protocol's
 figure, is listed as `provider` until the gateway restarts or rebuilds its
 provider connections. Saving Settings, updating a stored provider
@@ -1511,10 +1563,8 @@ or when the session's tools or settings change, the conversation goes on in a
 new one, which is given the conversation's messages but not the output of
 commands Codex ran earlier.
 
-Codex models can also be reached with an API key through another provider:
-use `openai-responses` for a GPT/Codex-family model served over Responses, or
-`openai` for an endpoint that serves it over Chat Completions. Add the
-upstream model ID to that provider and choose **Make default** on its row. A
+Codex models can also be reached with an API key through an **OpenAI** or
+**OpenAI compatible** provider. Add the upstream model ID to that provider and choose **Make default** on its row. A
 Codex sign-in supplies no credential for these routes.
 
 ### Antigravity and Claude subscription
@@ -4324,7 +4374,10 @@ accepts_supplied_reasoning, drops_earlier_reasoning, reads_images,
 supports_tools }`, the model by its catalogue name and each answer as
 `{ answer, source, why }`: `source` is `model`, `listing` or
 `protocol_default` (see
-[What a model listing declares](#what-a-model-listing-declares)), and `why`
+[What a model listing declares](#what-a-model-listing-declares)), `check`
+where Swage found the answer by asking the model, or `not_known` where it
+asked and could not tell, in which case `answer` is the protocol's default
+and not a finding; and `why` is
 a sentence the plugin may show a person. The conversation's requests name
 its selected model and go only to the provider configured for that model,
 so where that provider fails, no other model answers in its place. Each

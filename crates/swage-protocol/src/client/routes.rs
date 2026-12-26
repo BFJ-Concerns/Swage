@@ -66,9 +66,9 @@ use super::{
     recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
-        ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
-        SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
+        CheckModelRequest, ModelCheckResponse, ModelDiscoveryQuery, ModelDiscoveryResponse,
+        ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, RestartStatusResponse,
+        SaveProviderSettings, SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
     settings_choices::SettingsChoicesResponse,
     skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
@@ -2581,6 +2581,25 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "check_provider_model",
+            method: Method::Post,
+            path: "/api/settings/providers/{id}/models/check",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Ask a configured provider's model what it does, with a few small requests, \
+                      and keep what is found.",
+            request_optional: false,
+
+            request: schema::<CheckModelRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ModelCheckResponse>(),
             },
         },
         Route {

@@ -37,6 +37,7 @@ export const settingsLabels = {
   "observability.force_on": "Observability for every connection",
   "pricing.models": "Model prices",
   "providers.*.adapter": "Adapter",
+  "providers.*.api": "OpenAI API",
   "providers.*.api_key": "API key",
   "providers.*.api_key_env": "API key environment variable",
   "providers.*.api_key_secret_ref": "API key in use",

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -495,16 +496,270 @@ impl ListedCapabilities {
     }
 }
 
-/// Where the value a model is served with comes from.
+/// Where the value a model is served with comes from. The first of these
+/// to give a value decides it: a person's own answer wins over anything
+/// Swage found, a listing's statement over a check, and a check over what
+/// is known of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilitySource {
-    /// The model's own settings.
+    /// The model's own settings: what a person, or an agent they allow,
+    /// set for it.
     Model,
+    /// The provider's own settings: what a person set for every model it
+    /// serves.
+    Provider,
     /// What the provider's model listing declares.
     Listing,
-    /// The default for the provider's protocol, where neither says.
+    /// What a check of the model on its provider found
+    /// ([`CheckedCapabilities`]).
+    Check,
+    /// What Swage knows of the provider's protocol, where none of the
+    /// others says.
     ProtocolDefault,
+    /// Not known: a check of the model ran and could not tell, and nothing
+    /// above it says. The value beside this source is the one Swage acts
+    /// on meanwhile, which is the protocol's; it is not a finding, and is
+    /// shown as not known.
+    NotKnown,
+}
+
+/// What a check of a model on its provider found for one answer, and when.
+///
+/// The schema names each kind of answer's own type (`Checked_boolean`), so
+/// that a second kind of answer takes a name of its own beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[schemars(rename = "Checked_{T}")]
+#[ts(optional_fields = nullable)]
+pub struct Checked<T> {
+    /// What the check found. Unset where the check ran and could not tell:
+    /// the answer is then held as not known, and no guess is kept in its
+    /// place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answer: Option<T>,
+    /// Whether the answer is unset because the check's requests failed,
+    /// rather than because what came back could not tell. A failure is
+    /// usually passing, so the model is asked again later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub failed: bool,
+    pub checked_at: DateTime<Utc>,
+}
+
+impl<T: Copy> Checked<T> {
+    /// `newer` over `held`: a check not made leaves what is held, and one
+    /// whose requests failed takes no found answer away.
+    fn newest(held: Option<Self>, newer: Option<Self>) -> Option<Self> {
+        match (held, newer) {
+            (held, None) => held,
+            (Some(held), Some(newer)) if newer.failed && held.answer.is_some() => Some(held),
+            (_, newer) => newer,
+        }
+    }
+}
+
+/// Which of OpenAI's two APIs an endpoint is spoken to in. OpenAI's own
+/// endpoint answers both, and an endpoint compatible with OpenAI's may
+/// answer either alone, or one for some of its models and the other for the
+/// rest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    /// `POST /chat/completions`.
+    #[default]
+    ChatCompletions,
+    /// `POST /responses`.
+    Responses,
+}
+
+/// What checks of one model on its provider found: requests Swage sent the
+/// model to see what it does, where neither a person nor the provider's
+/// listing says. Each answer is unset until a check has asked for it, and
+/// keeps what the last check to ask found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct CheckedCapabilities {
+    /// Which of OpenAI's APIs answered for the model, on a provider that
+    /// speaks one of them ([`OpenAiApi`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub api: Option<Checked<OpenAiApi>>,
+    /// The API the other answers here were asked over, on such a provider.
+    /// They say nothing of the model over the other one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub asked_over: Option<OpenAiApi>,
+    /// The upstream providers a relay named as answering, where the
+    /// answers here were found through them. Where there are several, an
+    /// answer is one they all gave.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub through: Vec<String>,
+    /// Whether the model is given reasoning written elsewhere and supplied
+    /// with a reply ([`ModelCapabilitiesConfig::accepts_supplied_reasoning`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub accepts_supplied_reasoning: Option<Checked<bool>>,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message ([`ModelCapabilitiesConfig::drops_earlier_reasoning`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub drops_earlier_reasoning: Option<Checked<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reads_images: Option<Checked<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub supports_tools: Option<Checked<bool>>,
+    /// Whether the model makes several tool calls in one reply when it is
+    /// let. A turn asks for one at a time whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<Checked<bool>>,
+}
+
+impl CheckedCapabilities {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// These findings with only what holds over `api`: every answer asked
+    /// over the other API is left out.
+    #[must_use]
+    pub fn holding_over(self, api: Option<OpenAiApi>) -> Self {
+        if self.asked_over == api {
+            return self;
+        }
+        Self {
+            api: self.api,
+            ..Self::default()
+        }
+    }
+
+    /// What findings made through several upstream providers say together:
+    /// each answer they all gave. One they differ on, or that some of them
+    /// could not give or were not asked for, is not known. One no upstream
+    /// was asked is unset.
+    #[must_use]
+    pub fn agreed<'a>(upstreams: impl IntoIterator<Item = (&'a String, &'a Self)>) -> Self {
+        fn both<T: Copy + PartialEq>(
+            one: Option<Checked<T>>,
+            other: Option<Checked<T>>,
+        ) -> Option<Checked<T>> {
+            let (Some(one), Some(other)) = (one, other) else {
+                return one.or(other).map(|asked| Checked {
+                    answer: None,
+                    ..asked
+                });
+            };
+            Some(Checked {
+                answer: one.answer.filter(|answer| other.answer == Some(*answer)),
+                failed: one.failed || other.failed,
+                checked_at: one.checked_at.max(other.checked_at),
+            })
+        }
+        upstreams
+            .into_iter()
+            .map(|(name, found)| Self {
+                through: vec![name.clone()],
+                ..found.clone()
+            })
+            .reduce(|one, other| Self {
+                api: both(one.api, other.api),
+                asked_over: one.asked_over.or(other.asked_over),
+                through: [one.through, other.through].concat(),
+                accepts_supplied_reasoning: both(
+                    one.accepts_supplied_reasoning,
+                    other.accepts_supplied_reasoning,
+                ),
+                drops_earlier_reasoning: both(
+                    one.drops_earlier_reasoning,
+                    other.drops_earlier_reasoning,
+                ),
+                reads_images: both(one.reads_images, other.reads_images),
+                supports_tools: both(one.supports_tools, other.supports_tools),
+                several_tool_calls: both(one.several_tool_calls, other.several_tool_calls),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Take every answer `newer` asked for in place of the one held. An
+    /// answer it did not ask for stays as it was, and so does a found
+    /// answer where asking again failed; but answers asked over another
+    /// API than `newer`'s go, since they say nothing over this one.
+    pub fn take_from(&mut self, newer: Self) {
+        if newer.asked_over.is_some() {
+            *self = std::mem::take(self).holding_over(newer.asked_over);
+        }
+        let Self {
+            api,
+            asked_over,
+            through,
+            accepts_supplied_reasoning,
+            drops_earlier_reasoning,
+            reads_images,
+            supports_tools,
+            several_tool_calls,
+        } = newer;
+        self.api = Checked::newest(self.api, api);
+        self.asked_over = asked_over.or(self.asked_over);
+        if !through.is_empty() {
+            self.through = through;
+        }
+        self.accepts_supplied_reasoning =
+            Checked::newest(self.accepts_supplied_reasoning, accepts_supplied_reasoning);
+        self.drops_earlier_reasoning =
+            Checked::newest(self.drops_earlier_reasoning, drops_earlier_reasoning);
+        self.reads_images = Checked::newest(self.reads_images, reads_images);
+        self.supports_tools = Checked::newest(self.supports_tools, supports_tools);
+        self.several_tool_calls = Checked::newest(self.several_tool_calls, several_tool_calls);
+    }
+}
+
+/// One answer about a model as things stand, with where it comes from and
+/// why it is so. Most answers are yes or no; one that is not, such as
+/// which levels of effort a model takes, carries its own type the same
+/// way, so every answer is read with its source in one shape.
+///
+/// The schema names each kind of answer's own type (`ModelAnswer_boolean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[schemars(rename = "ModelAnswer_{T}")]
+pub struct ModelAnswer<T = bool> {
+    /// The answer Swage acts on. Where `source` is `not_known` it is what
+    /// Swage does until a check can tell, and not something it found.
+    pub answer: T,
+    pub source: CapabilitySource,
+    /// Why, in a sentence that may be shown to a person: which source
+    /// decided, and for the protocol's answer what that rests on.
+    pub why: String,
+}
+
+/// What a model on its provider does, each answer as every reader of it
+/// takes it: a turn, the provider's adapter, a plugin and the Settings
+/// page read these and never weigh the sources for themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ModelAnswers {
+    /// Which of OpenAI's APIs the model is spoken to in; unset on a
+    /// provider that speaks neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub api: Option<ModelAnswer<OpenAiApi>>,
+    /// Whether the model is given reasoning a plugin's step supplies with
+    /// a reply.
+    pub accepts_supplied_reasoning: ModelAnswer,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it.
+    pub drops_earlier_reasoning: ModelAnswer,
+    pub reads_images: ModelAnswer,
+    pub supports_tools: ModelAnswer,
+    /// Whether the model makes several tool calls in one reply when it is
+    /// let; unset until a check has asked. A turn asks for one at a time
+    /// whatever this says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub several_tool_calls: Option<ModelAnswer>,
 }
 
 /// What a provider does with a request that would carry its credential over
@@ -521,9 +776,12 @@ pub enum PlaintextCredentialPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderProtocol {
+    /// OpenAI, or an endpoint compatible with it. Which of OpenAI's APIs
+    /// each model is spoken to in is the provider's `api` where a person
+    /// set it, and is otherwise found by asking.
     OpenAi,
-    /// The OpenAI Responses API — the envelope GPT-family models are
-    /// addressed with by their native harness.
+    /// OpenAI, or an endpoint compatible with it, always spoken to in the
+    /// Responses API: how a provider was given that API before `api`.
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
     Anthropic,
@@ -548,6 +806,12 @@ pub struct ProviderSettings {
     #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
+    /// Which of OpenAI's APIs every model on the provider is spoken to in,
+    /// where a person set it; unset, each model is asked. Only for the
+    /// `openai` protocol.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub api: Option<OpenAiApi>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub worker_staleness_threshold_ms: Option<u64>,
@@ -574,6 +838,12 @@ pub struct SaveProviderSettings {
     #[ts(optional = nullable)]
     pub display_name: Option<String>,
     pub protocol: ProviderProtocol,
+    /// Which of OpenAI's APIs every model on the provider is spoken to in,
+    /// where a person set it; unset, each model is asked. Only for the
+    /// `openai` protocol.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub api: Option<OpenAiApi>,
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub worker_staleness_threshold_ms: Option<u64>,
@@ -747,6 +1017,27 @@ pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "ListedCapabilities::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub listed: ListedCapabilities,
+    /// What checks of the model on its provider found, with when each
+    /// answer was checked. The gateway reads it from its saved findings; a
+    /// save ignores it.
+    #[serde(default, skip_serializing_if = "CheckedCapabilities::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub checked: CheckedCapabilities,
+    /// What the model does as things stand, each answer with its source.
+    /// Unset where the model's provider is not configured, so that there
+    /// is no protocol to answer by. The gateway reports it; a save ignores
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answers: Option<ModelAnswers>,
+    /// What stands for each answer with nothing of a person's own set on
+    /// the model: what Swage found, and what clearing a person's answer
+    /// returns the model to. It differs from `answers` only where
+    /// `capabilities` sets the answer. Unset where `answers` is. The
+    /// gateway reports it; a save ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub found: Option<ModelAnswers>,
     /// Whether the provider's listing, when last read, did not name the
     /// model. A model the owner set something on, or chose as the default,
     /// stays in the catalogue with what was last listed; one the listing
@@ -1135,6 +1426,33 @@ pub struct ModelDiscoveryResponse {
     pub provider_id: String,
     pub models: Vec<DiscoveredModel>,
 }
+
+/// Which of a provider's models to ask what it does.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct CheckModelRequest {
+    /// The provider's own id for the model.
+    pub model_id: String,
+}
+
+/// How a check of a model went. What it found is on the model's row
+/// (`checked`, and `answers` with its source).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCheckResponse {
+    /// Why the model could not be asked, where it could not. Its answers
+    /// are left as they were, or not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// The upstream provider a relay named as answering, which is what the
+    /// findings are kept for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
+    /// How many requests were sent. Each is among the recorded model calls
+    /// with its cost.
+    pub requests: u32,
+}
+
 /// A provider's protocol and model rows as the Settings page holds them,
 /// saved or not, to be answered with what a turn on that provider does
 /// with each model.
@@ -1153,6 +1471,10 @@ pub struct ProviderCapabilitiesRequest {
 #[ts(optional_fields = nullable)]
 pub struct ModelCapabilitiesDraft {
     pub model_id: String,
+    /// The API the row is spoken to in, on an `openai` provider; Chat
+    /// Completions where none is named.
+    #[serde(default)]
+    pub api: Option<OpenAiApi>,
     #[serde(default)]
     pub effort: Option<EffortCapability>,
     /// The request fields the row names for its effort, if it names any.
@@ -1225,6 +1547,43 @@ pub struct RestartStatusResponse {
 
 #[cfg(test)]
 mod tests {
+    /// What a later check does to what is held: a failure takes no found
+    /// answer away, one that could not tell does, and one made over the
+    /// other API clears what this one found.
+    #[test]
+    fn a_later_check_replaces_only_what_it_answers_or_contradicts() {
+        use super::{Checked, CheckedCapabilities, DateTime, OpenAiApi};
+        let over = |api, answer, failed| CheckedCapabilities {
+            asked_over: Some(api),
+            reads_images: Some(Checked {
+                answer,
+                failed,
+                checked_at: DateTime::UNIX_EPOCH,
+            }),
+            ..CheckedCapabilities::default()
+        };
+        let chat = OpenAiApi::ChatCompletions;
+        let found = CheckedCapabilities {
+            supports_tools: Some(Checked {
+                answer: Some(true),
+                failed: false,
+                checked_at: DateTime::UNIX_EPOCH,
+            }),
+            ..over(chat, Some(true), false)
+        };
+        let after = |newer| {
+            let mut held = found.clone();
+            held.take_from(newer);
+            held
+        };
+        assert_eq!(after(over(chat, None, true)), found);
+        let could_not_tell = after(over(chat, None, false));
+        assert_eq!(could_not_tell.reads_images.unwrap().answer, None);
+        assert_eq!(could_not_tell.supports_tools, found.supports_tools);
+        let other = over(OpenAiApi::Responses, Some(false), false);
+        assert_eq!(after(other.clone()), other);
+    }
+
     /// A switch may not share the field the level goes in, whether the
     /// model names that field or the level takes Chat Completions' own.
     #[test]
