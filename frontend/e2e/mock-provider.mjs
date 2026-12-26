@@ -252,24 +252,7 @@ async function handle(request, response) {
   const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
   const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
   const thinking = /stream reasoning ([a-z0-9-]+)( after a tool)?/.exec(askedText);
-  if (lastText === "Start a preview decision") {
-    await toolResponse(response, "preview-decision", "workflow_run", {
-      source: 'return await hold({ content: "Publish the **preview**?", verdicts: ["publish", "keep"] });',
-    });
-  } else if (lastText === "Start a failing review") {
-    await toolResponse(response, "failing-review", "workflow_run", {
-      source: 'await awaitEvent({ kinds: ["review.ready"] }); throw new Error("Review failed");',
-    });
-  } else if (hasToolResult(body.messages, "failing-review")) {
-    await textResponse(response, ["The review is under way."]);
-  } else if (lastText === "Wait for the long review") {
-    await toolResponse(response, "long-review", "workflow_run", {
-      source: 'export const meta = { name: "long-review" }; return await agent("Keep this workflow worker pending");',
-      wait: true,
-    });
-  } else if (hasToolResult(body.messages, "preview-decision")) {
-    await textResponse(response, ["The preview is waiting for your decision."]);
-  } else if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
+  if (lastText === "load the research skill" && body.tools?.some((tool) => tool.name === "skill_activate")) {
     await toolResponse(response, "read-research", "skill_activate", { name: "research" });
   } else if (hasToolResult([body.messages.at(-1)], "read-research") &&
       lastMessage.includes("A research sweep turns a subject") && lastMessage.includes("directory")) {
@@ -311,6 +294,23 @@ async function handle(request, response) {
     await toolResponse(response, "refuse-e2e-agent", "agent_definition", {
       action: "update", id: "preferred-agent", model_id: "unknown-model",
     });
+  } else if (lastText === "Start a preview decision") {
+    await toolResponse(response, "preview-decision", "workflow_run", {
+      source: 'return await hold({ content: "Publish the **preview**?", verdicts: ["publish", "keep"] });',
+    });
+  } else if (lastText === "Start a failing review") {
+    await toolResponse(response, "failing-review", "workflow_run", {
+      source: 'await awaitEvent({ kinds: ["review.ready"] }); throw new Error("Review failed");',
+    });
+  } else if (hasToolResult([body.messages.at(-1)], "failing-review")) {
+    await textResponse(response, ["The review is under way."]);
+  } else if (lastText === "Wait for the long review") {
+    await toolResponse(response, "long-review", "workflow_run", {
+      source: 'export const meta = { name: "long-review" }; return await agent("Keep this workflow worker pending");',
+      wait: true,
+    });
+  } else if (hasToolResult([body.messages.at(-1)], "preview-decision")) {
+    await textResponse(response, ["The preview is waiting for your decision."]);
   } else if (hasSuccessfulApprovalResult(body.messages)) {
     await textResponse(response, ["Approval ", "completed through the gateway."]);
   } else if (serialised.includes("tool_result")) {
