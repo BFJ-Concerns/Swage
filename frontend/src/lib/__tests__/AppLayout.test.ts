@@ -10,6 +10,7 @@ import type { ConnectionStore } from "../stores/connection";
 import type { TopicStore } from "../stores/topics";
 import type { StreamingStore } from "../stores/streaming";
 import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { MessageView, Topic } from "../types";
 import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 import type { RecentSession } from "../protocol/RecentSession";
@@ -152,6 +153,7 @@ function mockSurfacesStore(): SurfacesStore {
     selectedSurfaceId: surface.id,
     activeRead: "read",
     libraryRead: "read",
+    drafts: createSurfaceDrafts(),
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},

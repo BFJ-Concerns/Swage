@@ -131,6 +131,23 @@ describe("surfaces store", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps what is being written on a surface through a switch of session and back", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(jsonResponse(otherListBody))
+      .mockResolvedValueOnce(jsonResponse(listBody)));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    store.drafts.notes.open(SURFACE_ID, MODULE_ID, { text: "Half a note", saving: false, error: null });
+    store.drafts.writeNewSurface(SESSION_ID, { open: true, title: "Half a title" });
+
+    await store.loadSurfaces(OTHER_SESSION_ID, { titlesOnly: true });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+
+    expect(store.drafts.onSurface(SURFACE_ID).notes[MODULE_ID]?.text).toBe("Half a note");
+    expect(store.drafts.newSurface(SESSION_ID).title).toBe("Half a title");
+  });
+
   it("keeps a newer list when the initial card titles arrive late", async () => {
     const first = Promise.withResolvers<Response>();
     vi.stubGlobal("fetch", vi.fn()

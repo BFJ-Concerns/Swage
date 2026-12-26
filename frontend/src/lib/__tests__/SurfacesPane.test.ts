@@ -20,6 +20,7 @@ import * as surfacesApi from "../api/surfaces";
 import SurfacesPane from "../components/SurfacesPane.svelte";
 import surfacesPaneSource from "../components/SurfacesPane.svelte?raw";
 import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { ReadState } from "../stores/kept-read";
 import type { SurfaceResponse } from "../protocol/SurfaceResponse";
 import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
@@ -73,6 +74,8 @@ function fakeStore(initial: SurfaceResponse) {
       activeStore.set(next);
     },
     library: [],
+    // What is being written is the store's to keep, as in the real one.
+    drafts: createSurfaceDrafts(),
     loadSurfaces: vi.fn(async () => {}),
     openSurface: vi.fn(async () => {}),
     closeSurface: vi.fn(),
@@ -365,7 +368,7 @@ describe("SurfacesPane module controls", () => {
     expect(document.querySelector('[aria-label="Draft of a removed module"]')).toBeNull();
   });
 
-  it("shows a mutation the gateway refused and refetches the surface instead of stranding the editor", async () => {
+  it("keeps an edit the gateway refused, says why beside it, and reads the surface again", async () => {
     const store = fakeStore(surface([module("m-1", "# Gone soon", 0)]));
     store.writeModule.mockRejectedValueOnce(new Error("no module m-1 on surface"));
     component = mount(SurfacesPane, {
@@ -376,13 +379,21 @@ describe("SurfacesPane module controls", () => {
 
     button("Edit").click();
     flushSync();
+    const editor = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
+    editor.value = "# Typed and refused";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
     button("Save").click();
     await settled();
 
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("no module m-1 on surface");
-    expect(document.querySelector("article textarea")).toBeNull();
+    const article = document.querySelector("article.module")!;
+    expect(article.querySelector('[role="alert"]')?.textContent).toContain("no module m-1 on surface");
+    expect(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value).toBe("# Typed and refused");
+    expect(button("Save", article).disabled).toBe(false);
     expect(store.openSurface).toHaveBeenCalledWith(SURFACE_ID);
 
+    button("Cancel", article).click();
+    flushSync();
     store.deleteModule.mockRejectedValueOnce(new Error("surface belongs to another session"));
     button("Delete module").click();
     await settled();
@@ -652,9 +663,12 @@ describe("surface workspace corrections", () => {
     description.value = "A plan"; description.dispatchEvent(new Event("input", { bubbles: true }));
     await settled(); button("Save").click(); await settled();
     expect(store.saveToLibrary).toHaveBeenCalledWith(SURFACE_ID, "Planning", "A plan", []);
-    expect(document.querySelector('[role="status"]')?.textContent).toBe(
+    expect(document.querySelector('[role="status"] span')?.textContent).toBe(
       "Saved to the library as a second entry named “Planning”. The earlier one is unchanged.",
     );
+    expect(document.querySelector('form[aria-label="Save to the library"]')).toBeNull();
+    button("Dismiss").click(); await settled();
+    expect(document.querySelector('[role="status"]')).toBeNull();
   });
   it("explains shape-only seeding but does not label a populated copy as empty", async () => {
     const store = fakeStore(Object.assign(surface([]), { shape_only: true, seeded_from_name: "Atlas" }));
@@ -688,13 +702,31 @@ describe("surface workspace corrections", () => {
     expect(checkbox.disabled).toBe(false); checkbox.click(); await settled();
     expect(store.writeModule).toHaveBeenCalledWith(SURFACE_ID, "m", "- [x] Draft approved by Maya\n- [x] Retain this", 0);
   });
-  it("shows the newer source when a checklist toggle conflicts", async () => {
+  it("says a tick was not saved when the module changed first, and opens no editor over it", async () => {
     const original = module("m", "- [ ] Draft approved by Maya", 0);
     const store = fakeStore(surface([original]));
-    store.writeModule.mockResolvedValueOnce({ ...original, source: "- [ ] Newer wording", revision: 1 });
+    const newer = { ...original, source: "- [ ] Newer wording", revision: 1 };
+    // The store reads the surface again whenever a write is refused as stale.
+    store.writeModule.mockImplementationOnce(async () => {
+      store.setActive(surface([newer]));
+      return newer;
+    });
     show(store); (document.querySelector('input[type="checkbox"]') as HTMLInputElement).click(); await settled();
-    expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("Newer wording");
+    expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("changed before your tick was saved");
+    expect(document.body.textContent).toContain("Newer wording");
+    expect(document.querySelector(MODULE_EDITOR)).toBeNull();
     expect(store.writeModule).toHaveBeenCalledTimes(1);
+  });
+  it("saves a tick on one module while another is being edited, and leaves the edit alone", async () => {
+    const store = fakeStore(surface([module("a", "# Being rewritten", 0), module("b", "- [ ] Tick me", 1)]));
+    show(store);
+    button("Edit").click(); await settled();
+    const editor = document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
+    editor.value = "# Half written"; editor.dispatchEvent(new Event("input", { bubbles: true }));
+    await settled();
+    (document.querySelector('input[type="checkbox"]') as HTMLInputElement).click(); await settled();
+    expect(store.writeModule).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "b", "- [x] Tick me", 0);
+    expect(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value).toBe("# Half written");
   });
   it("names who edited a note beside who left it", async () => {
     const plan = module("m", "# Plan", 0);
@@ -841,6 +873,310 @@ describe("surface workspace corrections", () => {
     expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m", source.replace("1. [ ] Ordered", "1. [x] Ordered"), 0);
   });
 
+});
+
+describe("what a person is writing in the surfaces pane stays, on what they wrote it for", () => {
+  let component: MountedComponent | undefined;
+  afterEach(() => { if (component) unmount(component); component = undefined; document.body.innerHTML = ""; });
+
+  const OTHER_SURFACE = "22222222-2222-4222-8222-222222222222";
+  const OTHER_SESSION = "44444444-4444-4444-8444-444444444444";
+  const at = "2026-10-01T10:00:00Z";
+
+  function show(store: SurfacesStore) {
+    component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
+    flushSync();
+  }
+  function type(field: HTMLInputElement | HTMLTextAreaElement, text: string): void {
+    field.value = text;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+  function field(label: string): HTMLInputElement | null {
+    return document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`);
+  }
+  const newSurfaceForm = () => document.querySelector<HTMLFormElement>('form[aria-label="New surface"]');
+  const libraryForm = () => document.querySelector<HTMLFormElement>('form[aria-label="Save to the library"]');
+  const other = (modules: SurfaceModuleView[] = []): SurfaceResponse => ({ ...surface(modules), id: OTHER_SURFACE, title: "Other" });
+
+  it("keeps a new surface's title, a new name and a library form when the conversation is replaced by a message", async () => {
+    const store = fakeStore(surface([]));
+    // As the app hands the pane its session: the id, read out of a
+    // conversation that is replaced whole at every message.
+    const conversation = writable({ id: SESSION_ID, messages: 0 });
+    const shown = fromStore(conversation);
+    component = mount(SurfacesPane, {
+      target: document.body,
+      props: { store, get sessionId() { return shown.current.id; } },
+    });
+    flushSync();
+    button("New").click();
+    flushSync();
+    type(newSurfaceForm()!.querySelector("input")!, "Boreal plan");
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "A plan for the north");
+    button("Rename surface").click();
+    flushSync();
+    type(field("Surface title")!, "Planning, second go");
+
+    conversation.set({ id: SESSION_ID, messages: 1 });
+    await settled();
+
+    expect(newSurfaceForm()?.querySelector("input")?.value).toBe("Boreal plan");
+    expect(field("Library description")?.value).toBe("A plan for the north");
+    expect(field("Surface title")?.value).toBe("Planning, second go");
+    // The list is the store's to read again when something changes in it.
+    expect(store.loadSurfaces).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the form for a new surface with its own session", async () => {
+    const store = fakeStore(surface([]));
+    const session = writable(SESSION_ID);
+    const shown = fromStore(session);
+    component = mount(SurfacesPane, {
+      target: document.body,
+      props: { store, get sessionId() { return shown.current; } },
+    });
+    flushSync();
+    button("New").click();
+    flushSync();
+    type(newSurfaceForm()!.querySelector("input")!, "Boreal plan");
+
+    session.set(OTHER_SESSION);
+    await settled();
+    expect(newSurfaceForm()).toBeNull();
+    expect(store.loadSurfaces).toHaveBeenLastCalledWith(OTHER_SESSION);
+
+    session.set(SESSION_ID);
+    await settled();
+    expect(newSurfaceForm()?.querySelector("input")?.value).toBe("Boreal plan");
+  });
+
+  it("empties the form of a surface that was made after the person left, so it is not made twice", async () => {
+    const store = fakeStore(surface([]));
+    Object.assign(store, { surfaces: [] });
+    store.setActive(null);
+    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    store.createSurface.mockReturnValueOnce(pending.promise);
+    show(store);
+    type(newSurfaceForm()!.querySelector("input")!, "Boreal plan");
+    button("Create", newSurfaceForm()!).click();
+    flushSync();
+    unmount(component!);
+    component = undefined;
+    pending.resolve({ ...surface([]), id: "new-surface", title: "Boreal plan" });
+    await settled();
+
+    show(store);
+    expect(newSurfaceForm()?.querySelector("input")?.value).toBe("");
+    expect(button("Create", newSurfaceForm()!).textContent?.trim()).toBe("Create");
+  });
+
+  it("shows an edit only on the surface it was written for, and has it there on coming back", async () => {
+    const first = surface([module("m-1", "# First", 0)]);
+    const store = fakeStore(first);
+    show(store);
+    button("Edit").click();
+    flushSync();
+    type(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!, "# Half written");
+
+    store.setActive(other([module("m-2", "# Second", 0)]));
+    await settled();
+    expect(document.body.textContent).not.toContain("has been removed");
+    expect(document.querySelector('[aria-label="Draft of a removed module"]')).toBeNull();
+    expect(document.querySelector(MODULE_EDITOR)).toBeNull();
+    expect(document.body.textContent).toContain("Second");
+
+    store.setActive(first);
+    await settled();
+    expect(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value).toBe("# Half written");
+  });
+
+  it("saves to the library the surface its form was opened on, and offers the form afresh on another", async () => {
+    const store = fakeStore(surface([]));
+    show(store);
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "The first one");
+
+    store.setActive(other());
+    await settled();
+    expect(libraryForm()).toBeNull();
+    expect(button("Save to library").isConnected).toBe(true);
+
+    store.setActive(surface([]));
+    await settled();
+    expect(field("Library name")?.value).toBe("Planning");
+    expect(field("Library description")?.value).toBe("The first one");
+    button("Save", libraryForm()!).click();
+    await settled();
+    expect(store.saveToLibrary).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "Planning", "The first one", []);
+  });
+
+  it("says a save to the library was refused, beside the form as it was filled in", async () => {
+    const store = fakeStore(surface([]));
+    store.saveToLibrary.mockRejectedValueOnce(new Error("The library refused this name"));
+    show(store);
+    button("Save to library").click();
+    flushSync();
+    type(field("Library description")!, "A plan");
+    type(field("Library tags")!, "plans, north");
+    const form = libraryForm()!;
+    button("Save", form).click();
+    await settled();
+
+    expect(form.isConnected).toBe(true);
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("The library refused this name");
+    expect(field("Library description")?.value).toBe("A plan");
+    expect(field("Library tags")?.value).toBe("plans, north");
+    expect(document.querySelector('[role="status"]')).toBeNull();
+
+    button("Save", form).click();
+    await settled();
+    expect(store.saveToLibrary).toHaveBeenLastCalledWith(SURFACE_ID, "Planning", "A plan", ["plans", "north"]);
+    expect(form.isConnected).toBe(false);
+    expect(document.querySelector('[role="status"] span')?.textContent).toBe("Saved to the library as “Planning”.");
+  });
+
+  it("keeps a note that could not be saved in its box, with the reason beside it", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    store.annotate.mockRejectedValueOnce(new Error("Notes are unavailable"));
+    show(store);
+    button("Add note").click();
+    await settled();
+    type(field("Note on this module")!, "Check the dates");
+    button("Save note").click();
+    await settled();
+
+    expect(field("Note on this module")?.value).toBe("Check the dates");
+    expect(document.querySelector('article.module [role="alert"]')?.textContent).toBe("Notes are unavailable");
+
+    button("Save note").click();
+    await settled();
+    expect(store.annotate).toHaveBeenLastCalledWith(SURFACE_ID, "m", "Check the dates");
+    expect(field("Note on this module")).toBeNull();
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("keeps a rewording that could not be saved, with the reason beside it", async () => {
+    const plan = module("m", "# Plan", 0);
+    plan.annotations = [{ id: "note", module_id: "m", body: "Act on this", tags: ["plan"], author: "user", created_at: at, updated_at: at }];
+    const store = fakeStore(surface([plan]));
+    store.updateAnnotation.mockRejectedValueOnce(new Error("Notes are unavailable"));
+    show(store);
+    button("Edit", document.querySelector(".annotation-actions")!).click();
+    await settled();
+    type(field("Note text")!, "Act on this today");
+    button("Save", document.querySelector('form[aria-label="Edit note"]')!).click();
+    await settled();
+
+    expect(field("Note text")?.value).toBe("Act on this today");
+    expect(document.querySelector('[data-annotation-id="note"] [role="alert"]')?.textContent).toBe("Notes are unavailable");
+
+    button("Save", document.querySelector('form[aria-label="Edit note"]')!).click();
+    await settled();
+    expect(store.updateAnnotation).toHaveBeenLastCalledWith(SURFACE_ID, "note", "Act on this today", ["plan"]);
+    expect(field("Note text")).toBeNull();
+  });
+
+  it("keeps what is typed into a note while its save is out", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    const pending = Promise.withResolvers<void>();
+    store.annotate.mockReturnValueOnce(pending.promise);
+    show(store);
+    button("Add note").click();
+    await settled();
+    type(field("Note on this module")!, "First thought");
+    button("Save note").click();
+    flushSync();
+    expect(button("Save note").disabled).toBe(true);
+    type(field("Note on this module")!, "First thought, and a second");
+    pending.resolve();
+    await settled();
+
+    expect(store.annotate).toHaveBeenCalledExactlyOnceWith(SURFACE_ID, "m", "First thought");
+    expect(field("Note on this module")?.value).toBe("First thought, and a second");
+    expect(button("Save note").disabled).toBe(false);
+  });
+
+  it("goes on from its own save when more was typed into a module while the save was out", async () => {
+    const opened = { ...module("m", "# Plan", 0), revision: 3 };
+    const store = fakeStore(surface([opened]));
+    const pending = Promise.withResolvers<SurfaceModuleView | null>();
+    store.writeModule.mockReturnValueOnce(pending.promise);
+    show(store);
+    button("Edit").click();
+    flushSync();
+    const editor = () => document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!;
+    type(editor(), "# Plan, first save");
+    button("Save").click();
+    flushSync();
+    type(editor(), "# Plan, first save, and more");
+    // The write landed, and the store has read the module back as saved.
+    store.setActive(surface([{ ...opened, source: "# Plan, first save", revision: 4 }]));
+    pending.resolve(null);
+    await settled();
+    expect(editor().value).toBe("# Plan, first save, and more");
+
+    button("Save").click();
+    await settled();
+    expect(store.writeModule).toHaveBeenLastCalledWith(SURFACE_ID, "m", "# Plan, first save, and more", 4);
+    expect(document.querySelector(MODULE_EDITOR)).toBeNull();
+  });
+
+  it("has an edit and a note waiting when the pane is closed and opened again", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    show(store);
+    button("Add note").click();
+    await settled();
+    type(field("Note on this module")!, "Check the dates");
+    button("Edit").click();
+    flushSync();
+    type(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)!, "# Half written");
+
+    // To the library, to Settings, or the pane hidden: it is gone.
+    unmount(component!);
+    show(store);
+    expect(document.querySelector<HTMLTextAreaElement>(MODULE_EDITOR)?.value).toBe("# Half written");
+    expect(field("Note on this module")?.value).toBe("Check the dates");
+  });
+
+  it("shows a note whose module was removed, for the person to drop", async () => {
+    const store = fakeStore(surface([module("m", "# Plan", 0)]));
+    show(store);
+    button("Add note").click();
+    await settled();
+    type(field("Note on this module")!, "Check the dates");
+
+    store.setActive(surface([]));
+    await settled();
+    const orphan = document.querySelector('[aria-label="Note for a removed module"]')!;
+    expect(orphan.textContent).toContain("The module this note was for has been removed.");
+    expect(orphan.querySelector("input")?.value).toBe("Check the dates");
+    button("Discard note", orphan).click();
+    flushSync();
+    expect(document.querySelector('[aria-label="Note for a removed module"]')).toBeNull();
+  });
+
+  it("shows a rewording whose note was resolved meanwhile, for the person to drop", async () => {
+    const plan = module("m", "# Plan", 0);
+    const note = { id: "note", module_id: "m", body: "Act on this", tags: [], author: "gateway", created_at: at, updated_at: at };
+    plan.annotations = [note];
+    const store = fakeStore(surface([plan]));
+    show(store);
+    button("Edit", document.querySelector(".annotation-actions")!).click();
+    await settled();
+    type(field("Note text")!, "Act on this today");
+
+    store.setActive(surface([{ ...plan, annotations: [{ ...note, resolved_at: at }] }]));
+    await settled();
+    const orphan = document.querySelector('[aria-label="Rewording of a note that is gone"]')!;
+    expect(orphan.querySelector("input")?.value).toBe("Act on this today");
+    button("Discard wording", orphan).click();
+    flushSync();
+    expect(document.querySelector('[aria-label="Rewording of a note that is gone"]')).toBeNull();
+  });
 });
 
 describe("what the library page says of a catalogue it could not read", () => {
