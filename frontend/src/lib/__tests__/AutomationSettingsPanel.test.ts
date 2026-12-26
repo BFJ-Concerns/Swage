@@ -112,6 +112,15 @@ it("sets the shell command time limit among the tools", () => {
   expect(limit.min).toBe("1");
 });
 
+it("names old servers to connect to, one to a line, and says what that gives up", () => {
+  const settings = emptySettings();
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings } });
+  flushSync();
+  const servers = document.querySelector<HTMLTextAreaElement>('[aria-label="Old servers"]')!;
+  expect(servers.value).toBe("");
+  expect(servers.closest(".setting")).toHaveTextContent("could read or change what is sent");
+});
+
 it("offers to trust the search address the gateway holds, and not one still being typed", async () => {
   const settings = emptySettings();
   settings.tools.search = { provider_type: "searxng", base_url: "https://search.example.org" };

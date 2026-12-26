@@ -164,6 +164,28 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "old_servers": {
+        "default": [],
+        "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+        "items": {
+          "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
+          "type": "string"
+        },
+        "title": "Old servers",
+        "type": "array",
+        "x-input-label": "Old servers",
+        "x-item-rule": "a server's name or address, with a colon and its port where that is not 443",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "connections"
+  },
+  {
+    "fields": {
       "alternatives": {
         "default": [],
         "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",

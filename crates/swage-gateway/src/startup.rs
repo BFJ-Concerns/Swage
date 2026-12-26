@@ -123,6 +123,7 @@ pub async fn run_gateway(
             .await
             .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
         init_logging(&config);
+        crate::old_servers::allow_configured(&config);
         launch.reading_store();
         let prepared = swage_storage::SqliteStorage::prepare_in_data_root(
             &db_path,

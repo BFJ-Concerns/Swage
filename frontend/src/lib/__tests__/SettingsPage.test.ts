@@ -288,6 +288,7 @@ describe("SettingsPage", () => {
       tools: { ...held.tools, ...payload.tools },
       hitl: payload.hitl ?? held.hitl,
       sandbox: emptySettings().sandbox,
+      connections: payload.connections ?? held.connections,
       context: payload.context ?? held.context,
       pricing: payload.pricing ?? held.pricing,
       observability: payload.observability ?? held.observability,

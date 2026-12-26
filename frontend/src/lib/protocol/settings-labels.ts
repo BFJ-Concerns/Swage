@@ -4,6 +4,7 @@ export const settingsLabels = {
   "communication.context_transfer": "Context transfer",
   "communication.expiry_interval_secs": "Message expiry check interval",
   "communication.message_ttl_secs": "Message lifetime",
+  "connections.old_servers": "Old servers",
   "context": "Context assembly",
   "context.assembly": "Context assembly",
   "context.budget": "Context token budget",

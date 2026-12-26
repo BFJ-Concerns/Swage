@@ -3364,6 +3364,20 @@ offered = false
         );
     }
     #[test]
+    fn an_old_server_that_names_no_server_is_refused() {
+        let named = "[connections]\nold_servers = ['printer.example', 'printer.example:8443']";
+        assert!(validate_toml_string(named, &path("config.toml")).is_empty());
+        let unnamed = "[connections]\nold_servers = ['http://printer.example']";
+        let problems = validate_toml_string(unnamed, &path("config.toml"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.field_path.as_deref() == Some("connections.old_servers")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn image_scheme_settings_refuse_bad_shapes_and_scheme_forms() {
         for body in [
             "[attachments]\naccepted_schemes = ['https', 'data']",

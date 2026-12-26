@@ -25,6 +25,9 @@ members = [
     "crates/swage-device",
     "crates/swage-outbound-tls",
 ]
+# Other people's packages, built as they are and not held to this workspace's
+# formatting and lints.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.2.0"
@@ -161,6 +164,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Every crate takes reqwest from here, so a crate's own tests build it as
 # the shipped binary does: HTTP/2, a reply's declared charset, and the proxy
 # the system names, with the rustls the outbound connections are made on.
+# Built from vendor/reqwest, which adds the hook swage-outbound-tls secures a
+# connection through (see [patch.crates-io] below).
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls", "http2", "charset", "system-proxy"] }
 bytes = "1"
 http = "1"
@@ -206,6 +211,13 @@ schemars = { version = "1.2", features = ["uuid1", "chrono04"] }
 
 # Testing
 tempfile = "3"
+
+# reqwest lets nobody but its own TLS backends secure a connection, and
+# swage-outbound-tls has to dial some servers twice. vendor/reqwest is the
+# release named in vendor/reqwest/Cargo.toml with vendor/reqwest-secure-connect.patch
+# applied; `just vendor-reqwest <version>` makes it afresh from a newer one.
+[patch.crates-io]
+reqwest = { path = "vendor/reqwest" }
 
 # Debug and test builds keep file and line information, which is what panics
 # and backtraces print, and leave out the variable and type information only

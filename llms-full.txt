@@ -2272,7 +2272,7 @@ to one, is exempt from pairing on every forwarded request. Enforce downstream ac
 
 Every HTTPS and secure WebSocket connection the `swage` binary opens (provider
 calls, model listings, the fetch and search tools, channels, deliveries,
-webhooks, `swage run` and a device's link to its gateway) offers:
+webhooks, `swage run` and a device's link to its gateway) first offers:
 
 | What | Order |
 |---|---|
@@ -2282,8 +2282,28 @@ webhooks, `swage run` and a device's link to its gateway) offers:
 | Signature schemes | ML-DSA, then ECDSA P-384 and P-521, then the rest |
 | Cipher suites | AEAD suites only, SHA-384 before SHA-256 |
 
-- A peer that offers only finite-field DHE or RSA key exchange, only CBC
-  suites, or only TLS 1.0 or 1.1 is refused.
+- A server that fails that handshake as an old one does is dialled again and
+  offered older algorithms after the ones above. Each later connection starts
+  again at the first offer.
+
+| Server's best | Result |
+|---|---|
+| TLS 1.2 with RSA or finite-field DHE key exchange, a CBC suite (AES or 3DES), a SHA-1 signature, or RSA and DH keys from 1024 bits | Connects with nothing set |
+| TLS 1.0 or 1.1; RC4 and other suites no current system enables; RSA or DH keys under 1024 bits; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
+| SSL 3.0 or older; single DES, export, unencrypted or anonymous suites | Refused always |
+
+- `connections.old_servers` (**Settings → Tools → Old servers**, or
+  `[connections] old_servers` in `config.toml`) is a list of `host` or
+  `host:port`, port 443 where none is given, global only. A save applies to the
+  next connection; removing an entry closes the connections that needed it.
+  `swage run` and `swage device connect` read the list from the `config.toml`
+  of the machine they run on.
+- An old server's certificate is checked against the same roots, for its host
+  and its dates. Someone on the network between can read or change what is sent
+  to a server that connects only by `old_servers`.
+- A server never settles for less than it has because its first handshake was
+  interfered with, except one that has TLS 1.2 at most and itself prefers an
+  old suite to a stronger one it also has.
 - A peer's certificate is checked against the machine's certificate store.
   Where that store cannot be read, HTTPS and `wss` connections cannot be
   made, nor can a delivery to a webhook target at any address; other plain
@@ -5979,11 +5999,11 @@ attempt with no wrapper asked. `connection` holds:
 |---|---|
 | `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
 | `tls` | `null` over plain `http`; otherwise the fields below |
-| `tls.version` | `"1.2"` or `"1.3"` |
-| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` |
+| `tls.version` | `"1.3"` or `"1.2"`; `"1.1"` or `"1.0"` for a server `connections.old_servers` names |
+| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`; `group` is `null` for an RSA key exchange or a finite field of the server's own |
 | `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
 | `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |
-| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` on TLS 1.2 |
+| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` before TLS 1.3 |
 
 The peer is verified against the machine's certificate store for the endpoint's
 host, with resumption off. The request leaves on that connection or not at all,

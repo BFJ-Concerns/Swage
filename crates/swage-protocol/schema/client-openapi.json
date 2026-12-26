@@ -2070,6 +2070,33 @@
           }
         ]
       },
+      "ConnectionsConfig": {
+        "additionalProperties": false,
+        "description": "The connections Swage opens to other servers.",
+        "properties": {
+          "old_servers": {
+            "default": [],
+            "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+            "items": {
+              "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
+              "type": "string"
+            },
+            "title": "Old servers",
+            "type": "array",
+            "x-input-label": "Old servers",
+            "x-item-rule": "a server's name or address, with a colon and its port where that is not 443",
+            "x-settings-levels": [
+              "Global"
+            ]
+          }
+        },
+        "required": [
+          "old_servers"
+        ],
+        "type": "object",
+        "x-settings-panel": "automation",
+        "x-settings-save-route": "general"
+      },
       "ContextConfig": {
         "additionalProperties": false,
         "description": "How a turn's context is assembled and when it is compacted. A field\nwithout a label has no Settings control: the file sets it and a\ngeneral save carries it unchanged.",
@@ -9881,6 +9908,17 @@
             ],
             "default": null
           },
+          "connections": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionsConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "context": {
             "anyOf": [
               {
@@ -12973,6 +13011,9 @@
           "communication": {
             "$ref": "#/components/schemas/CommunicationConfig"
           },
+          "connections": {
+            "$ref": "#/components/schemas/ConnectionsConfig"
+          },
           "context": {
             "$ref": "#/components/schemas/ContextConfig"
           },
@@ -13076,6 +13117,7 @@
           "judge",
           "memory",
           "attachments",
+          "connections",
           "voice",
           "observability",
           "context",
