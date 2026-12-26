@@ -520,6 +520,18 @@ pub trait TurnQueueStore: Send + Sync {
             "reserved queue IDs are unsupported".into(),
         ))
     }
+    /// Queue once under a stable ID, writing the receipt in the same transaction.
+    /// An existing receipt means nothing to announce, even after consumption.
+    async fn enqueue_turn_input_once(
+        &self,
+        _id: Uuid,
+        _input: NewQueuedTurnInput,
+        _receipt: NewAuditEvent,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "durable queue receipts are unsupported".into(),
+        ))
+    }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
     /// claiming them for the queued input. The interruption is the parent's

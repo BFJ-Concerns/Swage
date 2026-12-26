@@ -572,7 +572,7 @@ pub struct ChannelInboundMessage {
 }
 
 /// A pending channel origin that has messages ready to drain.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingChannelOrigin {
     pub integration: String,
     pub account: String,
@@ -3091,14 +3091,26 @@ pub struct NewMessage {
     pub agent_id: String,
 }
 
-/// Request settings that belong to one turn and cannot be shared by a batch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Settings kept with an input through queueing, admission and recovery.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct QueuedTurnOptions {
     /// A retry must reach admission as its own request, even if it had to wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<Uuid>,
     pub output_schema: Option<serde_json::Value>,
     pub compaction_focus: Option<String>,
+    /// The asking turn first, then the turns that handed it the work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_turns: Vec<Uuid>,
+    /// A Stop of any enclosing workflow also stops this continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_runs: Vec<Uuid>,
+    /// Schedules whose output this continues, even after history is cleared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_schedules: Vec<Uuid>,
+    /// Chats to check against their current links when work continues.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_chats: Vec<PendingChannelOrigin>,
 }
 
 /// A message accepted while the session's turn was running, waiting in
@@ -3142,11 +3154,20 @@ impl QueuedTurnInput {
     }
 
     pub fn shares_turn_with(&self, other: &Self) -> bool {
+        let batchable = |input: &Self| {
+            !input.own_turn
+                && input.turn_options.as_ref().is_none_or(|options| {
+                    options.retry_of.is_none()
+                        && options.output_schema.is_none()
+                        && options.compaction_focus.is_none()
+                        && options.resume_turns.is_empty()
+                        && options.resume_runs.is_empty()
+                        && options.resume_schedules.is_empty()
+                })
+        };
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
-            && self.own_turn == other.own_turn
-            && (self.id == other.id
-                || (!self.own_turn && self.turn_options.is_none() && other.turn_options.is_none()))
+            && (self.id == other.id || (batchable(self) && batchable(other)))
     }
 }
 

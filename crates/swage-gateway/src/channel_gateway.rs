@@ -224,10 +224,21 @@ async fn handle_inbound(
     // queued input, behind that input, as the store records no turn of the
     // message's own while messages wait.
     let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let reply_chat = routing.deliver_to_origin.then(|| PendingChannelOrigin {
+        integration: origin.integration.as_metadata_value().into(),
+        account: origin.account.clone(),
+        conversation: origin.conversation.clone(),
+    });
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        run_channel_turn(state, session_id, text.clone()).await
+        let mut input = crate::turn::TurnInput::text(&text);
+        if reply_chat.is_some() {
+            input
+                .delivery_targets
+                .push(serde_json::json!(origin.home_target()));
+        }
+        run_channel_turn(state, session_id, input).await
     };
     let answered = match result {
         Ok(answered) => answered,
@@ -238,7 +249,10 @@ async fn handle_inbound(
                 thread.id,
                 crate::turn::TurnInput::text(&text),
                 None,
-                None,
+                reply_chat.map(|chat| swage_storage::QueuedTurnOptions {
+                    reply_chats: vec![chat],
+                    ..Default::default()
+                }),
                 None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
@@ -682,14 +696,14 @@ struct ChannelTurnAnswer {
 async fn run_channel_turn(
     state: &AppState,
     session_id: Uuid,
-    text: String,
+    input: crate::turn::TurnInput,
 ) -> Result<ChannelTurnAnswer, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     Box::pin(crate::turn::process_turn_with_existing_turn(
         state,
         session_id,
         Some(thread.id),
-        text,
+        input,
         None,
         None,
         None,

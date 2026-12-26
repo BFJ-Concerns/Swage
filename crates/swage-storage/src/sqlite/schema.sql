@@ -1015,7 +1015,9 @@ CREATE TABLE managed_secret_values (
 CREATE TABLE login_requests (
     id            TEXT NOT NULL PRIMARY KEY,
     session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    turn_id       TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    -- A missing helper turn must remain distinguishable from a request
+    -- made outside a turn. The requesting conversation owns this row.
+    turn_id       TEXT,
     agent_id      TEXT NOT NULL,
     name          TEXT NOT NULL,
     purpose       TEXT NOT NULL,

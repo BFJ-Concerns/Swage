@@ -282,6 +282,38 @@ fn enqueue_inputs(
     Ok(queued)
 }
 
+/// Recheck the recorded chain in the transaction that takes the next step.
+/// A workflow's Stop is effective as soon as it is accepted, before it ends.
+pub(super) fn resumption_stopped(
+    conn: &rusqlite::Connection,
+    options: &crate::model::QueuedTurnOptions,
+) -> rusqlite::Result<bool> {
+    for turn in &options.resume_turns {
+        let stopped: bool = conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')",
+            [turn.to_string()],
+            |row| row.get(0),
+        )?;
+        if stopped {
+            return Ok(true);
+        }
+    }
+    for run in &options.resume_runs {
+        let stopped: bool = conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM workflow_runs WHERE id = ?1 AND state <> 'cancelled')
+                 OR EXISTS (SELECT 1 FROM audit_events WHERE entity_kind = 'workflow_run'
+                            AND entity_id = ?1
+                            AND event_kind IN ('cancellation_requested', 'drain_stop_requested'))",
+            [run.to_string()],
+            |row| row.get(0),
+        )?;
+        if stopped {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[async_trait]
 impl TurnQueueStore for SqliteStorage {
     async fn enqueue_turn_input(
@@ -321,6 +353,36 @@ impl TurnQueueStore for SqliteStorage {
             let queued = enqueue_inputs(&tx, vec![input], Some(id))?
                 .pop()
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            tx.commit()?;
+            Ok(queued)
+        })
+        .await
+    }
+
+    async fn enqueue_turn_input_once(
+        &self,
+        id: Uuid,
+        mut input: NewQueuedTurnInput,
+        receipt: NewAuditEvent,
+    ) -> Result<Vec<QueuedTurnInput>, StorageError> {
+        self.mask(&mut input.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let recorded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_events WHERE id = ?1)",
+                [&receipt.id],
+                |row| row.get(0),
+            )?;
+            if recorded {
+                return Ok(Vec::new());
+            }
+            if let Some(options) = &input.turn_options
+                && resumption_stopped(&tx, options)?
+            {
+                return Ok(Vec::new());
+            }
+            super::audit::insert_audit_event(&tx, receipt)?;
+            let queued = enqueue_inputs(&tx, vec![input], Some(id))?;
             tx.commit()?;
             Ok(queued)
         })
@@ -460,7 +522,20 @@ impl TurnQueueStore for SqliteStorage {
             for item in &mut queued {
                 item.channel_message_ids = channel_message_ids(&tx, item.id)?;
             }
+            // A Stop while the answer waited must not start a turn or
+            // prevent the person's next message from running.
+            let mut skipped = 0;
+            for item in &queued {
+                let Some(options) = &item.turn_options else { break };
+                if !resumption_stopped(&tx, options)? {
+                    break;
+                }
+                tx.execute("DELETE FROM turn_queue WHERE id = ?1", [item.id.to_string()])?;
+                skipped += 1;
+            }
+            queued.drain(..skipped);
             let Some(first) = queued.first() else {
+                tx.commit()?;
                 return Ok(None);
             };
             let thread_id = first.thread_id;
@@ -1389,11 +1464,11 @@ mod tests {
             retry_of: None,
             output_schema: Some(serde_json::json!({ "type": "object" })),
             compaction_focus: Some("Keep decision dates".into()),
+            ..Default::default()
         };
         let retry = QueuedTurnOptions {
             retry_of: Some(Uuid::new_v4()),
-            output_schema: None,
-            compaction_focus: None,
+            ..Default::default()
         };
         for (text, turn_options) in [
             ("plain", None),
@@ -1541,6 +1616,59 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queue_receipt_survives_consumption_and_reopening_but_never_a_failed_insert() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("answers.db");
+        let (storage, session, thread) =
+            session_and_thread_in(SqliteStorage::open(&database).unwrap()).await;
+        let id = Uuid::new_v4();
+        let receipt = NewAuditEvent {
+            id: format!("receipt-{id}"),
+            session_id: Some(session),
+            entity_kind: "queued_input".into(),
+            entity_id: id.to_string(),
+            event_kind: "queued".into(),
+            summary: "Answer queued".into(),
+            metadata: serde_json::json!({}),
+        };
+        let input = queued(session, thread, "answer");
+        let mut invalid = input.clone();
+        invalid.channel_message_ids.push(Uuid::new_v4());
+        assert!(
+            storage
+                .enqueue_turn_input_once(id, invalid, receipt.clone())
+                .await
+                .is_err()
+        );
+        let accepted = storage
+            .enqueue_turn_input_once(id, input.clone(), receipt.clone())
+            .await
+            .unwrap();
+        let batch = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.inputs, accepted);
+        drop(storage);
+        let storage = SqliteStorage::open(&database).unwrap();
+        assert!(
+            storage
+                .enqueue_turn_input_once(id, input, receipt)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_queued_turn_inputs(session)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

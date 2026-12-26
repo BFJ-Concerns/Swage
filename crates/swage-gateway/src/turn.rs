@@ -712,6 +712,8 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
+        delivery_targets,
+        resume_from,
         client_id,
         retry_of,
         instructions,
@@ -1026,12 +1028,12 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
+                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
-                        ..Default::default()
                     },
                 )
                 .await
@@ -1551,6 +1553,14 @@ async fn coordinate_turn(
     }
 
     if !admitted.is_empty() {
+        // Inbound hooks may have waited while the person stopped a helper.
+        if let Some(asking) = resume_from
+            && Box::pin(crate::resumption::stopped(state, session_id, Some(asking))).await?
+        {
+            return Err(GatewayError::RuntimeError(
+                "The work that asked for this login was stopped or removed.".into(),
+            ));
+        }
         let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
         inbound_hooks::admission_write(
             &cancel_token,

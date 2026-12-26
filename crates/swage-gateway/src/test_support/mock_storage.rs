@@ -5438,6 +5438,29 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         ))
     }
 
+    async fn enqueue_turn_input_once(
+        &self,
+        id: Uuid,
+        input: swage_storage::NewQueuedTurnInput,
+        receipt: swage_storage::NewAuditEvent,
+    ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
+        let mut db = self.db.lock().await;
+        if db.audit_events.iter().any(|event| event.id == receipt.id) {
+            return Ok(Vec::new());
+        }
+        db.audit_events.push(swage_storage::AuditEvent {
+            id: receipt.id,
+            session_id: receipt.session_id,
+            entity_kind: receipt.entity_kind,
+            entity_id: receipt.entity_id,
+            event_kind: receipt.event_kind,
+            summary: receipt.summary,
+            metadata: receipt.metadata,
+            created_at: chrono::Utc::now(),
+        });
+        Ok(vec![enqueue_mock_turn_input(&mut db, input, id)])
+    }
+
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,

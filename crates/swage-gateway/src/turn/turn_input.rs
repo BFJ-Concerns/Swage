@@ -39,6 +39,10 @@ pub struct TurnInput {
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
+    /// Where a direct turn's reply goes, kept before the first tool call.
+    pub(crate) delivery_targets: Vec<serde_json::Value>,
+    /// The asking turn whose Stop still counts until admission.
+    pub(crate) resume_from: Option<Uuid>,
     /// What a plugin's reply control asked of the reply it started, for
     /// that plugin's hooks, slots and steps in this turn.
     pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
@@ -80,6 +84,8 @@ impl TurnInput {
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
+            delivery_targets: Vec::new(),
+            resume_from: None,
             reply_request: None,
             step_failure_plan: None,
             held_turn_end: None,
