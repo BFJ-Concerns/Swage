@@ -2066,7 +2066,6 @@ describe("SettingsPage", () => {
     const baseUrl = document.querySelector<HTMLInputElement>('input[aria-label^="Base URL for"]')!;
     const destination = "https://new-endpoint.example/v1";
     type(baseUrl, destination);
-    baseUrl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     buttonNamed("Refresh models").click();
     await flushUi();
@@ -2861,8 +2860,9 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    url.focus();
     type(url, "https://mine.example");
-    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    url.blur();
     changeKey(source);
     const changed = configuredProvider("environment");
     changed.providers.proxy.base_url = "https://theirs.example";
@@ -2910,7 +2910,6 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("Changes not saved yet");
     save.mockClear();
     type(url, "https://next.example");
-    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
       base_url: "https://next.example", api_key: "replacement", api_key_env: null,
@@ -4171,7 +4170,6 @@ describe("SettingsPage", () => {
     expect(address().value).toBe("not-a-url");
     expect(fieldError(address())?.textContent).toContain("must start with http");
     type(address(), original);
-    address().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     flushSync(() => active.set(false));
     expect(retained).toBe(false);
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -4193,7 +4191,6 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("Changes not saved yet");
     url.value = "http://127.0.0.1:9000/v1";
     url.dispatchEvent(new Event("input", { bubbles: true }));
-    url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     await waitForSaveCall();
     const [payload] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
     expect(Object.values(payload.providers)[0].base_url).toBe("http://127.0.0.1:9000/v1");

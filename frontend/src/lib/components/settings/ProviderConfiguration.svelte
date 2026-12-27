@@ -277,7 +277,12 @@
         aria-invalid={!!baseUrlError}
         aria-describedby={`provider-${id}-base-url-help${baseUrlError ? ` provider-${id}-base-url-error` : ""}`}
         value={baseUrlText}
-        oninput={(event) => { baseUrlDraft = event.currentTarget.value; }}
+        oninput={(event) => {
+          const field = event.currentTarget;
+          baseUrlDraft = field.value;
+          // An edit delivered outside the focused field has no blur to follow.
+          if (field !== document.activeElement) finishBaseUrl();
+        }}
         onblur={finishBaseUrl}
         onkeydown={(event) => {
           if (event.key === "Enter" && !event.isComposing) finishBaseUrl();
