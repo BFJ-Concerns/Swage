@@ -47,18 +47,40 @@ and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
-override, `null` clears it so the scope beneath decides, and a supplied
-list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
-could never name a socket or a host is refused. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the registered and
-serving plugin tool names the approval picker offers; a save checks only
-that no entry is blank, and an entry may also name a bundle, which applies
-to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the settings in force plus two read-only ones: `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway, and
-`environment_passthrough`), the
-scope's own `overrides`, and `relaxed`: each check below the shipped default
-with the scope that relaxed it. An allowed local socket is one
+override and `null` clears it so the scope beneath decides. A `local_sockets`
+or `egress_hosts` entry that could never name a socket or a host is refused.
+
+For list edits, `GET` the same scope first. In the `PUT` body, copy each
+list you change (`local_sockets`, `egress_hosts`, `require_approval`) into
+`list_baseline` under its own name, exactly as it appears in `overrides`
+(even `[]`) or, where that field is absent, in `effective`. Send the edited
+array at the top level, preserving unchanged approval fields including
+`timeout` and `timeout_policy`, or send `null` there to reset the override.
+Swage applies the differences separately to the running installation and
+its file, which can hold changes waiting for a restart. A conflict (409)
+stops the whole save. Read again and rebuild the edit and baseline from
+the fresh response. Where that would undo another edit, ask which to keep
+before saving.
+
+HTTP clients can deliberately replace a whole list by supplying it without
+a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
+requires a baseline for every list edit and reset.
+
+Both routes return a `SecuritySettingsResponse` with the following fields.
+
+- `scope` identifies the installation or topic.
+- `available_tools` lists tool and bundle names for approval rules. A bundle
+  rule applies to its member tools. A save refuses a blank name but accepts
+  names outside the list.
+- `effective` (`EffectiveSecurityChecks`) gives the settings in force,
+  including two read-only fields. `questions_skipped` is true when
+  `dangerously_skip_permissions` is set for the scope or the gateway.
+  `environment_passthrough` lists the gateway variables passed to commands.
+- `overrides` holds the scope's own saved settings.
+- `relaxed` names each check below its shipped default and the scope that
+  relaxed it.
+
+An allowed local socket is one
 (`local_sockets`, where the sandbox is on), and so is a variable of the
 gateway's environment passed to commands (`command_environment`); a save's
 summary tells a change to either by what joined and left the list. A save that changes the scope's overrides writes one
@@ -1910,8 +1932,27 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+An addition is kept in the drafts by session and entry
+(`drafts.addition`), so an entry stays busy through a visit elsewhere, and
+one that settles after the person has left the page is said beside its
+entry in place of a navigation. `createSurface` on the store always gives
+back the surface it made, and turns the list on show to that session's if
+another's was. A `404` from the create route means the session is gone,
+and goes to `onSessionGone`.
 **Edit** on an entry changes its name, description and tags through the
-`PUT` route, sending only the fields the person altered.
+`PUT` route, sending only the fields the person altered. The route takes
+the tags as one whole list, so the form keeps the person's change as the
+tags taken off and the tags added (`EntryEdit.removed`, `added`) and
+applies it at the save to the tags the entry has by the later of the
+catalogue's reading and the form's own last save (`updated_at`): a tag
+somebody else added meanwhile is in that list and stays, and one added
+after the page's last reading is not, so the whole-list write drops it. A
+save gives the catalogue the entry as it was saved
+(`refreshLibrary(known)`), so a change begun before the next read starts
+from those tags. Tags are entered one at a time and kept whole
+(`TagsField.svelte`), since a tag may hold a comma, and are shown in the
+gateway's canonical form, trimmed and lower-cased (`tagAsKept` in
+`tag-lists.ts`).
 
 The store keeps the open surface, the session's list of surfaces and the
 catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
@@ -1932,8 +1973,15 @@ session, the change to a library entry by entry (`drafts.entries`), and by
 surface the new name, the library form, and the module edits, notes and
 rewordings, each by its module or note. `SurfacesPane` and `SurfaceLibrary`
 hold no form of their own, so a draft goes only when the person saves or
-drops it. A form closes after a save only if it still holds what was sent,
-and a refused save leaves its reason in the draft, shown beside the text.
+drops it. A save's answer reaches only the draft it was sent from:
+`send` on a kind of draft marks the one held as saving and gives back the
+function that settles the save, which does nothing where that draft was
+dropped or another begun in its place. Every save goes through it, so a
+new kind of draft has no other way to take an answer. A form closes after
+a save only if it still holds what was sent, and a refused save leaves its
+reason in the draft, shown beside the text. A module edit that goes on
+after its save takes its revision from the write's own answer
+(`WriteSurfaceModuleResponse`), not from a later read of the surface.
 Drafts last for the life of the page.
 
 ### Annotations
@@ -1970,6 +2018,11 @@ and returns to it from the address when the page holds no open
 conversation, as after a reload. With a conversation open the library acts
 on that one, and an address that names another session or none is replaced
 in place with one that names it, so a reload acts on the same session.
+With none open the router asks whether the named session exists
+(`applyLocation`), and where it does not, or is deleted later
+(`conversationDeleted`), the address becomes `/library` with the
+not-found notice. **Sessions** in the rail leaves the library by the same
+path as **Back to session**.
 
 ### Work-surface reconnect
 
@@ -3741,8 +3794,9 @@ and the note says the install will be refused. The tool raises no
 let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, secrets and target scope beneath an install or
-enable question. A removal's note names the plugin and what is cleared, a
+tools, hooks, placements, browser controls offered and their settings in the
+requested scope, secrets and target scope beneath an install or enable question.
+A removal's note names the plugin and what is cleared, a
 grant's the plugin and the secret; a revocation has none.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway
