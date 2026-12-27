@@ -466,7 +466,8 @@
         next[key] = [...combined];
         continue;
       }
-      next[key] = key !== "metadata" && table(value) && table(before) && table(live)
+      // A model's effort control and its levels or budget are one choice.
+      next[key] = key !== "metadata" && key !== "effort" && table(value) && table(before) && table(live)
         ? adoptFields(value, before, live, field) : value;
     }
     return next;

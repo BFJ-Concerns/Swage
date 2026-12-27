@@ -2436,6 +2436,33 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
   });
 
+  it("keeps the effort control with the edited levels through a refresh", async () => {
+    const initial = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    initial.models[key].capabilities = { effort: { control: "levels", levels: ["high"], can_disable: false } };
+    const live = configuredProvider("stored");
+    live.models[key].capabilities = { effort: { control: "none" }, supports_tools: true };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial).mockResolvedValue(live);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return current.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    await flushUi();
+    buttonNamed("Apply effort control").click();
+    revision.set(1);
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].models[key].capabilities).toEqual({
+      effort: { control: "levels", levels: ["low", "high"], can_disable: false }, supports_tools: true,
+    });
+  });
+
   it.each(["refresh", "save reply"])("keeps the primary name first through a %s", async (when) => {
     const id = "proxy:MixedCase-Model";
     const initial = configuredProvider("stored");
