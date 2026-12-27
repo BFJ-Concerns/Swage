@@ -84,7 +84,7 @@ pub async fn save_security_settings(
     let file = resolved.file();
     let mut partial = read_partial(&file.path, &file.level).await?;
     let stored = overrides_from_partial(&partial);
-    let (request, running) = security_edits(request, &stored, &before.response)?;
+    let (request, running) = security_edits(request, &stored, &before.response, caller)?;
 
     // A save of another security setting must not ratify a bundle
     // removal made in a file since this scope was last used.
@@ -1204,12 +1204,10 @@ fn security_edits(
     mut file: SaveSecuritySettingsRequest,
     stored: &SecurityOverrides,
     before: &SecuritySettingsResponse,
+    caller: ConfigChangeCaller<'_>,
 ) -> Result<(SaveSecuritySettingsRequest, SaveSecuritySettingsRequest), ApiError> {
-    let read = file.list_baseline.take();
+    let read = file.list_baseline.take().unwrap_or_default();
     let mut running = file.clone();
-    let Some(read) = read else {
-        return Ok((file, running));
-    };
     let install = before.scope == SettingsScope::Install;
     // A missing install override starts from shipped defaults after a
     // restart, even if the gateway still holds a list removed by hand.
@@ -1222,6 +1220,14 @@ fn security_edits(
     };
     macro_rules! merge {
         ($field:ident, $key:expr) => {
+            // HTTP clients may replace a whole list. A tool call always
+            // describes an edit, including when it resets the override.
+            if caller.made_by_an_agent() && file.$field.is_some() && read.$field.is_none() {
+                return Err(ApiError::validation(format!(
+                    "The original list is missing from list_baseline.{}.",
+                    stringify!($field)
+                )));
+            }
             if let (Some(original), Some(edit)) = (read.$field, &mut file.$field) {
                 let current = stored.$field.as_ref().unwrap_or(&inherited.$field);
                 if let Some(entries) = edit {
@@ -1495,6 +1501,204 @@ mod tests {
             root.path().to_path_buf(),
         );
         (state, storage, root)
+    }
+
+    /// Dispatch through the tool schema and permission check with the
+    /// grant and session a call from an authorised agent carries.
+    async fn granted_tool(
+        state: &AppState,
+        storage: &Arc<SqliteStorage>,
+    ) -> (
+        crate::tool::ToolDispatcher,
+        crate::tool_executor::GatewayToolContext,
+    ) {
+        use swage_storage::store::SessionStore;
+        use swage_tool::{context::MockToolContext, permission::PermissionConfig};
+
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let base = MockToolContext::new(AGENT, session.id.to_string());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let context = crate::tool_executor::GatewayToolContext::new(&base, tx, storage.clone())
+            .with_app_state(Some(state.clone()));
+        let mut registry = crate::tool::ToolRegistry::default();
+        registry
+            .register_builtin(Arc::new(
+                crate::tool::security_settings::SecuritySettingsTool,
+            ))
+            .unwrap();
+        let dispatcher = crate::tool::ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec![KIND.into()],
+                ..Default::default()
+            },
+            Arc::default(),
+            swage_tool::rate_limit::RateLimitConfig::default(),
+            Arc::default(),
+            false,
+        );
+        (dispatcher, context)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn security_tool_requires_the_original_of_every_edited_or_reset_list() {
+        use serde_json::{Value, json};
+        let (state, storage, root) = fixture().await;
+        let (dispatcher, context) = granted_tool(&state, &storage).await;
+        let call = |args| dispatcher.dispatch(KIND, args, &context, AGENT);
+        for scope in ["install", "topic"] {
+            let read = json!({"action":"read", "scope":scope});
+            let before = call(read.clone()).await.unwrap().result;
+            let padded =
+                json!({"action":"read", "scope":scope, "list_baseline":{}, "egress_hosts":[]});
+            assert_eq!(call(padded).await.unwrap().result, before);
+            for field in ["egress_hosts", "local_sockets", "require_approval"] {
+                for edit in [json!([]), Value::Null] {
+                    let mut args = json!({"action":"save", "scope":scope, "sandbox_enabled":false, (field):edit});
+                    let error = call(args.clone()).await.unwrap_err().to_string();
+                    assert!(error.contains(&format!("list_baseline.{field}")), "{error}");
+
+                    // Even a valid first list cannot authorise a blind second one.
+                    let other = if field == "egress_hosts" {
+                        "local_sockets"
+                    } else {
+                        "egress_hosts"
+                    };
+                    args[other] = json!([]);
+                    args["list_baseline"] = json!({(other):[]});
+                    let error = call(args).await.unwrap_err().to_string();
+                    assert!(error.contains(&format!("list_baseline.{field}")), "{error}");
+                }
+            }
+            assert_eq!(call(read).await.unwrap().result, before);
+        }
+        assert!(!root.path().join("config.toml").exists());
+        assert!(!root.path().join("general/config.toml").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn security_tool_keeps_pending_lists_separate_and_resets_the_read_overrides() {
+        use serde_json::json;
+        let (state, storage, root) = fixture().await;
+        let (dispatcher, context) = granted_tool(&state, &storage).await;
+        let call = |args| dispatcher.dispatch(KIND, args, &context, AGENT);
+        let initial = call(json!({"action":"read","scope":"install"}))
+            .await
+            .unwrap()
+            .result;
+        let effective = &initial["effective"];
+        call(json!({
+            "action":"save", "scope":"install",
+            "list_baseline":{
+                "local_sockets":effective["local_sockets"],"egress_hosts":effective["egress_hosts"],
+                "require_approval":effective["require_approval"]
+            },
+            "local_sockets":["/live"], "egress_hosts":["live.test"], "require_approval":["shell"]
+        }))
+        .await
+        .unwrap();
+        std::fs::write(root.path().join("config.toml"),
+            "[sandbox]\nlocal_sockets = ['/pending']\negress_hosts = ['pending.test']\n[tools]\nrequire_approval = ['file_write']\n").unwrap();
+        let read = call(json!({"action":"read","scope":"install"}))
+            .await
+            .unwrap()
+            .result;
+        let saved = call(json!({
+            "action":"save", "scope":"install", "list_baseline":read["overrides"],
+            "local_sockets":["/pending","/new"], "egress_hosts":["pending.test","new.test"],
+            "require_approval":["file_write","file_read"]
+        }))
+        .await
+        .unwrap()
+        .result;
+        assert_eq!(
+            saved["effective"]["local_sockets"],
+            json!(["/live", "/new"])
+        );
+        assert_eq!(
+            saved["effective"]["egress_hosts"],
+            json!(["live.test", "new.test"])
+        );
+        assert_eq!(
+            saved["effective"]["require_approval"],
+            json!(["shell", "file_read"])
+        );
+        let loaded = swage_config::load_running_config_from(root.path()).unwrap();
+        assert_eq!(loaded.sandbox.local_sockets, ["/pending", "/new"]);
+        assert_eq!(loaded.sandbox.egress_hosts, ["pending.test", "new.test"]);
+        assert_eq!(
+            json!(loaded.runtime.tools.permissions.require_approval),
+            json!(["file_write", "file_read"])
+        );
+        let reset = call(json!({
+            "action":"save","scope":"install","list_baseline":saved["overrides"],
+            "local_sockets":null,"egress_hosts":null,"require_approval":null
+        }))
+        .await
+        .unwrap()
+        .result;
+        assert_eq!(reset["overrides"], json!({}));
+        assert_eq!(reset["effective"], initial["effective"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn security_tool_refuses_a_stale_timeout_or_reset_without_changing_other_settings() {
+        use serde_json::json;
+        let (state, storage, _root) = fixture().await;
+        let (dispatcher, context) = granted_tool(&state, &storage).await;
+        let call = |args| dispatcher.dispatch(KIND, args, &context, AGENT);
+        for scope in ["topic", "install"] {
+            let old = call(json!({
+                "action":"save", "scope":scope, "list_baseline":{"require_approval":[]},
+                "require_approval":[{"tool":"shell","timeout":12,"timeout_policy":"interrupt"}]
+            }))
+            .await
+            .unwrap()
+            .result;
+            let latest = call(json!({
+                "action":"save", "scope":scope, "list_baseline":old["overrides"],
+                "require_approval":[{"tool":"shell","timeout":12,"timeout_policy":"reject"}]
+            }))
+            .await
+            .unwrap()
+            .result;
+            for edit in [
+                json!([{"tool":"shell","timeout":24,"timeout_policy":"interrupt"}]),
+                json!(null),
+            ] {
+                let error = call(json!({
+                    "action":"save", "scope":scope, "list_baseline":old["overrides"],
+                    "require_approval":edit, "sandbox_enabled":false
+                }))
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("changed elsewhere"), "{error}");
+                assert_eq!(
+                    call(json!({"action":"read", "scope":scope}))
+                        .await
+                        .unwrap()
+                        .result,
+                    latest
+                );
+            }
+            let updated = call(json!({
+                "action":"save", "scope":scope, "list_baseline":latest["overrides"],
+                "require_approval":[{"tool":"shell","timeout":24,"timeout_policy":"reject"}]
+            }))
+            .await
+            .unwrap()
+            .result;
+            assert_eq!(updated["effective"]["require_approval"][0]["timeout"], 24);
+            assert_eq!(
+                updated["effective"]["require_approval"][0]["timeout_policy"],
+                "reject"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

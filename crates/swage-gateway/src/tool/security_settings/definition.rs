@@ -54,6 +54,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "read",
     arguments: &[
+        "list_baseline",
         "sandbox_enabled",
         "sandbox_network",
         "require_approval",
