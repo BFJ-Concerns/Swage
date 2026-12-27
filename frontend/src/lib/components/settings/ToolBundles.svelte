@@ -107,7 +107,7 @@
 
   function rename(from: string, field: HTMLInputElement): void {
     const to = field.value.trim();
-    if (to === from || waitingForYes.includes(from)) {
+    if (to === from || keptByApproval(from)) {
       field.value = from;
       attempted = null;
       return;
@@ -122,8 +122,14 @@
     onchange(Object.fromEntries(Object.entries(bundles).map(([name, held]) => [name === from ? to : name, held])), { from, to });
   }
 
+  // A rule learned on refresh can prevent saving a draft name, but
+  // must still let the person discard it.
+  function keptByApproval(name: string): boolean {
+    return waitingForYes.includes(name) && Object.hasOwn(savedBundles, name);
+  }
+
   function remove(name: string): void {
-    if (waitingForYes.includes(name)) return;
+    if (keptByApproval(name)) return;
     attempted = null;
     onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
   }
@@ -131,7 +137,7 @@
 
 <div class="bundles" role="group" aria-labelledby={labelledBy}>
   {#each names as name, index (name)}
-    {@const kept = waitingForYes.includes(name)}
+    {@const kept = keptByApproval(name)}
     <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
       <div class="head">
         <input

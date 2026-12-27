@@ -520,6 +520,8 @@
     return rows;
   }
 
+  let deferredBundles = $state<SettingsResponse["tools"]["bundles"] | null>(null);
+
   // A removal (including the old name in a rename) takes the whole
   // bundle. Keep the original reading for the gateway's conflict check
   // if someone changed its members or took the new name meanwhile.
@@ -528,11 +530,34 @@
     const edited = draft.tools.bundles;
     const current = live.tools.bundles;
     const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
-    if (!removed.length) return live;
-    const changed = removed.some(name => requestKey(current[name]) !== requestKey(original[name]));
-    const taken = Object.keys(edited).some(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name));
-    return changed || taken ? { ...live, tools: read.tools } : live;
+    const conflicts = removed.filter(name => requestKey(current[name]) !== requestKey(original[name]));
+    if (removed.length) {
+      conflicts.push(...Object.keys(edited).filter(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name)));
+    }
+    deferredBundles = conflicts.length ? current : null;
+    if (!conflicts.length) return live;
+    const bundles = { ...current };
+    for (const name of conflicts) {
+      if (Object.hasOwn(original, name)) bundles[name] = original[name];
+      else delete bundles[name];
+    }
+    return { ...live, tools: { ...live.tools, bundles } };
   }
+
+  // Once the rename or removal is undone, show the latest membership
+  // and count it as already saved, even if no more refreshes arrive.
+  $effect.pre(() => {
+    if (!deferredBundles || !settings || !saved) return;
+    const read = saved.tools.bundles;
+    const edited = settings.tools.bundles;
+    if (Object.keys(read).some(name => !Object.hasOwn(edited, name))) return;
+    settings.tools.bundles = adoptFields(edited, read, deferredBundles, "tools.bundles") as typeof read;
+    saved.tools.bundles = deferredBundles;
+    deferredBundles = null;
+    const previous = JSON.parse(savedRequest) as SettingsPayload;
+    Object.assign(previous, runtimeSettingsForSave(saved, saved, {}));
+    savedRequest = requestKey(previous);
+  });
 
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.

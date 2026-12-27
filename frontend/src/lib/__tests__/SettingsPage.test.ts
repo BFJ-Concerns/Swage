@@ -3616,6 +3616,30 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: [] });
   });
 
+  it("shows other tool changes after undoing a conflicting rename", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read", "url_fetch"] };
+    live.tools.deny = ["browser_*"];
+    live.tools.require_approval = ["looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    renameBundle("looking", "reading");
+    await flushUi();
+    expect(document.body.textContent).toContain("All changes saved");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("browser_*");
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("url_fetch");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
   it("restores the saved tools when undoing a pending bundle removal", async () => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
