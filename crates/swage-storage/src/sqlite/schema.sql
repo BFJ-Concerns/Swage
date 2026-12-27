@@ -310,11 +310,19 @@ CREATE TABLE channel_cursors (
     PRIMARY KEY (integration, account)
 );
 
--- If an external destination accepted a message but its receipt could
--- not be kept, an older failure must not offer to send it again.
+-- Latest outcome when a run's delivery could not be logged. Only a
+-- failed send keeps a message for retry. An external acceptance without
+-- a receipt must never cause the same message to be sent twice.
 CREATE TABLE schedule_delivery_gaps (
+    id TEXT NOT NULL,
     run_id TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
     target_json TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    turn_id TEXT REFERENCES turns(id) ON DELETE SET NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('failed', 'missing_receipt')),
+    error TEXT,
+    delivered_at TEXT NOT NULL,
     PRIMARY KEY (run_id, target_json)
 );
 

@@ -1006,8 +1006,7 @@ pub(crate) async fn send_run_again(
     )
     .await;
     let mut reached = false;
-    let mut problems = Vec::new();
-    let mut missing_receipt = false;
+    let mut recording_failed = false;
     for (target, attempt) in unsent {
         let report = deliver_and_record(
             state,
@@ -1024,33 +1023,35 @@ pub(crate) async fn send_run_again(
         )
         .await;
         reached |= report.external_sent;
-        missing_receipt |= report.recording_failure.is_some();
-        if let Some(problem) = delivery_problem(&report) {
-            problems.push(problem);
-        }
+        recording_failed |= report.recording_failure.is_some();
     }
-    if reached || problems.is_empty() {
+    // A retry may have reached just some destinations. Include unresolved
+    // attempts that were not retried, and forget every superseded failure.
+    let problem = current_delivery_problem(state, run_id)
+        .await?
+        .or_else(|| recording_failed.then(|| INCOMPLETE_DELIVERY.to_owned()));
+    if reached || problem.is_none() {
         state.storage.record_schedule_notice_sent(run_id).await?;
     }
     if only_its_delivery_failed(&run) {
-        if problems.is_empty() {
-            state.storage.complete_delivered_run(run_id).await?;
-        } else if missing_receipt {
+        if let Some(message) = &problem {
             state
                 .storage
                 .update_schedule_run(
                     run_id,
                     ScheduleRunUpdate {
-                        error_message: Some(problems.join(" ")),
+                        error_message: Some(message.clone()),
                         ..Default::default()
                     },
                 )
                 .await?;
+        } else {
+            state.storage.complete_delivered_run(run_id).await?;
         }
     }
     notify_schedules_changed(state);
-    if !problems.is_empty() {
-        return Err(GatewayError::DeliveryFailed(problems.join(" ")));
+    if let Some(message) = problem {
+        return Err(GatewayError::DeliveryFailed(message));
     }
     run_with_deliveries(state, fetch_run(state, run_id).await?).await
 }
@@ -2071,51 +2072,94 @@ async fn run_body(
 
     // Delivery runs after a successful turn: a failure here still fails the
     // run, but the output the turn produced is preserved on the row.
-    check_delivery(deliver_run_output(state, schedule, run.id, session_id, turn_id, &output).await)
-        .map_err(|message| RunFailure {
-            message,
-            output: Some(output.clone()),
-            delivery_attempted: true,
-        })?;
+    check_delivery(
+        state,
+        run.id,
+        deliver_run_output(state, schedule, run.id, session_id, turn_id, &output).await,
+    )
+    .await
+    .map_err(|message| RunFailure {
+        message,
+        output: Some(output.clone()),
+        delivery_attempted: true,
+    })?;
 
     Ok(RunOutcome::Completed { output })
 }
 
-/// Only a recorded failure can be retried. A missing receipt does not
-/// mean the destination refused the output.
-fn delivery_problem(report: &DeliveryReport) -> Option<String> {
-    if report.recording_failure.is_some() {
-        let mut words = String::new();
-        if report.external_sent {
-            words.push_str("An external destination accepted the message. ");
+const INCOMPLETE_DELIVERY: &str =
+    "The delivery record is incomplete. Check the destination before sending again.";
+
+/// The run, its history and the next brief all use this account. Never
+/// include the private path or query of a webhook in the explanation.
+async fn current_delivery_problem(
+    state: &AppState,
+    run_id: Uuid,
+) -> Result<Option<String>, GatewayError> {
+    let attempts = latest_attempts(state.storage.list_delivery_records_by_run(run_id).await?);
+    let mut problems = Vec::new();
+    let mut webhook = 0;
+    for (target, record) in &attempts {
+        if matches!(target, DeliveryTarget::Webhook { .. }) {
+            webhook += 1;
         }
-        if report.local_write_failed {
-            words.push_str("The gateway could not save the message in its own log. ");
+        if record.status == "sent" {
+            continue;
         }
-        if let Some(error) = &report.delivery_failure {
-            words.push_str(&format!("A delivery failed: {}. ", reason_words(error)));
+        let destination = match target {
+            DeliveryTarget::LocalStorage => "The gateway’s own log".to_owned(),
+            DeliveryTarget::Channel {
+                integration,
+                conversation,
+                account,
+            } => format!(
+                "{} chat {conversation} via {account}",
+                integration.as_metadata_value()
+            ),
+            DeliveryTarget::Surface { surface_id } => format!("Surface {surface_id}"),
+            DeliveryTarget::Webhook { url } => {
+                let origin = reqwest::Url::parse(url)
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_default();
+                format!("Web address {webhook} ({origin})")
+            }
+        };
+        if record.status == "missing_receipt" {
+            problems.push(format!(
+                "{destination} accepted the message. {INCOMPLETE_DELIVERY}"
+            ));
+            continue;
         }
-        words.push_str(
-            "The delivery record is incomplete. Check the destination before sending again.",
-        );
-        return Some(words);
+        let reason = record
+            .error
+            .as_deref()
+            .unwrap_or("No reason was recorded")
+            .trim_end_matches('.');
+        if attempts.len() == 1
+            && matches!(target, DeliveryTarget::Webhook { .. })
+            && record.status == "failed"
+        {
+            problems.push(format!("This run could not send its output: {reason}. What it was to send is kept, and can be sent again."));
+        } else {
+            problems.push(format!("{destination}: {reason}."));
+        }
     }
-    let error = report.delivery_failure.as_ref()?;
-    if report.external_sent {
-        return Some(format!(
-            "Some destinations accepted the message. Another delivery failed: {}. Send again retries only failed deliveries.",
-            reason_words(error)
-        ));
-    }
-    Some(format!(
-        "This run could not send its output: {}. What it was to send is kept, and can be sent again.",
-        reason_words(error)
-    ))
+    Ok((!problems.is_empty()).then(|| problems.join(" ")))
 }
 
-fn check_delivery(report: Result<DeliveryReport, GatewayError>) -> Result<(), String> {
+async fn check_delivery(
+    state: &AppState,
+    run_id: Uuid,
+    report: Result<DeliveryReport, GatewayError>,
+) -> Result<(), String> {
     let report = report.map_err(|error| reason_words(&error))?;
-    delivery_problem(&report).map_or(Ok(()), Err)
+    if report.delivery_failure.is_none() && report.recording_failure.is_none() {
+        return Ok(());
+    }
+    let problem = current_delivery_problem(state, run_id)
+        .await
+        .map_err(|error| reason_words(&error))?;
+    Err(problem.unwrap_or_else(|| INCOMPLETE_DELIVERY.to_owned()))
 }
 
 /// A queued brief may have waited through deletion of its agent. Refuse
@@ -2224,11 +2268,12 @@ async fn tell_of_trouble(
     }
     state.storage.begin_schedule_notice(run_id, trouble).await?;
     let report = script::deliver(state, schedule, run_id, notice).await?;
-    let problem = delivery_problem(&report);
+    let reached_external = report.external_sent;
+    let problem = check_delivery(state, run_id, Ok(report)).await.err();
     if let Some(problem) = &problem {
         tracing::warn!(schedule_id = %schedule.id, %run_id, %problem, "schedule notice delivery problem");
     }
-    let reached = report.external_sent || problem.is_none();
+    let reached = reached_external || problem.is_none();
     if reached {
         state.storage.record_schedule_notice_sent(run_id).await?;
     }
@@ -2252,12 +2297,16 @@ async fn finish_scripted_job(
         .await?;
         return Ok(RunOutcome::Completed { output });
     }
-    check_delivery(script::deliver(state, schedule, run_id, &output).await).map_err(|message| {
-        RunFailure {
-            message,
-            output: Some(output.clone()),
-            delivery_attempted: true,
-        }
+    check_delivery(
+        state,
+        run_id,
+        script::deliver(state, schedule, run_id, &output).await,
+    )
+    .await
+    .map_err(|message| RunFailure {
+        message,
+        output: Some(output.clone()),
+        delivery_attempted: true,
     })?;
     Ok(RunOutcome::Completed { output })
 }
@@ -2325,6 +2374,8 @@ pub(crate) async fn settle_queued_run(
         .await?;
     } else {
         match check_delivery(
+            state,
+            run_id,
             deliver_run_output(
                 state,
                 &schedule,
@@ -2336,7 +2387,9 @@ pub(crate) async fn settle_queued_run(
                 &output,
             )
             .await,
-        ) {
+        )
+        .await
+        {
             Ok(()) => {
                 complete_run(state, run_id, output).await?;
             }

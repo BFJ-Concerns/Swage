@@ -2003,3 +2003,229 @@ async fn a_missing_receipt_does_not_mean_the_destination_refused_the_output() {
     );
     server.abort();
 }
+
+/// Each request takes the next response. A repeat send to a destination
+/// that already received its message makes the final count fail.
+async fn responding_webhook(
+    statuses: Vec<u16>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let mut seen = seen.lock().unwrap();
+            let code = statuses.get(seen.len()).copied().unwrap_or(500);
+            seen.push(body["content"].as_str().unwrap().trim().to_owned());
+            async move { axum::http::StatusCode::from_u16(code).unwrap() }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, task, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attempts() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let (first, a, calls_a) = responding_webhook(vec![503, 200]).await;
+    let (second, b, calls_b) = responding_webhook(vec![502, 429, 200]).await;
+    let mut routing = to_address(first.clone());
+    routing
+        .explicit_targets
+        .extend(to_address(second.clone()).explicit_targets);
+    let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+    req.routing = Some(routing);
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let schedule = fixture.storage.get_schedule(id).await.unwrap().unwrap();
+    let run = fixture.run(id).await;
+    let original = run.error_message.unwrap();
+    assert!(
+        original.contains(&first) && original.contains(&second),
+        "{original}"
+    );
+    let retry =
+        async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+    let error = retry().await.unwrap_err().to_string();
+    let history = crate::schedule::list_schedule_runs(state, id)
+        .await
+        .unwrap();
+    let partial = &history.runs[0];
+    let words = partial.error_message.as_deref().unwrap();
+    assert_eq!(partial.state, ScheduleRunState::Failed);
+    assert!(error.contains(words), "{error}");
+    assert!(
+        !words.contains(&first) && !words.contains("status 502"),
+        "{words}"
+    );
+    assert!(
+        words.contains(&second) && words.contains("status 429"),
+        "{words}"
+    );
+    let opening = async || {
+        crate::schedule::previous_run_outcome(state, &schedule, Uuid::new_v4())
+            .await
+            .unwrap()
+    };
+    assert_eq!(opening().await, format!("The previous run failed: {words}"));
+    let done = retry().await.unwrap();
+    assert_eq!(done.state, ScheduleRunState::Completed);
+    assert_eq!(done.error_message, None);
+    assert_eq!(opening().await.trim(), "report");
+    assert_eq!(*calls_a.lock().unwrap(), ["report"; 2]);
+    assert_eq!(*calls_b.lock().unwrap(), ["report"; 3]);
+    a.abort();
+    b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_keeps_unlogged_failures_and_resolves_only_destinations_that_recover() {
+    for recover_log in [true, false] {
+        let fixture = fixture(0, |_| {}).await;
+        let state = &fixture.state;
+        let (url, server, calls) = responding_webhook(vec![503, 200]).await;
+        let mut routing = to_address(url.clone());
+        routing.store_local_output = true;
+        let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+        req.routing = Some(routing);
+        let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+            .await
+            .unwrap()
+            .id;
+        fixture
+            .storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_log BEFORE INSERT ON delivery_records
+             WHEN json_extract(NEW.target_json, '$.kind') = 'local_storage'
+             BEGIN SELECT RAISE(ABORT, 'log refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        let run = fixture.run(id).await;
+        let words = run.error_message.unwrap();
+        assert!(words.contains("own log") && words.contains(&url), "{words}");
+        let retry =
+            async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+        if !recover_log {
+            retry().await.unwrap_err();
+            let history = crate::schedule::list_schedule_runs(state, id)
+                .await
+                .unwrap();
+            let partial = &history.runs[0];
+            assert_eq!(partial.state, ScheduleRunState::Failed);
+            let words = partial.error_message.as_deref().unwrap();
+            assert!(
+                words.contains("own log") && !words.contains(&url),
+                "{words}"
+            );
+            assert_eq!(
+                partial
+                    .deliveries
+                    .iter()
+                    .filter(|d| d.status == wire::RunDeliveryStatus::Failed)
+                    .count(),
+                1
+            );
+        }
+        fixture
+            .storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_log"))
+            .await
+            .unwrap();
+        let done = retry().await.unwrap();
+        assert_eq!(done.state, ScheduleRunState::Completed);
+        assert_eq!(done.error_message, None);
+        assert_eq!(done.deliveries.len(), 2);
+        assert!(
+            done.deliveries
+                .iter()
+                .all(|d| d.status == wire::RunDeliveryStatus::Sent)
+        );
+        assert_eq!(*calls.lock().unwrap(), ["report"; 2]);
+        let logged = fixture.sent().await;
+        assert!(
+            logged
+                .iter()
+                .any(|r| r.target["kind"] == "local_storage" && r.content.trim() == "report")
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_without_a_receipt() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let (first, a, calls_a) = responding_webhook(vec![503, 429, 200]).await;
+    let (second, b, calls_b) = responding_webhook(vec![503, 200]).await;
+    let mut routing = to_address(first.clone());
+    routing
+        .explicit_targets
+        .extend(to_address(second.clone()).explicit_targets);
+    let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+    req.routing = Some(routing);
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let run = fixture.run(id).await;
+    fixture
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_attempt BEFORE INSERT ON delivery_records
+         BEGIN SELECT RAISE(ABORT, 'no receipt'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let retry =
+        async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+    let error = retry().await.unwrap_err().to_string();
+    assert!(
+        error.contains("status 429") && error.contains("accepted the message"),
+        "{error}"
+    );
+    let history = crate::schedule::list_schedule_runs(state, id)
+        .await
+        .unwrap();
+    assert_eq!(history.runs[0].deliveries.len(), 1);
+    assert!(
+        history.runs[0].deliveries[0]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("status 429")
+    );
+    fixture
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER reject_attempt"))
+        .await
+        .unwrap();
+    retry().await.unwrap_err();
+    let partial = fixture
+        .storage
+        .get_schedule_run(run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial.state, ScheduleRunState::Failed);
+    let words = partial.error_message.unwrap();
+    assert!(
+        words.contains(&second)
+            && !words.contains(&first)
+            && words.contains("record is incomplete"),
+        "{words}"
+    );
+    assert_eq!(*calls_a.lock().unwrap(), ["report"; 3]);
+    assert_eq!(*calls_b.lock().unwrap(), ["report"; 2]);
+    a.abort();
+    b.abort();
+}

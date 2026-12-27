@@ -751,7 +751,6 @@ pub(crate) struct DeliveryReport {
     pub delivery_failure: Option<GatewayError>,
     pub recording_failure: Option<GatewayError>,
     pub external_sent: bool,
-    pub local_write_failed: bool,
 }
 
 pub(crate) async fn deliver_and_record(
@@ -799,7 +798,6 @@ pub(crate) async fn deliver_and_record(
                 error = %record_error,
                 "failed to record delivery attempt"
             );
-            report.local_write_failed |= *target == DeliveryTarget::LocalStorage;
             report.recording_failure.get_or_insert(record_error);
         }
     }
@@ -883,6 +881,9 @@ pub(crate) fn latest_attempts(
 pub(crate) fn run_deliveries(records: Vec<DeliveryRecord>) -> Vec<RunDelivery> {
     latest_attempts(records)
         .into_iter()
+        // An acceptance without a receipt is explained on the run.
+        // It must not offer to send the message again.
+        .filter(|(_, record)| record.status != "missing_receipt")
         .map(|(target, record)| RunDelivery {
             target,
             status: match record.status.as_str() {
