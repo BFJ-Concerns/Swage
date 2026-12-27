@@ -1160,7 +1160,10 @@ describe("ambient channel control path", () => {
         queued_at: "2026-08-29T10:00:02Z",
       };
       const readBranch = vi.mocked(getThread);
-      const empty = { id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] };
+      const empty = {
+        id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway",
+        state: "idle", messages: [], queued: [held],
+      };
       readBranch.mockResolvedValue(empty);
       vi.mocked(listBranches).mockResolvedValue([branch]);
       vi.mocked(getConversation).mockImplementation(async (id: string) => ({
@@ -1219,6 +1222,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
       expect(button("Send again")).toBeDefined();
       expect(button("Clear")).toBeDefined();
+      expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(held.content);
       expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
       expect(waiting()[1]?.querySelector("header .margin-note")?.textContent).toBe("sending");
       expect(button("Reload")).toBeUndefined();
