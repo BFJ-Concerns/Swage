@@ -29,7 +29,7 @@ pub(crate) async fn chats_for(
     }
     let conversation = match (question.owner, question.session_id) {
         (QuestionOwner::Session(id), _) => id,
-        (_, Some(id)) => super::waiting::conversation_of(state, id).await?,
+        (_, Some(id)) => crate::resumption::conversation_of(state, id).await?,
         (_, None) => return Ok(Vec::new()),
     };
     let somebodys = state
@@ -180,6 +180,7 @@ fn allowed_for_longer(subject: &QuestionSubject) -> Option<String> {
         | QuestionSubject::Secret { .. }
         | QuestionSubject::Resource { .. }
         | QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unsandboxed
         | QuestionSubject::Unrestricted
         | QuestionSubject::KeepChange { .. } => None,

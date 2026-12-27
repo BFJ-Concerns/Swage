@@ -76,6 +76,28 @@ pub enum AgentError {
 }
 
 impl AgentError {
+    /// A key failure can stop preparation before a completion stream names
+    /// the serving route. An endpoint refusal names the actual provider.
+    pub fn key_failure(
+        &self,
+        model: &str,
+        provider_id: Option<&str>,
+    ) -> Option<swage_protocol::client::conversation::ProviderFailure> {
+        let Self::ProviderFailed(error) = self else {
+            return None;
+        };
+        let provider_id = match error {
+            ProviderError::Auth { provider } => Some(provider.clone()),
+            ProviderError::KeyUnavailable { .. } => provider_id.map(str::to_owned),
+            _ => return None,
+        };
+        Some(swage_protocol::client::conversation::ProviderFailure {
+            provider_id,
+            model: model.to_owned(),
+            cause: error.to_string(),
+        })
+    }
+
     /// Returns true if the error represents a transient failure that may
     /// succeed on retry.
     ///
@@ -242,7 +264,7 @@ mod tests {
         });
         assert_eq!(
             err.to_string(),
-            "LLM provider failed: authentication failed for provider anthropic"
+            "LLM provider failed: provider anthropic refused the key it was sent, or wants one and was sent none"
         );
     }
 

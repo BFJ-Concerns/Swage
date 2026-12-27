@@ -78,6 +78,10 @@ function settleHeld(page: Window, heard?: StoredDisplayPreferences): StoredDispl
   return latest;
 }
 
+// A pending choice can hide a newer answer. Keep the answer underneath
+// it until the save settles, without retaining the whole settings document.
+const behindPending = new WeakMap<Window, Pick<SettingsResponse, "display" | "revision">>();
+
 /**
  * Hold and draw the choices in `answer` unless this page holds later ones,
  * which are drawn instead. `asked` is the revision the page held as the
@@ -86,17 +90,25 @@ function settleHeld(page: Window, heard?: StoredDisplayPreferences): StoredDispl
  * they were taken since, either may be the later: nothing is drawn, and the
  * answer is false.
  */
-function takeAnswer(answer: SettingsResponse, asked: SettingsRevision | null, page: Window): boolean {
+function takeAnswer(answer: Pick<SettingsResponse, "display" | "revision">, asked: SettingsRevision | null, page: Window): boolean {
   const held = settleHeld(page);
   const apart = revisionsApart(answer.revision, held.revision);
   if (apart === null && revisionsApart(held.revision, asked) !== 0) return false;
   const own = held.own ?? held.preferences;
+  const pending = behindPending.get(page);
+  const latest = apart === null || apart >= 0 ? answer
+    : pending && revisionsApart(pending.revision, held.revision) === 0 ? pending : null;
   let drawn = withUnanswered(held.preferences, page);
-  if (apart === null || apart >= 0) {
-    drawn = withUnanswered(withGatewayChoices(own, answer.display), page);
+  if (latest) {
+    if (unansweredByPage.get(page)?.size) {
+      behindPending.set(page, { display: latest.display, revision: latest.revision });
+    } else {
+      behindPending.delete(page);
+    }
+    drawn = withUnanswered(withGatewayChoices(own, latest.display), page);
     // Storing what is stored already would have every other tab draw again.
-    if (apart !== 0 || JSON.stringify(drawn) !== JSON.stringify(held.preferences)) {
-      hold({ preferences: drawn, own, revision: answer.revision }, page);
+    if (revisionsApart(latest.revision, held.revision) !== 0 || JSON.stringify(drawn) !== JSON.stringify(held.preferences)) {
+      hold({ preferences: drawn, own, revision: latest.revision }, page);
     }
   }
   announceDisplayPreferences(drawn, page);
@@ -167,12 +179,16 @@ async function sendChoice(choice: Partial<DisplayPreferences>, page: Window): Pr
     answer = await changeSettings({ change: { display: { ...choice } } });
   } catch (error) {
     // A save can fail after the gateway took the change, or lose its answer.
-    // Settings the gateway has not changed since leave the choice drawn here.
-    void readGatewayChoices(page, (read) => revisionsApart(read.revision, settleHeld(page).revision) !== 0);
-    throw error;
-  } finally {
+    // Reveal a newer answer hidden by this choice, even if the recovery
+    // read also fails. With no change since sending, keep the local choice.
     unansweredByPage.get(page)?.delete(choice);
+    const pending = behindPending.get(page);
+    if (pending && revisionsApart(pending.revision, asked) !== 0) takeAnswer(pending, asked, page);
+    else if (!unansweredByPage.get(page)?.size) behindPending.delete(page);
+    void readGatewayChoices(page, (read) => revisionsApart(read.revision, asked) !== 0);
+    throw error;
   }
+  unansweredByPage.get(page)?.delete(choice);
   // Taking the answer keeps a read sent before the change from undoing it.
   if (!takeAnswer(answer, asked, page)) await readGatewayChoices(page, () => true);
 }

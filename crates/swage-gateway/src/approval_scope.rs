@@ -1,8 +1,8 @@
 use swage_agent::approval::ApprovalDecisionValue;
-use swage_protocol::client::question::QuestionOwner;
+use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
 use swage_storage::model::ApprovalRequest;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{browser::person::Ending, error::ApiError, state::AppState};
 
 /// Validate and claim a waiting call in one map operation. A claimed slot
 /// remains present until the agent finishes its gate, so a competing decision
@@ -133,12 +133,86 @@ async fn as_it_stands(
     }
 }
 
+/// Said to whoever answers yes to a question that only handing the page back
+/// answers.
+const HAND_THE_PAGE_BACK: &str = "Opening the page and handing it back is what answers this. Open \
+     the page, take the step there, then hand it back to the agent.";
+
+/// Settle the question in which an agent asked the person to use its page, by
+/// what became of the page.
+pub(crate) async fn end_sign_in(
+    state: &AppState,
+    question: &ApprovalRequest,
+    ending: Ending,
+) -> Result<(), ApiError> {
+    let decision = match ending {
+        // The person finished even where the page stopped answering.
+        Ending::HandedBack | Ending::NotReturned => ApprovalDecisionValue::Approved,
+        Ending::Finished | Ending::NotFinished => ApprovalDecisionValue::Rejected,
+        // Leaving a page alone is no answer.
+        Ending::LeftUnused => {
+            return leave_unanswered(state, question, "the page was closed after going unused")
+                .await;
+        }
+    };
+    let decision = swage_agent::ApprovalDecision {
+        decision,
+        scope: AnswerScope::Once,
+        reason: (ending == Ending::NotReturned)
+            .then(|| "The person finished, but the page stopped answering and closed.".into()),
+    };
+    settle(state, question, decision).await
+}
+
+/// End a question that a turn is waiting on as one nobody answered.
+async fn leave_unanswered(
+    state: &AppState,
+    question: &ApprovalRequest,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let QuestionOwner::Turn(turn) = question.owner else {
+        return Err(ApiError::conflict(
+            "no turn is waiting on this question".into(),
+        ));
+    };
+    let waiter = claim_approval_waiter(state, question, Some(turn)).await?;
+    let expired = state
+        .storage
+        .update_approval_state(
+            question.id,
+            swage_storage::ApprovalState::Expired,
+            Some(reason),
+        )
+        .await;
+    if let Err(error) = expired {
+        restore_approval_waiter(state, question, waiter);
+        return Err(ApiError::internal(error.to_string()));
+    }
+    // The turn takes a waiter dropped unanswered for one whose time ran out.
+    drop(waiter);
+    Ok(())
+}
+
+/// Answer a question as the person decides, or as an agent refuses it.
+/// No yes answers one that asks the person to use an agent's page: that they
+/// have done so is told by their handing it back ([`end_sign_in`]).
+pub(crate) async fn decide_approval(
+    state: &AppState,
+    approval: &ApprovalRequest,
+    decision: swage_agent::ApprovalDecision,
+) -> Result<(), ApiError> {
+    if decision.is_approved() && matches!(approval.subject, QuestionSubject::SignIn { .. }) {
+        return Err(ApiError::validation(HAND_THE_PAGE_BACK.into()));
+    }
+    settle(state, approval, decision).await
+}
+
 /// Storage settlement owns the decision. Delivery and retained scope follow
 /// only a successful pending-to-decided write, on both client routes.
 ///
 /// An allowing answer reaches here only from the person: an agent may refuse
 /// a question and never allow one (`crate::handlers::approvals`).
-pub(crate) async fn decide_approval(
+async fn settle(
     state: &AppState,
     approval: &ApprovalRequest,
     decision: swage_agent::ApprovalDecision,
@@ -192,15 +266,51 @@ pub(crate) async fn decide_approval(
         restore_approval_waiter(state, approval, sender);
         return Err(refused_scope());
     }
+    // Count at the answer, before writing anything. The same count travels
+    // with the waiting call and guards any longer-lived grant.
+    let login = if decision.is_approved() {
+        match crate::question::login_at_answer(state, &approval.subject).await {
+            Ok(login) => login,
+            Err(error) => {
+                restore_approval_waiter(state, approval, sender);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let outcome = match decision.decision {
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
         ApprovalDecisionValue::Rejected => ApprovalState::Rejected,
     };
-    let settled = match state
-        .storage
-        .update_approval_state(approval.id, outcome, decision.reason.as_deref())
-        .await
-    {
+    // An answer that cannot be kept still settles the question it was given
+    // to, for the one call that waits.
+    let (keep, unkept) = if decision.is_approved() {
+        match crate::question::answers_to_remember(state, approval, decision.scope).await {
+            // A turn waits on one thing at a time.
+            Ok(mut keep) => (keep.pop(), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let keeping = keep.is_some();
+    // The answer and the scope it was given with are one write, so that a
+    // gateway stopping here never leaves a yes with its scope forgotten.
+    let written = match keep {
+        Some(answer) => {
+            state
+                .storage
+                .approve_and_remember(approval.id, decision.reason.as_deref(), answer, login)
+                .await
+        }
+        None => state
+            .storage
+            .update_approval_state(approval.id, outcome, decision.reason.as_deref())
+            .await
+            .map(|settled| settled.then_some(false)),
+    };
+    let settled = match written {
         Ok(settled) => settled,
         Err(error) => {
             // Keep the receiver open after a failed write. A competing client
@@ -209,7 +319,7 @@ pub(crate) async fn decide_approval(
             return Err(ApiError::internal(error.to_string()));
         }
     };
-    if !settled {
+    let Some(kept) = settled else {
         let current = state
             .storage
             .get_approval(approval.id)
@@ -224,20 +334,34 @@ pub(crate) async fn decide_approval(
             "approval request is {}; retry the operation",
             current.state
         )));
-    }
-    // An answer to be remembered is kept before the gate hears it, so that
-    // the call it allows already runs under the turn's sandbox policy with
-    // it (`SandboxGrants::changed` in `remember_answer`). An answer that
-    // cannot be kept still settles the question it was given to.
-    let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope).await
-    } else {
-        Ok(())
     };
+    if let Some((_, marks)) = login
+        && let Some(waiter) = state
+            .approval_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&approval.id)
+    {
+        let _ = waiter.login_marks.set(marks);
+    }
+    // A remembered location is a grant the turn's sandbox is derived from.
+    // The sandbox hears of it before the gate does, so that the call it
+    // allows already runs under it.
+    if kept {
+        state.sandbox_grants.changed();
+    }
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
-    remembered
+    if let Some(error) = unkept {
+        return Err(error);
+    }
+    if keeping && !kept {
+        return Err(ApiError::conflict(
+            "The login changed. The answer was not kept.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Unactionable gates may expire only a pending row.

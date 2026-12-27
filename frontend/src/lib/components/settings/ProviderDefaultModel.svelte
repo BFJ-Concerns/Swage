@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
+  import { modelLabels, modelNames, nameOrKey } from "../../model-names";
   interface Props {
     models: Record<string, import("../../types").ModelSettings>;
     providerName: (id: string) => string;
@@ -22,12 +23,18 @@
 
   let { models, providerName, modelIds, defaultModel, automatic, onselect, lightModel, onlightselect }: Props = $props();
 
+  // A choice shows its model's name: the person's own for it, else its
+  // listing's with the provider's id for the model beside it, else that id.
+  const shown = $derived(modelLabels(modelIds, modelNames(models)));
   function optionLabel(id: string): string {
-    const listedName = models[id].listed?.name;
-    return listedName && listedName !== models[id].model_id ? `${listedName} (${models[id].model_id})` : models[id].model_id;
+    const model = models[id];
+    if (model.aliases.length > 0) return shown[id];
+    const listedName = model.listed?.name;
+    return listedName && listedName !== model.model_id ? `${listedName} (${model.model_id})` : model.model_id;
   }
-  // A choice names its model and provider; where two providers share a
-  // name, the provider's id tells their choices apart.
+  // What a choice shows when pointed at: its model's key with the provider;
+  // where two providers share a name, the provider's id tells their choices
+  // apart.
   const labels = $derived.by(() => {
     const named = new Map<string, Set<string>>();
     for (const id of modelIds) {
@@ -39,7 +46,7 @@
       const providerId = models[id].provider_id;
       const name = providerName(providerId);
       const provider = (named.get(name)?.size ?? 0) > 1 ? `${name} (${providerId})` : name;
-      return [id, `${models[id].model_id} · ${provider}`];
+      return [id, `${id} · ${provider}`];
     }));
   });
 
@@ -78,7 +85,7 @@
           {/each}
         </select>
         {#if automatic && defaultModel}
-          <p class="setting-note automatic-default">Swage picked this from the models on offer, and picks again if it stops being offered. Choose a model to make the choice yours.</p>
+          <p class="setting-note automatic-default">Chosen automatically from available models, and replaced if it stops being offered. Select a model to keep your own choice.</p>
         {/if}
       {:else}
         <p class="settings-empty">No models yet. Add a provider below and its models appear here.</p>
@@ -89,7 +96,7 @@
     <div class="setting">
       <div class="setting-text">
         <label for="light-model">{settingsLabels["light_model"]}</label>
-        <small>What simpler work runs on, such as a workflow's wake check and agents marked for light work. With none chosen, light work runs on the conversation's own model.</small>
+        <small>Used for simpler work, such as workflow wake checks and agents marked for light work. When unset, light work uses the session's model.</small>
       </div>
       <div class="setting-control">
         <select
@@ -98,8 +105,8 @@
           value={lightModel}
           onchange={(event) => onlightselect(event.currentTarget.value)}
         >
-          <option value="">None: use the conversation's model</option>
-          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled>{lightModel} (not offered)</option>{/if}
+          <option value="">None (use the session's model)</option>
+          {#if lightModel && !modelIds.includes(lightModel)}<option value={lightModel} disabled title={lightModel}>{nameOrKey(lightModel, modelNames(models))} (not offered)</option>{/if}
           {#each groups as group (group.providerId)}
             <optgroup label={group.name}>
               {#each group.ids as id (id)}

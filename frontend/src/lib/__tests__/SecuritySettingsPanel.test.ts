@@ -52,6 +52,27 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   vi.mocked(api.saveTopicSecuritySettings).mockImplementation(async (_id, overrides) => save(overrides));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: topic ? "topic-1" : null } });
   await settle();
+  // Undoing a choice leaves the next editor's change alone.
+  for (const [id, changed, original] of [
+    ["network", "none", "inherit"], ["preset", "read_only", "inherit"],
+    ["approvals", "inherit", "own"], ["local_sockets", "own", "inherit"],
+    ...(topic ? [] : [["access", "off", "warn"]]),
+  ]) {
+    const control = document.querySelector<HTMLSelectElement>("#security-" + id)!;
+    for (const value of [changed, original]) {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+    }
+  }
+  const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+  for (const value of ["27", ""]) {
+    timeout.value = value;
+    timeout.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+  }
+  reading.overrides.sandbox_network = "proxy";
+  reading.effective.sandbox_network = "proxy";
   // Another approval action persists its decision after this form has loaded.
   reading.overrides.require_approval = ["file_write"];
   reading.effective.require_approval = ["file_write"];
@@ -62,7 +83,15 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   await settle();
   expect(reading.overrides.require_approval, "sandbox-only save restored a permanently approved tool").toEqual(["file_write"]);
   expect(save).toHaveBeenLastCalledWith({ sandbox_enabled: false });
-  // A saved form has no pending edits, so a second save sends no overrides.
+  // Reverting the sandbox and host modes also leaves no changes.
+  for (const [id, values] of [["sandbox", ["on", "off"]], ["egress_hosts", ["own", "inherit"]]] as const) {
+    const control = document.querySelector<HTMLSelectElement>("#security-" + id)!;
+    for (const value of values) {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+    }
+  }
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(save).toHaveBeenLastCalledWith({});
@@ -71,7 +100,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  expect(save).toHaveBeenLastCalledWith({ require_approval: [] });
+  expect(save).toHaveBeenLastCalledWith({ require_approval: [], list_baseline: { require_approval: ["file_write"] } });
 });
 
 it("sends explicit null only for controls changed to inherit", async () => {
@@ -89,8 +118,7 @@ it("sends explicit null only for controls changed to inherit", async () => {
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
-    sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
-    permission_preset: null, waits_for_yes: null, local_sockets: null,
+    list_baseline: { require_approval: [] }, sandbox_enabled: null, require_approval: null, access_gate: null,
   });
 });
 
@@ -139,7 +167,7 @@ it.each([false, true])("saves the sockets and hosts a sandboxed command may reac
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  const sent = { local_sockets: ["/run/docker.sock", "~/db/"], egress_hosts: ["*.example.org"] };
+  const sent = { list_baseline: { local_sockets: ["/run/docker.sock"], egress_hosts: [] }, local_sockets: ["/run/docker.sock", "~/db/"], egress_hosts: ["*.example.org"] };
   if (topic) expect(api.saveTopicSecuritySettings).toHaveBeenCalledWith("topic-1", sent);
   else expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith(sent);
 });
@@ -424,4 +452,64 @@ it("names no other topic on a topic's own page", async () => {
   await settle();
   expect(topicsApi.listTopics).not.toHaveBeenCalled();
   expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("Every shipped check is in force for this topic.");
+});
+
+it("keeps a timeout being typed through an install refresh and saves from its original rules", async () => {
+  const reading: SecuritySettingsResponse = {
+    available_tools: ["shell", "file_write"], scope: { kind: "install" },
+    effective: { waits_for_yes: [], local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace",
+      questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "warn", require_approval: ["shell"] },
+    overrides: { require_approval: ["shell"] }, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+  timeout.focus();
+  timeout.value = "27";
+  timeout.dispatchEvent(new Event("input", { bubbles: true }));
+  savedElsewhere({ ...reading, overrides: { require_approval: [{ tool: "shell", timeout: 48 }, "file_write"] } });
+  await settle();
+  expect(timeout.value).toBe("27");
+  timeout.dispatchEvent(new Event("change", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
+    list_baseline: { require_approval: ["shell"] },
+    require_approval: [{ tool: "shell", timeout: 27, timeout_policy: null }],
+  });
+});
+
+it("lets a removed approval bundle be added back alongside newly installed tools", async () => {
+  const reading: SecuritySettingsResponse = {
+    available_tools: ["old"],
+    scope: { kind: "install" },
+    effective: {
+      waits_for_yes: [], local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace",
+      questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "warn",
+      require_approval: ["review"],
+    },
+    overrides: { require_approval: ["review"] }, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body, props: {
+    choices: { catalogues: [{ catalogue: "tool", choices: [{ value: "fresh" }, { value: "shared" }] }] },
+    bundles: { review: ["fresh"], shared: ["fresh"] },
+  } });
+  await settle();
+  document.querySelector<HTMLButtonElement>('[aria-label="Remove review approval"]')!.click();
+  await settle();
+  const select = document.querySelector<HTMLSelectElement>('[aria-label="Tool to require approval"]')!;
+  expect(Array.from(select.options, option => option.value)).toEqual(["", "fresh", "shared", "review"]);
+  select.value = "review";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  select.parentElement!.querySelector("button")!.click();
+  await settle();
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(document.querySelector('[aria-label="Remove review approval"]')).not.toBeNull();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({});
 });

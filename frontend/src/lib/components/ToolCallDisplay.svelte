@@ -2,7 +2,8 @@
   One tool call: a line naming the tool, what it was called with and how long
   it took, which opens to the call's result and arguments. A call that went
   wrong says so on its line and starts open, so the reason is never a click
-  away from someone who opened the run to find it.
+  away from someone who opened the run to find it. A call its turn's stop
+  ended says that it was stopped, and is not drawn as one that went wrong.
 -->
 <script module lang="ts">
   export interface ToolCallOpenState {
@@ -16,15 +17,17 @@
 
   export const RESULT_HREF_CONTEXT = Symbol("result-href");
   export const TOOL_CALL_OPEN_CONTEXT = Symbol("tool-call-open-state");
+  /** Called when the reader opens something inside a call, by whatever is drawn around the call. */
+  export const OPENED_INSIDE_CONTEXT = Symbol("opened-inside");
 </script>
 
 <script lang="ts">
   import type { ToolCallView } from "../types";
-  import { getContext, onDestroy, untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
   import { childLeftIncomplete, childWasStopped, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
-  import { durationWords } from "../tool-call-summary";
+  import { countCallSeconds, durationWords } from "../tool-call-summary";
   import { REFUSED_QUESTIONS_CONTEXT, type RefusedQuestions } from "../refused-questions.svelte";
   import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
@@ -64,7 +67,10 @@
   // chooses, a call that went wrong shows them and any other does not.
   let detailChoice = $state<boolean | undefined>(readInitialOpen()?.detail);
 
+  const openedInside = getContext<(() => void) | undefined>(OPENED_INSIDE_CONTEXT);
+
   function rememberOpen(field: keyof ToolCallOpenState, value: boolean): void {
+    if (value) openedInside?.();
     if (!openStates) return;
     const prev: ToolCallOpenState = openStates.get(openKey) ?? {
       result: false,
@@ -78,9 +84,6 @@
   // Elapsed seconds displayed while the call is in-progress.
   let elapsedSeconds = $state(0);
 
-  // Timer handle — only active while isLive and no result yet.
-  let timer: ReturnType<typeof setInterval> | null = null;
-
   // ---- Derived values -------------------------------------------------------
 
   // A call is in-progress when it is live and has no result yet.
@@ -89,6 +92,7 @@
   const didNotRun = $derived(outcome.didNotRun);
   const outcomeText = $derived(outcome.problem);
   const isFailed = $derived(outcomeText !== null);
+  const stopText = $derived(outcome.stopped);
   // A call cut short has no result of its own to hand later turns: its
   // result is the account of how it ended.
   const isCutShort = $derived(outcome.cutShort);
@@ -211,23 +215,8 @@
   // ---- Elapsed timer --------------------------------------------------------
 
   $effect(() => {
-    if (isInProgress) {
-      // Reset and start counting when a new in-progress call arrives.
-      elapsedSeconds = 0;
-      timer = setInterval(() => {
-        elapsedSeconds += 1;
-      }, 1_000);
-    } else {
-      // Stop counting once the call completes or is no longer live.
-      if (timer !== null) {
-        clearInterval(timer);
-        timer = null;
-      }
-    }
-  });
-
-  onDestroy(() => {
-    if (timer !== null) clearInterval(timer);
+    if (!isInProgress) return;
+    return countCallSeconds(toolCall.started_at_ms, (seconds) => { elapsedSeconds = seconds; });
   });
 
   // ---- Helpers --------------------------------------------------------------
@@ -268,6 +257,7 @@
   class:in-progress={isInProgress}
   class:completed={isSuccessful}
   class:error={isFailed || childIncomplete}
+  class:stopped={stopText !== null}
   class:open={detailOpen}
 >
   <!-- ---- The call's line: tool, what it was called with, how long ---- -->
@@ -284,6 +274,7 @@
     <span class="mark" aria-hidden="true">
       {#if isInProgress}<span class="pulse"></span>
       {:else if isFailed || childIncomplete}<span class="status-icon error-icon">✗</span>
+      {:else if stopText}<span class="status-icon stop-icon">■</span>
       {:else if isSuccessful}<span class="status-icon success">✓</span>{/if}
     </span>
     <span class="tool-name">{displayedTool}</span>
@@ -306,6 +297,8 @@
     <p class="outcome" role="status">{toolCall.status === "waiting" && refusedQuestion ? "Not allowed. The call did not run." : outcomeText}</p>
   {:else if childWasStopped(toolCall)}
     <p class="outcome stopped" role="status">The agent was stopped.</p>
+  {:else if stopText}
+    <p class="outcome stopped" role="status">{stopText}</p>
   {/if}
   {#if refused && isFailed}
     <AllowAfterAll question={refusedQuestion} onAllowed={() => refused.read()} />
@@ -334,9 +327,9 @@
 
           {#if toolCall.truncated}
             <span class="truncated-notice">
-              Output cut short
+              Output truncated
               {#if toolCall.total_bytes != null}
-                ({(toolCall.total_bytes / 1_024).toFixed(1)} KB in all)
+                ({(toolCall.total_bytes / 1_024).toFixed(1)} KB total)
               {/if}
             </span>
           {/if}
@@ -352,7 +345,8 @@
             }}
             aria-expanded={isExpanded}
           >
-            {isExpanded ? "Show less" : "Show all of the result"}
+            <!-- A result that was cut short has no full form to unfold. -->
+            {isExpanded ? "Show less" : toolCall.truncated ? "Show more" : "Show full result"}
           </button>
         {/if}
 
@@ -391,7 +385,7 @@
             rememberOpen("original", originalOpen);
           }}
         >
-          <summary>Original request for {toolCall.tool}</summary>
+          <summary>Original arguments ({toolCall.tool})</summary>
           <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
         </details>
       {/if}
@@ -431,7 +425,7 @@
     cursor: default;
   }
 
-  /* The call's mark: a tick, a cross or a pulse. Shape says it as well as colour. */
+  /* The call's mark: a tick, a cross, a square for a stop, or a pulse. Shape says it as well as colour. */
   .mark {
     flex: none;
     width: 0.9rem;
@@ -444,6 +438,11 @@
 
   .status-icon.error-icon {
     color: var(--error);
+  }
+
+  .status-icon.stop-icon {
+    color: var(--ink-mute);
+    font-size: 0.7em;
   }
 
   .pulse {

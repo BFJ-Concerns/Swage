@@ -11,7 +11,7 @@ use swage_tool::context::{CallProgress, ToolContext};
 use crate::browser::BrowserActionReceipt;
 use crate::tool_executor::GatewayToolContext;
 
-use super::BrowserArtifact;
+use super::{BrowserArtifact, hand_over_definition};
 
 /// Owns the call's audit write through success, failure or cancellation.
 pub(super) struct BrowserAudit {
@@ -99,6 +99,14 @@ impl BrowserAudit {
         Some(account)
     }
 
+    /// Whether the call reads the page and does nothing to it.
+    fn only_reads(&self) -> bool {
+        matches!(
+            self.tool_name.as_str(),
+            "browser_snapshot" | hand_over_definition::NAME
+        )
+    }
+
     /// The action's verb once done, and as an attempt.
     fn verbs(&self) -> (&'static str, &'static str) {
         match self.action.as_deref() {
@@ -106,7 +114,7 @@ impl BrowserAudit {
             Some("type") => ("typed into", "type into"),
             Some("select") => ("selected in", "select in"),
             Some("scroll") => ("scrolled", "scroll"),
-            _ if self.tool_name == "browser_snapshot" => ("observed", "observe"),
+            _ if self.only_reads() => ("observed", "observe"),
             _ => ("opened", "open"),
         }
     }
@@ -122,17 +130,19 @@ impl BrowserAudit {
             None => self.tool_name.clone(),
         };
         let (verb, attempt) = self.verbs();
-        let summary_verb = if outcome == "completed" || receipt.acknowledged {
+        // Opening an address can end at a message box, with the page still
+        // where it was.
+        let done = receipt.acknowledged
+            || (outcome == "completed" && self.tool_name != "browser_navigate");
+        let summary_verb = if done {
             verb.to_owned()
         } else {
             format!("attempted to {attempt}")
         };
         let summary_url = match self.tool_name.as_str() {
-            "browser_navigate" if outcome == "completed" || receipt.acknowledged => {
-                after.or(requested)
-            }
+            "browser_navigate" if done => after.or(requested),
             "browser_navigate" => requested,
-            "browser_snapshot" => after,
+            _ if self.only_reads() => after,
             _ => before,
         };
         let mut summary = match (target, summary_url) {
@@ -165,11 +175,12 @@ impl BrowserAudit {
                 "url_after": after,
                 "title_after": receipt.title_after,
                 "outcome": outcome,
-                "acknowledged": (self.tool_name != "browser_snapshot").then_some(receipt.acknowledged),
+                "acknowledged": (!self.only_reads()).then_some(receipt.acknowledged),
                 "ref": target.map(|target| &target.reference),
                 "target_role": target.map(|target| &target.role),
                 "target_name": target.map(|target| &target.name),
                 "navigated": receipt.navigated,
+                "message_box": receipt.message_box,
                 "artifacts": {"full_snapshot": artifacts[0], "screenshot": artifacts[1]},
             }),
         }
@@ -200,7 +211,7 @@ impl Drop for BrowserAudit {
     }
 }
 
-async fn store_browser_audit(
+pub(crate) async fn store_browser_audit(
     storage: &dyn Storage,
     mut event: NewAuditEvent,
 ) -> Result<(), swage_core::error::StorageError> {
@@ -326,6 +337,34 @@ mod tests {
                 "attempted to click link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom"
             )
         );
+    }
+
+    /// Opening an address that ends at the open page's question whether to
+    /// leave it is recorded with that question, and not as an address opened.
+    #[test]
+    fn an_address_held_up_by_a_message_box_is_not_recorded_as_opened() {
+        use swage_protocol::client::browser_page::{BrowserPageDialog, BrowserPageDialogKind};
+        let mut record = click(&CallProgress::default());
+        record.tool_name = "browser_navigate".into();
+        record.action = None;
+        record.receipt = BrowserActionReceipt {
+            started: true,
+            url_before: Some("https://example.test/form".into()),
+            url_requested: Some("https://example.test/next".into()),
+            url_after: Some("https://example.test/form".into()),
+            navigated: Some(false),
+            message_box: Some(BrowserPageDialog {
+                id: 1,
+                kind: BrowserPageDialogKind::Leaving,
+                message: String::new(),
+                suggestion: None,
+            }),
+            ..BrowserActionReceipt::default()
+        };
+        let event = record.event("completed", [None, None]);
+        assert_eq!(event.summary, "attempted to open https://example.test/next");
+        assert_eq!(event.metadata["message_box"]["kind"], "leaving");
+        assert_eq!(event.metadata["acknowledged"], false);
     }
 
     /// A call that never started acting, or one that finished with its own

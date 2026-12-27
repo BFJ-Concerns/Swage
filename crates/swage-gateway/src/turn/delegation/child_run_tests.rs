@@ -18,8 +18,72 @@ use crate::test_support::{
     make_state_with_session, make_state_with_storage, sandboxed_turn_config,
 };
 use crate::turn::ToolRootSource;
+use crate::turn::live_turn::unwatched;
 use crate::turn::{TurnInput, process_turn};
 use crate::websocket::ServerEvent;
+
+#[tokio::test]
+async fn delegated_turn_keeps_its_own_cost() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.pricing.models.insert(
+        "worker".into(),
+        swage_config::model::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 2_000_000,
+            ..Default::default()
+        },
+    );
+    let (state, session_id) = crate::test_support::make_state_with_config(vec![], config).await;
+    let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "delegate".into(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: Some(Uuid::new_v4()),
+        })
+        .await
+        .unwrap();
+    let recorder = delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state));
+    recorder
+        .record(
+            session_id,
+            turn.id,
+            &serde_json::json!({
+                "selection": { "model_id": "worker" }
+            }),
+        )
+        .await
+        .unwrap();
+    recorder
+        .record_event(
+            session_id,
+            AgentEvent::TurnCompleted {
+                turn_id: turn.id,
+                incomplete_reason: None,
+                incomplete_account: None,
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                cached_input: Default::default(),
+                tool_calls_count: 0,
+                structured_output: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .storage
+            .get_turn(turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cost_microcents,
+        Some(16)
+    );
+}
 
 #[tokio::test]
 async fn delegated_record_integrity_loss_fails_cancelled_child_turn() {
@@ -41,7 +105,7 @@ async fn delegated_record_integrity_loss_fails_cancelled_child_turn() {
         .await
         .unwrap();
 
-    delegation_snapshot_recorder_for_state(state)
+    delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
         .record_event(
             session_id,
             AgentEvent::RecordIntegrityLost {
@@ -490,6 +554,7 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
             StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
                 http_status: 200,
                 request_id: Some("delegated-diagnostics".into()),
+                model: None,
                 terminal_event: Some("message_stop".into()),
                 stop_reason: Some("end_turn".into()),
                 usage: Some(swage_core::TokenUsage::new(9, 2)),
@@ -2110,5 +2175,99 @@ async fn a_delegated_child_is_told_which_named_tools_it_was_not_given() {
     assert!(
         context.contains("- `channel`: not granted by the installation's"),
         "{context}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_opened_on_a_delegated_child_is_given_the_turn_so_far() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let fixture = delegation_bounds_state(vec![], swage_config::ResolvedConfig::default()).await;
+    let state = AppState::for_test(
+        fixture.storage.clone(),
+        fixture.storage.clone(),
+        crate::test_support::half_written_turn("shell"),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(ShellMockTool) as Arc<dyn Tool>]),
+        None,
+    );
+    for id in ["root", "reader"] {
+        fixture
+            .storage
+            .upsert_agent_definition(swage_storage::NewAgentDefinition {
+                light_work: false,
+                id: id.into(),
+                topic_id: Some(fixture.topic),
+                display_name: id.into(),
+                description: String::new(),
+                instructions: String::new(),
+                model_id: None,
+                tool_permissions: Some(serde_json::json!({
+                    "allow": ["delegate", "shell"], "deny": [], "bundles": {},
+                    "require_approval": []
+                })),
+                skills: vec![],
+                output_schema: None,
+                output_max_retries: None,
+            })
+            .await
+            .unwrap();
+    }
+    let stop = CancellationToken::new();
+    let delegating = tokio::spawn({
+        let (handler, stop) = (GatewayDelegationHandler::new(state.clone()), stop.clone());
+        async move {
+            handler
+                .handle_delegation(
+                    "reader",
+                    "Sort the entries.",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    DispatchContextComposition::default(),
+                    "delegate-1",
+                    "root",
+                    fixture.parent_turn,
+                    fixture.topic,
+                    stop,
+                    DelegateCompletionMode::Wait,
+                    false,
+                )
+                .await
+        }
+    });
+    let child = crate::test_support::observe_until(async || {
+        let children = fixture.storage.list_sessions_by_agent_id("reader").await;
+        children.unwrap().first().map(|session| session.id)
+    })
+    .await
+    .expect("the child has a conversation");
+
+    let (turn_id, mut events) = crate::test_support::open_half_written_turn(&state, child).await;
+    stop.cancel();
+    let _ = delegating.await.unwrap();
+    // What it wrote is recorded, and the view hears the end of it once.
+    let ended = crate::test_support::observe_until(async || {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            ServerEvent::Cancelled { turn_id } => Some(turn_id),
+            _ => None,
+        })
+    })
+    .await;
+    assert_eq!(ended, Some(turn_id));
+    assert!(
+        crate::test_support::observe_until(async || {
+            (!state
+                .turn_event_deliveries
+                .lock()
+                .await
+                .contains_key(&turn_id))
+            .then_some(())
+        })
+        .await
+        .is_some(),
+        "nothing more is kept of a child that has ended"
     );
 }

@@ -3,13 +3,19 @@ import type { AccessGateMode } from "./AccessGateMode";
 import type { PermissionPreset } from "./PermissionPreset";
 import type { RequireApprovalEntry } from "./RequireApprovalEntry";
 import type { SandboxNetwork } from "./SandboxNetwork";
+import type { SecurityOverrides } from "./SecurityOverrides";
 
 /**
  * Changes to a scope's security overrides. Absent fields leave stored
  * overrides unchanged; explicit null clears an override so the scope
- * beneath decides again. A supplied list replaces the scope's stored one.
+ * beneath decides again. Without a baseline a supplied list replaces the scope's stored one.
  */
-export type SaveSecuritySettingsRequest = { sandbox_enabled?: boolean | null | null, sandbox_network?: SandboxNetwork | null | null, require_approval?: Array<RequireApprovalEntry> | null | null,
+export type SaveSecuritySettingsRequest = {
+/**
+ * Original approval rules, sockets or hosts for lists edited on the page.
+ * Only differences from the supplied lists are applied.
+ */
+list_baseline?: SecurityOverrides | null, sandbox_enabled?: boolean | null | null, sandbox_network?: SandboxNetwork | null | null, require_approval?: Array<RequireApprovalEntry> | null | null,
 /**
  * Install scope only; a topic's request carrying it is refused.
  */

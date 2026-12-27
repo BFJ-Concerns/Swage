@@ -7,7 +7,7 @@ export const settingsControls = [
           "https",
           "data"
         ],
-        "description": "Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
+        "description": "The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.",
         "items": {
           "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$",
           "type": "string"
@@ -21,7 +21,8 @@ export const settingsControls = [
           "Global",
           "Topic",
           "Agent"
-        ]
+        ],
+        "x-settings-offers": "image_reference_scheme"
       }
     },
     "panel": "automation",
@@ -163,6 +164,28 @@ export const settingsControls = [
   },
   {
     "fields": {
+      "old_servers": {
+        "default": [],
+        "description": "Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Most old servers, including those with only TLS 1.0 or 1.1, need no line here: add one when an error says that Swage refused it as too old. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.",
+        "items": {
+          "pattern": "^(https://)?([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?/?$",
+          "type": "string"
+        },
+        "title": "Old servers",
+        "type": "array",
+        "x-input-label": "Old servers",
+        "x-item-rule": "a server's name or address, with a colon and its port where that is not 443",
+        "x-settings-levels": [
+          "Global"
+        ]
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "connections"
+  },
+  {
+    "fields": {
       "alternatives": {
         "default": [],
         "description": "Named context assemblies registered as hidden alternatives to the\nconfigured default. Selection records the chosen name locally.",
@@ -182,7 +205,8 @@ export const settingsControls = [
           "Global",
           "Topic",
           "Agent"
-        ]
+        ],
+        "x-settings-offers": "context_assembly"
       },
       "budget": {
         "default": null,
@@ -682,10 +706,51 @@ export const settingsControls = [
     "fields": {
       "model": {
         "default": "",
-        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.",
+        "description": "The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.",
         "title": "Judge model",
         "type": "string",
         "x-input-label": "Judge model",
+        "x-settings-levels": [
+          "Global"
+        ],
+        "x-settings-offers": "offered_model"
+      }
+    },
+    "panel": "automation",
+    "saveRoute": "general",
+    "section": "judge"
+  },
+  {
+    "fields": {
+      "read_command": {
+        "default": "",
+        "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.",
+        "title": "Command that reads a login",
+        "type": "string",
+        "x-input-label": "Read a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "remove_command": {
+        "default": "",
+        "description": "A shell command that removes the entry SWAGE_LOGIN_ID identifies from your own password store.",
+        "title": "Command that removes a login",
+        "type": "string",
+        "x-input-label": "Remove a login with",
+        "x-settings-host-reach": true,
+        "x-settings-levels": [
+          "Global"
+        ]
+      },
+      "save_command": {
+        "default": "",
+        "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+        "title": "Command that saves a login",
+        "type": "string",
+        "x-input-label": "Save a login with",
+        "x-settings-host-reach": true,
         "x-settings-levels": [
           "Global"
         ]
@@ -693,7 +758,7 @@ export const settingsControls = [
     },
     "panel": "automation",
     "saveRoute": "general",
-    "section": "judge"
+    "section": "logins"
   },
   {
     "fields": {
@@ -946,7 +1011,7 @@ export const settingsControls = [
         "type": "object"
       },
       "deny": {
-        "description": "Tool names or patterns withheld even when allowed.",
+        "description": "Tool names, bundles or patterns withheld even when allowed.",
         "items": {
           "type": "string"
         },
@@ -1147,7 +1212,8 @@ export const settingsControls = [
         "x-input-label": "Voice provider",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_provider"
       },
       "speech_model": {
         "default": null,
@@ -1160,7 +1226,8 @@ export const settingsControls = [
         "x-input-label": "Speech model",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_model"
       },
       "transcription_model": {
         "default": null,
@@ -1173,7 +1240,8 @@ export const settingsControls = [
         "x-input-label": "Transcription model",
         "x-settings-levels": [
           "Global"
-        ]
+        ],
+        "x-settings-offers": "voice_model"
       }
     },
     "panel": "voice",

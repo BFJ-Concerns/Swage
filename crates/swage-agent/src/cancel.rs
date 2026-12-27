@@ -434,11 +434,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn update_tokens(
+        async fn update_reported_tokens(
             &self,
             _id: Uuid,
-            _input: i64,
-            _output: i64,
+            _input: Option<i64>,
+            _output: Option<i64>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -452,7 +452,11 @@ mod tests {
             unimplemented!()
         }
 
-        async fn update_cost(&self, _id: Uuid, _cost: i64) -> Result<(), StorageError> {
+        async fn update_cost(
+            &self,
+            _id: Uuid,
+            _cost: swage_storage::TurnCost,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
 
@@ -495,6 +499,13 @@ mod tests {
             &self,
             _session_id: Uuid,
         ) -> Result<Vec<swage_storage::Thread>, StorageError> {
+            unimplemented!()
+        }
+
+        async fn latest_activity_by_session(
+            &self,
+            _session_id: Uuid,
+        ) -> Result<Vec<(Uuid, chrono::DateTime<chrono::Utc>)>, StorageError> {
             unimplemented!()
         }
 

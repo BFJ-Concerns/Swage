@@ -4,7 +4,8 @@
   runs did.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import RenderedMarkdown from "./RenderedMarkdown.svelte";
+  import { onMount, tick } from "svelte";
   import "./settings/controls.css";
   import AllowAfterAll from "./AllowAfterAll.svelte";
   import Icon from "./Icon.svelte";
@@ -16,13 +17,16 @@
     listSchedules,
     pauseSchedule,
     resumeSchedule,
+    sendScheduleRunAgain,
     stopScheduleScript,
     triggerSchedule,
     updateSchedule,
   } from "../api/operator";
   import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
+  import { listChannelLinks } from "../api/channels";
   import { listRecentSessions } from "../api/sessions";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
+  import { LINKED_BY_CODE } from "../channel-names";
   import { watchGatewaySignals } from "../gateway-signal-updates";
   import { messagePreview } from "../message-preview";
   import { allowedWords } from "../question-words";
@@ -30,30 +34,47 @@
   import { passedOneShot, runUnsettled, UNSETTLED_RUN_REFRESH_MS } from "../one-shot-runs";
   import { conversationPath } from "../router";
   import {
+    agentMissingWords,
     atItsScript,
+    canSendAgain,
+    checkWords,
+    deliveryWords,
+    destinationWords,
     INTERVAL_UNITS,
     intervalParts,
     intervalText,
+    LOCAL_LOG,
     momentWords,
     runOutcomeWords,
     runRegister,
     runNowWords,
     runStateWords,
     runTriggerWords,
+    scheduleDestinations,
+    scheduleName,
     scheduleRegister,
     scheduleStatusWords,
+    SCRIPT_WOKE_AGENT,
+    scriptRunning,
     scriptRunWords,
     scriptTrouble,
     scriptWords,
     scriptWrote,
+    sendAgainWords,
+    targetKey,
+    undeliveredWords,
+    webAddresses,
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
   import { listPendingQuestions } from "../protocol/client";
   import type { ApprovalSummary } from "../protocol/ApprovalSummary";
+  import type { DeliveryRoutingRequest } from "../protocol/DeliveryRoutingRequest";
+  import type { DeliveryTarget } from "../protocol/DeliveryTarget";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { GateConfig } from "../protocol/GateConfig";
   import type { RecentSession } from "../protocol/RecentSession";
+  import type { RunDelivery } from "../protocol/RunDelivery";
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
   import type { ScheduleScript } from "../protocol/ScheduleScript";
@@ -123,7 +144,7 @@
       const { runs } = await fetchScheduleRuns(id);
       if (runGenerations.get(id) === generation) runsById[id] = runs.toReversed();
     } catch (err) {
-      if (runGenerations.get(id) === generation) runErrors[id] = reasonFrom(err, "The runs could not be read.");
+      if (runGenerations.get(id) === generation) runErrors[id] = reasonFrom(err, "Could not load runs.");
     } finally {
       if (runGenerations.get(id) === generation) readingRuns[id] = false;
     }
@@ -144,7 +165,7 @@
         .map((schedule) => schedule.id);
       await Promise.all(shown.map(readRuns));
     } catch (err) {
-      if (generation === listGeneration) listError = reasonFrom(err, "The schedules could not be read.");
+      if (generation === listGeneration) listError = reasonFrom(err, "Could not load schedules.");
     } finally {
       if (generation === listGeneration) loaded = true;
     }
@@ -191,7 +212,7 @@
       notice = await task();
       await loadSchedules();
     } catch (err) {
-      error = reasonFrom(err, "That did not go through.");
+      error = reasonFrom(err, "Action failed.");
     } finally {
       busyId = null;
     }
@@ -208,7 +229,21 @@
   function stopScript(schedule: Schedule): Promise<void> {
     return act(schedule, async () => {
       await stopScheduleScript(schedule.id);
-      return "Script stopped. The schedule goes on as before.";
+      return "Script stopped. The schedule is unchanged.";
+    });
+  }
+
+  /** To the run's outstanding destinations, or to `only` one of them. */
+  function sendAgain(schedule: Schedule, runId: string, only?: RunDelivery): Promise<void> {
+    return act(schedule, async () => {
+      try {
+        await sendScheduleRunAgain(schedule.id, runId, only?.position);
+      } catch (err) {
+        // A failed retry may still have reached some destinations.
+        await loadSchedules();
+        throw err;
+      }
+      return "Sent again, and this time it arrived.";
     });
   }
 
@@ -226,6 +261,14 @@
       if (editing?.id === schedule.id) closeForm();
       return "Schedule deleted.";
     });
+  }
+
+  async function reviewDestinations(schedule: Schedule): Promise<void> {
+    const runId = schedule.undelivered?.run_id;
+    openRunsId = schedule.id;
+    await readRuns(schedule.id);
+    await tick();
+    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "nearest" });
   }
 
   async function toggleRuns(schedule: Schedule): Promise<void> {
@@ -257,6 +300,12 @@
     return session.policy === "fresh"
       ? `A new session each time, in ${topicName(session.topic_id)}, as ${agentName(session.agent_id, session.topic_id)}`
       : "Continues a session";
+  }
+
+  function destinationsWords(schedule: Schedule): string {
+    const targets = scheduleDestinations(schedule);
+    const addresses = webAddresses(targets);
+    return targets.map((target) => destinationWords(target, addresses)).join(", ") || "Nowhere; it is kept with its runs";
   }
 
   function gateWords(gate: GateConfig): string {
@@ -306,6 +355,19 @@
   // One workspace-relative path to a line: what the check reads before deciding.
   let gateFiles = $state("");
 
+  // The chats linked to Swage that a message can be sent to.
+  let linkedChats = $state<DeliveryTarget[]>([]);
+  let linksError = $state<string | null>(null);
+  // Where the schedule being changed already sends, so that a destination
+  // which is no linked chat stays unless the person takes it off.
+  let keptTargets = $state<DeliveryTarget[]>([]);
+  // The chosen destinations, by `targetKey`.
+  let chosenTargets = $state<string[]>([]);
+  let addresses = $state<string[]>([""]);
+  const offeredTargets = $derived(
+    [...new Map([...keptTargets, ...linkedChats, LOCAL_LOG].map((target) => [targetKey(target), target])).entries()],
+  );
+
   let sessions = $state<RecentSession[]>([]);
   let sessionsError = $state<string | null>(null);
 
@@ -328,11 +390,24 @@
           if (!current) return;
           agentReads.delete(scope);
           delete agentsByScope[scope];
-          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "The agents could not be read.");
+          if (formOpen && !editing && formTopicId === scope) formError = reasonFrom(err, "Could not load agents.");
         });
     }
     return () => { current = false; };
   });
+
+  async function loadLinkedChats(): Promise<void> {
+    try {
+      const links = await listChannelLinks();
+      linkedChats = links.flatMap(({ integration, account, conversation }) => {
+        const known = LINKED_BY_CODE.find((candidate) => candidate === integration);
+        return known ? [{ kind: "channel" as const, integration: known, account, conversation }] : [];
+      });
+      linksError = null;
+    } catch (err) {
+      linksError = reasonFrom(err, "The linked chats could not be read.");
+    }
+  }
 
   let sessionGeneration = 0;
   async function loadSessions(): Promise<void> {
@@ -347,7 +422,7 @@
       if (!sessions.some(({ id }) => id === continuedSessionId)) continuedSessionId = "";
       sessionsError = null;
     } catch (err) {
-      if (generation === sessionGeneration) sessionsError = reasonFrom(err, "The sessions could not be read.");
+      if (generation === sessionGeneration) sessionsError = reasonFrom(err, "Could not load sessions.");
     }
   }
 
@@ -398,6 +473,26 @@
     scriptLimit = script?.timeout_secs ?? null;
   }
 
+  function fillDestinations(schedule: Schedule | null): void {
+    const targets = schedule ? scheduleDestinations(schedule) : [LOCAL_LOG];
+    addresses = webAddresses(targets);
+    if (!addresses.length) addresses = [""];
+    keptTargets = targets.filter((target) => target.kind !== "webhook");
+    chosenTargets = keptTargets.map(targetKey);
+  }
+
+  /** Offer a field for one more web address, or the empty one there already is. */
+  async function addAddress(): Promise<void> {
+    let index = addresses.findIndex((url) => !url.trim());
+    if (index < 0) index = addresses.push("") - 1;
+    await tick();
+    document.getElementById(`schedule-address-${index}`)?.focus();
+  }
+
+  function destinationFields(): string {
+    return JSON.stringify([chosenTargets.toSorted(), addresses.map((url) => url.trim()).filter(Boolean)]);
+  }
+
   function timingFields(): string {
     if (kind === "interval") return intervalText(everyCount, everyUnit);
     if (kind === "cron") return cron.trim();
@@ -415,6 +510,7 @@
   let initialTiming = "";
   let initialGate = "";
   let initialScript = "";
+  let initialDestinations = "";
 
   function openForm(schedule: Schedule | null): void {
     editing = schedule;
@@ -422,6 +518,8 @@
     message = schedule?.message ?? "";
     fillGate(schedule?.gate);
     fillScript(schedule?.script);
+    fillDestinations(schedule);
+    void loadLinkedChats();
     if (schedule) {
       const spec = schedule.spec;
       kind = spec.kind;
@@ -442,6 +540,7 @@
     initialTiming = timingFields();
     initialGate = gateFields();
     initialScript = scriptFields();
+    initialDestinations = destinationFields();
     formOpen = true;
     // The form opens above the list, which may be scrolled out of sight.
     queueMicrotask(() => {
@@ -459,15 +558,15 @@
   function specFromForm(): ScheduleSpec {
     if (kind === "interval") {
       if (!Number.isInteger(everyCount) || everyCount < 1) {
-        throw new Error("Say how often as a whole number of one or more.");
+        throw new Error("Enter a whole number of 1 or more.");
       }
       return { kind: "interval", every: intervalText(everyCount, everyUnit) };
     }
     if (kind === "cron") {
-      if (!cron.trim()) throw new Error("Write the cron expression that says when.");
+      if (!cron.trim()) throw new Error("Enter a cron expression.");
       return { kind: "cron", cron: cron.trim() };
     }
-    if (!at) throw new Error("Choose the date and time to run at.");
+    if (!at) throw new Error("Choose a date and time.");
     return { kind: "one_shot", at: new Date(at).toISOString() };
   }
 
@@ -485,7 +584,7 @@
 
   function gateFromForm(): GateConfig | null {
     if (!gateEnabled || !wakesAgent) return null;
-    if (!gateModel.trim()) throw new Error("Name the model that makes the check, or switch the check off.");
+    if (!gateModel.trim()) throw new Error("Enter a model for the check, or turn the check off.");
     return {
       model: gateModel.trim(),
       criteria: gateCriteria.trim() || null,
@@ -499,12 +598,46 @@
 
   function scriptFromForm(): ScheduleScript | null {
     if (!scriptEnabled) return null;
-    if (!scriptCommand.trim()) throw new Error("Write the script, or switch it off.");
+    if (!scriptCommand.trim()) throw new Error("Enter a script, or turn it off.");
     const limit = scriptLimit ?? null;
     if (limit !== null && (!Number.isInteger(limit) || limit < 1)) {
-      throw new Error("Give the script's time limit as a whole number of seconds, or leave it empty.");
+      throw new Error("Enter a whole number of seconds, or leave it blank.");
     }
     return { command: scriptCommand, then: scriptThen, timeout_secs: limit };
+  }
+
+  function routingFromForm(latest?: Schedule): DeliveryRoutingRequest | null {
+    let targets = offeredTargets.filter(([key]) => chosenTargets.includes(key)).map(([, target]) => target);
+    for (const address of addresses.map((url) => url.trim()).filter(Boolean)) {
+      if (!URL.canParse(address) || !/^https?:$/.test(new URL(address).protocol)) {
+        throw new Error("Give the web address in full, starting with https:// or http://, or leave it empty.");
+      }
+      targets.push({ kind: "webhook", url: address });
+    }
+    if (editing && latest) {
+      // Only apply the person's changes. A refresh while Edit was open
+      // may have added or removed other destinations.
+      const original = new Set(scheduleDestinations(editing).map(targetKey));
+      const current = new Map(scheduleDestinations(latest).map((target) => [targetKey(target), target]));
+      const selected = new Set(targets.map(targetKey));
+      for (const key of original) {
+        if (!selected.has(key) && !current.has(key)) {
+          throw new Error("That destination changed while you were editing. Reopen the schedule to review it before saving.");
+        }
+      }
+      targets = targets.filter((target) => !original.has(targetKey(target)) || current.has(targetKey(target)));
+      for (const [key, target] of current) {
+        if (!original.has(key) && !selected.has(key)) targets.push(target);
+      }
+    }
+    if (!targets.length) throw new Error("Choose a destination, such as the gateway’s own log.");
+    const explicit = targets.filter((target) => target.kind !== "local_storage");
+    if (!editing && !explicit.length) return null;
+    return {
+      deliver_to_origin: false,
+      explicit_targets: explicit,
+      store_local_output: targets.some((target) => target.kind === "local_storage"),
+    };
   }
 
   async function save(event: SubmitEvent): Promise<void> {
@@ -513,7 +646,7 @@
     notice = null;
     const instruction = message.trim();
     if (!instruction) {
-      formError = wakesAgent ? "Write what the agent is asked to do." : "Write what the schedule is for.";
+      formError = wakesAgent ? "Enter instructions for the agent." : "Enter a description for the schedule.";
       return;
     }
 
@@ -532,34 +665,57 @@
           const script = scriptFromForm();
           patch.script = script ? { action: "set", ...script } : { action: "clear" };
         }
+        if (destinationFields() !== initialDestinations) {
+          const latest = schedules.find(({ id }) => id === editing?.id) ?? editing;
+          patch.routing = routingFromForm(latest);
+          patch.expected_routing = latest.routing;
+        }
         if (Object.keys(patch).length === 0) {
           closeForm();
           return;
         }
         await updateSchedule(editing.id, patch);
-        notice = "Schedule changed.";
+        notice = "Schedule updated.";
       } else {
         const created = await createSchedule({
-          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: null, gate: gateFromForm(),
+          message: instruction, spec: specFromForm(), session: sessionFromForm(), routing: routingFromForm(), gate: gateFromForm(),
           script: scriptFromForm(),
         });
         notice = created.next_run_at
-          ? `Schedule made. It first runs ${momentWords(created.next_run_at)}.`
-          : "Schedule made.";
+          ? `Schedule created. First run: ${momentWords(created.next_run_at)}.`
+          : "Schedule created.";
       }
       closeForm();
       await loadSchedules();
     } catch (err) {
-      formError = reasonFrom(err, "The schedule could not be saved.");
+      formError = reasonFrom(err, "Could not save schedule.");
     } finally {
       saving = false;
     }
   }
 </script>
 
+{#snippet sendAgainControl(schedule: Schedule, runId: string)}
+  <button type="button" class="btn small" onclick={() => sendAgain(schedule, runId)} disabled={busyId === schedule.id}>
+    <Icon name="retry" /><span>Send again</span>
+  </button>
+{/snippet}
+
+{#snippet sendHereControl(schedule: Schedule, runId: string, delivery: RunDelivery, to: string)}
+  <button
+    type="button"
+    class="btn small"
+    aria-label={`Send again to ${to} only`}
+    onclick={() => sendAgain(schedule, runId, delivery)}
+    disabled={busyId === schedule.id}
+  >
+    <Icon name="retry" /><span>Send here only</span>
+  </button>
+{/snippet}
+
 {#snippet stopControl(schedule: Schedule)}
   <button type="button" class="btn small" onclick={() => stopScript(schedule)} disabled={busyId === schedule.id}>
-    <Icon name="stop" /><span>Stop the script</span>
+    <Icon name="stop" /><span>Stop script</span>
   </button>
 {/snippet}
 
@@ -586,7 +742,7 @@
   {#if formOpen}
     <form class="settings-group schedule-form" bind:this={formElement} onsubmit={save} aria-labelledby="schedule-form-title">
       <div class="settings-group-head">
-        <h2 id="schedule-form-title">{editing ? "Change this schedule" : "New schedule"}</h2>
+        <h2 id="schedule-form-title">{editing ? "Edit schedule" : "New schedule"}</h2>
       </div>
 
       <div class="setting">
@@ -715,11 +871,11 @@
             </div>
             {#if scriptThen === "wake_agent"}
               <p class="setting-note">
-                The agent is given what the script wrote. When there is nothing to do, have the script end with the line
+                A check can still skip the run. If the agent starts, it gets what the script wrote. When there is nothing to do, have the script end with the line
                 <code>{'{"wakeAgent": false}'}</code> and the agent is not woken.
               </p>
             {:else}
-              <p class="setting-note">What the script writes is sent as it stands and no model is called. If it writes nothing, nothing is sent.</p>
+              <p class="setting-note">What the script writes is sent as it stands and no model is called. If it writes nothing, or ends with the line <code>{'{"wakeAgent": false}'}</code>, nothing is sent.</p>
             {/if}
             <p class="setting-note">A script that ends with an error or runs out of time is reported as failed, never taken for nothing to do.</p>
             <label class="under">
@@ -764,12 +920,39 @@
         </div>
       {/if}
 
+      <div class="setting">
+        <span class="setting-text" id="schedule-destinations">
+          Where its output goes
+          <small>Every run’s output is kept on this page. Choose where else to send it.</small>
+        </span>
+        <div class="setting-control stack" role="group" aria-labelledby="schedule-destinations">
+          {#each offeredTargets as [key, target] (key)}
+            <label class="choice"><input type="checkbox" value={key} bind:group={chosenTargets} /> {destinationWords(target)}</label>
+          {/each}
+          {#if linksError}
+            <p class="setting-error" role="alert">{linksError}</p>
+          {:else if linkedChats.length === 0}
+            <p class="setting-note">
+              No chat is linked to Swage. <a href="/settings/channels" onclick={follow}>Link one</a> to have the output sent to it.
+            </p>
+          {/if}
+          {#each addresses as _, index}
+            <label class="under">
+              <span>Web address {index + 1}</span>
+              <input id={`schedule-address-${index}`} class="input" type="text" inputmode="url" bind:value={addresses[index]} placeholder="https://example.com/hook" spellcheck="false" />
+            </label>
+          {/each}
+          <button type="button" class="btn small" onclick={addAddress}><Icon name="plus" /><span>Add web address</span></button>
+          <small>Swage posts the output to each address. Clear an address to stop sending there.</small>
+        </div>
+      </div>
+
       {#if formError}
         <p class="notice error" role="alert"><span>{formError}</span></p>
       {/if}
       <div class="form-actions">
         <button type="submit" class="btn primary reactive" disabled={saving}>
-          {saving ? "Saving…" : editing ? "Save changes" : "Make the schedule"}
+          {saving ? "Saving…" : editing ? "Save changes" : "Create schedule"}
         </button>
         <button type="button" class="btn quiet" onclick={closeForm} disabled={saving}>Cancel</button>
       </div>
@@ -777,7 +960,7 @@
   {/if}
 
   {#if !loaded}
-    <p class="state" aria-live="polite">Reading the schedules…</p>
+    <p class="state" aria-live="polite">Loading schedules…</p>
   {:else if schedules.length === 0 && !error && !listError}
     <div class="state">
       <p class="state-title">Nothing is scheduled</p>
@@ -790,16 +973,28 @@
         {@const oneOff = passedOneShot(schedule)}
         {@const busy = busyId === schedule.id}
         {@const runs = runsById[schedule.id] ?? []}
+        {@const currentTargets = scheduleDestinations(schedule)}
+        {@const currentAddresses = webAddresses(currentTargets)}
         {@const lastScript = schedule.last_script_run}
         {@const trouble = scriptTrouble(schedule)}
+        {@const name = scheduleName(schedule)}
+        {@const agentMissing = agentMissingWords(schedule)}
+        {@const undelivered = undeliveredWords(schedule)}
         <li class="schedule">
           <div class="schedule-top">
-            <p class="instruction">{schedule.message}</p>
+            <p class="instruction">{name}</p>
             <StatusBadge
               register={reported ? runRegister(reported) : scheduleRegister(schedule)}
               label={reported ? runStateWords(reported) : scheduleStatusWords(schedule)}
             />
           </div>
+
+          {#if name !== schedule.message.trim()}
+            <details>
+              <summary>Read the whole instruction</summary>
+              <p class="whole-instruction">{schedule.message}</p>
+            </details>
+          {/if}
 
           <dl class="schedule-facts">
             <div><dt>When</dt><dd>{whenWords(schedule.spec)}</dd></div>
@@ -815,11 +1010,13 @@
             </div>
             {#if schedule.script}
               <div><dt>Script</dt><dd>{scriptWords(schedule.script)}</dd></div>
+            {/if}
+            {#if schedule.script || scriptRunning(schedule)}
               <div>
                 <dt>Script last ran</dt>
                 <dd class="with-control">
                   {lastScript ? scriptRunWords(lastScript) : "Not yet"}
-                  {#if lastScript && !lastScript.result}
+                  {#if scriptRunning(schedule)}
                     {@render stopControl(schedule)}
                   {/if}
                 </dd>
@@ -828,6 +1025,7 @@
             {#if schedule.gate}
               <div><dt>Check</dt><dd>{gateWords(schedule.gate)}</dd></div>
             {/if}
+            <div><dt>Output goes to</dt><dd>{destinationsWords(schedule)}</dd></div>
             {#if schedule.status === "active" && schedule.next_run_at}
               <div><dt>Next run</dt><dd>{momentWords(schedule.next_run_at)}</dd></div>
             {/if}
@@ -835,11 +1033,20 @@
               <div><dt>Last run</dt><dd>{momentWords(schedule.last_run_at)}</dd></div>
             {/if}
             <div>
-              <dt>Made by</dt>
+              <dt>Created by</dt>
               <dd>{schedule.creator.kind === "agent" ? `the agent ${agentName(schedule.creator.agent_id, schedule.session.policy === "fresh" ? schedule.session.topic_id : undefined)}` : "you"}</dd>
             </div>
           </dl>
 
+          {#if agentMissing}
+            <p class="notice error" role="note"><span>{agentMissing}</span></p>
+          {/if}
+          {#if undelivered && schedule.undelivered}
+            <p class="notice error" role="note">
+              <span>{undelivered}</span>
+              <button type="button" class="btn small" onclick={() => reviewDestinations(schedule)}>Review destinations</button>
+            </p>
+          {/if}
           {#if schedule.allowed?.length}
             <div class="allowed">
               <p>You have allowed every run of it to:</p>
@@ -867,12 +1074,12 @@
           {#if schedule.script}
             <div class="script-reading">
               <details>
-                <summary>Read the script</summary>
+                <summary>View script</summary>
                 <pre>{schedule.script.command}</pre>
               </details>
               {#if lastScript && scriptWrote(lastScript)}
                 <details open={trouble !== null}>
-                  <summary>What it last wrote</summary>
+                  <summary>Last output</summary>
                   <pre>{scriptWrote(lastScript)}</pre>
                 </details>
               {/if}
@@ -899,17 +1106,17 @@
               {/if}
             {/if}
             <button type="button" class="btn small" onclick={() => openForm(schedule)} disabled={busy}>
-              <Icon name="edit" /><span>Change</span>
+              <Icon name="edit" /><span>Edit</span>
             </button>
             <button type="button" class="text-btn" aria-expanded={openRunsId === schedule.id} onclick={() => toggleRuns(schedule)}>
-              {openRunsId === schedule.id ? "Hide its runs" : "Show its runs"}
+              {openRunsId === schedule.id ? "Hide runs" : "Show runs"}
             </button>
             <span class="push"></span>
             {#if confirmingDeleteId === schedule.id}
               <span class="confirm" role="group" aria-label="Delete this schedule">
-                <span>Delete it and the record of its runs?</span>
+                <span>Delete this schedule and its run history?</span>
                 <button type="button" class="btn small danger" onclick={() => remove(schedule)} disabled={busy}>Delete</button>
-                <button type="button" class="btn small quiet" onclick={() => (confirmingDeleteId = null)}>Keep</button>
+                <button type="button" class="btn small quiet" onclick={() => (confirmingDeleteId = null)}>Cancel</button>
               </span>
             {:else}
               <button type="button" class="text-btn" onclick={() => (confirmingDeleteId = schedule.id)} disabled={busy}>Delete</button>
@@ -919,23 +1126,26 @@
           {#if runErrors[schedule.id]}
             <p class="notice error" role="alert">
               <span>{runErrors[schedule.id]}</span>
-              <button class="text-btn" type="button" onclick={() => readRuns(schedule.id)}>Read runs again</button>
+              <button class="text-btn" type="button" onclick={() => readRuns(schedule.id)}>Reload runs</button>
             </p>
           {/if}
           {#if openRunsId === schedule.id}
-            <ol class="runs" aria-label={`Runs of “${schedule.message}”, newest first`}>
+            <ol class="runs" aria-label={`Runs of “${name}”, newest first`}>
               {#each runs as run (run.id)}
-                {@const outcome = runOutcomeWords(run)}
-                <li class="run">
+                {@const runAddresses = webAddresses((run.deliveries ?? []).map(({ target }) => target))}
+                {@const choice = sendAgainWords(run.deliveries ?? [], runAddresses)}
+                {@const reply = run.state === "completed" || run.state === "failed" ? (run.output_text ?? "").trim() : ""}
+                {@const outcome = run.state === "completed" ? "" : runOutcomeWords(run)}
+                <li class="run" id={`schedule-run-${run.id}`}>
                   <div class="run-head">
                     <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
                     <time datetime={run.created_at}>{momentWords(run.created_at)}</time>
                     <span>{runTriggerWords(run)}</span>
                     {#if run.session_deleted}
                       <!-- A link would open nothing: the session is gone. -->
-                      <span>Its session was deleted</span>
+                      <span>Session deleted</span>
                     {:else if run.session_id}
-                      <a href={conversationPath(run.session_id)} onclick={follow}>Open its session</a>
+                      <a href={conversationPath(run.session_id)} onclick={follow}>Open session</a>
                     {/if}
                     {#if atItsScript(run)}
                       {@render stopControl(schedule)}
@@ -944,24 +1154,48 @@
                   {#if outcome}
                     <p class="run-outcome" class:failed={runRegister(run) === "trouble"}>{outcome}</p>
                   {/if}
-                  {#if run.script?.result === "wake_agent"}
-                    <p class="run-check">The script ran first and handed on to the agent.</p>
+                  {#if reply && run.script?.script.then === "deliver_output"}
+                    <p class="run-outcome">{reply}</p>
+                  {:else if reply}
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
                   {/if}
-                  {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== outcome.trim()}
+                  {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
+                    {@const target = delivery.target}
+                    <p class="run-check" class:failed={canSendAgain(delivery)}>
+                      {deliveryWords(delivery, runAddresses)}
+                      {#if !currentTargets.some((item) => targetKey(item) === targetKey(target))}
+                        Removed from this schedule.
+                        {#if delivery.next_to_send}Send again will still send here.{/if}
+                      {:else if target.kind === "webhook" && currentAddresses.indexOf(target.url) !== runAddresses.indexOf(target.url)}
+                        Now web address {currentAddresses.indexOf(target.url) + 1} on the schedule.
+                      {/if}
+                    </p>
+                    {#if choice && canSendAgain(delivery)}
+                      <div>{@render sendHereControl(schedule, run.id, delivery, destinationWords(target, runAddresses))}</div>
+                    {/if}
+                  {/each}
+                  {#if run.deliveries?.some(({ next_to_send }) => next_to_send)}
+                    {#if choice}<p class="run-check">{choice}</p>{/if}
+                    <div>{@render sendAgainControl(schedule, run.id)}</div>
+                  {/if}
+                  {#if run.script?.result === "wake_agent" && run.session_id}
+                    <p class="run-check">{SCRIPT_WOKE_AGENT}</p>
+                  {/if}
+                  {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== reply}
                     <details>
-                      <summary>What the script wrote</summary>
+                      <summary>Script output</summary>
                       <pre>{scriptWrote(run.script)}</pre>
                     </details>
                   {/if}
                   {#if run.gate && run.state !== "skipped"}
-                    <p class="run-check">The check let it run: {run.gate.reasoning}</p>
+                    <p class="run-check">{checkWords(run.gate)}</p>
                   {/if}
                 </li>
               {:else}
                 {#if readingRuns[schedule.id]}
-                  <li class="run none">Reading runs…</li>
+                  <li class="run none">Loading runs…</li>
                 {:else if !runErrors[schedule.id]}
-                  <li class="run none">It has not run yet.</li>
+                  <li class="run none">{schedule.last_run_at ? "No runs remain in the history." : "It has not run yet."}</li>
                 {/if}
               {/each}
             </ol>
@@ -1052,6 +1286,14 @@
     max-width: 24rem;
   }
 
+  .choice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
   .under small {
     color: var(--ink-mute);
   }
@@ -1104,6 +1346,16 @@
     font-size: var(--font-body-md);
     font-weight: 500;
     line-height: 1.45;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .whole-instruction {
+    max-width: var(--measure);
+    margin-top: var(--space-2);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    line-height: 1.5;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
   }
@@ -1232,6 +1484,8 @@
     overflow-wrap: anywhere;
   }
 
+  .run-outcome.reply { white-space: normal; }
+
   .run-outcome.failed {
     color: var(--error);
   }
@@ -1239,5 +1493,9 @@
   .run-check {
     color: var(--ink-mute);
     font-size: var(--font-label-md);
+  }
+
+  .run-check.failed {
+    color: var(--error);
   }
 </style>

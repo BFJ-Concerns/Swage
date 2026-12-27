@@ -98,13 +98,12 @@ impl LlmProvider for CountingMockProvider {
         self.next_result()?;
         Ok(CompletionResponse {
             content: format!("Response from {}", self.model),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -116,13 +115,12 @@ impl LlmProvider for CountingMockProvider {
         self.next_result()?;
         Ok(ToolCompletionResponse {
             content: String::new(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             cost: None,
             tool_calls: vec![],
             model: None,
+            upstream: None,
         })
     }
 

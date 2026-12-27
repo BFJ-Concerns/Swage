@@ -16,6 +16,8 @@ import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { makeSchedule } from "./fixtures/schedules";
+import { selectWebActions } from "../protocol/client";
+import * as conversations from "../api/conversations";
 import { listSchedules } from "../api/operator";
 
 type MountedComponent = ReturnType<typeof mount>;
@@ -26,8 +28,11 @@ type ChannelOptions = Partial<Omit<
 
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("../protocol/client")>(),
+  selectWebActions: vi.fn(async () => ({ modules: {} })),
   getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
   listReplyControls: async () => ({ controls: [] }),
+  listLoginRequests: async () => ({ requests: [] }),
+  openBrowserPage: async ({ session_id }: { session_id: string }) => ({ id: `page-of-${session_id}` }),
 }));
 
 // The delete question reads the schedules to name those that run in the
@@ -154,6 +159,170 @@ describe("ConversationChannel thread controls", () => {
     document.body.replaceChildren();
   });
 
+  function captureDownload() {
+    HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+    const save = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      save(this.download);
+    });
+    const create = vi.fn((_blob: Blob) => "blob:test");
+    vi.stubGlobal("URL", class extends URL { static createObjectURL = create; });
+    return { save, create };
+  }
+
+  it.each([null, "branch-1"])("downloads the whole saved thread from Session actions (%s)", async (thread) => {
+    const messages = Array.from({ length: 501 }, (_, i) => ({
+      role: "assistant" as const, content: "Reply " + i, timestamp: "2026-12-26T12:00:00Z",
+    }));
+    const main = vi.spyOn(conversations, "getConversation").mockResolvedValue(makeConversationDetail({ messages }));
+    const branch = vi.spyOn(conversations, "getThread").mockResolvedValue({
+      id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages,
+    });
+    const { save, create } = captureDownload();
+    component = mountChannel(makeConversationStore([makeBranch()], thread));
+    await Promise.resolve();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Download transcript…")!.click());
+    const boxes = [...document.querySelectorAll<HTMLInputElement>('dialog input[type="checkbox"]')];
+    expect(boxes.map(box => box.checked)).toEqual([true, false, false, false]);
+    buttonWithText("Download")!.click();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith("session-" + (thread ?? "conv-1") + ".md"));
+    expect(main).toHaveBeenCalledTimes(thread ? 0 : 1);
+    expect(branch).toHaveBeenCalledTimes(thread ? 1 : 0);
+    const text = await create.mock.calls[0][0].text();
+    expect(text).toContain(thread ? "Branch 1" : "Main thread");
+    expect(text).toContain("Reply 0\n");
+    expect(text).toContain("Reply 500\n");
+  });
+
+  it.each(["copy_message", "download_transcript"])("replaces %s alone with just the selected content", async name => {
+    const selection = Promise.withResolvers<Awaited<ReturnType<typeof selectWebActions>>>();
+    vi.mocked(selectWebActions).mockReturnValueOnce(selection.promise);
+    const store = makeConversationStore([], null);
+    const saved = store.activeConversation!;
+    saved.messages = [{
+      id: "q", role: "user", content: "My question", submitted_content: "Original submission", timestamp: saved.created_at,
+    }, {
+      id: "a", role: "assistant", content: "My answer", timestamp: saved.last_activity,
+      parts: [{ type: "reasoning", text: "Excluded" }, { type: "text", text: "My answer" }],
+    }];
+    vi.spyOn(conversations, "getConversation").mockResolvedValue(saved);
+    const { create } = captureDownload();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const calls: string[][] = [];
+    vi.stubGlobal("Worker", class {
+      onmessage!: (event: { data: ArrayBuffer }) => void;
+      postMessage(input: string[]) {
+        calls.push(input);
+        this.onmessage({ data: new Uint8Array(new TextEncoder().encode("Custom output")).buffer });
+      }
+      terminate() {}
+    });
+
+    const streaming = createStreamingStore({ conversationStore: store });
+    writeDraftText(saved.id, "Private newer draft");
+    const kept = { conversation_id: saved.id, thread_id: null, timestamp: saved.created_at };
+    streaming.takeUpKeptSends([
+      { ...kept, client_id: "returned", content: "Refused before reload", state: "returned", reason: "Not sent" },
+      { ...kept, client_id: "waiting", content: "Still on the page", state: "waiting" },
+      { ...kept, client_id: "picture", content: "", state: "returned", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }] },
+    ]);
+    component = mountChannel(store, streaming);
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    const download = buttonWithText("Download transcript…")!;
+    expect(download.disabled).toBe(true);
+    download.click();
+    expect(document.querySelector("dialog")).toBeNull();
+    const buttons = [...document.querySelectorAll("button")].filter(b => b.textContent === "Copy message");
+    for (const button of buttons) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    expect(writeText).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    selection.resolve({ modules: { [name]: "selected" } });
+    await selection.promise;
+    flushSync();
+    expect(download.disabled).toBe(false);
+    for (const button of buttons) button.click();
+    const texts = ["My question", "My answer", "Refused before reload", "Still on the page"];
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(texts.length));
+    expect(document.querySelector("textarea")?.value).toBe("Private newer draft");
+    flushSync(() => download.click());
+    buttonWithText("Download")!.click();
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const file = await create.mock.calls[0][0].text();
+    if (name === "copy_message") {
+      expect(calls).toEqual(texts.map(text => ["selected", text]));
+      expect(writeText.mock.calls).toEqual(texts.map(() => ["Custom output"]));
+      expect(file).toContain("## Assistant\n\nMy answer");
+      expect(file).not.toMatch(/Private newer draft|Refused before reload|Still on the page/);
+    } else {
+      expect(writeText.mock.calls).toEqual(texts.map(text => [text]));
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toBe("selected");
+      expect(JSON.parse(calls[0][1])).toEqual({
+        format: "md", title: "Session transcript · Main thread",
+        entries: [
+          { author: "You", passages: [{ text: "My question" }] },
+          { author: "Assistant", passages: [{ text: "My answer" }] },
+        ],
+      });
+      expect(file).toBe("Custom output");
+    }
+    streaming.forgetSends(saved.id);
+    writeDraftText(saved.id, "");
+  });
+
+  it.each(["copy_message", "download_transcript"])("disables only the unavailable %s action", async name => {
+    vi.mocked(selectWebActions).mockResolvedValueOnce({ modules: { [name]: null } });
+    const store = makeConversationStore([], null);
+    const saved = store.activeConversation!;
+    saved.messages = [{ role: "user", content: "My question", timestamp: saved.created_at }];
+    const read = vi.spyOn(conversations, "getConversation").mockResolvedValue(saved);
+    const { save } = captureDownload();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync();
+    const copy = buttonWithText("Copy message")!;
+    expect(copy.disabled).toBe(name === "copy_message");
+    copy.click();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    const download = buttonWithText("Download transcript…")!;
+    expect(download.disabled).toBe(name === "download_transcript");
+    flushSync(() => download.click());
+
+    if (name === "copy_message") {
+      expect(document.body.textContent).toContain("Select the text to copy it.");
+      expect(writeText).not.toHaveBeenCalled();
+      buttonWithText("Download")!.click();
+      await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    } else {
+      expect(document.body.textContent).toContain("Transcript downloads are unavailable for this session.");
+      expect(document.querySelector("dialog")).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+      expect(writeText).toHaveBeenCalledWith("My question");
+    }
+  });
+
+  it("keeps copying and downloads unavailable when the session choices fail to load", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(selectWebActions).mockRejectedValueOnce(new Error("offline"));
+    const store = makeConversationStore([], null);
+    store.activeConversation!.messages = [{ role: "user", content: "My question", timestamp: store.activeConversation!.created_at }];
+    component = mountChannel(store);
+    await Promise.resolve();
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    expect(buttonWithText("Download transcript…")?.disabled).toBe(true);
+    expect(buttonWithText("Copy message")?.disabled).toBe(true);
+    expect(document.body.textContent).toContain("Reopen this session to try again.");
+  });
+
   it("shows no thread switcher while the conversation has no branch", () => {
     component = mountChannel(makeConversationStore([], null));
 
@@ -231,10 +400,10 @@ describe("ConversationChannel thread controls", () => {
 
     const transcript = document.querySelector('[role="region"][aria-label="Conversation messages"]')!;
     expect(transcript.querySelector('[role="status"] > span')?.textContent).toBe(
-      "Some of this session could not be read, so the messages and queued messages shown may be incomplete.",
+      "Some messages in this session could not be loaded, so the history or queue may be incomplete.",
     );
     expect(transcript.textContent).not.toContain("No messages yet");
-    const retry = buttonWithText("Read it again");
+    const retry = buttonWithText("Reload");
     expect(retry).toBeDefined();
     retry!.click();
     expect(store.selectThread).toHaveBeenCalledWith("branch-1");
@@ -262,7 +431,7 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
   });
 
-  it("lets a person clear a waiting send on an abandoned branch without offering to resend it", () => {
+  it("lets a person clear a waiting send on an abandoned branch without offering to resend it", async () => {
     const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
     const sendMessage = vi.fn();
     const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
@@ -273,11 +442,17 @@ describe("ConversationChannel thread controls", () => {
       store.activeConversation!.id, "branch-1", [], [], new Set([sendMessage.mock.lastCall![5]]),
     );
     component = mountChannel(store, streaming);
+    await Promise.resolve();
+    flushSync();
     const row = document.querySelector('[aria-label="Waiting message"]');
     const actions = Array.from(row?.querySelectorAll("button") ?? []);
     expect(row?.textContent).toContain("left waiting on the branch");
-    expect(actions.map((action) => action.textContent)).toEqual(["Clear"]);
-    flushSync(() => actions[0].click());
+    expect(actions.map((action) => action.textContent)).toEqual(["Copy message", "Clear"]);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    actions[0].click();
+    expect(writeText).toHaveBeenCalledWith("left waiting on the branch");
+    flushSync(() => actions[1].click());
     expect(document.querySelector('[aria-label="Waiting message"]')).toBeNull();
     expect(sendMessage).toHaveBeenCalledTimes(2);
   });
@@ -287,7 +462,7 @@ describe("ConversationChannel thread controls", () => {
 
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("closed to new messages");
   });
 
   it("keeps what was being written when the branch in view is set aside, and sends nothing from there", () => {
@@ -299,7 +474,7 @@ describe("ConversationChannel thread controls", () => {
     const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');
     expect(field?.value).toBe("written before the branch was set aside");
     expect(document.querySelector('[aria-label="Attachments"]')?.textContent).toContain("chart.png");
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("What you wrote here is kept");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Your draft is kept and moves with you.");
     expect(buttonWithText("Send")?.disabled).toBe(true);
 
     // Clearing the field does not take it from under the person.
@@ -311,7 +486,7 @@ describe("ConversationChannel thread controls", () => {
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
   });
 
-  it("shows a message an abandoned branch would not take, so that it can be taken elsewhere", () => {
+  it("shows a message an abandoned branch would not take, so that it can be taken elsewhere", async () => {
     const store = makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1");
     const sendMessage = vi.fn();
     const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage } });
@@ -322,10 +497,19 @@ describe("ConversationChannel thread controls", () => {
       code: "request_failed", message: "This branch takes no more messages.",
     }, store.activeConversation!.id);
     component = mountChannel(store, streaming);
+    await Promise.resolve();
+    flushSync();
 
     expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value)
       .toBe("sent as the branch was set aside");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("This branch takes no more messages.");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    buttonWithText("Copy message")!.click();
+    expect(writeText).toHaveBeenCalledWith("sent as the branch was set aside");
+    flushSync(() => writeDraftText(store.activeConversation!.id, "Edited draft"));
+    expect(buttonWithText("Copy message")).toBeUndefined();
+    writeDraftText(store.activeConversation!.id, "");
   });
 
   it("shows a reply control's waiting question on an abandoned branch", () => {
@@ -480,6 +664,23 @@ describe("ConversationChannel session header controls", () => {
     expect(actions.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("opens the box a login is entered in from the session actions", () => {
+    component = mountChannel(makeConversationStore([], null));
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Add a login…")!.click());
+    expect(document.querySelector('[role="dialog"][aria-label="Add a login"]')).not.toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
+  });
+
+  it("leads to the session's browser page from its actions", async () => {
+    const onNavigate = vi.fn();
+    const store = makeConversationStore([], null);
+    component = mountChannel(store, undefined, { onNavigate });
+    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!.click());
+    flushSync(() => buttonWithText("Open its browser")!.click());
+    await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith(`/browser/page-of-${store.activeConversation!.id}`));
+  });
+
   it("opens the record of the session's model calls from the session actions", () => {
     const navigate = vi.fn();
     const store = makeConversationStore([], null);
@@ -507,14 +708,14 @@ describe("ConversationChannel session header controls", () => {
     const question = document.querySelector(".menu-question")!;
     // What a yes deletes, what it may leave, and what it never touches.
     expect(question.textContent).toContain("Delete this session and its messages?");
-    expect(question.textContent).toContain("The folder Swage made for its agent’s files is deleted too, unless something else uses it.");
-    expect(question.textContent).toContain("Folders you attached are not touched.");
+    expect(question.textContent).toContain("Its workspace folder is deleted too unless something else uses it.");
+    expect(question.textContent).toContain("Attached folders are not touched.");
     expect(question.textContent).toContain("This cannot be undone.");
     // Nothing runs in it and no schedule does, so neither is spoken of.
     expect(question.textContent).not.toContain("stopped");
     expect(question.textContent).not.toContain("schedule");
     expect(deleteConversation).not.toHaveBeenCalled();
-    flushSync(() => buttonWithText("Keep it")!.click());
+    flushSync(() => buttonWithText("Cancel")!.click());
     expect(deleteConversation).not.toHaveBeenCalled();
     expect(buttonWithText("Delete session")).toBeUndefined();
 

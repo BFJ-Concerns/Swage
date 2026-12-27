@@ -771,7 +771,7 @@ async fn a_gemini_usage_event_after_the_finish_is_counted() {
         });
         assert_eq!(
             usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
-            Some((7, 3)),
+            Some((Some(7), Some(3))),
             "wrapped {wrapped}: {chunks:?}"
         );
         let text: String = chunks
@@ -1150,6 +1150,14 @@ async fn an_unreachable_endpoint_is_not_sent_to_and_its_failure_names_no_key() {
             assert!(
                 outcome.contains("/proxy/REDACTED/v1"),
                 "{name} wrapped {wrapped} names where it went: {outcome}"
+            );
+            assert!(
+                chunks.iter().any(|chunk| matches!(
+                    chunk,
+                    StreamChunk::ProviderFailure(ProviderError::NotConnected(reason))
+                        if reason.contains("/proxy/REDACTED/v1")
+                )),
+                "{name} wrapped {wrapped} names where the stream went: {chunks:?}"
             );
             let chunks = format!("{chunks:?}");
             assert!(

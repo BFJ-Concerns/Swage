@@ -59,6 +59,7 @@ pub(crate) async fn in_words(
             None => return asked,
         },
         QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unsandboxed
         | QuestionSubject::Unrestricted
         | QuestionSubject::KeepChange { .. } => return asked,
@@ -260,7 +261,7 @@ pub(crate) fn resource_words(resource: &Resource) -> String {
     let act = match &resource.item {
         ResourceItem::Folder { path, access } => folder_words(path, *access),
         ResourceItem::Tool { name } => format!("use {}", spaced(name)),
-        ResourceItem::Login { name } => format!("use the login {}", quoted(name)),
+        ResourceItem::Login { name, .. } => format!("use the login {}", quoted(name)),
         ResourceItem::Setting { name } => format!("change {}", spaced(name)),
         ResourceItem::Site { host } => format!("use {host} in the browser"),
         ResourceItem::LocalService { path } => {

@@ -52,7 +52,6 @@ pub mod browser;
 pub mod capabilities;
 pub mod channel_gateway;
 pub mod cli;
-pub mod codex;
 pub mod completion_record;
 pub mod config_change;
 pub mod context;
@@ -78,7 +77,9 @@ pub mod material;
 pub mod memory;
 pub mod memory_curation;
 pub mod model_calls;
+mod old_servers;
 pub mod onboarding;
+mod one_at_a_time;
 pub mod operator;
 pub mod page_token;
 mod permission_preset;
@@ -92,6 +93,7 @@ pub mod recent_sessions;
 pub mod record_durability;
 mod removal;
 pub mod request_judge;
+mod resumption;
 pub mod same_origin;
 pub mod schedule;
 mod scope_config;
@@ -150,12 +152,14 @@ pub(crate) mod test_support {
     use swage_tool::{context::ToolContext, tool::Tool};
 
     mod gateway_state;
+    mod live_view;
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
     mod waiting;
 
     pub(crate) use gateway_state::*;
+    pub(crate) use live_view::*;
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
@@ -546,3 +550,4 @@ pub(crate) mod test_support {
 
 pub mod git_credential;
 pub mod git_signer;
+pub mod login;

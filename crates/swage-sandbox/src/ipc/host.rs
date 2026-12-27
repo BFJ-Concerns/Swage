@@ -19,12 +19,13 @@ pub(crate) async fn execute_tool(
     tool_name: &str,
     parameters: Value,
     stop: Option<&CallStop>,
+    environment: &[(String, String)],
 ) -> Result<ToolCallResult, SandboxError> {
     let deadline = Instant::now() + timeout;
     let mut guard = by_deadline(deadline, Arc::clone(transport).lock_owned()).await?;
-    let socket = guard.as_mut().ok_or_else(|| SandboxError::Unavailable {
-        message: "no active agent connection — call spawn_agent first".into(),
-    })?;
+    // A call that found the process gone, or could not finish its message,
+    // let go of the connection.
+    let socket = guard.as_mut().ok_or(SandboxError::Ended)?;
 
     // The child sends the previous reply before reading the next request.
     // Drain it first so two large frames cannot block each other.
@@ -45,6 +46,7 @@ pub(crate) async fn execute_tool(
         request_id: request_id.clone(),
         tool_name: tool_name.into(),
         parameters,
+        environment: environment.iter().cloned().collect(),
     })? {
         return Err(frame_too_large());
     }
@@ -217,7 +219,14 @@ mod tests {
             let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
             let mut agent = IpcTransport::new(agent);
             let (reply, id) = tokio::join!(
-                execute_tool(&host, Duration::from_secs(2), "missing", json!({}), None),
+                execute_tool(
+                    &host,
+                    Duration::from_secs(2),
+                    "missing",
+                    json!({}),
+                    None,
+                    &[]
+                ),
                 async {
                     let id = request_id(&mut agent).await;
                     agent
@@ -271,7 +280,8 @@ mod tests {
                     Duration::from_secs(2),
                     "file_write",
                     json!({}),
-                    Some(&stop)
+                    Some(&stop),
+                    &[]
                 ),
                 async {
                     let id = request_id(&mut agent).await;
@@ -320,7 +330,8 @@ mod tests {
                 Duration::from_secs(2),
                 "echo",
                 json!({}),
-                Some(&stop)
+                Some(&stop),
+                &[]
             ),
             async {
                 let id = request_id(&mut agent).await;
@@ -332,8 +343,7 @@ mod tests {
                 drop(agent);
             },
         );
-        let error = reply.unwrap_err().to_string();
-        assert!(error.contains("connection closed"), "{error}");
+        assert!(matches!(reply, Err(SandboxError::Ended)), "{reply:?}");
         assert_eq!(stop.reported_cut_off(), Some(CutOff::Started));
     }
 
@@ -349,6 +359,7 @@ mod tests {
             "echo",
             json!({"text": "x".repeat(900_000)}),
             Some(&stop),
+            &[],
         );
         tokio::pin!(dispatch);
         // A large request cannot finish writing while the peer is idle.
@@ -362,8 +373,9 @@ mod tests {
 
         assert_eq!(stop.reported_cut_off(), Some(CutOff::NotStarted));
         assert!(host.lock().await.is_none());
-        let error = agent.receive().await.unwrap_err().to_string();
-        assert!(error.contains("before the IPC frame delimiter"), "{error}");
+        // A finished frame would have been read as a request.
+        let read = agent.receive().await;
+        assert!(matches!(read, Err(SandboxError::Ended)), "{read:?}");
     }
 
     #[tokio::test]
@@ -378,6 +390,7 @@ mod tests {
             "echo",
             json!({}),
             Some(&stop),
+            &[],
         );
         tokio::pin!(dispatch);
         let id = tokio::select! {
@@ -415,7 +428,14 @@ mod tests {
         socket.abandon_tool_call("previous".into());
         let host = Arc::new(Mutex::new(Some(socket)));
         let mut agent = IpcTransport::new(agent);
-        let dispatch = execute_tool(&host, Duration::from_millis(500), "echo", json!({}), None);
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_millis(500),
+            "echo",
+            json!({}),
+            None,
+            &[],
+        );
         tokio::pin!(dispatch);
         tokio::select! {
             biased;
@@ -465,6 +485,7 @@ mod tests {
             "echo",
             json!({"text": "x".repeat(900_000)}),
             None,
+            &[],
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(20), dispatch)
@@ -536,7 +557,7 @@ mod tests {
         let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
         let mut agent = IpcTransport::new(agent);
         let (result, ()) = tokio::join!(
-            execute_tool(&host, Duration::from_secs(5), "echo", json!({}), None),
+            execute_tool(&host, Duration::from_secs(5), "echo", json!({}), None, &[]),
             async move {
                 assert!(matches!(
                     agent.receive().await.unwrap(),
@@ -547,7 +568,6 @@ mod tests {
         );
         // The cancellation attempt releases the transport after the failure.
         drop(host.lock().await);
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("connection closed"), "{error}");
+        assert!(matches!(result, Err(SandboxError::Ended)), "{result:?}");
     }
 }

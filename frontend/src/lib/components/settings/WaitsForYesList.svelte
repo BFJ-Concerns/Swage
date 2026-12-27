@@ -4,7 +4,7 @@
   and cannot be taken off.
 -->
 <script lang="ts">
-  import { ALWAYS_WAITS, FIXED_ENTRIES, NAMED_KINDS, waitsWords } from "../../waits-for-yes";
+  import { ALWAYS_WAITS, FIXED_ENTRIES, waitsWords } from "../../waits-for-yes";
 
   interface Props {
     entries: string[];
@@ -14,16 +14,12 @@
   let { entries, onChange }: Props = $props();
 
   let choice = $state("");
-  let which = $state("");
-  const named = $derived(NAMED_KINDS.find(({ kind }) => kind === choice));
-  const entry = $derived(named ? (which.trim() ? `${choice}:${which.trim()}` : "") : choice);
-  const addable = $derived(entry !== "" && !entries.includes(entry));
+  const addable = $derived(choice !== "" && !entries.includes(choice));
 
   function add(): void {
     if (!addable) return;
-    onChange([...entries, entry]);
+    onChange([...entries, choice]);
     choice = "";
-    which = "";
   }
 </script>
 
@@ -48,17 +44,7 @@
       {#each FIXED_ENTRIES.filter((fixed) => !entries.includes(fixed)) as fixed (fixed)}
         <option value={fixed}>{waitsWords(fixed)}</option>
       {/each}
-      {#each NAMED_KINDS as { kind, label } (kind)}<option value={kind}>{label}</option>{/each}
     </select>
-    {#if named}
-      <input
-        class="input"
-        aria-label={`${named.label}: which one`}
-        placeholder={named.placeholder}
-        bind:value={which}
-        onkeydown={(event) => { if (event.key === "Enter") { event.preventDefault(); add(); } }}
-      />
-    {/if}
     <button type="button" class="btn small" disabled={!addable} onclick={add}>Add</button>
   </div>
 </div>

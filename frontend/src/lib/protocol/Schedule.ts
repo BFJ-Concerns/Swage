@@ -9,6 +9,7 @@ import type { ScheduleSpec } from "./ScheduleSpec";
 import type { ScheduleStatus } from "./ScheduleStatus";
 import type { ScriptRun } from "./ScriptRun";
 import type { SessionPolicy } from "./SessionPolicy";
+import type { UndeliveredRun } from "./UndeliveredRun";
 
 /**
  * A schedule as returned by the API.
@@ -30,7 +31,16 @@ gate_warnings?: Array<GateWarning>,
 allowed?: Array<QuestionSubject>, script?: ScheduleScript | null,
 /**
  * The latest run of this schedule's script: when it ran, whether it
- * failed, and the opening of what it wrote. The run itself keeps the
- * whole.
+ * failed, and the opening of what it wrote. A running script stays visible
+ * even after removal. The run keeps the whole output.
  */
-last_script_run?: ScriptRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };
+last_script_run?: ScriptRun | null,
+/**
+ * Whether the agent this schedule runs as no longer exists, so that no
+ * run of it can start, including a repeat of a finished one-off.
+ */
+agent_missing?: boolean,
+/**
+ * Failed deliveries to current destinations on the latest run that tried to send.
+ */
+undelivered?: UndeliveredRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };

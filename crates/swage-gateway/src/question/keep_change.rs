@@ -151,7 +151,7 @@ async fn put_question(
     agent: &AgentCaller,
     changed: &Changed,
 ) -> Result<(), GatewayError> {
-    let mut conversation = waiting::conversation_of(state, agent.session_id).await?;
+    let mut conversation = crate::resumption::conversation_of(state, agent.session_id).await?;
     let mut turn_id = agent.turn_id;
     if let Changed::ConversationModel { session_id, .. } = changed
         && *session_id != conversation
@@ -557,7 +557,8 @@ async fn say(
     question: &ApprovalRequest,
     content: String,
 ) -> Result<(), GatewayError> {
-    let thread = waiting::thread_of(state, session_id, question).await?;
+    let thread =
+        crate::resumption::thread_of(state, session_id, waiting::asked_in(question)).await?;
     super::chats::say(state, session_id, &content).await;
     crate::service::append_platform_message(
         state,

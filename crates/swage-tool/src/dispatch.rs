@@ -117,7 +117,7 @@ pub trait ToolExecutionStrategy: Send + Sync {
         _subject: &QuestionSubject,
         _call: Option<(String, Value)>,
         _ctx: &dyn ToolContext,
-    ) -> Option<uuid::Uuid> {
+    ) -> Option<crate::question::TakenYes> {
         None
     }
 
@@ -500,7 +500,7 @@ impl ToolDispatcher {
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<(String, Value)>,
         ctx: &dyn ToolContext,
-    ) -> Option<uuid::Uuid> {
+    ) -> Option<crate::question::TakenYes> {
         match &self.execution_strategy {
             Some(strategy) => strategy.use_answer(subject, call, ctx).await,
             None => None,

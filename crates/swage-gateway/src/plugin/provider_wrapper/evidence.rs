@@ -400,7 +400,7 @@ mod tests {
             address: address.to_owned(),
             tls: Some(swage_protocol::plugin::provider_call::TlsSession {
                 version: swage_protocol::plugin::provider_call::TlsVersion::Tls13,
-                group: "X25519MLKEM768".to_owned(),
+                group: Some("X25519MLKEM768".to_owned()),
                 cipher_suite: "TLS_AES_256_GCM_SHA384".to_owned(),
                 certificates: vec![format!("certificate-of-{key}")],
                 public_key_sha384: key.to_owned(),

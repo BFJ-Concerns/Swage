@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
+use swage_tool::question::{AskQuestion, QuestionClock, QuestionError, ToolQuestion};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +18,7 @@ use crate::{
 
 pub(crate) struct PendingQuestion {
     question: ToolQuestion,
-    answer: oneshot::Sender<Result<AnswerScope, QuestionError>>,
+    answer: oneshot::Sender<Result<(AnswerScope, Option<u32>), QuestionError>>,
 }
 
 struct TurnQuestions(mpsc::Sender<PendingQuestion>);
@@ -31,6 +31,13 @@ pub(crate) fn channel() -> (Arc<dyn AskQuestion>, mpsc::Receiver<PendingQuestion
 #[async_trait]
 impl AskQuestion for TurnQuestions {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        self.ask_with_marks(question).await.map(|(scope, _)| scope)
+    }
+
+    async fn ask_with_marks(
+        &self,
+        question: ToolQuestion,
+    ) -> Result<(AnswerScope, Option<u32>), QuestionError> {
         let (answer, rx) = oneshot::channel();
         self.0
             .send(PendingQuestion { question, answer })
@@ -61,10 +68,15 @@ impl Agent {
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
         ) {
             let _ = answer.send(Err(QuestionError::UnsupportedSubject));
+            return Ok(());
+        }
+        if !scope.asks_for_a_tool(&question.subject, self.config.approval_prompts_enabled) {
+            let _ = answer.send(Err(QuestionError::Unavailable));
             return Ok(());
         }
         let timer = self.question_timer(
@@ -81,14 +93,14 @@ impl Agent {
                 question.hook_name,
                 question.prompt,
                 question.context,
-                timer,
+                QuestionClock::new(timer, question.under_way),
                 event_tx,
                 cancel_token,
                 scope,
             )
             .await?;
         let result = match outcome {
-            ApprovalGateOutcome::Approved { scope } => Ok(scope),
+            ApprovalGateOutcome::Approved { scope, login_marks } => Ok((scope, login_marks)),
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
             ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
             ApprovalGateOutcome::Waiting { .. } => Err(QuestionError::Waiting),

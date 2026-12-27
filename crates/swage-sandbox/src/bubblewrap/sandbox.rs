@@ -328,11 +328,12 @@ impl Sandbox for BubblewrapSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// A result or an error carrying this request's ID settles the call.
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<ToolCallResult, SandboxError> {
         host::execute_tool(
             &self.transport,
@@ -340,6 +341,7 @@ impl Sandbox for BubblewrapSandbox {
             tool_name,
             params,
             stop,
+            environment,
         )
         .await
     }
@@ -723,15 +725,11 @@ sys.exit(1)
     }
 
     #[tokio::test]
-    async fn execute_tool_before_spawn_returns_unavailable() {
+    async fn a_call_with_no_process_to_run_it_says_there_is_none() {
         let sandbox = BubblewrapSandbox::new(test_config());
 
         let result = sandbox.execute_tool("echo", json!({})).await;
-        assert!(result.is_err(), "expected error before spawn_agent");
-        match result.unwrap_err() {
-            SandboxError::Unavailable { .. } => {}
-            other => panic!("expected SandboxError::Unavailable, got {other:?}"),
-        }
+        assert!(matches!(result, Err(SandboxError::Ended)), "{result:?}");
     }
 
     #[tokio::test]

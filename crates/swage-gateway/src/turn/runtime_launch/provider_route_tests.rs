@@ -45,7 +45,9 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
                 base_url: Some(base_url.clone()),
                 command: None,
                 state_dir: None,
+                program_setup: false,
                 plaintext_credentials: Default::default(),
+                api: None,
             },
         );
     }
@@ -368,7 +370,7 @@ async fn spawn_route_capture_endpoint() -> (
                 .lock()
                 .unwrap()
                 .push((uri.path().to_string(), body));
-            (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+            (StatusCode::NOT_FOUND, "model not found")
         }
     };
     let app = Router::new()
@@ -566,6 +568,261 @@ async fn spawn_fixed_body_endpoint(
     format!("http://{addr}/v1")
 }
 
+/// A failed key read and a failed authorisation travel through the same
+/// turn. Only the latter leaves the machine, once. The heading survives
+/// the stored conversation and names the same provider as the live one.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
+    use axum::http::StatusCode;
+    use swage_config::{OpenAiApi, Protocol};
+    use swage_protocol::client::context::{AssemblyReport, ProviderAttemptOutcome};
+    use swage_protocol::client::settings::CompactionThresholdConfig;
+
+    let provider = "office: backup";
+    let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
+    environment.remove_var("SWAGE_ABSENT_PROVIDER_KEY_TEST");
+    environment.set_var("SWAGE_REFUSED_PROVIDER_KEY_TEST", "fixture-key");
+    for (protocol, api, missing, status, body) in [
+        (
+            Protocol::OpenAi,
+            None,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAi,
+            None,
+            true,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAi,
+            Some(OpenAiApi::ChatCompletions),
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenRouter,
+            None,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            None,
+            true,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            None,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            None,
+            false,
+            StatusCode::OK,
+            "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"private response body\"}}}\n\n",
+        ),
+        (
+            Protocol::Google,
+            None,
+            false,
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}],"message":"private response body"}}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            None,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+    ] {
+        let counting = protocol == Protocol::Anthropic;
+        let discovering = protocol == Protocol::OpenAi && api.is_none();
+        let (header, expected) = match protocol {
+            Protocol::Anthropic => ("x-api-key", "fixture-key"),
+            Protocol::Google => ("x-goog-api-key", "fixture-key"),
+            _ => ("authorization", "Bearer fixture-key"),
+        };
+        let (seen, mut paths) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                seen.send((
+                    uri.path().to_owned(),
+                    headers.get(header).is_some_and(|value| value == expected),
+                ))
+                .unwrap();
+                let content = if status.is_success() {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                (status, [(axum::http::header::CONTENT_TYPE, content)], body)
+            },
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage.create_session(new_session(topic.id)).await.unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = swage_config::ResolvedConfig::default();
+        if counting {
+            // Force a native count before preparing the messages request.
+            config.runtime.context.compaction_threshold =
+                Some(CompactionThresholdConfig::Tokens(1));
+        }
+        config.providers.entries.insert(
+            provider.into(),
+            swage_config::ProviderEndpointConfig {
+                protocol,
+                base_url: Some(url.clone()),
+                api,
+                api_key_env: Some(
+                    if missing {
+                        "SWAGE_ABSENT_PROVIDER_KEY_TEST"
+                    } else {
+                        "SWAGE_REFUSED_PROVIDER_KEY_TEST"
+                    }
+                    .to_owned(),
+                ),
+                ..Default::default()
+            },
+        );
+        config.providers.default = provider.into();
+        config.models.entries.insert(
+            "selected".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: provider.into(),
+                model_id: "test-model".into(),
+                ..Default::default()
+            },
+        );
+        config.models.default = "selected".into();
+        // Start with the adapters built before plugins load. With no
+        // plugin provider the default route keeps these for the whole turn.
+        let scratch = tempfile::tempdir().unwrap();
+        let root =
+            crate::data_root_hold::DataRootHold::acquire(&scratch.path().join("data")).unwrap();
+        let (_, placement) = crate::startup::hold_provider_call_placement(&root).unwrap();
+        let secrets = crate::secret::SecretManager::new(storage.clone());
+        let trace = swage_agent::fixtures::TraceRecorder::default();
+        let state = trace
+            .capture(crate::startup::gateway_state(
+                storage.clone(),
+                &crate::provider_keys::ProviderKeys::new(&secrets),
+                None,
+                config,
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                root.path().to_owned(),
+                placement,
+            ))
+            .await;
+        if missing {
+            assert!(
+                trace.messages().iter().any(|event| event
+                    .message()
+                    .is_some_and(|words| words.contains("SWAGE_ABSENT_PROVIDER_KEY_TEST")
+                        && words.contains("No request was sent")
+                        && !words.contains("refused")))
+            );
+        }
+        state.model_checks.start();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        process_turn(
+            &state,
+            session.id,
+            None,
+            TurnInput::from("Hi"),
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+        .unwrap();
+        state.model_checks.drained().await;
+        let turn = state
+            .storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.state, TurnState::Failed);
+        let paths: Vec<_> = std::iter::from_fn(|| paths.try_recv().ok())
+            .map(|(path, sent_key)| {
+                assert!(sent_key, "expected the configured key on {path}");
+                path
+            })
+            .collect();
+        assert_eq!(paths.len(), usize::from(!missing), "{paths:?}");
+        if counting {
+            assert_eq!(paths, ["/v1/messages/count_tokens"]);
+        } else if discovering {
+            if !missing {
+                assert_eq!(paths, ["/chat/completions"]);
+            }
+        } else {
+            let report: AssemblyReport =
+                serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(report.provider_attempts.len(), 1);
+            assert_eq!(
+                report.provider_attempts[0].outcome,
+                if missing {
+                    ProviderAttemptOutcome::NotSent
+                } else {
+                    ProviderAttemptOutcome::Failed
+                }
+            );
+        }
+        server.abort();
+        let live = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                ServerEvent::TurnFailed {
+                    provider_failure, ..
+                } => provider_failure,
+                _ => None,
+            })
+            .expect("the live failure carries the cause");
+        assert_eq!(live.provider_id.as_deref(), Some(provider));
+        assert_eq!(live.model, "test-model");
+        assert_eq!(
+            live.cause.contains("SWAGE_ABSENT_PROVIDER_KEY_TEST"),
+            missing
+        );
+        assert_eq!(live.cause.contains("refused the key"), !missing);
+        assert!(!live.cause.contains("private response body"));
+        let record = crate::service::ConversationService::new(storage.clone(), storage)
+            .get_conversation(session.id)
+            .await
+            .unwrap();
+        let last = record.messages.last().unwrap();
+        assert_eq!(last.provider_failure.as_ref(), Some(&live));
+        assert_eq!(last.failure_message, turn.failure_message);
+    }
+}
+
 /// Runs one turn against a single configured provider and returns the
 /// settled turn state with the error events the conversation showed.
 async fn turn_against_single_provider(
@@ -590,7 +847,9 @@ async fn turn_against_single_provider(
             base_url: Some(base_url.to_string()),
             command: None,
             state_dir: None,
+            program_setup: false,
             plaintext_credentials: Default::default(),
+            api: None,
         },
     );
     config.providers.default = "configured-endpoint".into();
@@ -637,12 +896,44 @@ async fn turn_against_single_provider(
     let turn = state.storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
     let errors = std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|event| match event {
-            ServerEvent::Error { message, .. } => Some(message),
+            ServerEvent::Error { message, .. } | ServerEvent::TurnFailed { message, .. } => {
+                Some(message)
+            }
             _ => None,
         })
         .collect();
     let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
     (turn.state, errors, serde_json::from_str(&snapshot).unwrap())
+}
+
+#[tokio::test]
+async fn a_redirected_call_reports_the_failed_connection_as_a_sent_attempt() {
+    use swage_protocol::client::context::ProviderAttemptOutcome;
+
+    let (origin, next) = crate::test_support::spawn_redirect_to_closed_port().await;
+    let base = format!("{origin}/v1");
+    let (state, errors, report) =
+        turn_against_single_provider(swage_config::Protocol::OpenAiResponses, &base).await;
+
+    assert_eq!(state, TurnState::Failed);
+    assert!(!report.provider_attempts.is_empty());
+    for attempt in report.provider_attempts {
+        assert_eq!(attempt.outcome, ProviderAttemptOutcome::Failed);
+        let words = attempt.error.unwrap();
+        assert!(
+            words.contains("received the request") && words.contains(&next),
+            "{words}"
+        );
+    }
+    let [message] = errors.as_slice() else {
+        panic!("{errors:?}")
+    };
+    assert!(
+        message.contains(&base) && message.contains(&next),
+        "{message}"
+    );
+    assert!(message.contains("nothing is listening"), "{message}");
+    assert!(!message.contains("private") && !message.contains("hidden"));
 }
 
 #[tokio::test]

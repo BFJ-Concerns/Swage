@@ -42,6 +42,11 @@ pub enum ErrorCode {
     AlreadyConnected,
     /// An upstream model provider failed.
     ProviderError,
+    /// An upstream model provider refused the key it was sent, or asked for
+    /// one where none was sent: a new key is what mends it.
+    ProviderRefusedKey,
+    /// A configured key could not be read locally. No request left.
+    ProviderKeyUnavailable,
     /// The selected provider offers no sign-in flow of the requested kind.
     SignInUnsupported,
     /// The provider refused or could not complete a sign-in.
@@ -66,9 +71,12 @@ impl ErrorCode {
             Self::NotFound => 404,
             Self::Conflict | Self::TurnInProgress | Self::AlreadyConnected => 409,
             Self::UnsupportedMediaType => 415,
-            Self::ValidationError | Self::SignInUnsupported => 422,
+            Self::ValidationError | Self::ProviderKeyUnavailable | Self::SignInUnsupported => 422,
             Self::InternalError | Self::RuntimeError => 500,
-            Self::ProviderError | Self::SignInFailed | Self::DeliveryFailed => 502,
+            Self::ProviderError
+            | Self::ProviderRefusedKey
+            | Self::SignInFailed
+            | Self::DeliveryFailed => 502,
             Self::ProviderRuntimeUnavailable => 503,
         }
     }
@@ -113,6 +121,8 @@ mod tests {
             ErrorCode::TurnInProgress,
             ErrorCode::AlreadyConnected,
             ErrorCode::ProviderError,
+            ErrorCode::ProviderRefusedKey,
+            ErrorCode::ProviderKeyUnavailable,
             ErrorCode::SignInUnsupported,
             ErrorCode::SignInFailed,
             ErrorCode::ProviderRuntimeUnavailable,

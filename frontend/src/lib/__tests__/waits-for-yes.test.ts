@@ -15,7 +15,6 @@ describe("what waits for a yes, in words", () => {
   it.each([
     ["administrator", "Run commands as an administrator"],
     ["private", "Open private keys, stored logins or Swage’s own data"],
-    ["login:Bank", "Use the login Bank"],
     ["unconfined", "Run something outside Swage's limits"],
     ["something:else", "something:else"],
   ])("%s", (entry, words) => expect(waitsWords(entry)).toBe(words));
@@ -23,7 +22,7 @@ describe("what waits for a yes, in words", () => {
 
 describe("what waits in a new session", () => {
   it("is the whole list only where the session asks", () => {
-    const listed = ["administrator", "login:Bank"];
+    const listed = ["administrator", "unconfined"];
     expect(waitsUnder("workspace", listed)).toEqual([ALWAYS_WAITS, ...listed.map(waitsWords)]);
     expect(waitsUnder("unrestricted_but_asks", listed)).toHaveLength(3);
     expect(waitsUnder("unrestricted", listed)).toEqual([ALWAYS_WAITS]);
@@ -51,17 +50,6 @@ describe("the list in Settings", () => {
     expect(document.querySelector("li")?.textContent).toContain("Always");
     button("Remove").click();
     expect(onChange).toHaveBeenCalledWith(["private"]);
-  });
-
-  it("adds a login by the name the person gave it", () => {
-    const onChange = open(["administrator"]);
-    choose("login");
-    expect(button("Add").disabled).toBe(true);
-    const which = document.querySelector("input")!;
-    which.value = " Bank ";
-    flushSync(() => which.dispatchEvent(new Event("input", { bubbles: true })));
-    button("Add").click();
-    expect(onChange).toHaveBeenCalledWith(["administrator", "login:Bank"]);
   });
 
   it("offers back what was taken off", () => {

@@ -14,21 +14,22 @@
 //! - `dev_thread` models thread-or-topic routing keyed by
 //!   `(account, channel_id/thread_id)`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use swage_core::{GatewayError, Role};
+use swage_core::GatewayError;
 use swage_storage::{
     NewDeliveryRecord, PendingChannelOrigin,
     model::{ChannelInboundMessage, NewSession},
 };
 
 use crate::state::AppState;
-use crate::subscription::SubscriptionState;
 use crate::thread_selection::resolve_thread_for_session;
+
+pub(crate) mod reply;
 
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -180,14 +181,20 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             .iter()
             .map(|delivery| delivery.delivered_at)
             .max();
-        let status =
-            if integration == ExternalChannelIntegration::Telegram && state.telegram.is_some() {
-                "polling"
-            } else if route_count > 0 || delivery_count > 0 {
-                "active"
-            } else {
-                "idle"
-            };
+        let telegram = state
+            .telegram
+            .as_ref()
+            .filter(|_| integration == ExternalChannelIntegration::Telegram);
+        let problem = telegram.and_then(|telegram| telegram.problem());
+        let status = if problem.is_some() {
+            "degraded"
+        } else if telegram.is_some() {
+            "polling"
+        } else if route_count > 0 || delivery_count > 0 {
+            "active"
+        } else {
+            "idle"
+        };
 
         ChannelStatusResponse {
             integration: integration.as_metadata_value().to_string(),
@@ -195,6 +202,7 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             route_count,
             delivery_count,
             last_delivery_at,
+            problem,
         }
     })
     .collect();
@@ -217,9 +225,11 @@ async fn handle_inbound(
             queued: None,
             delivered_to: vec![origin.home_target()],
             response,
+            answered: false,
         });
     }
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
+    // Refused now rather than once the reply has nowhere to go.
     let targets = resolve_delivery_targets(
         Some(&origin),
         DeliveryRoutingRequest {
@@ -234,13 +244,23 @@ async fn handle_inbound(
     // queued input, behind that input, as the store records no turn of the
     // message's own while messages wait.
     let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let chat = PendingChannelOrigin {
+        integration: origin.integration.as_metadata_value().into(),
+        account: origin.account.clone(),
+        conversation: origin.conversation.clone(),
+    };
+    let reply_to = vec![ReplyDestination::Chat(ReplyChat {
+        linked: linked_session_of(state, &chat).await? == Some(session_id),
+        chat,
+        routing,
+    })];
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        run_channel_turn(state, session_id, text.clone()).await
+        answer_message(state, session_id, text.clone(), &targets, &reply_to).await
     };
-    let answered = match result {
-        Ok(answered) => answered,
+    let reply = match result {
+        Ok(reply) => reply,
         Err(GatewayError::TurnInProgress { .. }) => {
             let queued = crate::turn_queue::queue_input_with_attribution(
                 state,
@@ -252,9 +272,8 @@ async fn handle_inbound(
                 None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
-                targets,
+                reply_to,
                 found_holding,
-                &crate::work_behind::Behind::NOTHING,
             )
             .await?;
             crate::question::waiting::let_go(state, session_id).await?;
@@ -263,28 +282,21 @@ async fn handle_inbound(
                 queued: Some(queued),
                 delivered_to: Vec::new(),
                 response: String::new(),
+                answered: false,
             });
         }
         Err(error) => return Err(error),
     };
-    let targets = deliver_channel_response(
-        state,
-        session_id,
-        DeliveryAttribution {
-            turn_id: answered.turn_id,
-            ..DeliveryAttribution::default()
-        },
-        &origin,
-        routing,
-        &answered.response,
-    )
-    .await?;
-
+    let (delivered_to, response, answered) = match reply {
+        Some(reply) => (targets, reply.text, reply.answered),
+        None => (Vec::new(), String::new(), false),
+    };
     Ok(ChannelInboundResponse {
         queued: None,
         session_id,
-        delivered_to: targets,
-        response: answered.response,
+        delivered_to,
+        response,
+        answered,
     })
 }
 
@@ -460,26 +472,6 @@ async fn configured_home_target(
                 origin.conversation
             ))
         })
-}
-
-async fn deliver_channel_response(
-    state: &AppState,
-    session_id: Uuid,
-    attribution: DeliveryAttribution,
-    origin: &ChannelOrigin,
-    routing: DeliveryRoutingRequest,
-    response: &str,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let configured_home_target = configured_home_target(state, origin).await?;
-    let targets = resolve_delivery_targets(
-        Some(origin),
-        DeliveryRoutingRequest {
-            home_target: routing.home_target.or(configured_home_target),
-            ..routing
-        },
-    )?;
-    deliver_to_targets(state, session_id, attribution, &targets, response).await?;
-    Ok(targets)
 }
 
 pub async fn drain_channel_queue(state: AppState) {
@@ -709,68 +701,248 @@ async fn queue_channel_rows(
     crate::question::waiting::let_go(state, session_id).await
 }
 
-/// Resolve the shared turn's destinations for an originating chat.
-pub(crate) async fn queued_response_targets(
+/// Where the reply to a message goes, as kept with the message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReplyDestination {
+    Named(DeliveryTarget),
+    /// The chat the message came from, whose link says where a reply goes at
+    /// the time it is sent.
+    Chat(ReplyChat),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReplyChat {
+    pub chat: PendingChannelOrigin,
+    /// Whether the chat was linked to the conversation as it wrote. One that
+    /// was hears no more once the person has unlinked it.
+    pub linked: bool,
+    pub routing: DeliveryRoutingRequest,
+}
+
+impl ReplyDestination {
+    /// The chat of a message that reached the conversation through its link.
+    pub(crate) fn linked(chat: PendingChannelOrigin) -> Self {
+        Self::Chat(ReplyChat {
+            chat,
+            linked: true,
+            routing: DeliveryRoutingRequest::default(),
+        })
+    }
+}
+
+pub(crate) fn stored_destinations(
+    destinations: &[ReplyDestination],
+) -> Result<Vec<serde_json::Value>, GatewayError> {
+    destinations
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| GatewayError::ValidationError(error.to_string()))
+}
+
+async fn linked_session_of(
     state: &AppState,
-    pending: PendingChannelOrigin,
+    chat: &PendingChannelOrigin,
+) -> Result<Option<Uuid>, GatewayError> {
+    Ok(state
+        .storage
+        .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+        .await?
+        .and_then(|link| link.session_id))
+}
+
+/// Where the reply to `input`, answered by the turn `turn_id` of
+/// `conversation`, goes now.
+///
+/// The reply to a message itself goes to its chat whatever has become of the
+/// link. Work that went on after a wait or a restart asks again: a chat
+/// unlinked since, or linked to another conversation, is sent nothing.
+pub(crate) async fn reply_targets(
+    state: &AppState,
+    conversation: Uuid,
+    turn_id: Uuid,
+    input: swage_storage::turn_input_account::QueuedInputSource,
 ) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let origin = channel_origin(&pending)?;
-    resolve_delivery_targets(
-        Some(&origin),
-        DeliveryRoutingRequest {
-            home_target: configured_home_target(state, &origin).await?,
-            ..Default::default()
-        },
-    )
+    let goes_on = matches!(
+        input.origin,
+        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
+    );
+    let mut destinations = input
+        .delivery_targets
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<ReplyDestination>, _>>()
+        .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+    destinations.extend(
+        chats_answered(state, turn_id, &input.channel_message_ids)
+            .await?
+            .into_iter()
+            .map(ReplyDestination::linked),
+    );
+    let mut targets = Vec::new();
+    for destination in destinations {
+        let ReplyChat {
+            chat,
+            linked,
+            routing,
+        } = match destination {
+            ReplyDestination::Named(target) => {
+                push_unique_target(&mut targets, target);
+                continue;
+            }
+            ReplyDestination::Chat(chat) => chat,
+        };
+        let origin = channel_origin(&chat)?;
+        let hears = !goes_on
+            || match linked_session_of(state, &chat).await? {
+                Some(session) => session == conversation,
+                None => !linked,
+            };
+        let resolved = if hears {
+            let home_target = match routing.home_target.clone() {
+                Some(named) => Some(named),
+                None => configured_home_target(state, &origin).await?,
+            };
+            resolve_delivery_targets(
+                Some(&origin),
+                DeliveryRoutingRequest {
+                    home_target,
+                    ..routing
+                },
+            )?
+        } else {
+            // What the message named besides its own chat does not hang on
+            // that chat's link.
+            let own = origin.home_target();
+            routing
+                .explicit_targets
+                .into_iter()
+                .filter(|target| *target != own)
+                .chain(
+                    routing
+                        .store_local_output
+                        .then_some(DeliveryTarget::LocalStorage),
+                )
+                .collect()
+        };
+        for target in resolved {
+            push_unique_target(&mut targets, target);
+        }
+    }
+    let schedules = input
+        .queue
+        .and_then(|queue| queue.turn_options)
+        .map(|options| options.resume_schedules)
+        .unwrap_or_default();
+    for schedule in schedules {
+        for target in crate::schedule::output_targets(state, schedule).await? {
+            push_unique_target(&mut targets, target);
+        }
+    }
+    Ok(targets)
 }
 
-/// What a channel's immediate turn answered, with the turn that answered
-/// it: a delivery of the response records that turn as its origin.
-struct ChannelTurnAnswer {
-    turn_id: Option<Uuid>,
-    response: String,
+/// The chats whose messages, among `messages`, the turn `turn_id` answers.
+pub(crate) async fn chats_answered(
+    state: &AppState,
+    turn_id: Uuid,
+    messages: &[Uuid],
+) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
+    let mut chats: Vec<PendingChannelOrigin> = Vec::new();
+    for row in state.storage.list_channel_messages_by_turn(turn_id).await? {
+        let chat = PendingChannelOrigin {
+            integration: row.integration,
+            account: row.account,
+            conversation: row.conversation,
+        };
+        if messages.contains(&row.id) && !chats.contains(&chat) {
+            chats.push(chat);
+        }
+    }
+    Ok(chats)
 }
 
+/// Run a chat's message as a turn of its own and send `targets` what came
+/// of that turn. `reply_to` is kept with the turn, for work that goes on from
+/// it to ask where its own reply belongs. `None` where the answer is still to come from the turn that
+/// carries the work on after a restart.
+async fn answer_message(
+    state: &AppState,
+    session_id: Uuid,
+    text: String,
+    targets: &[DeliveryTarget],
+    reply_to: &[ReplyDestination],
+) -> Result<Option<reply::Reply>, GatewayError> {
+    let _sending = state.sends.token();
+    let ended = run_channel_turn(state, session_id, text, reply_to).await?;
+    let reply = match &ended {
+        Some(turn) => reply::Reply::of(state, turn).await,
+        None => Some(reply::Reply::conversation_deleted()),
+    };
+    if let Some(reply) = &reply {
+        deliver_to_targets(
+            state,
+            // Deleting a conversation takes its turns with it, so a record
+            // of what is sent then can name neither.
+            ended.as_ref().map(|_| session_id),
+            DeliveryAttribution {
+                schedule_run: None,
+                turn_id: ended.as_ref().map(|turn| turn.id),
+            },
+            targets,
+            &reply.text,
+        )
+        .await?;
+    }
+    Ok(reply)
+}
+
+/// Run the message and return its turn as it ended: `None` where the
+/// conversation was deleted meanwhile.
 async fn run_channel_turn(
     state: &AppState,
     session_id: Uuid,
     text: String,
-) -> Result<ChannelTurnAnswer, GatewayError> {
-    let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
-
-    tokio::spawn(async move { while ws_rx.recv().await.is_some() {} });
-
-    Box::pin(crate::turn::process_turn_with_existing_turn(
+    reply_to: &[ReplyDestination],
+) -> Result<Option<swage_storage::Turn>, GatewayError> {
+    let input = crate::turn::TurnInput::text(&text);
+    let (turn, mut owner) = crate::turn::claim_message_turn(
         state,
         session_id,
-        Some(thread.id),
-        text,
-        ws_tx,
-        subscription,
+        None,
+        &input,
+        swage_storage::model::TurnAttribution {
+            delivery_targets: stored_destinations(reply_to)?,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|refusal| refusal.into_error(session_id))?;
+    let settlement = owner.observe_settlement();
+    let result = Box::pin(crate::turn::process_turn_with_existing_turn(
+        state,
+        session_id,
+        Some(turn.thread_id),
+        input,
         None,
         None,
         None,
-        crate::turn::TurnAuthority::New(None),
+        None,
+        crate::turn::TurnAuthority::Owned(owner),
         crate::turn::TurnAttendance::Unattended,
     ))
-    .await?;
-
-    let messages = state.storage.list_messages_by_thread(thread.id).await?;
-    messages
-        .into_iter()
-        .rev()
-        .find(|message| message.role == Role::Assistant)
-        .map(|message| ChannelTurnAnswer {
-            turn_id: message.turn_id,
-            response: message.content,
-        })
-        .ok_or_else(|| {
-            GatewayError::ValidationError(
-                "channel turn completed without assistant response".into(),
-            )
-        })
+    .await;
+    match settlement.await {
+        Ok(ended) => Ok(ended),
+        Err(_) => {
+            result?;
+            Err(GatewayError::RuntimeError(format!(
+                "channel turn {} lost its owner before settlement",
+                turn.id
+            )))
+        }
+    }
 }
 
 pub fn resolve_delivery_targets(
@@ -826,21 +998,16 @@ pub async fn deliver_to_targets(
     content: &str,
 ) -> Result<(), GatewayError> {
     let session_id = session_id.into();
-    let mut delivery_failure: Option<GatewayError> = None;
-    let mut recording_failure: Option<GatewayError> = None;
+    let mut delivery_failure = None;
+    let mut recording_failure = None;
     for target in targets {
         let (status, delivery_error) =
             match deliver_to_target(state, session_id, &attribution, target, content).await {
                 Ok(DeliveryOutcome::Sent) => ("sent", None),
-                Ok(DeliveryOutcome::NotSent) => (
-                    "not_sent",
-                    Some("development channel target is a deliberate no-op".to_string()),
-                ),
-                Err(error) => {
-                    let error_text = error.to_string();
-                    if delivery_failure.is_none() {
-                        delivery_failure = Some(error);
-                    }
+                Ok(DeliveryOutcome::NotSent(why)) => ("not_sent", Some(why.to_owned())),
+                Err(failure) => {
+                    let error_text = reason_words(&failure.error);
+                    delivery_failure.get_or_insert(failure.error);
                     ("failed", Some(error_text))
                 }
             };
@@ -851,8 +1018,7 @@ pub async fn deliver_to_targets(
             attribution,
             target.clone(),
             content.to_string(),
-            status,
-            delivery_error,
+            (status, delivery_error),
         )
         .await
         {
@@ -860,23 +1026,14 @@ pub async fn deliver_to_targets(
                 ?session_id,
                 run_id = ?attribution.run_id(),
                 turn_id = ?attribution.turn_id,
-                ?target,
                 error = %record_error,
                 "failed to record delivery attempt"
             );
-            if recording_failure.is_none() {
-                recording_failure = Some(record_error);
-            }
+            recording_failure.get_or_insert(record_error);
         }
     }
-
-    // A recording failure is returned rather than silently losing audit data.
-    // When both operations fail, the delivery failure wins because it is the
-    // operational cause; the recording failure is still emitted above.
-    match (delivery_failure, recording_failure) {
-        (Some(error), _) | (None, Some(error)) => Err(error),
-        (None, None) => Ok(()),
-    }
+    // Keep the original error for callers that need the cause of a failed send.
+    delivery_failure.or(recording_failure).map_or(Ok(()), Err)
 }
 
 /// What produced the output being delivered: a scheduled run (with its
@@ -924,23 +1081,52 @@ impl DeliveryAttribution {
     }
 }
 
-enum DeliveryOutcome {
-    Sent,
-    NotSent,
+/// Why something failed, without the label that a refused request is answered
+/// under: a run and its deliveries were nobody's request.
+pub(crate) fn reason_words(error: &GatewayError) -> String {
+    match error {
+        GatewayError::ValidationError(reason) => reason.clone(),
+        error => error.to_string(),
+    }
 }
 
-async fn deliver_to_target(
+/// Why a message was not known to have been delivered.
+pub(crate) struct DeliveryFailure {
+    pub error: GatewayError,
+    /// Whether it may have arrived all the same: it went out, and nothing
+    /// said what became of it.
+    pub unanswered: bool,
+}
+
+impl<E: Into<GatewayError>> From<E> for DeliveryFailure {
+    fn from(error: E) -> Self {
+        Self {
+            error: error.into(),
+            unanswered: false,
+        }
+    }
+}
+
+pub(crate) enum DeliveryOutcome {
+    Sent,
+    /// The destination takes deliveries and sends none, and why.
+    NotSent(&'static str),
+}
+
+pub(crate) async fn deliver_to_target(
     state: &AppState,
     session_id: Option<Uuid>,
     attribution: &DeliveryAttribution,
     target: &DeliveryTarget,
     content: &str,
-) -> Result<DeliveryOutcome, GatewayError> {
+) -> Result<DeliveryOutcome, DeliveryFailure> {
     match target {
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::DevDm | ExternalChannelIntegration::DevThread,
             ..
-        } => Ok(DeliveryOutcome::NotSent),
+        } => Ok(DeliveryOutcome::NotSent(
+            "development channel target is a deliberate no-op",
+        )),
         DeliveryTarget::LocalStorage => Ok(DeliveryOutcome::Sent),
         DeliveryTarget::Surface { surface_id } => {
             let session_id = session_id.ok_or_else(|| {
@@ -959,7 +1145,8 @@ async fn deliver_to_target(
             if surface.session_id != session.id {
                 return Err(GatewayError::ValidationError(format!(
                     "surface delivery target {surface_id} does not belong to the session"
-                )));
+                ))
+                .into());
             }
             crate::surface::write_surface_module(
                 state,
@@ -978,24 +1165,35 @@ async fn deliver_to_target(
         }
         DeliveryTarget::Channel {
             integration: ExternalChannelIntegration::Telegram,
+            account,
             conversation,
-            ..
         } => {
             let telegram = state.telegram.as_ref().ok_or_else(|| {
-                GatewayError::ValidationError("telegram channel is not configured".into())
+                GatewayError::ValidationError(
+                    "Telegram is not set up on this gateway, which has no bot token".into(),
+                )
             })?;
             telegram
-                .send_message(conversation, content)
+                .send_message_for_bot(account, conversation, content)
                 .await
-                .map(|()| DeliveryOutcome::Sent)
+                .map_err(|error| DeliveryFailure {
+                    unanswered: error.unanswered,
+                    error: error.into(),
+                })?;
+            Ok(DeliveryOutcome::Sent)
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {
-                GatewayError::ValidationError(format!("invalid webhook target URL: {error}"))
+                GatewayError::ValidationError(format!(
+                    "The destination is not a web address ({error})"
+                ))
             })?;
+            // A webhook's path and query often hold a key. Only name the
+            // origin in the run, delivery problem and log.
+            let origin = parsed.origin().ascii_serialization();
             let client = WEBHOOK_CLIENT.as_ref().map_err(|reason| {
                 GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed: no client to send it could be built: {reason}"
+                    "nothing could be sent to a web address from here ({reason})"
                 ))
             })?;
             let response = client
@@ -1007,14 +1205,39 @@ async fn deliver_to_target(
                 .send()
                 .await
                 .map_err(|error| {
-                    GatewayError::DeliveryFailed(format!("webhook delivery failed: {error}"))
+                    // Any other fault comes after the message may have gone.
+                    let unsent = error.is_connect() || error.is_builder() || error.is_redirect();
+                    let problem = if unsent {
+                        "could not be reached"
+                    } else if error.is_timeout() {
+                        "did not answer in time"
+                    } else {
+                        "gave no answer"
+                    };
+                    DeliveryFailure {
+                        error: GatewayError::DeliveryFailed(format!(
+                            "the web address {origin} {problem}"
+                        )),
+                        unanswered: !unsent,
+                    }
                 })?;
 
+            // Something in front of the address stopped waiting for it.
+            if response.status() == reqwest::StatusCode::GATEWAY_TIMEOUT {
+                return Err(DeliveryFailure {
+                    error: GatewayError::DeliveryFailed(format!(
+                        "the web address {origin} did not answer in time (status {})",
+                        response.status()
+                    )),
+                    unanswered: true,
+                });
+            }
             if !response.status().is_success() {
                 return Err(GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed with status {}",
+                    "the web address {origin} did not take it, and answered with status {}",
                     response.status()
-                )));
+                ))
+                .into());
             }
 
             Ok(DeliveryOutcome::Sent)
@@ -1028,8 +1251,7 @@ async fn record_delivery(
     attribution: DeliveryAttribution,
     target: DeliveryTarget,
     content: String,
-    status: &str,
-    error: Option<String>,
+    (status, error): (&str, Option<String>),
 ) -> Result<(), GatewayError> {
     let target_json = serde_json::to_value(&target).map_err(|error| {
         GatewayError::ValidationError(format!("failed to serialise delivery target: {error}"))
@@ -1076,7 +1298,12 @@ fn parse_delivery_target(target: serde_json::Value) -> Option<DeliveryTarget> {
 }
 
 #[cfg(test)]
+mod reply_tests;
+
+#[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::test_support::make_state_with_session;
     use swage_core::{FinishReason, StreamChunk};
@@ -1113,7 +1340,7 @@ mod tests {
             serde_json::to_value(crate::error::error_code(&error)).unwrap(),
             "delivery_failed"
         );
-        assert!(error.to_string().contains("webhook delivery failed"));
+        assert!(error.to_string().contains("the web address"));
         assert!(!error.to_string().contains("validation error"));
         assert!(!error.is_retriable());
         let records = state
@@ -1336,9 +1563,9 @@ mod tests {
         }
     }
 
-    /// A chat whose queued message is refused at admission is not sent the
-    /// reply the rest of its batch got, and its inbox row names the refused
-    /// turn that presented it.
+    /// A chat whose queued message is refused at admission is told so, and
+    /// not sent the reply the rest of its batch got. Its inbox row names the
+    /// refused turn that presented it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_channel_message_is_not_sent_its_batchs_reply() {
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1432,22 +1659,33 @@ mod tests {
             .unwrap()
             .expect("the admitted message runs");
 
-        let delivered: Vec<DeliveryTarget> = state
+        let mut delivered: Vec<(DeliveryTarget, String)> = state
             .storage
             .list_delivery_records()
             .await
             .unwrap()
-            .iter()
-            .map(|record| serde_json::from_value(record.target.clone()).unwrap())
+            .into_iter()
+            .map(|record| {
+                (
+                    serde_json::from_value(record.target).unwrap(),
+                    record.content,
+                )
+            })
             .collect();
-        assert_eq!(
-            delivered,
-            [DeliveryTarget::Channel {
-                integration: ExternalChannelIntegration::DevDm,
-                account: "account".into(),
-                conversation: "one".into()
-            }],
-            "only the admitted message's chat is sent the reply"
+        delivered.sort_by_key(|(_, content)| content.starts_with("No answer"));
+        let chat = |conversation: &str| DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::DevDm,
+            account: "account".into(),
+            conversation: conversation.into(),
+        };
+        assert_eq!(delivered.len(), 2, "{delivered:?}");
+        assert_eq!(delivered[0], (chat("one"), "shared reply".into()));
+        assert_eq!(delivered[1].0, chat("two"));
+        assert!(
+            delivered[1]
+                .1
+                .starts_with("No answer came to your message. It was not let through:"),
+            "{delivered:?}"
         );
         let presented = state
             .storage
@@ -1957,8 +2195,7 @@ mod tests {
                 DeliveryAttribution::default(),
                 target.clone(),
                 format!("{status} payload"),
-                status,
-                error,
+                (status, error),
             )
             .await
             .expect("record delivery status");
@@ -2208,6 +2445,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_view_opened_on_a_channel_turn_is_given_the_turn_so_far() {
+        let (state, session_id) = crate::test_support::make_state_with_tool_provider(
+            crate::test_support::half_written_turn("echo"),
+        )
+        .await;
+        let running = tokio::spawn({
+            let state = state.clone();
+            async move { run_channel_turn(&state, session_id, "Sort the entries".into(), &[]).await }
+        });
+
+        crate::test_support::open_half_written_turn(&state, session_id).await;
+        crate::turn::cancel_turn(&state, session_id).await.unwrap();
+        let _ = running.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn channel_turn_receives_provider_visible_snapshot() {
         let (state, session_id) = make_state_with_session(vec![
             StreamChunk::Delta {
@@ -2219,14 +2472,13 @@ mod tests {
         ])
         .await;
 
-        let answered = run_channel_turn(&state, session_id, "Channel hello".into())
+        let ended = run_channel_turn(&state, session_id, "Channel hello".into(), &[])
             .await
             .expect("channel turn should complete");
 
-        assert_eq!(answered.response, "Channel answer");
-        assert!(
-            answered.turn_id.is_some(),
-            "the answer names the turn that produced it"
+        assert_eq!(
+            ended.unwrap().assistant_response.as_deref(),
+            Some("Channel answer")
         );
         let thread = state
             .storage

@@ -21,7 +21,7 @@ use swage_tool::{
     admission::Admission,
     call_stop::CallStop,
     output::ToolOutput,
-    question::{AskQuestion, QuestionError, ToolQuestion},
+    question::{AskQuestion, ClockChange, QuestionClock, QuestionError, ToolQuestion},
 };
 use uuid::Uuid;
 
@@ -566,13 +566,13 @@ pub(crate) struct ActionQuestion<'a> {
     pub context: Option<Value>,
     /// How long the question waits, and what its running out means; `None`
     /// where it waits until answered.
-    pub timer: Option<swage_core::QuestionTimer>,
+    pub clock: QuestionClock,
 }
 
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
-    Allowed(AnswerScope),
+    Allowed(AnswerScope, Option<u32>),
     Refused(String),
     Expired(String),
 }
@@ -750,7 +750,7 @@ impl ReplyAction {
                         tool_arguments: Some(arguments.clone()),
                         prompt,
                         context: None,
-                        timer,
+                        clock: timer.into(),
                     },
                 )
                 .await
@@ -768,9 +768,14 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
-                ActionAnswer::Allowed(_) => match location {
+                ActionAnswer::Allowed(_, login_marks) => match location {
                     Some(path) => context = context.with_allowed_path(path),
-                    None => tool_allowed = true,
+                    None => {
+                        tool_allowed = true;
+                        if let Some(admission) = context.call_admission() {
+                            admission.allow(login_marks);
+                        }
+                    }
                 },
                 ActionAnswer::Refused(reason) | ActionAnswer::Expired(reason) => {
                     return Err(
@@ -824,10 +829,11 @@ impl ReplyAction {
                 .await
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed(AnswerScope::Once));
+            return Ok(ActionAnswer::Allowed(AnswerScope::Once, None));
         }
         let offered = question.subject.offered_scopes(&self.place);
         let timeout_policy = question
+            .clock
             .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
@@ -852,15 +858,15 @@ impl ReplyAction {
                 tool_arguments: question.tool_arguments,
                 prompt: format!("{} — {}", self.label, question.prompt),
                 context,
-                timer: question.timer,
+                clock: question.clock,
                 open: None,
             })
             .await?;
         Ok(match waited {
-            Waited::Answered(decision) if decision.is_approved() => {
-                ActionAnswer::Allowed(decision.scope)
+            Waited::Answered(decision, marks) if decision.is_approved() => {
+                ActionAnswer::Allowed(decision.scope, marks)
             }
-            Waited::Answered(decision) => ActionAnswer::Refused(match decision.reason {
+            Waited::Answered(decision, _) => ActionAnswer::Refused(match decision.reason {
                 Some(reason) => format!("the person declined: {reason}"),
                 None => "the person declined".to_owned(),
             }),
@@ -887,12 +893,20 @@ pub(super) struct ReplyActionQuestions {
 #[async_trait::async_trait]
 impl AskQuestion for ReplyActionQuestions {
     async fn ask(&self, question: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+        self.ask_with_marks(question).await.map(|(scope, _)| scope)
+    }
+
+    async fn ask_with_marks(
+        &self,
+        question: ToolQuestion,
+    ) -> Result<(AnswerScope, Option<u32>), QuestionError> {
         if !matches!(
             question.subject,
             QuestionSubject::ToolCall { .. }
                 | QuestionSubject::Skill { .. }
                 | QuestionSubject::Location { .. }
                 | QuestionSubject::Site { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
         ) {
@@ -914,13 +928,13 @@ impl AskQuestion for ReplyActionQuestions {
                     tool_arguments: Some(question.arguments),
                     prompt: question.prompt,
                     context: question.context,
-                    timer,
+                    clock: QuestionClock::new(timer, question.under_way),
                 },
             )
             .await
             .map_err(|_| QuestionError::Unavailable)?
         {
-            ActionAnswer::Allowed(scope) => Ok(scope),
+            ActionAnswer::Allowed(scope, marks) => Ok((scope, marks)),
             ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
             ActionAnswer::Expired(_) => Err(QuestionError::Expired),
         }
@@ -929,7 +943,7 @@ impl AskQuestion for ReplyActionQuestions {
 
 /// How an action's question ended while the action still ran.
 enum Waited {
-    Answered(swage_agent::ApprovalDecision),
+    Answered(swage_agent::ApprovalDecision, Option<u32>),
     /// Its timer ran out.
     Lapsed,
 }
@@ -946,7 +960,7 @@ struct QuestionWait {
     tool_arguments: Option<Value>,
     prompt: String,
     context: Value,
-    timer: Option<swage_core::QuestionTimer>,
+    clock: QuestionClock,
     /// The stored question and its timeout policy while it waits; taken
     /// once its answer or timer has settled it.
     open: Option<(Uuid, String)>,
@@ -963,10 +977,9 @@ impl InvocationEffect for QuestionWait {
         };
         let state = self.state.clone();
         let session_id = self.session_id;
-        let timeout_at = self.timer.as_ref().and_then(|timer| {
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
-        });
+        let timeout_at = self.clock.deadline();
         let timeout_policy = self
+            .clock
             .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
@@ -975,7 +988,7 @@ impl InvocationEffect for QuestionWait {
         // answer at once, and an answer that finds nobody waiting expires it.
         let approval_id = Uuid::new_v4();
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-        let _registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
+        let registration = crate::turn::build_approval_registrar(state.approval_channels.clone())(
             approval_id,
             decision_tx,
         );
@@ -1022,15 +1035,22 @@ impl InvocationEffect for QuestionWait {
         crate::service::announce_session_updated(&state.broadcast, session_id);
         crate::question::chats::tell_of(&state, approval.id);
 
-        let after = self.timer.as_ref().map(|timer| timer.after);
-        let decision = tokio::select! {
-            decision = decision_rx => decision.ok(),
-            () = async {
-                match after {
-                    Some(after) => tokio::time::sleep(after).await,
-                    None => std::future::pending().await,
-                }
-            } => None,
+        let mut decision_rx = decision_rx;
+        let decision = loop {
+            tokio::select! {
+                decision = &mut decision_rx => break decision.ok(),
+                change = self.clock.change() => if change == ClockChange::RanOut {
+                    break None;
+                },
+            }
+            // An answer is weighed against the stored deadline too.
+            if let Err(error) = state
+                .storage
+                .set_approval_deadline(approval.id, self.clock.deadline())
+                .await
+            {
+                tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
+            }
         };
         let waited = match decision {
             // The decision route settled the row and kept any remembered
@@ -1052,7 +1072,7 @@ impl InvocationEffect for QuestionWait {
                         },
                     )
                     .await;
-                Waited::Answered(decision)
+                Waited::Answered(decision, registration.login_marks.get().copied())
             }
             None => {
                 state

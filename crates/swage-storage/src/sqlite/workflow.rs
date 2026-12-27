@@ -274,7 +274,7 @@ fn run_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunEventRe
     })
 }
 
-const RUN_HOLD_COLUMNS: &str = "id, run_id, journal_entry_id, seq, content, verdicts_json, state, verdict, answer_surface, answer_agent_id, answer_session_id, answer_turn_id, raised_at, answered_at";
+const RUN_HOLD_COLUMNS: &str = "id, run_id, journal_entry_id, seq, content, verdicts_json, state, verdict, answer_surface, answer_agent_id, answer_session_id, answer_turn_id, raised_at, answered_at, answer_note";
 
 fn run_hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunHoldRecord> {
     let answered_at: Option<String> = row.get(13)?;
@@ -297,6 +297,7 @@ fn run_hold_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRunHoldReco
         answer_agent_id: row.get(9)?,
         answer_session_id: row.get::<_, Option<String>>(10)?.map(uuid).transpose()?,
         answer_turn_id: row.get::<_, Option<String>>(11)?.map(uuid).transpose()?,
+        answer_note: row.get(14)?,
         raised_at: time(row.get(12)?)?,
         answered_at: answered_at.map(time).transpose()?,
     })
@@ -389,6 +390,23 @@ fn json_column(
             )
         })
 }
+
+/// Whether the script has taken an answer to its question `q`, posted at the
+/// journal entry `asked`. An answer still queued, one read before the question
+/// was asked, a verdict the question did not offer and a note that is not text
+/// each leave it open. A null note is one left out.
+const ANSWERED_QUESTION: &str = "EXISTS (
+    SELECT 1 FROM workflow_run_events a
+    JOIN workflow_journal j ON j.run_id = a.run_id AND j.seq = a.delivered_wake_seq
+    WHERE a.run_id = q.run_id AND a.kind = 'decision.answer'
+      AND j.kind = 'await_event' AND j.status = 'completed' AND j.seq > asked.seq
+      AND json_type(a.payload_json,'$.nonce') = 'text'
+      AND json_type(a.payload_json,'$.verdict') = 'text'
+      AND json_extract(a.payload_json,'$.nonce') = json_extract(q.payload_json,'$.nonce')
+      AND coalesce(json_type(a.payload_json,'$.note'),'null') IN ('text','null')
+      AND (json_type(q.payload_json,'$.options') IS NULL
+           OR json_extract(a.payload_json,'$.verdict') IN
+              (SELECT value FROM json_each(q.payload_json,'$.options'))))";
 
 #[async_trait]
 impl WorkflowStore for SqliteStorage {
@@ -547,9 +565,10 @@ impl WorkflowStore for SqliteStorage {
         .await
     }
 
-    async fn create_workflow_run(
+    async fn create_workflow_run_for_turn(
         &self,
         run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
     ) -> Result<WorkflowRunRecord, StorageError> {
         let id = Uuid::new_v4();
         let now = Utc::now();
@@ -574,7 +593,111 @@ impl WorkflowStore for SqliteStorage {
             .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
         let models = serde_json::to_string(&run.models)
             .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        self.with_conn(move |conn| { conn.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models])?; conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row) }).await
+        self.with_conn(move |conn| { conn.execute("INSERT INTO workflow_runs (id, topic_id, parent_run_id, parent_seq, script_version_id, inline_workflow_id, inline_workflow_name, inline_workflow_version, carrying_skill, task, source, source_hash, args_json, budget_json, state, engine_version, dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, inherited_worker_placement_json, workflow_call_tools_json, created_at, dispatching_session_id, models_json, dispatching_turn_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'running', ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)", params![id.to_string(), run.topic_id.to_string(), run.parent_run_id.map(|v| v.to_string()), run.parent_seq.map(|v| v as i64), run.script_version_id.map(|v| v.to_string()), run.inline_workflow_id.map(|v| v.to_string()), run.inline_workflow_name, run.inline_workflow_version, run.carrying_skill, run.task, run.source, run.source_hash, args, budget, run.engine_version, dispatch_bound_agent_ids, dispatch_bound_task_definition_ids, inherited_worker_placement, workflow_call_tools, now.to_rfc3339(), run.dispatching_session_id.map(|v| v.to_string()), models, turn_id.map(|v| v.to_string())])?; conn.query_row(&format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"), [id.to_string()], run_row) }).await
+    }
+
+    async fn pending_workflow_notices(
+        &self,
+        thread_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError> {
+        // A launch can return a running or parked snapshot long before the
+        // reply ends. Suppress a duplicate only for the matching terminal
+        // result recorded on that turn. A stopped or interrupted reply may
+        // never have conveyed it. The message itself is the durable receipt.
+        //
+        // A run that cannot be resumed has ended too, and keeps the state it
+        // was interrupted in. A launch that returned that state said nothing
+        // of its never resuming.
+        const NOT_RESUMABLE: &str = "(r.state = 'interrupted' AND
+            json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume')";
+        let ended = format!("(r.state IN ('completed','failed','cancelled') OR {NOT_RESUMABLE})");
+        let filter = match (thread_id, run_id) {
+            (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
+            (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
+            _ => ("r.dispatching_turn_id IS NOT NULL", None),
+        };
+        self.with_conn(move |conn| {
+            let mut query = conn.prepare(&format!(
+                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {ended} THEN t.id END, {NOT_RESUMABLE}
+                 FROM workflow_runs r JOIN turns t ON t.id = r.dispatching_turn_id
+                 JOIN threads h ON h.id = t.thread_id AND h.session_id = r.dispatching_session_id
+                 WHERE {} AND (
+                   t.state = 'cancelled' OR
+                   ({ended} AND t.completed_at IS NOT NULL AND
+                    (t.state = 'interrupted' OR {NOT_RESUMABLE} OR NOT EXISTS (
+                      SELECT 1 FROM tool_calls c
+                      WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
+                        AND CASE WHEN json_valid(c.result) THEN
+                          json_extract(c.result, '$.id') = r.id AND json_extract(c.result, '$.state') = r.state
+                        END))))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
+                   AND (m.turn_id IS NULL) = {ended})
+                 ORDER BY coalesce(r.completed_at, r.created_at)",filter.0))?;
+            query.query_map(rusqlite::params_from_iter(filter.1), |row| Ok(crate::model::WorkflowNotice {
+                thread_id: uuid(row.get(0)?)?, run_id: uuid(row.get(1)?)?, state: row.get(2)?,
+                stopped_turn: row.get::<_,Option<String>>(3)?.map(uuid).transpose()?,
+                not_resumable: row.get(4)?,
+            }))?.collect()
+        }).await
+    }
+
+    async fn append_workflow_notice(
+        &self,
+        run_id: Uuid,
+        mut message: crate::model::AppendMessage,
+    ) -> Result<crate::model::Message, StorageError> {
+        self.mask(&mut message.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut row = super::message::append_message_row(
+                &tx,
+                message,
+                crate::model::MessageHistory::Replay,
+            )?;
+            tx.execute(
+                "UPDATE messages SET workflow_run_id = ?1 WHERE id = ?2",
+                params![run_id.to_string(), row.id.to_string()],
+            )?;
+            row.workflow_run_id = Some(run_id);
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.prepare(&format!(
+                "SELECT q.seq FROM workflow_run_events q
+                 JOIN workflow_journal asked ON asked.id = q.journal_entry_id
+                 WHERE q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
+                   AND {ANSWERED_QUESTION} ORDER BY q.seq"
+            ))?
+            .query_map([run_id.to_string()], |row| Ok(row.get::<_, i64>(0)? as u64))?
+            .collect()
+        })
+        .await
+    }
+
+    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                &format!("SELECT state, CASE WHEN state IN ('completed','failed','cancelled') THEN 0 ELSE
+                    (SELECT COUNT(*) FROM workflow_run_holds WHERE run_id = ?1 AND state = 'open') +
+                    (SELECT COUNT(*) FROM workflow_run_events q
+                     JOIN workflow_journal asked ON asked.id = q.journal_entry_id
+                     WHERE asked.status = 'completed' AND q.run_id = ?1 AND q.kind = 'decision.needed' AND q.source_surface = 'script'
+                       AND json_type(q.payload_json,'$.nonce') = 'text'
+                       AND json_extract(q.payload_json,'$.nonce') <> ''
+                       AND json_array_length(q.payload_json,'$.options') > 0
+                       AND NOT EXISTS (SELECT 1 FROM json_each(q.payload_json,'$.options') WHERE type <> 'text')
+                       AND NOT {ANSWERED_QUESTION})
+                 END FROM workflow_runs WHERE id = ?1"),
+                [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))
+            ).optional()
+        }).await
     }
 
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError> {
@@ -1150,7 +1273,8 @@ impl WorkflowStore for SqliteStorage {
             let changed = tx.execute(
                 "UPDATE workflow_run_holds \
                  SET state = 'answered', verdict = ?2, answer_surface = ?3, answer_agent_id = ?4, \
-                     answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7 \
+                     answer_session_id = ?5, answer_turn_id = ?6, answered_at = ?7, \
+                     answer_note = ?8 \
                  WHERE id = ?1 AND state = 'open' AND EXISTS (\
                      SELECT 1 FROM workflow_runs \
                      WHERE workflow_runs.id = workflow_run_holds.run_id \
@@ -1163,7 +1287,8 @@ impl WorkflowStore for SqliteStorage {
                     answer.agent_id,
                     answer.session_id.map(|id| id.to_string()),
                     answer.turn_id.map(|id| id.to_string()),
-                    now.to_rfc3339()
+                    now.to_rfc3339(),
+                    answer.note,
                 ],
             )?;
             if changed != 1 {
@@ -1775,6 +1900,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "ship".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("decider".into()),
                         session_id: Some(Uuid::new_v4()),
@@ -1803,6 +1929,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "hold".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("latecomer".into()),
                         session_id: None,
@@ -1886,6 +2013,7 @@ mod tests {
                 hold.id,
                 WorkflowRunHoldAnswer {
                     verdict: "ship".into(),
+                    note: None,
                     surface: "agent".into(),
                     agent_id: Some("decider".into()),
                     session_id: Some(Uuid::new_v4()),
@@ -1961,6 +2089,7 @@ mod tests {
                     hold.id,
                     WorkflowRunHoldAnswer {
                         verdict: "ship".into(),
+                        note: None,
                         surface: "agent".into(),
                         agent_id: Some("latecomer".into()),
                         session_id: Some(Uuid::new_v4()),

@@ -31,7 +31,17 @@ name: string,
  * The site's origin: its scheme, host and any port of its own,
  * such as `https://example.org`.
  */
-site: string, } | { "kind": "resource", resource: Resource, } | { "kind": "schedule_needs", schedule_id: string, needs: Array<Resource>, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" } | { "kind": "keep_change",
+site: string, } | { "kind": "resource", resource: Resource, } | { "kind": "schedule_needs", schedule_id: string, needs: Array<Resource>, } | { "kind": "sign_in",
+/**
+ * The origin of the page: its scheme, host and any port of its own,
+ * such as `https://example.org`.
+ */
+site: string,
+/**
+ * The session whose page it is, which a client asks for the page by
+ * (`browser_page::OpenBrowserPageRequest`).
+ */
+session_id: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" } | { "kind": "keep_change",
 /**
  * What was changed, in the person's words.
  */

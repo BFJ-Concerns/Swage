@@ -692,6 +692,7 @@ mod approval_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1254,6 +1255,7 @@ mod approval_tests {
                 model_call_steps: None,
                 required_step_failure: None,
                 interruption: None,
+                restart_completing_turn: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(
                     child_error.to_owned(),
                     stopped,
@@ -1486,13 +1488,12 @@ mod compaction_caller_tests {
         ) -> Result<CompletionResponse, ProviderError> {
             Ok(CompletionResponse {
                 content: "brief".into(),
-                input_tokens: 1,
-                output_tokens: 1,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(1, 1)),
                 finish_reason: FinishReason::Stop,
                 provider_stop_reason: None,
                 cost: None,
                 model: None,
+                upstream: None,
             })
         }
 
@@ -1626,6 +1627,7 @@ mod compaction_caller_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1739,6 +1741,13 @@ mod compaction_caller_tests {
 // Agent struct
 // ---------------------------------------------------------------------------
 
+/// Whether `asked` is to change what holds agents, which every session asks.
+fn asks_about_the_limits(asked: &QuestionSubject) -> bool {
+    asked
+        .resource()
+        .is_some_and(|resource| resource.is_the_limits())
+}
+
 /// How this turn answers the gates its tool calls raise.
 ///
 /// A gate is passed without a prompt where the gateway bypasses permissions,
@@ -1763,6 +1772,10 @@ pub(crate) struct TurnApprovalScope {
     /// The answers given for one time that the call being judged has taken
     /// so far.
     taken: TakenAnswers,
+    /// The question last left unanswered because what it was about was
+    /// stopped. A turn that goes on all the same takes it back from its
+    /// views.
+    interrupted: Option<Uuid>,
 }
 
 /// Answers given for one time, taken for a call that has not run yet: it may
@@ -1855,10 +1868,7 @@ impl TurnApprovalScope {
     /// bypasses permissions, or an answer the person gave covers it.
     fn allows(&self, asked: &QuestionSubject) -> bool {
         // A session that asks nothing says nothing about what holds others.
-        let asks_nothing = self.bypasses_permissions
-            && !asked
-                .resource()
-                .is_some_and(|resource| resource.is_the_limits());
+        let asks_nothing = self.bypasses_permissions && !asks_about_the_limits(asked);
         asks_nothing || self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
@@ -1915,6 +1925,17 @@ impl TurnApprovalScope {
         self.refuses_reach || self.allows(asked)
     }
 
+    /// Whether a tool's question about `asked` is put to the person of an
+    /// `attended` turn. A session that bypasses permissions is asked for none
+    /// but that to change what holds agents. A step only the person can take
+    /// is no permission: they are asked to take it whatever the session may
+    /// do by itself.
+    pub(crate) fn asks_for_a_tool(&self, asked: &QuestionSubject, attended: bool) -> bool {
+        !self.bypasses_permissions
+            || asks_about_the_limits(asked)
+            || attended && matches!(asked, QuestionSubject::SignIn { .. })
+    }
+
     /// A request beyond the session's grants in an unattended turn has no
     /// person at hand: a judge that is switched on decides it alone.
     fn routes_reach_to_judge(&self) -> bool {
@@ -1953,6 +1974,9 @@ pub struct Agent {
     /// their cancellation tokens: a turn the stop cuts off ends interrupted
     /// with this reason rather than cancelled as by a person's Stop.
     pub(crate) interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    /// The turn that asked for a gateway restart, set by the embedder before
+    /// stopping turns: that turn ends completed rather than interrupted.
+    pub(crate) restart_completing_turn: Option<Arc<std::sync::OnceLock<Uuid>>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -2205,9 +2229,18 @@ impl Agent {
                 context
             }
             Some(Err(error)) => {
-                let failed = AgentEvent::Error {
-                    message: error.to_string(),
-                    provider_failure: false,
+                let failed = match error.key_failure(
+                    self.config
+                        .model_id
+                        .as_deref()
+                        .unwrap_or_else(|| self.provider.model_id()),
+                    self.provider.configured_provider_id(),
+                ) {
+                    Some(failure) => AgentEvent::ProviderFailure(failure),
+                    None => AgentEvent::Error {
+                        message: error.to_string(),
+                        provider_failure: false,
+                    },
                 };
                 self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
                     .await;
@@ -2253,22 +2286,12 @@ impl Agent {
 
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
-        let mut total_input_tokens: u32 = 0;
-        let mut total_output_tokens: u32 = 0;
+        let mut totals = TurnUsage::default();
         // Of the input, what the provider's prompt cache served and wrote,
         // which the turn's cost prices at the cache's rates.
         let mut cached_input = swage_protocol::client::runtime_settings::CachedInput::default();
-        // Whether any provider round reported usage at all. A provider that
-        // reports none leaves the turn's token columns unset rather than at
-        // zero, so a reader can tell "spent nothing" from "cannot say".
-        let mut usage_reported = false;
         let mut total_tool_calls: u32 = 0;
-        // Keyed by the tool and its arguments with every object's keys
-        // sorted, so a call whose arguments differ only in key order is the
-        // same call. Each holds how many times it failed and whether every
-        // one of those was refused without running.
-        let mut identical_failures: std::collections::HashMap<(String, Vec<u8>), (u32, bool)> =
-            Default::default();
+        let mut identical_failures = tool_call::IdenticalFailures::default();
         let mut tool_position: i32 = 0;
         let mut round = 0usize;
         let mut incomplete_reason;
@@ -2298,10 +2321,8 @@ impl Agent {
                     &cancel_token,
                     &provider_withdrawal,
                     &accumulated,
-                    &mut total_input_tokens,
-                    &mut total_output_tokens,
+                    &mut totals,
                     &mut cached_input,
-                    &mut usage_reported,
                     true,
                     round,
                 )
@@ -2373,40 +2394,7 @@ impl Agent {
                     tool_position += 1;
                     total_tool_calls += 1;
 
-                    // The same call failing again and again ends the turn at
-                    // the bound, saying what failed. A call refused before it
-                    // ran counts in every turn: nothing it changes can make
-                    // the same arguments pass, and a person watching cannot
-                    // tell a model correcting itself from one that will
-                    // never stop. A call that ran and failed counts only in
-                    // a turn nobody attends, since a command that fails, a
-                    // test run among them, can fairly be run again once the
-                    // work it checks has changed.
-                    let refused = settled.outcome
-                        == Some(swage_protocol::client::conversation::ToolOutcome::Refused);
-                    if settled.is_error
-                        && settled.outcome.is_some()
-                        && (refused || !self.config.approval_prompts_enabled)
-                    {
-                        let identity = (
-                            call.name.clone(),
-                            swage_core::canonical_json_bytes(&call.arguments),
-                        );
-                        let (failures, all_refused) =
-                            identical_failures.entry(identity).or_insert((0, true));
-                        *failures += 1;
-                        *all_refused &= refused;
-                        if *failures >= self.config.max_identical_tool_failures.clamp(1, 100) {
-                            return Err(AgentError::RepeatedToolFailure(
-                                repeated_tool_failure_reason(
-                                    &call.name,
-                                    *failures,
-                                    *all_refused,
-                                    &settled.content,
-                                ),
-                            ));
-                        }
-                    }
+                    identical_failures.note(call, &settled, &self.config)?;
 
                     // By the result's place: calls of a round can share an id.
                     if !settled.images.is_empty() {
@@ -2611,10 +2599,8 @@ impl Agent {
                         &cancel_token,
                         &provider_withdrawal,
                         &prior_attempts,
-                        &mut total_input_tokens,
-                        &mut total_output_tokens,
+                        &mut totals,
                         &mut cached_input,
-                        &mut usage_reported,
                         false,
                         round + attempt as usize,
                     )
@@ -2756,8 +2742,8 @@ impl Agent {
             incomplete_reason: incomplete_reason.clone(),
             incomplete_account,
             turn_id: turn.id,
-            input_tokens: usage_reported.then_some(total_input_tokens),
-            output_tokens: usage_reported.then_some(total_output_tokens),
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
             cached_input,
             tool_calls_count: total_tool_calls,
             structured_output: structured_output.clone(),
@@ -2768,8 +2754,8 @@ impl Agent {
             incomplete_reason,
             response: safe_content,
             turn_id: turn.id,
-            input_tokens: total_input_tokens,
-            output_tokens: total_output_tokens,
+            input_tokens: totals.input_tokens.unwrap_or_default(),
+            output_tokens: totals.output_tokens.unwrap_or_default(),
             tool_calls_count: total_tool_calls,
             structured_output,
         })
@@ -2784,10 +2770,8 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
         withdrawal: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
-        total_input_tokens: &mut u32,
-        total_output_tokens: &mut u32,
+        totals: &mut TurnUsage,
         cached_input: &mut swage_protocol::client::runtime_settings::CachedInput,
-        usage_reported: &mut bool,
         collect_tool_calls: bool,
         round: usize,
     ) -> Result<StreamRoundOutcome, AgentError> {
@@ -2878,9 +2862,13 @@ impl Agent {
                 });
             }
         };
+        totals.begin_attempt();
         let mut tokens_dirty = false;
         let mut last_tokens_flush: Option<std::time::Instant> = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+        // The attempt settles before the error arrives. Keep the route it
+        // actually used, which can differ from the first one requested.
+        let mut serving_route = None;
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
@@ -2900,10 +2888,10 @@ impl Agent {
                     if tokens_dirty {
                         let _ = self
                             .storage
-                            .update_tokens(
+                            .update_reported_tokens(
                                 execution.turn_id,
-                                (*total_input_tokens).into(),
-                                (*total_output_tokens).into(),
+                                totals.input_tokens.map(i64::from),
+                                totals.output_tokens.map(i64::from),
                             )
                             .await;
                     }
@@ -2946,10 +2934,10 @@ impl Agent {
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                             }
@@ -3030,9 +3018,7 @@ impl Agent {
                         }
                         Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
-                            *usage_reported = true;
-                            *total_input_tokens += usage.input_tokens;
-                            *total_output_tokens += usage.output_tokens;
+                            totals.add(&usage);
                             cached_input.add(
                                 swage_protocol::client::runtime_settings::CachedInput::of(&usage),
                             );
@@ -3043,10 +3029,10 @@ impl Agent {
                                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
                             {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                                 last_tokens_flush = Some(std::time::Instant::now());
@@ -3055,6 +3041,7 @@ impl Agent {
                                 tokens_dirty = true;
                             }
                         }
+                        Some(StreamChunk::Upstream(_)) => {}
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
                             latest_witness = Some(witness);
@@ -3063,6 +3050,8 @@ impl Agent {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    serving_route = Some((record.provider_id.clone(), record.model_id.clone()));
+                                    totals.begin_attempt();
                                     flush_reasoning(&mut pending_reasoning);
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
@@ -3085,6 +3074,13 @@ impl Agent {
                         // The retry layer settles its attempt by this; the
                         // attempt records reaching here are already settled.
                         Some(StreamChunk::ProviderRequestNotSent) => {}
+                        // Until the request replacing a refused one is held
+                        // in its turn, nothing of it has left.
+                        Some(StreamChunk::ProviderRequestRefused { resending, .. }) => {
+                            if resending {
+                                attempt_departure = Some(Default::default());
+                            }
+                        }
                         Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
@@ -3104,21 +3100,37 @@ impl Agent {
                                 success,
                             });
                         }
-                        Some(
-                            StreamChunk::Error { message }
-                            | StreamChunk::ProviderClientUnavailable { message }
-                            | StreamChunk::ProviderRedirected { message }
-                            | StreamChunk::ProviderCallStopped { message, .. },
-                        ) => {
+                        Some(chunk @ (
+                            StreamChunk::Error { .. }
+                            | StreamChunk::ProviderFailure(_)
+                            | StreamChunk::ProviderClientUnavailable { .. }
+                            | StreamChunk::ProviderRedirected { .. }
+                            | StreamChunk::ProviderCallStopped { .. }
+                        )) => {
+                            use swage_core::ProviderError;
+                            let (error, message, show_cause) = match chunk {
+                                StreamChunk::ProviderFailure(error) => {
+                                    let show = !matches!(error, ProviderError::HttpError { .. });
+                                    let message = error.to_string();
+                                    (error, message, show)
+                                }
+                                StreamChunk::ProviderCallStopped { message, .. } =>
+                                    (ProviderError::StreamError(message.clone()), message, true),
+                                StreamChunk::Error { message }
+                                | StreamChunk::ProviderClientUnavailable { message }
+                                | StreamChunk::ProviderRedirected { message } =>
+                                    (ProviderError::StreamError(message.clone()), message, false),
+                                _ => unreachable!(),
+                            };
                             flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
                                 let _ = self
                                     .storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await;
                             }
@@ -3135,12 +3147,19 @@ impl Agent {
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
-                            let failure = AgentError::ProviderFailed(
-                                swage_core::ProviderError::StreamError(message.clone()),
-                            );
-                            let failed = AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
+                            let failure = AgentError::ProviderFailed(error);
+                            let failed = if show_cause {
+                                let (provider_id, model) = serving_route.unwrap_or_else(|| (
+                                    self.provider.configured_provider_id().map(str::to_owned),
+                                    request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
+                                ));
+                                AgentEvent::ProviderFailure(swage_protocol::client::conversation::ProviderFailure {
+                                    cause: message.clone(),
+                                    provider_id,
+                                    model,
+                                })
+                            } else {
+                                AgentEvent::Error { message: message.clone(), provider_failure: true }
                             };
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -3170,10 +3189,10 @@ impl Agent {
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
                                 self.storage
-                                    .update_tokens(
+                                    .update_reported_tokens(
                                         execution.turn_id,
-                                        (*total_input_tokens).into(),
-                                        (*total_output_tokens).into(),
+                                        totals.input_tokens.map(i64::from),
+                                        totals.output_tokens.map(i64::from),
                                     )
                                     .await?;
                             }
@@ -3222,10 +3241,10 @@ impl Agent {
         record_witness(&mut latest_witness);
         if tokens_dirty {
             self.storage
-                .update_tokens(
+                .update_reported_tokens(
                     execution.turn_id,
-                    (*total_input_tokens).into(),
-                    (*total_output_tokens).into(),
+                    totals.input_tokens.map(i64::from),
+                    totals.output_tokens.map(i64::from),
                 )
                 .await?;
         }
@@ -3465,6 +3484,93 @@ mod reply_event_tests {
     }
 }
 
+/// A correction applies only to the current attempt. A replacement
+/// count must include earlier rounds again, while a later attempt cannot
+/// supply a count that a previous attempt withdrew and never replaced.
+#[derive(Default)]
+struct TurnUsage {
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    input: AttemptCount,
+    output: AttemptCount,
+}
+
+#[derive(Default)]
+struct AttemptCount {
+    before: Option<u32>,
+    withdrawn: bool,
+    incomplete: bool,
+}
+
+impl AttemptCount {
+    fn begin(&mut self, total: Option<u32>) {
+        self.incomplete |= self.withdrawn;
+        self.before = total;
+        self.withdrawn = false;
+    }
+
+    fn add(&mut self, total: &mut Option<u32>, increment: Option<u32>, retract: bool) {
+        if self.incomplete {
+            return;
+        }
+        if retract {
+            *total = None;
+            self.withdrawn = true;
+        }
+        if let Some(value) = increment {
+            if self.withdrawn {
+                *total = self.before;
+                self.withdrawn = false;
+            }
+            *total = Some(total.unwrap_or_default().saturating_add(value));
+        }
+    }
+}
+
+impl TurnUsage {
+    fn begin_attempt(&mut self) {
+        self.input.begin(self.input_tokens);
+        self.output.begin(self.output_tokens);
+    }
+
+    fn add(&mut self, usage: &swage_core::TokenUsage) {
+        use swage_core::TokenCount;
+        self.input.add(
+            &mut self.input_tokens,
+            usage.input_tokens,
+            usage.retracted.contains(&TokenCount::Input),
+        );
+        self.output.add(
+            &mut self.output_tokens,
+            usage.output_tokens,
+            usage.retracted.contains(&TokenCount::Output),
+        );
+    }
+}
+
+#[test]
+fn withdrawn_usage_can_only_be_restored_by_the_same_attempt() {
+    use swage_core::{TokenCount, TokenUsage};
+    for restore in [true, false] {
+        let mut totals = TurnUsage::default();
+        totals.add(&TokenUsage::new(7, 1));
+        totals.begin_attempt();
+        totals.add(&TokenUsage::new(10, 2));
+        let mut partial = TokenUsage::reported(None, Some(3));
+        partial.retract(TokenCount::Input);
+        totals.add(&partial);
+        assert_eq!(totals.input_tokens, None);
+        if restore {
+            totals.add(&TokenUsage::reported(Some(15), None));
+            assert_eq!(totals.input_tokens, Some(22));
+        }
+        totals.begin_attempt();
+        totals.add(&TokenUsage::new(4, 1));
+        assert_eq!(totals.input_tokens, restore.then_some(26));
+        assert_eq!(totals.output_tokens, Some(7));
+    }
+}
+
 struct StreamRoundOutcome {
     incomplete_reason: Option<String>,
     /// What the provider said of a filtered reply, for the account the person reads.
@@ -3589,26 +3695,6 @@ fn tool_dispatch_result(
     }
 }
 
-/// What a turn ended by the same call failing again and again tells the
-/// person: which tool, how many times, whether none of those times ran,
-/// and the last call's result.
-fn repeated_tool_failure_reason(tool: &str, times: u32, all_refused: bool, last: &str) -> String {
-    let times = match times {
-        1 => "once".to_owned(),
-        2 => "twice".to_owned(),
-        n => format!("{n} times"),
-    };
-    if all_refused {
-        format!(
-            "Stopped after `{tool}` was refused {times} for the same arguments without running. The last refusal: {last}"
-        )
-    } else {
-        format!(
-            "Stopped after `{tool}` failed {times} with the same arguments. The last call's result: {last}"
-        )
-    }
-}
-
 /// Render a tool failure exactly as it will appear in the model's next message.
 ///
 /// Tool implementations may use this boundary to verify that actionable error
@@ -3712,6 +3798,26 @@ pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 /// How the account a reply cut short leaves on its thread begins. The reply
 /// itself is marked incomplete, so the account says only why it stopped.
 const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
+
+/// Why a reply was cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutShort {
+    ByLength,
+    ByContentFilter,
+}
+
+impl CutShort {
+    /// Read back from the account the reply left on its thread; `None` for
+    /// any other message.
+    pub fn from_account(account: &str) -> Option<Self> {
+        let account = account.strip_prefix(STOPPED_EARLY_ACCOUNT_PREFIX)?;
+        Some(if account.contains("(content_filter)") {
+            Self::ByContentFilter
+        } else {
+            Self::ByLength
+        })
+    }
+}
 
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
@@ -4166,7 +4272,7 @@ impl Agent {
             )
             .await?
         {
-            ApprovalGateOutcome::Approved { scope } => self
+            ApprovalGateOutcome::Approved { scope, .. } => self
                 .dispatch_into_locations(
                     dispatcher,
                     call,
@@ -4656,8 +4762,9 @@ impl Agent {
                     )
                     .await?
                 {
-                    ApprovalGateOutcome::Approved { scope } => {
+                    ApprovalGateOutcome::Approved { scope, login_marks } => {
                         // Re-dispatch skipping the permission check.
+                        admission.allow(login_marks);
                         let result = match self
                             .race_tool_dispatch(
                                 dispatcher,
@@ -5120,7 +5227,7 @@ impl Agent {
         hook_name: Option<String>,
         prompt: String,
         context: Option<serde_json::Value>,
-        timer: Option<swage_core::QuestionTimer>,
+        clock: impl Into<swage_tool::question::QuestionClock>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
@@ -5136,7 +5243,7 @@ impl Agent {
                 hook_name,
                 prompt,
                 context,
-                timer,
+                clock.into(),
                 event_tx,
                 cancel_token,
                 approval_scope,
@@ -5168,7 +5275,7 @@ impl Agent {
         hook_name: Option<String>,
         mut prompt: String,
         context: Option<serde_json::Value>,
-        timer: Option<swage_core::QuestionTimer>,
+        mut clock: swage_tool::question::QuestionClock,
         event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
         cancel_token: &tokio_util::sync::CancellationToken,
         approval_scope: &mut TurnApprovalScope,
@@ -5180,10 +5287,11 @@ impl Agent {
         if let Some(dispatcher) = &self.tool_dispatcher {
             let ctx = self.question_context(execution);
             let raised = tool_name.clone().zip(tool_arguments.clone());
-            if let Some(id) = dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
-                approval_scope.taken.answers.push((id, subject));
+            if let Some(yes) = dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
+                approval_scope.taken.answers.push((yes.id, subject));
                 return Ok(ApprovalGateOutcome::Approved {
                     scope: crate::approval::AnswerScope::Once,
+                    login_marks: yes.login_marks,
                 });
             }
             if self.config.approval_prompts_enabled
@@ -5210,9 +5318,10 @@ impl Agent {
                             arguments: tool_arguments.unwrap_or_default(),
                             prompt,
                             context,
-                            timeout_secs: timer.as_ref().map(|timer| timer.after.as_secs()),
-                            timeout_policy: timer.map(|timer| timer.policy),
+                            timeout_secs: clock.timer.as_ref().map(|timer| timer.after.as_secs()),
+                            timeout_policy: clock.timer.map(|timer| timer.policy),
                             hook_name,
+                            under_way: None,
                         },
                         &ctx,
                     )
@@ -5239,15 +5348,13 @@ impl Agent {
                 });
             }
         }
+        use swage_tool::question::ClockChange;
 
         // A question with no timer waits until it is answered or the turn
         // is stopped. A timer too long to end on a date is no timer.
-        let deadline = timer.as_ref().and_then(|timer| {
-            chrono::Utc::now().checked_add_signed(chrono::Duration::from_std(timer.after).ok()?)
-        });
-        let timer = timer.filter(|_| deadline.is_some());
-        let timeout_at = deadline;
-        let timeout_policy = timer
+        let timeout_at = clock.deadline();
+        let timeout_policy = clock
+            .timer
             .as_ref()
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
@@ -5327,7 +5434,7 @@ impl Agent {
             timeout_policy: timeout_policy.clone(),
         });
 
-        // 5. Race the oneshot receiver against the timeout and cancellation.
+        // 5. Race the oneshot receiver against the clock and cancellation.
         // Three outcomes: human decision arrives, timeout fires, or the turn
         // is cooperatively cancelled (e.g. inter-agent Cancel message).
         enum GateResult {
@@ -5339,21 +5446,26 @@ impl Agent {
             Cancelled,
         }
 
-        let gate_result = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => GateResult::Cancelled,
-            result = &mut rx => {
-                match result {
+        let gate_result = loop {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break GateResult::Cancelled,
+                result = &mut rx => break match result {
                     Ok(d) => GateResult::Decision(d),
                     Err(_) => GateResult::LetGo,
-                }
+                },
+                change = clock.change() => if change == ClockChange::RanOut {
+                    break GateResult::Timeout;
+                },
             }
-            _ = async {
-                match &timer {
-                    Some(timer) => tokio::time::sleep(timer.after).await,
-                    None => std::future::pending().await,
-                }
-            } => GateResult::Timeout,
+            // An answer is weighed against the stored deadline too.
+            if let Err(error) = self
+                .storage
+                .set_approval_deadline(approval.id, clock.deadline())
+                .await
+            {
+                tracing::warn!(approval_id = %approval.id, %error, "could not move a question's deadline");
+            }
         };
 
         // A question left to the session is no longer the turn's, answered
@@ -5438,10 +5550,11 @@ impl Agent {
                 // of timeout policy. The approval becomes stale. Whoever
                 // stopped the turn may already have recorded why (a person's
                 // Stop does); this reason is kept only where nobody did.
+                approval_scope.interrupted = Some(approval.id);
                 self.interrupt_approval_gate(
                     approval.id,
                     execution.turn_id,
-                    crate::approval::TURN_STOPPED_REASON,
+                    crate::approval::WORK_STOPPED_REASON,
                     true,
                 )
                 .await
@@ -5466,7 +5579,10 @@ impl Agent {
                     decision: crate::approval::ApprovalDecisionValue::Approved,
                     reason: d.reason,
                 });
-                Ok(ApprovalGateOutcome::Approved { scope: d.scope })
+                Ok(ApprovalGateOutcome::Approved {
+                    scope: d.scope,
+                    login_marks: registration.login_marks.get().copied(),
+                })
             }
             GateResult::Decision(d) => {
                 // Rejected by human.
@@ -5580,12 +5696,19 @@ impl Agent {
         explanation: &str,
         failure: &AgentEvent,
     ) -> swage_storage::model::TurnEnding {
-        swage_storage::model::TurnEnding::Failed(
-            self.failure_explanation
-                .as_ref()
-                .and_then(|wording| wording.explain(failure))
-                .unwrap_or_else(|| explanation.to_owned()),
-        )
+        use swage_storage::model::TurnEnding;
+        let reason = self
+            .failure_explanation
+            .as_ref()
+            .and_then(|wording| wording.explain(failure))
+            .unwrap_or_else(|| explanation.to_owned());
+        match failure {
+            AgentEvent::ProviderFailure(failure) => TurnEnding::ProviderFailed {
+                reason,
+                failure: failure.clone(),
+            },
+            _ => TurnEnding::Failed(reason),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -5905,9 +6028,18 @@ impl Agent {
     ) -> AgentError {
         let reply = (!partial.is_empty())
             .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
-        let ending = match self.interruption.as_ref().and_then(|reason| reason.get()) {
-            Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
-            None => swage_storage::model::TurnEnding::Cancelled,
+        let ending = if self
+            .restart_completing_turn
+            .as_ref()
+            .and_then(|id| id.get())
+            == Some(&turn_id)
+        {
+            swage_storage::model::TurnEnding::Completed
+        } else {
+            match self.interruption.as_ref().and_then(|reason| reason.get()) {
+                Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
+                None => swage_storage::model::TurnEnding::Cancelled,
+            }
         };
         self.end_turn_with_reply(thread_id, turn_id, reply, calls, ending, reply_events)
             .await;
@@ -6159,6 +6291,7 @@ mod judge_seam_tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -6338,6 +6471,117 @@ mod judge_seam_tests {
             .await
             .expect("audit read");
         assert_eq!(reached.len(), 2, "{reached:?}");
+    }
+
+    /// Asks the person about the subject its call names.
+    struct AsksThePerson;
+
+    #[async_trait]
+    impl Tool for AsksThePerson {
+        fn name(&self) -> &str {
+            "asks_the_person"
+        }
+        fn description(&self) -> &str {
+            "asks the person (test double)"
+        }
+        fn parameters(&self) -> Value {
+            json!({ "type": "object", "properties": {} })
+        }
+        async fn execute(&self, asked: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+            ctx.ask(swage_tool::question::ToolQuestion {
+                subject: serde_json::from_value(asked.clone()).expect("a question's subject"),
+                tool_name: self.name().into(),
+                arguments: asked,
+                prompt: "Will you?".into(),
+                context: None,
+                timeout_secs: None,
+                timeout_policy: None,
+                hook_name: None,
+                under_way: None,
+            })
+            .await?;
+            Ok(json!({ "answered": true }))
+        }
+    }
+
+    /// A step only the person can take is asked of them in every session
+    /// they attend. One that asks for no permission still asks for none, and
+    /// where nobody attends nobody is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_only_the_person_can_take_is_asked_of_them_whatever_the_session_may_do() {
+        use swage_protocol::client::permission::PermissionPreset;
+        for (preset, skip_permissions, asks_permission) in [
+            (PermissionPreset::ReadOnly, false, true),
+            (PermissionPreset::Workspace, false, true),
+            (PermissionPreset::Workspace, true, false),
+            (PermissionPreset::Unrestricted, false, false),
+        ] {
+            for attended in [true, false] {
+                let (mut agent, execution, _storage) = unattended_fixture(None).await;
+                Arc::make_mut(&mut agent.config).approval_prompts_enabled = attended;
+                agent.tool_dispatcher = Some(ToolDispatcher::allow_all(vec![
+                    Arc::new(AsksThePerson) as Arc<dyn Tool>,
+                ]));
+                agent.approval_registrar = Some(Arc::new(|_, sender| {
+                    sender
+                        .send(crate::approval::ApprovalDecision {
+                            decision: crate::approval::ApprovalDecisionValue::Approved,
+                            scope: crate::approval::AnswerScope::Once,
+                            reason: None,
+                        })
+                        .unwrap();
+                    crate::approval::ApprovalChannelRegistration::default()
+                }));
+                for (subject, expected) in [
+                    (
+                        QuestionSubject::SignIn {
+                            site: "example.org".into(),
+                            session_id: execution.session_id,
+                        },
+                        attended,
+                    ),
+                    (
+                        QuestionSubject::Site {
+                            host: "example.org".into(),
+                        },
+                        attended && asks_permission,
+                    ),
+                ] {
+                    let case =
+                        format!("{preset:?}, skipping {skip_permissions}, {attended}: {subject:?}");
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let mut scope = TurnApprovalScope::for_preset(
+                        Vec::new(),
+                        preset,
+                        skip_permissions,
+                        attended,
+                    );
+                    let result = agent
+                        .dispatch_tool_call(
+                            &ToolCall {
+                                call_id: "ask".into(),
+                                name: "asks_the_person".into(),
+                                arguments: serde_json::to_value(&subject).expect("subject"),
+                            },
+                            &execution,
+                            &[],
+                            &tx,
+                            &tokio_util::sync::CancellationToken::new(),
+                            &mut scope,
+                            None,
+                            &swage_tool::admission::Admission::default(),
+                        )
+                        .await
+                        .expect("dispatch settles");
+                    let mut asked = false;
+                    while let Ok(event) = rx.try_recv() {
+                        asked |= matches!(event, AgentEvent::ApprovalRequired { .. });
+                    }
+                    assert_eq!(asked, expected, "{case}: {}", result.content);
+                    assert_eq!(!result.is_error, expected, "{case}: {}", result.content);
+                }
+            }
+        }
     }
 
     /// A call a hook rewrote into a gated tool, which once approved asks

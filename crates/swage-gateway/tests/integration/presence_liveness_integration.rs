@@ -220,6 +220,7 @@ async fn presence_reads_a_device_from_its_dialled_connection_and_nothing_else() 
             metadata: None,
             value: Some("device-a-token".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .unwrap()

@@ -732,6 +732,29 @@ pub fn validate_resolved_catalog_references(
         }
     }
 
+    // Only an `openai` provider leaves which API it is spoken to in open.
+    let mut api_providers = config
+        .providers
+        .entries
+        .iter()
+        .filter(|(_, provider)| {
+            provider.api.is_some() && provider.protocol != crate::Protocol::OpenAi
+        })
+        .collect::<Vec<_>>();
+    api_providers.sort_by_key(|(provider_id, _)| *provider_id);
+    for (provider_id, _) in api_providers {
+        problems.push(make_problem(
+            file_path,
+            Some(format!("providers.entries.{provider_id}.api")),
+            ConfigProblemKind::SemanticError {
+                message: format!(
+                    "provider '{provider_id}' sets which of OpenAI's APIs to use, which only a \
+                     provider with the protocol 'openai' takes; remove the setting"
+                ),
+            },
+        ));
+    }
+
     // The gateway runs one Codex, on one sign-in, for every Codex provider.
     let mut codex_providers = config
         .providers
@@ -772,11 +795,13 @@ pub fn validate_resolved_catalog_references(
                 },
             ));
         }
-        let protocol = config
-            .providers
-            .entries
-            .get(&model.provider_id)
-            .map(|provider| &provider.protocol);
+        // What asking a model finds changes without the owner, as a listing
+        // does, so a row is judged by the API the owner set for its
+        // provider, and where that is left to be found, by what either API
+        // could carry.
+        let provider = config.providers.entries.get(&model.provider_id);
+        let protocol = provider.map(crate::ProviderEndpointConfig::protocol_by_hand);
+        let protocol = protocol.as_ref();
         if let Some(protocol) = protocol
             && model.capabilities.reasoning_replay.is_some()
             && !protocol.supports_reasoning_replay()
@@ -794,13 +819,14 @@ pub fn validate_resolved_catalog_references(
         if let Some(protocol) = protocol
             && model.capabilities.short_replies == Some(true)
             && !protocol.carries_short_replies()
+            && !provider.is_some_and(crate::ProviderEndpointConfig::asks_which_api)
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.capabilities.short_replies")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' asks for short replies, but only an OpenAI Responses provider (openai-responses) carries a reply-length preference; remove the setting"
+                        "model '{model_id}' asks for short replies, but only the OpenAI Responses API carries a reply-length preference; remove the setting"
                     ),
                 },
             ));
@@ -825,7 +851,7 @@ pub fn validate_resolved_catalog_references(
                     "model '{model_id}' names effort request fields that cannot be honoured: {message}"
                 )),
                 (Some(protocol), Ok(())) if !protocol.carries_effort_parameters() => Some(format!(
-                    "model '{model_id}' names the request fields its effort goes in, but only a Chat Completions provider (openai or openrouter) puts effort in fields a model names; remove the setting"
+                    "model '{model_id}' names the request fields its effort goes in, but only Chat Completions (an openai or openrouter provider) puts effort in fields a model names; remove the setting"
                 )),
                 _ => None,
             };
@@ -865,14 +891,16 @@ pub fn validate_resolved_catalog_references(
         // then sent as none, as the turn's record says, and Settings shows
         // it unavailable.
         if let (Some(protocol), Some(level)) = (protocol, model.default_effort)
-            && model.owner_effort(protocol) == Some(swage_core::EffortCapability::None)
+            && let Some(control) = model.owner_effort(protocol)
+            && control.validate().is_ok()
+            && swage_core::served_effort_level(level, &control).is_none()
         {
             problems.push(make_problem(
                 file_path,
                 Some(format!("models.entries.{model_id}.default_effort")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "model '{model_id}' sets a default effort of {level}, but its own effort setting gives it no effort control its provider's requests carry, so no request to it would carry one; remove the default effort or change the effort setting"
+                        "model '{model_id}' sets a default effort of {level}, but its own effort setting means no request would carry that default; remove the default effort or change the effort setting"
                     ),
                 },
             ));
@@ -2802,19 +2830,23 @@ message_ttl_secs = 86400
     #[test]
     fn short_replies_are_refused_where_the_provider_carries_no_reply_length() {
         let mut config = ResolvedConfig::default();
-        for (provider_id, protocol) in [
-            ("chat", crate::Protocol::OpenAi),
-            ("responses", crate::Protocol::OpenAiResponses),
+        let chat = Some(crate::OpenAiApi::ChatCompletions);
+        for (provider_id, protocol, api) in [
+            ("asked", crate::Protocol::OpenAi, None),
+            ("chat", crate::Protocol::OpenAi, chat),
+            ("responses", crate::Protocol::OpenAiResponses, None),
         ] {
             config.providers.entries.insert(
                 provider_id.into(),
                 crate::ProviderEndpointConfig {
                     protocol,
+                    api,
                     ..Default::default()
                 },
             );
         }
         for (id, provider_id, short_replies) in [
+            ("asked-short", "asked", Some(true)),
             ("chat-short", "chat", Some(true)),
             ("chat-long", "chat", Some(false)),
             ("responses-short", "responses", Some(true)),
@@ -2838,6 +2870,31 @@ message_ttl_secs = 86400
             ["models.entries.chat-short.capabilities.short_replies"],
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn only_an_openai_provider_sets_which_of_openais_apis_to_use() {
+        let mut config = ResolvedConfig::default();
+        for (provider_id, protocol) in [
+            ("openai", crate::Protocol::OpenAi),
+            ("claude", crate::Protocol::Anthropic),
+        ] {
+            config.providers.entries.insert(
+                provider_id.into(),
+                crate::ProviderEndpointConfig {
+                    protocol,
+                    api: Some(crate::OpenAiApi::Responses),
+                    ..Default::default()
+                },
+            );
+        }
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .filter(|field| field.rsplit('.').next() == Some("api"))
+            .collect();
+        assert_eq!(fields, ["providers.entries.claude.api"], "{problems:?}");
     }
 
     #[test]
@@ -2981,6 +3038,7 @@ offered = false
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    several_tool_calls: None,
                     short_replies: None,
                     effort_change_costs_cache: None,
                 },
@@ -3228,6 +3286,40 @@ offered = false
     }
 
     #[test]
+    fn a_saved_google_default_remains_readable_when_only_zero_was_declared() {
+        use swage_core::{Effort, EffortCapability};
+        let problems = problems_for_default_effort(
+            crate::Protocol::Google,
+            "gemini-2.5-flash",
+            Effort::Minimal,
+            Some(EffortCapability::Budget {
+                min_tokens: 0,
+                max_tokens: 0,
+                can_disable: false,
+            }),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn off_only_accepts_only_an_off_default() {
+        use swage_core::{Effort, EffortCapability};
+        for level in Effort::ALL {
+            let problems = problems_for_default_effort(
+                crate::Protocol::Anthropic,
+                "model",
+                level,
+                Some(EffortCapability::OffOnly),
+            );
+            assert_eq!(
+                problems.is_empty(),
+                level == Effort::Off,
+                "{level}: {problems:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_default_effort_the_rows_own_effort_setting_contradicts_is_refused() {
         use swage_protocol::client::settings::{Effort, EffortCapability};
         let problems = problems_for_default_effort(
@@ -3394,6 +3486,20 @@ offered = false
             "{problems:?}"
         );
     }
+    #[test]
+    fn an_old_server_that_names_no_server_is_refused() {
+        let named = "[connections]\nold_servers = ['printer.example', 'printer.example:8443']";
+        assert!(validate_toml_string(named, &path("config.toml")).is_empty());
+        let unnamed = "[connections]\nold_servers = ['http://printer.example']";
+        let problems = validate_toml_string(unnamed, &path("config.toml"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.field_path.as_deref() == Some("connections.old_servers")),
+            "{problems:?}"
+        );
+    }
+
     #[test]
     fn image_scheme_settings_refuse_bad_shapes_and_scheme_forms() {
         for body in [

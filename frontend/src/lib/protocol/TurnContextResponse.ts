@@ -12,4 +12,19 @@ running: boolean,
  * Whether the turn's commands ran sandboxed, as the turn recorded when
  * its tools were set up; absent until then.
  */
-execution_isolation?: TurnIsolationView | null, };
+execution_isolation?: TurnIsolationView | null,
+/**
+ * What the turn cost in microcents, its hooks included; absent until
+ * that has settled, and where any call of it has no known price.
+ */
+cost_microcents?: number | null,
+/**
+ * What is known of the settled cost, which came to at least this; absent
+ * where nothing is.
+ */
+known_cost_microcents?: number | null,
+/**
+ * More may yet be charged to the turn, so its cost is still to come. A
+ * turn that has ended can still be waiting for the calls of its hooks.
+ */
+cost_pending: boolean, };

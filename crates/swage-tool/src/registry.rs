@@ -55,11 +55,13 @@ const PROTECTED_NAMES: &[&str] = &[
     "browser_navigate",
     "browser_snapshot",
     "browser_act",
+    "browser_hand_over",
     "python_execute",
     "workspace",
     "delegate",
     "wake_me_later",
     "model_list",
+    "login",
     "plugin_package",
 ];
 

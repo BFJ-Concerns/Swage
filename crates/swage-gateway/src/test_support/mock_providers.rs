@@ -20,6 +20,7 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
         StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 2)),
@@ -44,6 +45,7 @@ pub(crate) struct MockProvider {
     /// When set, plain completions (the summarising calls compaction and
     /// succession make) fail; streaming turns are unaffected.
     completion_fails: bool,
+    completion_text: String,
 }
 
 impl MockProvider {
@@ -51,14 +53,20 @@ impl MockProvider {
         Self {
             chunks: std::sync::Mutex::new(chunks),
             completion_fails: false,
+            completion_text: "Compacted history".into(),
         }
     }
 
     pub(crate) fn with_failing_completions(chunks: Vec<StreamChunk>) -> Self {
         Self {
-            chunks: std::sync::Mutex::new(chunks),
             completion_fails: true,
+            ..Self::new(chunks)
         }
+    }
+
+    pub(crate) fn with_completion_text(mut self, text: &str) -> Self {
+        text.clone_into(&mut self.completion_text);
+        self
     }
 }
 
@@ -79,14 +87,13 @@ impl LlmProvider for MockProvider {
             });
         }
         Ok(CompletionResponse {
-            content: "Compacted history".to_string(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            content: self.completion_text.clone(),
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -456,7 +463,8 @@ pub(crate) async fn spawn_answering_capture_endpoint(
 }
 
 /// Serves `{route}` on a fresh local port, recording each request body and
-/// answering with a non-retriable rejection so the turn settles at once.
+/// answering that the model is missing so neither a retry nor a change to
+/// the message layout can make the request succeed.
 pub(crate) async fn spawn_rejecting_capture_endpoint(
     route: &'static str,
 ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
@@ -470,7 +478,7 @@ pub(crate) async fn spawn_rejecting_capture_endpoint(
             let captured = Arc::clone(&captured);
             async move {
                 captured.lock().unwrap().push(body);
-                (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+                (StatusCode::NOT_FOUND, "model not found")
             }
         }),
     );
@@ -484,4 +492,24 @@ pub(crate) async fn spawn_rejecting_capture_endpoint(
             .expect("serve capture endpoint");
     });
     (format!("http://{addr}/v1"), bodies)
+}
+
+/// The origins of an endpoint and the address it redirects requests to.
+/// Hold the latter port open without listening so it refuses connections.
+pub(crate) async fn spawn_redirect_to_closed_port() -> (String, String) {
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let next = format!("http://{}", refusing.local_addr().unwrap());
+    let location = format!("{next}/private?token=hidden");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .fallback(move || async move { axum::response::Redirect::temporary(&location) });
+    tokio::spawn(async move {
+        let _reserved = refusing;
+        axum::serve(listener, app).await.unwrap();
+    });
+    (origin, next)
 }

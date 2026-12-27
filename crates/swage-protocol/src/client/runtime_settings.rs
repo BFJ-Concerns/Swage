@@ -88,6 +88,19 @@ macro_rules! runtime_settings {
             pub fn resolve(self) -> RuntimeSettings {
                 RuntimeSettings { $($table: self.$table.unwrap_or_default().resolve(),)+ }
             }
+
+            /// Write into this file's tables the change of the running
+            /// settings from `before` to `after`: each setting the two hold
+            /// differently, and no other. What the file says of any other
+            /// setting stays as it is, a value written there by hand and
+            /// not yet loaded included.
+            pub fn write_changes(&mut self, before: &RuntimeSettings, after: &RuntimeSettings) {
+                $(if before.$table != after.$table {
+                    self.$table
+                        .get_or_insert_with(Default::default)
+                        .write_changes(&before.$table, &after.$table);
+                })+
+            }
         }
 
         impl RuntimeSettings {
@@ -147,13 +160,6 @@ macro_rules! runtime_settings {
                         format!("{}.{}: {}", stringify!($table), problem.field, problem.message)));
                 })*
                 problems
-            }
-
-            pub fn write_to(&self, file: &mut PartialRuntimeSettings) {
-                $(if let Some(value) = &self.$table {
-                    let layer = file.$table.get_or_insert_with(Default::default);
-                    GeneralSettingsSave::<$section>::write_to(value.clone(), layer);
-                })*
             }
 
             pub fn apply(self, running: &mut RuntimeSettings) {
@@ -274,6 +280,42 @@ pub fn is_uri_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// A server as [`ConnectionsConfig::old_servers`] names one: a host name or
+/// address, with its port where that is not 443. An `https://` before it and a
+/// `/` after it are passed over, so the start of an address can be pasted. The
+/// browser checks each entry against this pattern; [`old_server`] is the rule
+/// for the gateway, which also refuses a port no server can have.
+pub const OLD_SERVER_PATTERN: &str =
+    r"^(https://)?([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$";
+
+/// The host and port `entry` names, where it is one
+/// [`OLD_SERVER_PATTERN`] describes.
+pub fn old_server(entry: &str) -> Option<(&str, u16)> {
+    const HTTPS_PORT: u16 = 443;
+    let entry = entry.strip_prefix("https://").unwrap_or(entry);
+    let entry = entry.strip_suffix('/').unwrap_or(entry);
+    let (host, port, allowed): (_, _, fn(u8) -> bool) =
+        if let Some(address) = entry.strip_prefix('[') {
+            let (host, port) = address.split_once(']')?;
+            (host, port, |byte| {
+                byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.')
+            })
+        } else {
+            let (host, port) = entry.split_at(entry.find(':').unwrap_or(entry.len()));
+            (host, port, |byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+            })
+        };
+    let port = match port.strip_prefix(':') {
+        None if port.is_empty() => HTTPS_PORT,
+        Some(port) if port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            port.parse().ok().filter(|port| *port != 0)?
+        }
+        _ => return None,
+    };
+    (!host.is_empty() && host.bytes().all(allowed)).then_some((host, port))
 }
 
 /// A compaction threshold is one table (`{ messages = N }` or
@@ -490,6 +532,39 @@ impl CachedInput {
 }
 
 impl PricingConfig {
+    /// Price only when every possible split of the reported input
+    /// between ordinary, read, short and long tokens costs the same.
+    pub fn reported_cost(&self, model: &str, usage: &crate::provider::TokenUsage) -> Option<i64> {
+        let prices = self.models.get(model)?;
+        let input = usage.input_tokens?;
+        let output = usage.output_tokens?;
+        let ordinary = prices.input_price_per_mtok;
+        let read = prices.cache_read_price_per_mtok.unwrap_or(ordinary);
+        let write = prices.cache_write_price_per_mtok.unwrap_or(ordinary);
+        let long = prices.cache_write_long_price_per_mtok.unwrap_or(write);
+
+        // Even without a total write count, each reported long write
+        // accounts for one written token.
+        let mut cached = CachedInput::of(usage);
+        if usage.cache_write_input_tokens.is_none() {
+            cached.written = cached.written_for_longer;
+        }
+        let remaining = input
+            .checked_sub(cached.read)?
+            .checked_sub(cached.written)?;
+        if cached.written_for_longer > cached.written
+            || (remaining > 0 && usage.cache_read_input_tokens.is_none() && read != ordinary)
+            || (remaining > 0 && usage.cache_write_input_tokens.is_none() && write != ordinary)
+            || (usage.cache_write_long_input_tokens.is_none()
+                && long != write
+                && (cached.written > 0
+                    || (remaining > 0 && usage.cache_write_input_tokens.is_none())))
+        {
+            return None;
+        }
+        self.compute_cost_with_cache(model, input, output, cached)
+    }
+
     /// The cost of a call in microcents, none of its input cached, or
     /// `None` for a model with no price.
     pub fn compute_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<i64> {
@@ -536,10 +611,11 @@ runtime_settings! {
     /// not cover — alone in an unattended turn, and first in an attended one,
     /// where the person takes the cases it is not sure of.
     section judge in "automation" as JudgeConfig / PartialJudgeConfig {
-        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Name a model from the catalogue; leave empty for no judge, and such requests are refused.
+        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.
         model: String = String::new() => {
             label: "Judge model",
             levels: [Global],
+            offers: OfferedModel,
             input_label: "Judge model",
         },
     }
@@ -564,11 +640,12 @@ runtime_settings! {
 
     /// Admission policy for image references submitted with a turn.
     section attachments in "automation" as AttachmentsConfig / PartialAttachmentsConfig {
-        /// Allowed URI schemes, one per line without a colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
+        /// The URI schemes an image reference may arrive under, each without its colon. Defaults: https and data. Saved changes apply to new turns; provider restrictions still apply.
         #[schemars(length(min = 1), inner(regex(pattern = ACCEPTED_SCHEME_PATTERN)))]
         accepted_schemes: Vec<String> = vec!["https".into(), "data".into()] => {
             label: "Image reference schemes",
             levels: [Global, Topic, Agent],
+            offers: ImageReferenceScheme,
             input_label: "Accepted image reference schemes",
             item_rule: "a letter followed by letters, digits, +, - or . (without a colon)",
         },
@@ -592,6 +669,76 @@ runtime_settings! {
         problems
     }
 
+    /// A password store of the person's own that keeps the logins they store
+    /// from then on, in place of Swage's. The gateway runs these commands on
+    /// its host as the person, each with the id of the store's entry in
+    /// `SWAGE_LOGIN_ID` and the login's name in `SWAGE_LOGIN_NAME`. A login
+    /// that is replaced gets a new entry, with an id of its own.
+    section logins in "automation" as LoginsConfig / PartialLoginsConfig {
+        /// A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        save_command: String = String::new() => {
+            label: "Command that saves a login",
+            levels: [Global],
+            input_label: "Save a login with",
+        },
+        /// A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        read_command: String = String::new() => {
+            label: "Command that reads a login",
+            levels: [Global],
+            input_label: "Read a login with",
+        },
+        /// A shell command that removes the entry SWAGE_LOGIN_ID identifies from your own password store.
+        #[schemars(extend("x-settings-host-reach" = true))]
+        remove_command: String = String::new() => {
+            label: "Command that removes a login",
+            levels: [Global],
+            input_label: "Remove a login with",
+        },
+    }
+    problems(section) {
+        let commands = [
+            ("save_command", &section.save_command),
+            ("read_command", &section.read_command),
+            ("remove_command", &section.remove_command),
+        ];
+        if commands.iter().all(|(_, command)| command.trim().is_empty()) {
+            return Vec::new();
+        }
+        commands
+            .into_iter()
+            .filter(|(_, command)| command.trim().is_empty())
+            .map(|(field, _)| SettingsProblem {
+                field: field.into(),
+                message: "your own password store needs all three commands, to save, read and remove a login; leave all three empty to have Swage keep logins".into(),
+            })
+            .collect()
+    }
+
+    /// The connections Swage opens to other servers.
+    section connections in "automation" as ConnectionsConfig / PartialConnectionsConfig {
+        /// Servers to connect to even though their encryption is too old for any current operating system, one per line, such as printer.example or printer.example:8443. Most old servers, including those with only TLS 1.0 or 1.1, need no line here: add one when an error says that Swage refused it as too old. Someone on the network between could read or change what is sent to a server named here, passwords and keys included. A server's certificate is still checked. Remove a line to stop connecting to that server.
+        #[schemars(inner(regex(pattern = OLD_SERVER_PATTERN)))]
+        old_servers: Vec<String> = Vec::new() => {
+            label: "Old servers",
+            levels: [Global],
+            input_label: "Old servers",
+            item_rule: "a server's name or address, with a colon and its port where that is not 443",
+        },
+    }
+    problems(section) {
+        section
+            .old_servers
+            .iter()
+            .filter(|entry| old_server(entry).is_none())
+            .map(|entry| SettingsProblem {
+                field: "old_servers".into(),
+                message: format!("`{entry}` names no server: use its name or address, with a colon and its port where that is not 443, such as printer.example:8443"),
+            })
+            .collect()
+    }
+
     /// Model routes for voice, served by the voice provider's endpoint. An
     /// unset id leaves that capability unavailable; voice never falls back to
     /// the default chat model.
@@ -602,18 +749,21 @@ runtime_settings! {
         provider: Option<String> = None => {
             label: "Voice provider",
             levels: [Global],
+            offers: VoiceProvider,
             input_label: "Voice provider",
         },
         /// Model id sent with speech-to-text requests, such as whisper-1.
         transcription_model: Option<String> = None => {
             label: "Transcription model",
             levels: [Global],
+            offers: VoiceModel,
             input_label: "Transcription model",
         },
         /// Model id sent with text-to-speech requests, such as tts-1.
         speech_model: Option<String> = None => {
             label: "Speech model",
             levels: [Global],
+            offers: VoiceModel,
             input_label: "Speech model",
         },
     }
@@ -656,6 +806,7 @@ runtime_settings! {
         assembly: String = "default".into() => {
             label: "Context assembly",
             levels: [Global, Topic, Agent],
+            offers: ContextAssembly,
             input_label: "Context assembly",
         },
         /// Named context assemblies registered as hidden alternatives to the
@@ -920,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_reaching_the_host_are_the_browser_and_the_interpreter() {
+    fn the_settings_reaching_the_host_are_the_programs_the_gateway_runs_and_the_browsers_hosts() {
         let path = |path: &[&str]| {
             path.iter()
                 .map(|part| (*part).to_owned())
@@ -929,10 +1080,39 @@ mod tests {
         assert_eq!(
             super::host_reach_fields(),
             [
+                path(&["logins", "read_command"]),
+                path(&["logins", "remove_command"]),
+                path(&["logins", "save_command"]),
                 path(&["tools", "browser", "allow_hosts"]),
                 path(&["tools", "browser", "binary_path"]),
                 path(&["tools", "python_execute", "runtime_path"]),
             ]
+        );
+    }
+
+    #[test]
+    fn a_password_store_needs_all_its_commands_or_none() {
+        use super::{LoginsConfig, RuntimeSettings};
+
+        let problems = |save: &str, read: &str, remove: &str| {
+            RuntimeSettings {
+                logins: LoginsConfig {
+                    save_command: save.into(),
+                    read_command: read.into(),
+                    remove_command: remove.into(),
+                },
+                ..RuntimeSettings::default()
+            }
+            .problems()
+            .into_iter()
+            .map(|problem| problem.field)
+            .collect::<Vec<_>>()
+        };
+        assert!(problems("", " ", "").is_empty());
+        assert!(problems("save", "read", "remove").is_empty());
+        assert_eq!(
+            problems("save", "", " "),
+            ["logins.read_command", "logins.remove_command"]
         );
     }
 
@@ -946,6 +1126,38 @@ mod tests {
                 "base_url".to_owned()
             ]]
         );
+    }
+
+    #[test]
+    fn an_old_server_is_a_host_with_its_port() {
+        for (entry, server) in [
+            ("printer.example", ("printer.example", 443)),
+            ("printer.example:8443", ("printer.example", 8443)),
+            ("https://printer.example:8443/", ("printer.example", 8443)),
+            ("192.168.1.9", ("192.168.1.9", 443)),
+            ("[fd00::9]", ("fd00::9", 443)),
+            ("[fd00::9]:8443", ("fd00::9", 8443)),
+        ] {
+            assert_eq!(super::old_server(entry), Some(server), "{entry}");
+        }
+        for entry in [
+            "",
+            "https://",
+            "http://printer.example",
+            "printer.example:",
+            "printer.example:0",
+            "printer.example:65536",
+            "printer.example:+80",
+            "printer.example/admin",
+            "someone@printer.example",
+            "printer example",
+            "*.example",
+            "fd00::9",
+            "[printer.example]",
+            "[fd00::9]8443",
+        ] {
+            assert_eq!(super::old_server(entry), None, "{entry}");
+        }
     }
 
     #[test]
@@ -984,15 +1196,104 @@ mod tests {
 
         let mut file: PartialRuntimeSettings =
             serde_json::from_value(json!({"tools": {"require_approval": ["file_write"]}})).unwrap();
-        request.runtime.write_to(&mut file);
-        let mut running = RuntimeSettings::default();
-        running.tools.permissions.require_approval.clear();
+        let before = RuntimeSettings::default();
+        let mut running = before.clone();
         request.runtime.apply(&mut running);
+        file.write_changes(&before, &running);
         let written = serde_json::to_value(&file).unwrap();
         assert_eq!(written["tools"]["require_approval"], json!(["file_write"]));
         assert_eq!(written["tools"]["deny"], json!(["shell"]));
         assert!(running.tools.permissions.require_approval.is_empty());
         assert_eq!(running.tools.permissions.deny, ["shell"]);
         assert_eq!(running.tools.permissions.bundles["mine"], ["file_read"]);
+    }
+
+    /// The file takes the settings a save changed and no other: a value
+    /// written there by hand and not yet loaded stays, in the changed
+    /// section and in a table within it.
+    #[test]
+    fn a_save_writes_the_settings_it_changed_and_leaves_the_file_its_others() {
+        use super::{PartialRuntimeSettings, RuntimeSettings};
+
+        let before = RuntimeSettings::default();
+        let mut after = before.clone();
+        after.tools.shell_timeout_secs = 45;
+        after.tools.browser.page_idle_secs = 30;
+        after.hitl.timeout = Some(600);
+        let mut file: PartialRuntimeSettings = serde_json::from_value(json!({
+            "tools": {
+                "max_output_bytes": 5000,
+                "browser": {"process_idle_secs": 20},
+                "deny": ["shell"],
+            },
+            "memory": {"curator": false},
+        }))
+        .unwrap();
+        file.write_changes(&before, &after);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            written["tools"],
+            json!({
+                "shell_timeout_secs": 45,
+                "max_output_bytes": 5000,
+                "browser": {"page_idle_secs": 30, "process_idle_secs": 20},
+                "deny": ["shell"],
+            })
+        );
+        assert_eq!(written["memory"], json!({"curator": false}));
+        assert_eq!(written["hitl"], json!({"timeout": 600}));
+        assert_eq!(
+            written["sessions"],
+            json!(null),
+            "an unchanged section is not written"
+        );
+
+        // A setting cleared is cleared in the file, and one put back as it
+        // ran before is written as that.
+        let cleared = before.clone();
+        file.write_changes(&after, &cleared);
+        let written = serde_json::to_value(&file).unwrap();
+        assert_eq!(written["hitl"], json!({"timeout": null}));
+        assert_eq!(written["tools"]["shell_timeout_secs"], json!(300));
+        assert_eq!(written["tools"]["max_output_bytes"], json!(5000));
+        assert_eq!(file.resolve().hitl.timeout, None);
+    }
+
+    /// Named entries: a file that names its own keeps each the save left
+    /// alone, and a file that names none takes the whole, since one entry
+    /// written there would stand in place of every default.
+    #[test]
+    fn a_changed_entry_is_written_beside_the_entries_the_file_names() {
+        use super::{PartialRuntimeSettings, RuntimeSettings};
+
+        let before = RuntimeSettings::default();
+        let mut after = before.clone();
+        after
+            .tools
+            .permissions
+            .bundles
+            .insert("mine".into(), vec!["file_read".into()]);
+        after.tools.permissions.bundles.remove("scheduling");
+
+        let mut silent = PartialRuntimeSettings::default();
+        silent.write_changes(&before, &after);
+        assert_eq!(
+            silent.resolve().tools.permissions.bundles,
+            after.tools.permissions.bundles
+        );
+
+        let mut naming: PartialRuntimeSettings = serde_json::from_value(json!({
+            "tools": {"bundles": {
+                "scheduling": ["schedule"], "by_hand": ["shell"], "browsing": ["browser_navigate"],
+            }},
+        }))
+        .unwrap();
+        naming.write_changes(&before, &after);
+        assert_eq!(
+            serde_json::to_value(&naming).unwrap()["tools"]["bundles"],
+            json!({
+                "by_hand": ["shell"], "browsing": ["browser_navigate"], "mine": ["file_read"],
+            })
+        );
     }
 }

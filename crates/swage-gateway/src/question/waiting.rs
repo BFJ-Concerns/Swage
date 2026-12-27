@@ -17,7 +17,9 @@
 //! a yes starts the work again with a message in the conversation, which says
 //! what was allowed and which call to repeat, and a no is told there and
 //! starts nothing. Storing an answer leaves that due, so it is done once,
-//! whoever settled the question and wherever the gateway stopped.
+//! whoever settled the question and wherever the gateway stopped. How the work
+//! goes on is `crate::resumption`'s, as it is for whatever else work leaves
+//! with the person.
 //!
 //! A question refused, or ended with no answer, can be allowed later: that is
 //! the same yes, given while nothing waits.
@@ -32,48 +34,15 @@ use swage_protocol::client::question::{
 };
 use swage_storage::model::{SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin, NewApprovalRequest};
-use swage_storage::{SessionOrigin, Storage, Thread, ThreadState};
-use swage_tool::question::{QuestionError, ToolQuestion};
+use swage_storage::{PendingChannelOrigin, Storage};
+use swage_tool::question::{QuestionError, TakenYes, ToolQuestion};
 use uuid::Uuid;
 
 use super::{deadline, question_place};
 use crate::error::ApiError;
+use crate::resumption::conversation_of;
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
-
-/// The conversation a question asked in `session_id` belongs to once nothing
-/// waits on it: the nearest one that can be taken up again. A helper's work
-/// ends with the work it was handed, so its question is the one's that handed
-/// it on.
-pub(crate) async fn conversation_of(
-    state: &AppState,
-    session_id: Uuid,
-) -> Result<Uuid, GatewayError> {
-    let mut current = session_id;
-    // As deep as a worker's helper of a worker goes, and past any cycle.
-    for _ in 0..16 {
-        let Some(session) = state.storage.get_session(current).await? else {
-            break;
-        };
-        let above = match session.origin {
-            SessionOrigin::Delegation { parent_session_id } => Some(parent_session_id),
-            SessionOrigin::WorkflowWorker { run_id } => {
-                match state.storage.get_workflow_run(run_id).await? {
-                    Some(run) => crate::workflow::originating_run(state, &run)
-                        .await?
-                        .and_then(|run| run.dispatching_session_id),
-                    None => None,
-                }
-            }
-            _ => None,
-        };
-        match above {
-            Some(above) if state.storage.get_session(above).await?.is_some() => current = above,
-            _ => break,
-        }
-    }
-    Ok(current)
-}
 
 /// The event that puts `question` before the person, wherever a view of its
 /// conversation is open.
@@ -105,47 +74,9 @@ pub(crate) async fn put(state: &AppState, question: &ApprovalRequest) {
     super::chats::tell(state, question).await;
 }
 
-/// The thread of `conversation` that the work `question` came from is in: the
-/// main one where the question names no turn of it, or where the thread takes
-/// no further turns.
-///
-/// Work the conversation handed on runs in sessions of its own, so its turns
-/// are followed up to the one that handed it on.
-pub(crate) async fn thread_of(
-    state: &AppState,
-    conversation: Uuid,
-    question: &ApprovalRequest,
-) -> Result<Thread, GatewayError> {
-    let storage = state.storage.as_ref();
-    if let Some((_, thread)) = asked_by(state, conversation, question).await?
-        && thread.state != ThreadState::Abandoned
-    {
-        return Ok(thread);
-    }
-    crate::thread_selection::resolve_thread_for_session(storage, conversation, None).await
-}
-
-/// The turn of `conversation` that the work `question` came from is part of,
-/// and its thread. `None` where the question names no turn, or a turn on the
-/// way up to it is gone.
-async fn asked_by(
-    state: &AppState,
-    conversation: Uuid,
-    question: &ApprovalRequest,
-) -> Result<Option<(Uuid, Thread)>, GatewayError> {
-    let storage = state.storage.as_ref();
-    let threads = storage.list_by_session(conversation).await?;
-    let mut asking = question.place.as_ref().and_then(|place| place.turn_id);
-    while let Some(turn_id) = asking {
-        let Some(turn) = storage.get_turn(turn_id).await? else {
-            return Ok(None);
-        };
-        if let Some(thread) = threads.iter().find(|thread| thread.id == turn.thread_id) {
-            return Ok(Some((turn_id, thread.clone())));
-        }
-        asking = turn.parent_turn_id;
-    }
-    Ok(None)
+/// The turn `question` was asked in, where it is known.
+pub(crate) fn asked_in(question: &ApprovalRequest) -> Option<Uuid> {
+    question.place.as_ref().and_then(|place| place.turn_id)
 }
 
 /// Leave `question`, asked by `agent_id` in `turn_id`, at work in
@@ -161,6 +92,10 @@ pub(crate) async fn leave(
     turn_id: Option<Uuid>,
     question: ToolQuestion,
 ) -> Result<QuestionError, GatewayError> {
+    // It needs the person at the agent's page while the agent waits.
+    if matches!(question.subject, QuestionSubject::SignIn { .. }) {
+        return Ok(QuestionError::Unavailable);
+    }
     let conversation = conversation_of(state, session_id).await?;
     let place = QuestionPlace {
         agent_id: Some(agent_id.to_owned()),
@@ -248,12 +183,15 @@ fn takes_in(named: &QuestionSubject, asked: &QuestionSubject) -> bool {
 }
 
 /// Whether a question can go on waiting once its turn does not. What a hook
-/// asked is the hook's to ask again, and running without the sandbox is
-/// settled for the turn that starts.
+/// asked is the hook's to ask again, running without the sandbox is settled
+/// for the turn that starts, and a page to be used is the turn's own.
 fn outlives_its_turn(question: &ApprovalRequest) -> bool {
     question.owner.turn_id().is_some()
         && question.hook_name.is_none()
-        && question.subject != QuestionSubject::Unsandboxed
+        && !matches!(
+            question.subject,
+            QuestionSubject::Unsandboxed | QuestionSubject::SignIn { .. }
+        )
 }
 
 /// Let the turn that waits in `session_id` go on without its answer, since
@@ -317,20 +255,25 @@ async fn asked_from(state: &AppState, session_id: Uuid) -> Result<Vec<Uuid>, Gat
 }
 
 /// Use, once, a yes the person gave to `asked` in this work's conversation
-/// while nothing was waiting on it, and return the question it was given to.
+/// while nothing was waiting on it. A login marked to wait since the yes has
+/// ended it (`times_marked`), so the marks are read before it is taken.
 pub(crate) async fn use_answer(
     state: &AppState,
     session_id: Uuid,
     turn_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<(String, serde_json::Value)>,
-) -> Result<Option<Uuid>, GatewayError> {
+) -> Result<Option<TakenYes>, GatewayError> {
     let sessions = asked_from(state, session_id).await?;
+    let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
         .use_answer(sessions, turn_id, asked.clone(), call)
         .await?
-        .map(|answered| answered.id))
+        .map(|answered| TakenYes {
+            id: answered.id,
+            login_marks,
+        }))
 }
 
 /// Whether the person has `asked`, raised by `call` in this work's
@@ -368,6 +311,7 @@ pub(crate) fn allowable_after_all(question: &ApprovalRequest) -> bool {
         && !matches!(
             question.subject,
             QuestionSubject::Unsandboxed
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unrestricted
                 | QuestionSubject::KeepChange { .. }
         )
@@ -391,6 +335,9 @@ pub(crate) async fn decide(
         .session_id
         .ok_or_else(|| ApiError::not_found("question owner", question.id))?;
     let conversation = conversation_of(state, asked_in).await?;
+    if approved {
+        super::login_at_answer(state, &question.subject).await?;
+    }
     let remember = if approved {
         super::answers_to_remember(state, question, decision.scope).await?
     } else {
@@ -547,32 +494,6 @@ async fn follow(state: &AppState, id: Uuid) -> Result<(), GatewayError> {
     Ok(())
 }
 
-/// Whether the work has been handed `content` since `question` was settled:
-/// said in its thread, or waiting for the thread's next turn. A gateway may
-/// stop between saying it and noting that it was said.
-async fn told_already(
-    state: &AppState,
-    conversation: Uuid,
-    thread: &Thread,
-    question: &ApprovalRequest,
-    content: &str,
-) -> Result<bool, GatewayError> {
-    let waiting = state.storage.list_queued_turn_inputs(conversation).await?;
-    if waiting
-        .iter()
-        .any(|input| input.thread_id == thread.id && input.content == content)
-    {
-        return Ok(true);
-    }
-    let said = state.storage.list_messages_by_thread(thread.id).await?;
-    Ok(said.iter().any(|message| {
-        question
-            .decided_at
-            .is_none_or(|settled| message.created_at >= settled)
-            && message.content == content
-    }))
-}
-
 /// Start the work again where the question was left, now that it is allowed.
 /// A turn under way takes the message next.
 async fn take_up_again(
@@ -580,62 +501,29 @@ async fn take_up_again(
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
-    let thread = thread_of(state, conversation, question).await?;
-    let message = allowed_message(question, question.allowed_for.unwrap_or_default());
-    if told_already(state, conversation, &thread, question, &message).await? {
-        return Ok(());
-    }
-    let attendance = match state.storage.get_session(conversation).await? {
-        Some(session) if crate::turn::is_person_conversation(&session.origin) => {
-            crate::turn_queue::QueueAttendance::Attended
-        }
-        _ => crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
-    };
-    let delivery_targets = reply_targets(state, conversation, question).await?;
-    // A yes to one question frees the work from nothing else that held it.
-    let behind = match asked_by(state, conversation, question).await? {
-        Some((turn_id, _)) => crate::work_behind::of_turn(state, turn_id).await?,
-        None => crate::work_behind::Behind::NOTHING,
-    };
-    let found_holding = state.turn_ownership.session(conversation).holder().await;
-    crate::turn_queue::queue_input_with_attribution(
+    let schedule = question.place.as_ref().and_then(|place| place.schedule_id);
+    let asked_at = super::chats::chats_for(state, question)
+        .await?
+        .into_iter()
+        .map(|chat| PendingChannelOrigin {
+            integration: chat.integration.as_metadata_value().to_owned(),
+            account: chat.account,
+            conversation: chat.conversation,
+        })
+        .collect();
+    crate::resumption::take_up(
         state,
         conversation,
-        thread.id,
-        crate::turn::TurnInput::text(message).with_origin(MessageOrigin::Platform),
-        None,
-        None,
-        None,
-        Vec::new(),
-        attendance,
-        delivery_targets,
-        found_holding,
-        &behind,
+        crate::resumption::Answered {
+            kind: "approval",
+            id: question.id,
+            asked_in: asked_in(question),
+            schedules: schedule.as_slice(),
+            asked_at,
+            word: &allowed_message(question, question.allowed_for.unwrap_or_default()),
+        },
     )
-    .await?;
-    Ok(())
-}
-
-/// Where the reply of work taken up again goes, beside its conversation: a
-/// schedule's to where the schedule's output goes, and a conversation's to the
-/// chats linked to it.
-async fn reply_targets(
-    state: &AppState,
-    conversation: Uuid,
-    question: &ApprovalRequest,
-) -> Result<Vec<crate::channel_gateway::DeliveryTarget>, GatewayError> {
-    let session = state.storage.get_session(conversation).await?;
-    if session.is_some_and(|session| crate::turn::is_person_conversation(&session.origin)) {
-        return Ok(super::chats::chats_for(state, question)
-            .await?
-            .iter()
-            .map(crate::channel_gateway::ChannelOrigin::home_target)
-            .collect());
-    }
-    match question.place.as_ref().and_then(|place| place.schedule_id) {
-        Some(schedule_id) => crate::schedule::output_targets(state, schedule_id).await,
-        None => Ok(Vec::new()),
-    }
+    .await
 }
 
 /// Say in the conversation that the question was refused, for the next turn
@@ -645,9 +533,16 @@ async fn tell_refused(
     conversation: Uuid,
     question: &ApprovalRequest,
 ) -> Result<(), GatewayError> {
-    let thread = thread_of(state, conversation, question).await?;
+    let thread = crate::resumption::thread_of(state, conversation, asked_in(question)).await?;
     let content = refused_message(question);
-    if told_already(state, conversation, &thread, question, &content).await? {
+    // A gateway may stop between saying it and noting that it was said.
+    let said = state.storage.list_messages_by_thread(thread.id).await?;
+    if said.iter().any(|message| {
+        question
+            .decided_at
+            .is_none_or(|settled| message.created_at >= settled)
+            && message.content == content
+    }) {
         return Ok(());
     }
     crate::service::append_platform_message(

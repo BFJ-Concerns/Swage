@@ -172,8 +172,14 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
         )
     };
     BTreeMap::from([
-        bundle("browsing", &["browser_navigate", "browser_snapshot"]),
+        bundle(
+            "browsing",
+            &["browser_navigate", "browser_snapshot", "browser_hand_over"],
+        ),
         bundle("browser_actions", &["browser_act"]),
+        // Asking for logins and seeing which there are, for an agent allowed
+        // some tools and not all.
+        bundle("logins", &["login"]),
         // The schedule tools as one grantable unit: a user can allow (or deny)
         // an agent's standing-schedule powers without touching the rest of its
         // permissions.
@@ -236,7 +242,7 @@ declare_section! {
     section tools as ToolPermissionConfig / PartialToolPermissionConfig {
         /// Tool names, bundle names, or `*` for every tool.
         allow: Vec<String> = vec!["*".into()],
-        /// Tool names or patterns withheld even when allowed.
+        /// Tool names, bundles or patterns withheld even when allowed.
         deny: Vec<String> = Vec::new(),
         /// Bundle name to the tool names it stands for.
         bundles: BTreeMap<String, Vec<String>> = default_tool_bundles(),

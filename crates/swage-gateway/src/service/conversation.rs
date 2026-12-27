@@ -13,19 +13,19 @@ use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
     model::{
-        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadState,
-        TurnState,
+        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadSnapshot,
+        ThreadState, TurnState,
     },
     store::{Storage, TopicStore},
 };
 
-use swage_protocol::client::conversation::TurnState as WireTurnState;
 pub use swage_protocol::client::conversation::{
     ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
     ConversationResponse, ConversationSummary, ConversationThreadDetail,
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
+use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -55,6 +55,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
         client_id: message.client_id,
@@ -69,6 +70,7 @@ fn message_view_of_parts(
         turn_state,
         parts,
         failure_message: None,
+        provider_failure: None,
         step_failure_notices: Vec::new(),
     })
 }
@@ -330,6 +332,11 @@ fn place_tool_calls(
     }
 }
 
+struct TurnFailure {
+    message: String,
+    provider: Option<swage_protocol::client::conversation::ProviderFailure>,
+}
+
 /// The state and notices for each turn, the text each of its tool rounds
 /// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
@@ -338,7 +345,7 @@ struct TurnAccounts {
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
     loaded_skills: HashMap<Uuid, Vec<String>>,
     round_text: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
-    failure_message: HashMap<Uuid, String>,
+    failures: HashMap<Uuid, TurnFailure>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
@@ -395,7 +402,13 @@ impl TurnAccounts {
                 );
             }
             if let Some(message) = turn.failure_message {
-                accounts.failure_message.insert(turn_id, message);
+                accounts.failures.insert(
+                    turn_id,
+                    TurnFailure {
+                        message,
+                        provider: turn.provider_failure,
+                    },
+                );
             }
             if !turn.step_failure_notices.is_empty() {
                 accounts
@@ -473,11 +486,14 @@ impl TurnAccounts {
                 },
             );
         }
-        let failure_message = turn_id
-            .filter(|_| is_last)
-            .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
         let mut view = message_view_of_parts(message, turn_state, parts)?;
-        view.failure_message = failure_message;
+        if let Some(failure) = turn_id
+            .filter(|_| is_last)
+            .and_then(|id| self.failures.get(&id))
+        {
+            view.failure_message = Some(failure.message.clone());
+            view.provider_failure.clone_from(&failure.provider);
+        }
         if let Some(turn_id) = turn_id
             && self
                 .last_reply
@@ -821,6 +837,55 @@ impl ConversationService {
         self.list_conversation_summaries(topic.id).await
     }
 
+    /// A helper can keep a model its own agent does not offer. Return only
+    /// what the composer needs, leaving the provider and its settings here.
+    async fn inherited_model(&self, session: &swage_storage::Session) -> Option<InheritedModel> {
+        use crate::turn::{
+            ModelStanding, inherited_selection, own_provider_scope, selected_model_at,
+        };
+
+        let selection = inherited_selection(session)?;
+        let (active, root) = self.config.as_ref()?;
+        let scope = selection
+            .provider_scope
+            .clone()
+            .unwrap_or_else(|| own_provider_scope(session));
+        let key = &selection.model_key;
+        let mut model = InheritedModel {
+            key: key.clone(),
+            name: key.clone(),
+            effort_choices: Default::default(),
+            unavailable_reason: None,
+        };
+        match selected_model_at(
+            self.topic_store.as_ref(),
+            root,
+            active.clone(),
+            &scope,
+            selection,
+        )
+        .await
+        {
+            Ok(ModelStanding::Offered {
+                entry, provider, ..
+            }) => {
+                model.name = entry.shown_name().unwrap_or(key).to_owned();
+                if let Some(provider) = provider {
+                    model.effort_choices = entry.effort_choices(&provider.protocol);
+                }
+            }
+            Ok(other) => model.unavailable_reason = other.unavailable_reason().map(str::to_owned),
+            // A broken source configuration must not hide the transcript or
+            // prevent a person choosing a model from the helper's catalogue.
+            Err(error) => {
+                tracing::warn!(%error, session_id = %session.id, "could not read the helper's model");
+                model.unavailable_reason =
+                    Some("unavailable because its settings could not be read".into());
+            }
+        }
+        Some(model)
+    }
+
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
         let session = self
@@ -836,7 +901,14 @@ impl ConversationService {
             crate::thread_selection::resolve_thread_for_session(self.storage.as_ref(), id, None)
                 .await?;
 
-        let mut all_messages = self.storage.list_messages_by_thread(root_thread.id).await?;
+        let ThreadSnapshot {
+            messages: mut all_messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(session.id, root_thread.id)
+            .await?;
 
         all_messages.sort_by(|a, b| {
             a.created_at
@@ -844,12 +916,7 @@ impl ConversationService {
                 .then(a.position.cmp(&b.position))
         });
 
-        let accounts = TurnAccounts::load(
-            self.storage.as_ref(),
-            self.storage.list_turns_by_thread(root_thread.id).await?,
-            &all_messages,
-        )
-        .await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &all_messages).await?;
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -862,10 +929,7 @@ impl ConversationService {
                 .ok_or(GatewayError::TopicNotFound {
                     id: session.topic_id,
                 })?;
-        let queued = self
-            .storage
-            .list_queued_turn_inputs(session.id)
-            .await?
+        let queued = waiting
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
@@ -882,14 +946,23 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            inherited_model: self.inherited_model(&session).await,
             selected_model_id: session.selected_model_id,
             unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,
             effort,
             created_at: session.created_at,
             last_activity: session.updated_at,
+            most_recent_thread_id: crate::thread_selection::most_recent_thread(
+                self.storage.as_ref(),
+                &root_thread,
+            )
+            .await?,
             root_thread_id: root_thread.id,
             messages: message_views,
+            // What the gateway's sockets know, which its route adds.
+            arriving: Vec::new(),
+            view: None,
         })
     }
 
@@ -1233,8 +1306,14 @@ impl ConversationService {
             })
         })?;
 
-        let messages = self.storage.list_messages_by_thread(thread.id).await?;
-        let turns = self.storage.list_turns_by_thread(thread.id).await?;
+        let ThreadSnapshot {
+            messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(thread.session_id, thread.id)
+            .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
         let branch = match self.storage.get_branch(thread.id).await? {
             Some(branch) => Some(self.branch_response(branch).await?),
@@ -1242,6 +1321,10 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            queued: waiting
+                .iter()
+                .map(crate::turn_queue::queued_message_view)
+                .collect::<Result<_, _>>()?,
             id: thread.id,
             session_id: thread.session_id,
             agent_id: thread.agent_id,
@@ -2674,5 +2757,144 @@ mod branch_tests {
         assert!(
             matches!(refused, Err(GatewayError::ValidationError(message)) if message.contains("abandoned"))
         );
+    }
+
+    async fn branch_at(service: &ConversationService, session_id: Uuid, message: Uuid) -> Uuid {
+        let root = service.get_conversation(session_id).await.expect("detail");
+        service
+            .create_branch(
+                session_id,
+                CreateConversationBranchRequest {
+                    thread_id: root.root_thread_id,
+                    from_message_id: message,
+                    before: None,
+                },
+            )
+            .await
+            .expect("branch")
+            .child_thread_id
+    }
+
+    async fn most_recent(service: &ConversationService, session_id: Uuid) -> Uuid {
+        service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .most_recent_thread_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_names_the_thread_something_last_happened_on() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        let first = say(&storage, root, Role::User, "one way", 0).await;
+        say(&storage, root, Role::Assistant, "done that way", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        // A branch carries copies of older messages, and is the newest
+        // thing in the conversation from the moment it is made.
+        let branch = branch_at(&service, session_id, first).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        say(&storage, root, Role::User, "back on the first line", 2).await;
+        assert_eq!(most_recent(&service, session_id).await, root);
+
+        say(&storage, branch, Role::User, "another way", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        // The detail's messages stay the root's, whichever thread it names.
+        let detail = service.get_conversation(session_id).await.expect("detail");
+        assert!(
+            detail
+                .messages
+                .iter()
+                .all(|message| message.thread_id == root)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_started_or_ended_on_a_thread_is_activity_there() {
+        use swage_storage::model::NewTurn;
+        use swage_storage::store::TurnStore;
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let older = branch_at(&service, session_id, first).await;
+        let newer = branch_at(&service, session_id, first).await;
+        assert_eq!(most_recent(&service, session_id).await, newer);
+
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: older,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask again".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(most_recent(&service, session_id).await, older);
+
+        say(&storage, newer, Role::User, "meanwhile", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, newer);
+
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        assert_eq!(most_recent(&service, session_id).await, older);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_set_aside_is_never_the_thread_a_conversation_opens_on() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let kept = branch_at(&service, session_id, first).await;
+        let set_aside = branch_at(&service, session_id, first).await;
+        say(&storage, set_aside, Role::User, "a dead end", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, set_aside);
+
+        service.abandon_thread(set_aside).await.expect("abandon");
+        // The newest of what is left, which here is the other branch.
+        assert_eq!(most_recent(&service, session_id).await, kept);
+
+        service.abandon_thread(kept).await.expect("abandon");
+        assert_eq!(most_recent(&service, session_id).await, root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_that_names_no_thread_goes_to_the_root_whatever_is_newest() {
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .expect("detail")
+            .root_thread_id;
+        let first = say(&storage, root, Role::User, "ask", 0).await;
+        let branch = branch_at(&service, session_id, first).await;
+        say(&storage, branch, Role::User, "tried here", 1).await;
+        assert_eq!(most_recent(&service, session_id).await, branch);
+
+        let target =
+            crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session_id, None)
+                .await
+                .expect("thread");
+        assert_eq!(target.id, root);
     }
 }

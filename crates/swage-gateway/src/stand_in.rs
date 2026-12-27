@@ -276,6 +276,7 @@ mod tests {
             session_id,
             agent_id: "reviewer".into(),
             turn_id: None,
+            reply_control: None,
         }
         .into()
     }

@@ -573,37 +573,54 @@ pub(super) fn build_permission_config(
 ) -> PermissionConfig {
     let policy = session_policy(config);
 
-    let mut deny = config.runtime.tools.permissions.deny.clone();
-    for entry in &install_config.runtime.tools.permissions.deny {
-        if !deny.contains(entry) {
-            deny.push(entry.clone());
-        }
-    }
-
-    let mut permissions = PermissionConfig {
-        allow: config.runtime.tools.permissions.allow.clone(),
-        deny,
-        bundles: config
-            .runtime
-            .tools
-            .permissions
-            .bundles
-            .clone()
-            .into_iter()
-            .collect(),
-        require_approval: Vec::new(),
-    };
+    let mut permissions = expanded_permissions(
+        &config.runtime.tools.permissions,
+        &install_config.runtime.tools.permissions,
+        tool_names,
+    );
+    let approvals = std::mem::take(&mut permissions.require_approval);
     if policy.reviews_calls() {
-        permissions.require_approval =
-            expand_require_approval_entries(config, |name| tool_names.contains(name))
-                .into_iter()
-                .filter(|entry| {
-                    swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
-                        && !answers.cover_every_call_of(&entry.tool_name, tools)
-                })
-                .collect();
+        permissions.require_approval = approvals
+            .into_iter()
+            .filter(|entry| {
+                swage_tool::permission::check_permission(&permissions, &entry.tool_name).is_ok()
+                    && !answers.cover_every_call_of(&entry.tool_name, tools)
+            })
+            .collect();
     }
     permissions
+}
+
+/// Resolve each label once, before session policy and remembered answers.
+/// A member is a literal tool even when another bundle has that name.
+/// Keep the result free of bundles so dispatch and audit cannot expand it again.
+pub(crate) fn expanded_permissions(
+    rules: &swage_config::ToolPermissionConfig,
+    install: &swage_config::ToolPermissionConfig,
+    names: &std::collections::BTreeSet<String>,
+) -> PermissionConfig {
+    use swage_config::RequireApprovalEntry;
+    PermissionConfig {
+        allow: super::expanded_grants(rules.allow.clone(), &rules.bundles, names)
+            .into_iter()
+            .collect(),
+        deny: super::joined_denials(rules, install),
+        require_approval: super::expanded_approval_entries(rules, names)
+            .into_iter()
+            .map(|entry| match entry {
+                RequireApprovalEntry::Simple(tool_name) => ToolRequireApprovalEntry {
+                    tool_name,
+                    ..Default::default()
+                },
+                RequireApprovalEntry::WithOptions(options) => ToolRequireApprovalEntry {
+                    tool_name: options.tool,
+                    timeout_secs: options.timeout,
+                    timeout_policy: options.timeout_policy,
+                },
+            })
+            .collect(),
+        ..Default::default()
+    }
 }
 
 pub(super) fn build_gateway_advertisement_filter(
@@ -667,57 +684,6 @@ pub(super) fn expanded_name(
         reached.push(name);
     }
     reached
-}
-
-pub(crate) fn expand_require_approval_entries(
-    config: &swage_config::ResolvedConfig,
-    is_tool: impl Fn(&str) -> bool,
-) -> Vec<ToolRequireApprovalEntry> {
-    config
-        .runtime
-        .tools
-        .permissions
-        .require_approval
-        .iter()
-        .flat_map(|entry| {
-            let approval_entry = match entry {
-                // A tool's entry sets a timer for its calls only where it
-                // names one; otherwise its calls run under the timer for a
-                // tool's call (`hitl`), which the turn's gates apply.
-                swage_config::model::RequireApprovalEntry::Simple(tool_name) => {
-                    ToolRequireApprovalEntry {
-                        tool_name: tool_name.clone(),
-                        timeout_secs: None,
-                        timeout_policy: None,
-                    }
-                }
-                swage_config::model::RequireApprovalEntry::WithOptions(
-                    swage_config::model::RequireApprovalOptions {
-                        tool,
-                        timeout,
-                        timeout_policy,
-                    },
-                ) => ToolRequireApprovalEntry {
-                    tool_name: tool.clone(),
-                    timeout_secs: *timeout,
-                    timeout_policy: timeout_policy.clone(),
-                },
-            };
-
-            expanded_name(
-                approval_entry.tool_name,
-                &config.runtime.tools.permissions.bundles,
-                &is_tool,
-            )
-            .into_iter()
-            .map(|tool_name| ToolRequireApprovalEntry {
-                tool_name,
-                timeout_secs: approval_entry.timeout_secs,
-                timeout_policy: approval_entry.timeout_policy.clone(),
-            })
-            .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 #[cfg(test)]

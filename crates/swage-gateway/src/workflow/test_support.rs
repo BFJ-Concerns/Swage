@@ -245,13 +245,12 @@ impl swage_provider::LlmProvider for ScriptedGateProvider {
             .expect("scripted gate reply");
         Ok(swage_core::CompletionResponse {
             content: content.into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: swage_core::FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
             model: None,
+            upstream: None,
         })
     }
 
@@ -464,6 +463,7 @@ pub(super) async fn answer_open_hold(state: &AppState, hold_id: Uuid) {
         AnswerWorkflowRunHoldRequest {
             hold_id,
             verdict: "ship".into(),
+            note: None,
         },
         None,
         RunEventSource {

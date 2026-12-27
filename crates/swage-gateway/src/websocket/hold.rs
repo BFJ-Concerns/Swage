@@ -22,6 +22,8 @@ pub struct ViewHolds {
 }
 
 struct Hold {
+    /// The name the holder gives itself, where it gave one.
+    view: Option<Uuid>,
     /// Has the holder's socket sent a heartbeat now.
     ask: mpsc::UnboundedSender<()>,
     /// Counts the frames heard from the holder.
@@ -31,8 +33,9 @@ struct Hold {
 }
 
 impl ViewHolds {
-    /// Take the hold on `session_id` for a view. Where another view has it,
-    /// that view is returned to be asked whether it is there.
+    /// Take the hold on `session_id` for a view, by the name it gives itself
+    /// in `view`. Where another view has it, that view is returned to be
+    /// asked whether it is there.
     ///
     /// The receiver yields once for each heartbeat the holder's socket is to
     /// send beyond its schedule: [`HeldConversation::ask`] and a contending
@@ -40,6 +43,7 @@ impl ViewHolds {
     pub fn take(
         &self,
         session_id: Uuid,
+        view: Option<Uuid>,
     ) -> Result<(HeldConversation, mpsc::UnboundedReceiver<()>), Holder> {
         let mut held = self.lock();
         if let Some(hold) = held.get(&session_id) {
@@ -47,6 +51,7 @@ impl ViewHolds {
         }
         let (ask, asked) = mpsc::unbounded_channel();
         let hold = Arc::new(Hold {
+            view,
             ask,
             heard: watch::Sender::new(0),
             let_go: CancellationToken::new(),
@@ -65,6 +70,11 @@ impl ViewHolds {
     /// Whether a view holds `session_id`.
     pub fn holds(&self, session_id: Uuid) -> bool {
         self.lock().contains_key(&session_id)
+    }
+
+    /// The view that holds `session_id`, where one does and gave a name.
+    pub fn view_of(&self, session_id: Uuid) -> Option<Uuid> {
+        self.lock().get(&session_id).and_then(|hold| hold.view)
     }
 
     /// The conversations a view holds.
@@ -140,27 +150,43 @@ mod tests {
         let holds = ViewHolds::default();
         let session_id = Uuid::new_v4();
 
-        let (held, _asked) = holds.take(session_id).ok().expect("free to take");
+        let (held, _asked) = holds.take(session_id, None).ok().expect("free to take");
         assert!(holds.holds(session_id));
-        assert!(holds.take(session_id).is_err(), "held by the first view");
         assert!(
-            holds.take(Uuid::new_v4()).is_ok(),
+            holds.take(session_id, None).is_err(),
+            "held by the first view"
+        );
+        assert!(
+            holds.take(Uuid::new_v4(), None).is_ok(),
             "another conversation is free"
         );
 
         drop(held);
         assert!(!holds.holds(session_id));
-        assert!(holds.take(session_id).is_ok());
+        assert!(holds.take(session_id, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_held_conversation_names_the_view_that_holds_it() {
+        let holds = ViewHolds::default();
+        let (session_id, view) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(holds.view_of(session_id), None);
+
+        let (held, _asked) = holds.take(session_id, Some(view)).ok().unwrap();
+        assert_eq!(holds.view_of(session_id), Some(view));
+
+        drop(held);
+        assert_eq!(holds.view_of(session_id), None);
     }
 
     #[tokio::test]
     async fn asking_a_holder_sends_it_a_heartbeat_and_waits_for_a_frame() {
         let holds = ViewHolds::default();
         let session_id = Uuid::new_v4();
-        let (held, mut asked) = holds.take(session_id).ok().unwrap();
+        let (held, mut asked) = holds.take(session_id, None).ok().unwrap();
         // A frame heard before anybody asked says nothing of the holder now.
         held.heard();
-        let holder = holds.take(session_id).err().unwrap();
+        let holder = holds.take(session_id, None).err().unwrap();
 
         let answer = tokio::spawn(async move { holder.is_there().await });
         tokio::time::timeout(Duration::from_secs(5), asked.recv())
@@ -178,8 +204,8 @@ mod tests {
     async fn a_holder_that_lets_go_is_not_there() {
         let holds = ViewHolds::default();
         let session_id = Uuid::new_v4();
-        let (held, _asked) = holds.take(session_id).ok().unwrap();
-        let holder = holds.take(session_id).err().unwrap();
+        let (held, _asked) = holds.take(session_id, None).ok().unwrap();
+        let holder = holds.take(session_id, None).err().unwrap();
 
         let answer = tokio::spawn(async move { holder.is_there().await });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -187,7 +213,7 @@ mod tests {
 
         assert!(!answer.await.unwrap());
         assert!(
-            holds.take(session_id).is_ok(),
+            holds.take(session_id, None).is_ok(),
             "free for the socket that asked"
         );
     }

@@ -78,6 +78,10 @@ pub struct RunAccess {
     /// work all the same: whoever does the work holds it as its `own`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether the person's list of logins could not be read. What they
+    /// decided about each is then unknown, so the run has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logins_unread: bool,
     /// What the run that handed on this work could use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_on: Option<Box<RunAccess>>,
@@ -195,8 +199,10 @@ impl RunAccess {
             ResourceItem::Tool { name } => self.refused.iter().any(|refused| {
                 refused.machine == asked.machine
                     && matches!(&refused.item, ResourceItem::Tool { name: pattern }
-                        if crate::permission::denies_name(std::slice::from_ref(pattern), name))
+                        if crate::permission::denies_name(std::slice::from_ref(pattern), name, |_| false))
             }),
+            // A name that has not been looked up is no login.
+            ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,
             _ => self.refused.iter().any(|refused| refused.covers(asked)),
         }
     }
@@ -287,6 +293,7 @@ impl RunAccess {
             workspaces,
             held,
             own: Vec::new(),
+            logins_unread: self.logins_unread || other.logins_unread,
             handed_on: None,
             handed_on_at: None,
         }
@@ -325,13 +332,28 @@ pub const REFUSED: &str = "refused";
 /// yes: what the agent does meanwhile, in words.
 pub const WAITING: &str = "waiting";
 
+/// What a model is told of [`NEEDS`], once for every tool that takes it. It
+/// names the kinds of thing the gateway's `TurnAccess::settle` opens, so a
+/// kind added there is added here.
+const NEEDS_DESCRIPTION: &str = "What this call uses that you do not have yet, each by its name. \
+     Swage settles all of them before anything runs. One you can take is yours once named. One \
+     that waits for the person's yes is put to them, and the call waits for the answer. If any is \
+     refused, nothing runs, and `refused` in the error says which and why. A folder, or a login you \
+     can take, stays yours until your turn ends. A login that waits for the person's yes may be \
+     yours for this call alone, so name it in every call that uses it. The person is asked \
+     again only where you no longer have it.\n\n\
+     `folder:PATH` is an existing folder and what is in it, to read and change, and \
+     `folder.read:PATH` is the same to read only. `login:NAME` is a stored login that a program in \
+     this call fetches. Name only what the call uses, and the narrowest folder that serves. \
+     Nothing can be named for a call that runs on another device.";
+
 /// The schema of [`NEEDS`], for a tool to put among its parameters.
-// It has no `description` yet. What belongs there, written once for every
-// tool: that these are the things outside the run's own that this call uses,
-// how a thing is named, and that naming one that waits for a yes puts the
-// question to the person.
 pub fn needs_schema() -> Value {
-    json!({ "type": "array", "items": { "type": "string" } })
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": NEEDS_DESCRIPTION
+    })
 }
 
 /// Whether a call of `tool` names what it needs in [`NEEDS`]. A plugin's
@@ -371,8 +393,14 @@ mod tests {
     use super::*;
     use Standing::{CanTake, CannotHave, Has, MustAsk};
 
+    /// The thing `name` names. A login stands for the stored one of its name.
     fn named(name: &str) -> Resource {
-        name.parse().unwrap()
+        let mut resource: Resource = name.parse().unwrap();
+        if let ResourceItem::Login { name, id } = &mut resource.item {
+            let letters = name.bytes().fold(0, |sum, byte| sum + u128::from(byte));
+            *id = Some(uuid::Uuid::from_u128(letters));
+        }
+        resource
     }
 
     fn all(names: &[&str]) -> Vec<Resource> {
@@ -425,6 +453,7 @@ mod tests {
             own: all(&["folder:/scratch"]),
             handed_on: None,
             handed_on_at: None,
+            logins_unread: false,
         }
     }
 
@@ -489,6 +518,29 @@ mod tests {
             }
             assert_eq!(run.standing(&named("folder.read:/work/reference/a")), Has);
         }
+    }
+
+    #[test]
+    fn no_login_is_given_while_they_cannot_be_read_and_none_goes_by_its_name_alone() {
+        let mut free = run(PermissionPreset::Unrestricted);
+        let nameless = Resource::here(ResourceItem::Login {
+            name: "Mail".into(),
+            id: None,
+        });
+        free.own.push(nameless.clone());
+        assert_eq!(free.standing(&nameless), CannotHave);
+        assert_eq!(free.standing(&named("login:Mail")), Has);
+        free.logins_unread = true;
+        assert_eq!(free.standing(&named("login:Mail")), CannotHave);
+        assert_eq!(free.standing(&named("folder:/srv/notes")), Has);
+
+        // Nor to work handed on by a run they could not be read for.
+        let child = RunAccess {
+            preset: PermissionPreset::Unrestricted,
+            handed_on: Some(Box::new(free.hand_on())),
+            ..RunAccess::default()
+        };
+        assert_eq!(child.standing(&named("login:Mail")), CannotHave);
     }
 
     #[test]

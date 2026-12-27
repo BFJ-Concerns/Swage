@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as IndexLock, Weak};
 
+use swage_protocol::client::conversation::ProviderFailure;
 use swage_storage::TurnState;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -96,6 +97,7 @@ impl TurnOwnership {
 pub(super) struct TurnFailure {
     pub reason: String,
     pub inbound_veto: bool,
+    pub provider_failure: Option<ProviderFailure>,
 }
 
 enum Slot {
@@ -201,6 +203,17 @@ impl SessionTurns {
         reason: Cow<'static, str>,
         record_stop: impl AsyncFnOnce(Uuid),
     ) -> Option<Uuid> {
+        self.stop_only(None, reason, record_stop).await
+    }
+
+    /// Stop this session's turn as `stop` does, where it is `only` or no turn
+    /// is named.
+    pub async fn stop_only(
+        &self,
+        only: Option<Uuid>,
+        reason: Cow<'static, str>,
+        record_stop: impl AsyncFnOnce(Uuid),
+    ) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
@@ -212,6 +225,9 @@ impl SessionTurns {
         else {
             return None;
         };
+        if only.is_some_and(|only| only != *turn_id) {
+            return None;
+        }
         tracing::info!(session_id = %self.id, %turn_id, "turn stop accepted");
         *stop_requested = Some(reason);
         stopped.cancel();
@@ -231,6 +247,24 @@ impl SessionTurns {
                 ..
             } if *running == turn_id => stop_requested.clone(),
             _ => None,
+        }
+    }
+
+    /// Whether `turn_id` holds this session and ends as stopped: a Stop of it
+    /// was accepted, or its ending is chosen and still to be written.
+    pub async fn is_stopping(&self, turn_id: Uuid) -> bool {
+        match &*self.slot.lock().await {
+            Slot::Running {
+                turn_id: running,
+                stop_requested,
+                ..
+            } => *running == turn_id && stop_requested.is_some(),
+            Slot::Ending {
+                turn_id: ending,
+                state,
+                ..
+            } => *ending == turn_id && *state == TurnState::Cancelled,
+            Slot::Available(_) => false,
         }
     }
 
@@ -282,12 +316,22 @@ impl SessionTurns {
     }
 
     pub async fn conclude_failure(&self, turn_id: Uuid, reason: &str) -> TurnState {
+        self.conclude_with_cause(turn_id, reason, None).await
+    }
+
+    pub(super) async fn conclude_with_cause(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+        provider_failure: Option<ProviderFailure>,
+    ) -> TurnState {
         self.choose_ending(
             turn_id,
             TurnState::Failed,
             Some(TurnFailure {
                 reason: reason.into(),
                 inbound_veto: false,
+                provider_failure,
             }),
         )
         .await
@@ -300,6 +344,7 @@ impl SessionTurns {
             Some(TurnFailure {
                 reason: reason.into(),
                 inbound_veto: true,
+                provider_failure: None,
             }),
         )
         .await
@@ -782,6 +827,7 @@ mod tests {
             TurnState::Failed => {
                 let (code, message) = crate::websocket::classify_gateway_error(&refusal);
                 ServerEvent::TurnFailed {
+                    provider_failure: None,
                     turn_id: second.id,
                     code,
                     message,

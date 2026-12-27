@@ -7,9 +7,11 @@ import SchedulesPage from "../components/SchedulesPage.svelte";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
 import * as agentDefinitionsApi from "../api/agent-definitions";
+import * as channelsApi from "../api/channels";
 import * as sessionsApi from "../api/sessions";
 import * as generated from "../protocol/client";
 import type { ApprovalSummary } from "../protocol/ApprovalSummary";
+import type { ChannelLinkResponse } from "../protocol/ChannelLinkResponse";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { Schedule } from "../protocol/Schedule";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
@@ -41,6 +43,7 @@ vi.mock("../api/operator", () => ({
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
   stopScheduleScript: vi.fn(),
+  sendScheduleRunAgain: vi.fn(),
   fetchScheduleRuns: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
@@ -50,6 +53,10 @@ vi.mock("../protocol/client", () => ({ listPendingQuestions: vi.fn() }));
 
 vi.mock("../api/agent-definitions", () => ({
   listEffectiveAgentDefinitions: vi.fn(),
+}));
+
+vi.mock("../api/channels", () => ({
+  listChannelLinks: vi.fn(),
 }));
 
 vi.mock("../api/sessions", () => ({
@@ -146,6 +153,18 @@ const RUN: ScheduleRun = {
   completed_at: "2026-01-01T00:30:05Z",
 };
 
+const LINK: ChannelLinkResponse = {
+  integration: "telegram",
+  account: "bot",
+  conversation: "42",
+  topic_id: "topic-1",
+  agent_id: "gateway",
+  linked_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const TELEGRAM = { kind: "channel", integration: "telegram", account: "bot", conversation: "42" } as const;
+
 const EMPTY_RUN: ScheduleRun = {
   ...RUN,
   id: "run-empty",
@@ -167,6 +186,8 @@ describe("SchedulesPage", () => {
     vi.mocked(operatorApi.resumeSchedule).mockResolvedValue(undefined);
     vi.mocked(operatorApi.updateSchedule).mockResolvedValue(undefined);
     vi.mocked(operatorApi.deleteSchedule).mockResolvedValue(undefined);
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockResolvedValue(undefined);
+    vi.mocked(channelsApi.listChannelLinks).mockResolvedValue([LINK]);
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
       makeAgentDefinition("gateway", "built_in"),
     ]);
@@ -248,7 +269,7 @@ describe("SchedulesPage", () => {
     expect(statusOf(item)).toBe("Active");
     expect(fact(item, "When")).toBe("Every hour");
 
-    const showRuns = buttonIn(item, "Show its runs")!;
+    const showRuns = buttonIn(item, "Show runs")!;
     expect(showRuns.getAttribute("aria-expanded")).toBe("false");
     showRuns.click();
     await flushUi();
@@ -257,10 +278,10 @@ describe("SchedulesPage", () => {
     expect(showRuns.getAttribute("aria-expanded")).toBe("true");
     const runs = item.querySelector('ol[aria-label="Runs of “Review the queue.”, newest first"]');
     expect(runs?.textContent).toContain("did the thing");
-    expect(runs?.textContent).toContain("Started by hand");
+    expect(runs?.textContent).toContain("Manual run");
     expect(runs?.querySelector("a")?.getAttribute("href")).toBe("/conversations/session-1");
 
-    buttonIn(item, "Hide its runs")!.click();
+    buttonIn(item, "Hide runs")!.click();
     await flushUi();
     expect(item.querySelector("ol")).toBeNull();
   });
@@ -297,8 +318,8 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
 
-    expect(fact(scheduleItem("Review the queue."), "Made by")).toBe("you");
-    expect(fact(scheduleItem("Agent sweep."), "Made by")).toBe("the agent researcher");
+    expect(fact(scheduleItem("Review the queue."), "Created by")).toBe("you");
+    expect(fact(scheduleItem("Agent sweep."), "Created by")).toBe("the agent researcher");
   });
 
   it("names agents by their display names where their definitions are known", async () => {
@@ -320,7 +341,7 @@ describe("SchedulesPage", () => {
 
     const item = scheduleItem("Review the queue.");
     expect(fact(item, "Where")).toBe("A new session each time, in General, as Assistant");
-    expect(fact(item, "Made by")).toBe("the agent Researcher");
+    expect(fact(item, "Created by")).toBe("the agent Researcher");
   });
 
   it("shows the complete fresh-session target from another selected topic", async () => {
@@ -354,7 +375,7 @@ describe("SchedulesPage", () => {
     // schedule is being viewed from a different topic.
     const item = scheduleItem("Review the queue.");
     expect(fact(item, "Where")).toBe("A new session each time, in Research, as researcher");
-    expect(fact(item, "Made by")).toBe("the agent gateway");
+    expect(fact(item, "Created by")).toBe("the agent gateway");
   });
 
   it("says a fresh-session target's topic no longer exists when it is not among the topics", async () => {
@@ -402,17 +423,47 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
     const runs = [...item.querySelectorAll("ol .run")];
     expect(runs).toHaveLength(2);
-    const gone = runs.filter((run) => run.textContent?.includes("Its session was deleted"));
+    const gone = runs.filter((run) => run.textContent?.includes("Session deleted"));
     expect(gone).toHaveLength(1);
     expect(gone[0].querySelector("a")).toBeNull();
     // A run whose session is still there keeps its link, and only that one.
     const links = [...item.querySelectorAll("ol .run a")].map((link) => link.getAttribute("href"));
     expect(links).toEqual(["/conversations/session-1"]);
+  });
+
+  it("renders a reply in the runs list as sanitised Markdown", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: "**Three** checks passed. <script>bad()</script>" }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    item.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!.click();
+    await flushUi();
+    expect(item.querySelector(".run-outcome strong")?.textContent).toBe("Three");
+    expect(item.querySelector(".run-outcome script")).toBeNull();
+  });
+
+  it("opens a session an agent's reply links to, as the conversation does", async () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: `Handed to [the reviewer](swage://session/${child}).` }],
+    });
+    const onNavigate = vi.fn();
+    render({ onNavigate });
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const link = item.querySelector<HTMLAnchorElement>(".run-outcome.reply a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
   });
 
   it("shows empty successful runs as a visible non-outcome", async () => {
@@ -421,7 +472,7 @@ describe("SchedulesPage", () => {
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
     const runs = item.querySelector("ol");
@@ -435,15 +486,15 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
-    expect(item.textContent).toContain("Reading runs");
+    expect(item.textContent).toContain("Loading runs");
     expect(item.textContent).not.toContain("It has not run yet");
     read.reject(new Error("History unavailable"));
     await flushUi();
     expect(item.textContent).toContain("History unavailable");
     expect(item.textContent).not.toContain("It has not run yet");
-    buttonIn(item, "Read runs again")!.click();
+    buttonIn(item, "Reload runs")!.click();
     await flushUi();
     expect(item.textContent).toContain("It has not run yet");
     expect(item.textContent).not.toContain("History unavailable");
@@ -462,7 +513,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
     await flushUi();
     expect(item.textContent).toContain("did the thing");
@@ -481,7 +532,7 @@ describe("SchedulesPage", () => {
       render();
       await vi.advanceTimersByTimeAsync(0);
       const item = scheduleItem(SCHEDULE.message);
-      buttonIn(item, "Show its runs")!.click();
+      buttonIn(item, "Show runs")!.click();
       await vi.advanceTimersByTimeAsync(0);
       expect(item.textContent).toContain("Running");
       await vi.advanceTimersByTimeAsync(UNSETTLED_RUN_REFRESH_MS);
@@ -492,16 +543,20 @@ describe("SchedulesPage", () => {
     }
   });
 
-  it("says when a schedule has not run yet", async () => {
+  it.each([
+    [null, "It has not run yet."],
+    ["2026-01-01T00:00:00Z", "No runs remain in the history."],
+  ] as const)("describes an empty history with last run %s", async (last_run_at, words) => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, last_run_at }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [] });
     render();
     await flushUi();
 
     const item = scheduleItem("Review the queue.");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
-    expect(item.querySelector("ol")?.textContent?.trim()).toBe("It has not run yet.");
+    expect(item.querySelector("ol")?.textContent?.trim()).toBe(words);
   });
 
   it("says when nothing is scheduled", async () => {
@@ -532,7 +587,7 @@ describe("SchedulesPage", () => {
 
     expect(operatorApi.triggerSchedule).toHaveBeenCalledWith("schedule-1");
     expect(document.querySelector('[role="status"]')?.textContent).toContain("Run started.");
-    expect(buttonIn(item, "Hide its runs")).toBeDefined();
+    expect(buttonIn(item, "Hide runs")).toBeDefined();
   });
 
   it.each([
@@ -580,9 +635,9 @@ describe("SchedulesPage", () => {
     await flushUi();
     expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
     const confirm = item.querySelector('[role="group"][aria-label="Delete this schedule"]');
-    expect(confirm?.textContent).toContain("Delete it and the record of its runs?");
+    expect(confirm?.textContent).toContain("Delete this schedule and its run history?");
 
-    buttonIn(confirm!, "Keep")!.click();
+    buttonIn(confirm!, "Cancel")!.click();
     await flushUi();
     expect(item.querySelector('[aria-label="Delete this schedule"]')).toBeNull();
     expect(operatorApi.deleteSchedule).not.toHaveBeenCalled();
@@ -620,7 +675,7 @@ describe("SchedulesPage", () => {
     expect(document.activeElement).toBe(fieldLabelled("Instruction"));
     expect(scrollIntoView).toHaveBeenCalled();
     setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenLastCalledWith(null);
@@ -630,7 +685,7 @@ describe("SchedulesPage", () => {
     expect(request?.session).toEqual({ policy: "fresh", agent_id: "gateway" });
     expect(request?.gate).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain(
-      `Schedule made. It first runs ${momentWords(SCHEDULE.next_run_at!)}.`,
+      `Schedule created. First run: ${momentWords(SCHEDULE.next_run_at!)}.`,
     );
     expect(document.querySelector("form")).toBeNull();
   });
@@ -649,7 +704,7 @@ describe("SchedulesPage", () => {
     buttonContaining("New schedule").click();
     await flushUi();
     setFieldValue(fieldLabelled("Instruction"), "Check the queue.");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(agentDefinitionsApi.listEffectiveAgentDefinitions).toHaveBeenCalledWith("topic-1");
@@ -664,12 +719,12 @@ describe("SchedulesPage", () => {
 
     buttonContaining("New schedule").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
     expect(document.querySelector("form [role='alert']")?.textContent).toContain(
-      "Write what the agent is asked to do.",
+      "Enter instructions for the agent.",
     );
   });
 
@@ -689,7 +744,7 @@ describe("SchedulesPage", () => {
     expect(gateToggle.getAttribute("aria-checked")).toBe("true");
     setFieldValue(fieldLabelled("Model"), "cheap");
     setFieldValue(fieldLabelled("Files it reads before deciding"), "inbox/todo.txt\n\n  notes.md  \n");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     const request = vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0];
@@ -743,11 +798,11 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Instruction"), "Do a thing.");
     switchNamed("Check first").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("Name the model that makes the check, or switch the check off.");
+    expect(document.body.textContent).toContain("Enter a model for the check, or turn the check off.");
   });
 
   it("makes a schedule whose script can wake the agent or be the whole job", async () => {
@@ -764,14 +819,14 @@ describe("SchedulesPage", () => {
     setFieldValue(fieldLabelled("Model"), "cheap");
     switchNamed("Run a script first").click();
     await flushUi();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(workflowApi.createSchedule).not.toHaveBeenCalled();
-    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Write the script, or switch it off.");
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Enter a script, or turn it off.");
 
     setFieldValue(fieldLabelled("Script"), "cd inbox\nls");
     setFieldValue(fieldLabelled("Time limit in seconds"), "30");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0]).toMatchObject({
       script: { command: "cd inbox\nls", then: "wake_agent", timeout_secs: 30 },
@@ -789,7 +844,7 @@ describe("SchedulesPage", () => {
     await flushUi();
     // No agent is woken, so there is nothing to check first.
     expect(() => switchNamed("Check first")).toThrow();
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
     expect(vi.mocked(workflowApi.createSchedule).mock.calls[1]?.[0]).toMatchObject({
       script: { command: "df -h /", then: "deliver_output", timeout_secs: null },
@@ -808,7 +863,7 @@ describe("SchedulesPage", () => {
     switchNamed("Run a script first").click();
     await flushUi();
     setFieldValue(fieldLabelled("Script"), "login swordfish");
-    buttonContaining("Make the schedule").click();
+    buttonContaining("Create schedule").click();
     await flushUi();
 
     expect(document.querySelector("form [role='alert']")?.textContent).toBe("The script holds a stored secret.");
@@ -822,7 +877,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const change = async () => {
-      buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+      buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
       await flushUi();
     };
 
@@ -878,7 +933,7 @@ describe("SchedulesPage", () => {
     expect(read[0]?.querySelector("pre")?.textContent).toBe("./check.sh --all");
     expect(read[1]?.open).toBe(true);
     expect(read[1]?.querySelector("pre")?.textContent).toBe("looking\nno such queue");
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
     expect(item.querySelector("ol pre")?.textContent).toBe("looking\nno such queue");
 
@@ -907,25 +962,497 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    buttonIn(item, "Show its runs")!.click();
+    buttonIn(item, "Show runs")!.click();
     await flushUi();
 
-    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop the script");
+    const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop script");
+    expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, script: null, last_script_run: running }] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
     expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
     vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
-      list(stopped, { state: "failed", error_message: "You stopped the script before it finished." });
+      list(stopped, { state: "stopped", error_message: "You stopped the script before it finished." });
     });
     controls()[1].click();
     await flushUi();
 
     expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id);
     expect(controls()).toEqual([]);
-    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule goes on as before");
+    expect(document.querySelector("[role='status']")?.textContent).toContain("The schedule is unchanged.");
     const run = item.querySelector("ol li")!;
     expect(run.textContent).toContain("Stopped");
     expect(run.querySelector(".run-outcome")?.classList.contains("failed")).toBe(false);
-    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, was stopped before it finished`);
+    expect(fact(item, "Script last ran")).toBe(`${momentWords(running.started_at)}, stopped before finishing`);
     expect(item.querySelector(".notice.error")).toBeNull();
+  });
+
+  it("sends a new schedule's output to the linked chat and web address chosen for it", async () => {
+    vi.mocked(workflowApi.createSchedule).mockResolvedValue(SCHEDULE);
+    render();
+    await flushUi();
+    buttonContaining("New schedule").click();
+    await flushUi();
+    setFieldValue(fieldLabelled("Instruction"), "Report the disk.");
+    fieldLabelled("Telegram · 42").click();
+    setFieldValue(fieldLabelled("Web address"), "hooks.example.com");
+    await flushUi();
+    buttonContaining("Create schedule").click();
+    await flushUi();
+    expect(workflowApi.createSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Give the web address in full");
+
+    setFieldValue(fieldLabelled("Web address"), "https://hooks.example.com/in");
+    buttonContaining("Create schedule").click();
+    await flushUi();
+    expect(vi.mocked(workflowApi.createSchedule).mock.calls[0]?.[0].routing).toEqual({
+      deliver_to_origin: false,
+      explicit_targets: [TELEGRAM, { kind: "webhook", url: "https://hooks.example.com/in" }],
+      store_local_output: true,
+    });
+  });
+
+  it.each(["home", "explicit", "flag", "all"])("keeps the local log (%s) when editing a web address", async (source) => {
+    const log = { kind: "local_storage" } as const;
+    const address = { kind: "webhook", url: "https://hooks.example/old" } as const;
+    const routing = {
+      deliver_to_origin: false,
+      home_target: source === "home" || source === "all" ? log : null,
+      explicit_targets: source === "explicit" || source === "all" ? [address, log] : [address],
+      store_local_output: source === "flag" || source === "all",
+    };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, deliveries: [{ position: 0, target: log, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Output goes to")?.match(/the gateway’s own log/g)).toHaveLength(1);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol li")?.textContent).toContain("Sent to the gateway’s own log");
+    buttonIn(item, "Edit")!.click();
+    await flushUi();
+    expect((fieldLabelled("the gateway’s own log") as HTMLInputElement).checked).toBe(true);
+    setFieldValue(fieldLabelled("Web address 1"), "https://hooks.example/new");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
+      routing: { deliver_to_origin: false, explicit_targets: [{ kind: "webhook", url: "https://hooks.example/new" }], store_local_output: true },
+    });
+  });
+
+  it("sends to a second web address once one is added", async () => {
+    const first = { kind: "webhook", url: "https://hooks.example/one" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first], store_local_output: false };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.activeElement).toBe(fieldLabelled("Web address 2"));
+    // The empty field is the one to fill, however often it is asked for.
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Web address 3");
+    setFieldValue(fieldLabelled("Web address 2"), "https://hooks.example/two");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
+      routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
+    });
+  });
+
+  it.each(["add", "remove", "replace"])("keeps concurrent destination changes on save (%s)", async (change) => {
+    const old = { kind: "webhook", url: "https://hooks.example/old" } as const;
+    const other = { kind: "webhook", url: "https://hooks.example/other" } as const;
+    const added = { kind: "webhook", url: "https://hooks.example/added" } as const;
+    const before = { deliver_to_origin: false, explicit_targets: change === "remove" ? [old, other, TELEGRAM] : [old], store_local_output: change === "remove" };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing: before }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    const latest = {
+      deliver_to_origin: false,
+      home_target: change === "add" ? TELEGRAM : null,
+      explicit_targets: change === "add" ? [old, added] : [change === "replace" ? other : old],
+      store_local_output: change === "add",
+    };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing: latest }] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    const replacement = { kind: "webhook", url: "https://hooks.example/new" };
+    setFieldValue(fieldLabelled("Web address 1"), replacement.url);
+    buttonContaining("Save changes").click();
+    await flushUi();
+    if (change === "replace") {
+      expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+      expect(document.querySelector("form [role='alert']")?.textContent).toContain("destination changed");
+      expect(fieldLabelled("Web address 1").value).toBe(replacement.url);
+      return;
+    }
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: latest,
+      routing: {
+        deliver_to_origin: false, store_local_output: change === "add",
+        explicit_targets: change === "add" ? [replacement, TELEGRAM, added] : [replacement],
+      },
+    });
+  });
+
+  it("asks for a destination when the log is cleared and keeps the replacement alone", async () => {
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    fieldLabelled("the gateway’s own log").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).not.toHaveBeenCalled();
+    expect(document.querySelector("form [role='alert']")?.textContent).toContain("Choose a destination");
+    fieldLabelled("Telegram · 42").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: SCHEDULE.routing,
+      routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
+    });
+  });
+
+  it("removes the log only when deselected and keeps the home chat", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [
+      { ...SCHEDULE, routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true } },
+    ] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    fieldLabelled("the gateway’s own log").click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, home_target: TELEGRAM, store_local_output: true },
+      routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false },
+    });
+  });
+
+  it("shows where a schedule's output goes, and changes that alone", async () => {
+    const surface = { kind: "surface", surface_id: "surface-1" } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false } }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(fact(item, "Output goes to")).toBe("Telegram · 42 via bot, surface surface-1");
+
+    buttonIn(item, "Edit")!.click();
+    await flushUi();
+    const chat = fieldLabelled("Telegram · 42") as HTMLInputElement;
+    expect(chat.checked).toBe(true);
+    chat.click();
+    await flushUi();
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM, surface], store_local_output: false },
+      routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
+    });
+  });
+
+  it("distinguishes destinations across the card, form and run even when delivery order differs", async () => {
+    const targets = [
+      { kind: "webhook", url: "https://hooks.example/private-a" },
+      { kind: "webhook", url: "https://hooks.example/private-b" },
+      { kind: "surface", surface_id: "inbox" },
+      { kind: "surface", surface_id: "archive" },
+      TELEGRAM, { ...TELEGRAM, account: "second" },
+    ] as const;
+    const missed = { position: 1, target: targets[1], status: "failed", at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
+      undelivered: { run_id: RUN.id, deliveries: [missed] },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, deliveries: targets.toReversed().map((target, position) =>
+        target === targets[1] ? missed : { position, target, status: "sent" as const, at: RUN.created_at }) },
+      { ...RUN, id: "local", deliveries: [{ position: 0, target: { kind: "local_storage" }, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    const labels = ["hooks.example (web address 1)", "hooks.example (web address 2)", "surface inbox", "surface archive", "Telegram · 42 via bot", "Telegram · 42 via second"];
+    expect(fact(item, "Output goes to")).toBe([...labels, "the gateway’s own log"].join(", "));
+    expect(item.querySelector(".notice.error")?.textContent).toContain(labels[1]);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [local, run] = item.querySelectorAll("ol li");
+    expect(local.textContent).toContain("Sent to the gateway’s own log");
+    for (const label of labels) expect(run.textContent).toContain(label);
+    expect(run.textContent).toContain("Could not be sent to hooks.example (web address 1)");
+    expect(run.textContent).toContain("Now web address 2 on the schedule.");
+    expect(item.textContent).not.toContain("private-");
+    buttonIn(item, "Edit")!.click();
+    await flushUi();
+    expect(fieldLabelled("Web address 1").value).toBe(targets[0].url);
+    expect(fieldLabelled("Web address 2").value).toBe(targets[1].url);
+    for (const name of labels.slice(2)) expect((fieldLabelled(name) as HTMLInputElement).checked).toBe(true);
+    setFieldValue(fieldLabelled("Web address 2"), "");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      expected_routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
+      routing: { deliver_to_origin: false, explicit_targets: [...targets.slice(2), targets[0]], store_local_output: true },
+    });
+  });
+
+  it("says how to link a chat where none is linked", async () => {
+    vi.mocked(channelsApi.listChannelLinks).mockResolvedValue([]);
+    render();
+    await flushUi();
+    expect(fact(scheduleItem(SCHEDULE.message), "Output goes to")).toBe("the gateway’s own log");
+    buttonContaining("New schedule").click();
+    await flushUi();
+    expect(document.querySelector('form a[href="/settings/channels"]')?.textContent).toBe("Link one");
+  });
+
+  it("keeps each run’s web address numbers when the first destination is removed", async () => {
+    const removed = { kind: "webhook", url: "https://hooks.example/private-a" } as const;
+    const kept = { kind: "webhook", url: "https://hooks.example/private-b" } as const;
+    const failed = { position: 1, target: kept, status: "failed", problem: "Status 429", next_to_send: true, at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [kept], store_local_output: false },
+      undelivered: { run_id: RUN.id, deliveries: [failed] },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, id: "gap", state: "failed", deliveries: [
+        { position: 0, target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
+      ] },
+      { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
+        { position: 0, target: removed, status: "sent", at: RUN.created_at }, failed,
+      ] },
+      { ...RUN, id: "later", deliveries: [{ position: 0, target: kept, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [later, run, gap] = item.querySelectorAll("ol li");
+    expect(later.textContent).toContain("Sent to hooks.example (web address 1)");
+    expect(run.textContent).toContain("Web address 2 refused the message.");
+    expect(run.textContent).toContain("Sent to hooks.example (web address 1)");
+    expect(run.textContent).not.toContain("Send again will still send here");
+    expect(gap.textContent).toContain("May have reached hooks.example (web address 1): it did not answer in time.");
+    for (const row of [run, gap]) {
+      expect(row.textContent).toContain("Removed from this schedule.");
+      expect(row.textContent).toContain("Could not be sent to hooks.example (web address 2)");
+      expect(row.textContent).toContain("Now web address 1 on the schedule.");
+    }
+    expect(item.textContent).not.toContain("private-");
+  });
+
+  it("says that output did not arrive, on the schedule and its run, and sends it again", async () => {
+    const missed = { position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", next_to_send: true, at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false }, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
+    });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed, { ...missed, position: 1, target: { kind: "webhook", url: "https://example.org/private" }, problem: "Unavailable" }] }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    expect(item.querySelector(".notice.error")?.textContent).toContain("What it last sent did not reach Telegram · 42");
+    expect(buttonIn(item, "Send again")).toBeUndefined();
+    buttonIn(item, "Review destinations")!.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).not.toHaveBeenCalled();
+    const run = item.querySelector("ol li")!;
+    expect(run.textContent).toContain("example.org");
+    expect(run.textContent).not.toContain("private");
+    expect(run.textContent?.match(/Removed from this schedule/g)).toHaveLength(1);
+    expect(run.textContent).toContain("Could not be sent to Telegram · 42 via bot: Telegram could not be reached.");
+    // What was to be sent is still there to read.
+    expect(run.textContent).toContain("did the thing");
+
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [SCHEDULE] });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, deliveries: [{ position: 0, target: TELEGRAM, status: "sent", at: RUN.created_at }] }],
+      });
+    });
+    buttonIn(run, "Send again")!.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, undefined);
+    expect(item.querySelector(".notice.error")).toBeNull();
+    expect(item.querySelector("ol li")?.textContent).toContain("Sent to Telegram · 42");
+    expect(buttonIn(item, "Send again")).toBeUndefined();
+  });
+
+  it("refreshes the card and open history when a retry reaches only one destination", async () => {
+    const first = { kind: "webhook", url: "https://first.example/report" } as const;
+    const second = { kind: "webhook", url: "https://second.example/report" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first, second], store_local_output: false };
+    const failed = { position: 0, target: first, status: "failed", problem: "Unavailable", next_to_send: true, at: RUN.created_at } as const;
+    const before = [failed, { ...failed, position: 1, target: second }];
+    const words = "second.example refused the message with status 429.";
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: before } }],
+    });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, state: "failed", error_message: "Both refused the message.", deliveries: before }],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Review destinations")!.click();
+    await flushUi();
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockImplementation(async () => {
+      const missed = { ...failed, position: 1, target: second, problem: "Status 429" };
+      vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+        schedules: [{ ...SCHEDULE, routing, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
+      });
+      vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+        runs: [{ ...RUN, state: "failed", error_message: words, deliveries: [{ ...failed, status: "sent", next_to_send: false }, missed] }],
+      });
+      throw new Error(words);
+    });
+    buttonIn(item, "Send again")!.click();
+    await flushUi();
+    expect(item.querySelector(".run-outcome")?.textContent).toBe(words);
+    expect(item.querySelector(".notice.error")?.textContent).not.toContain("first.example");
+    expect(item.querySelector(".notice.error")?.textContent).toContain("second.example");
+    expect(item.textContent).toContain("Sent to first.example");
+    expect(item.textContent).not.toContain("Both refused");
+    expect(document.body.textContent).not.toContain("this time it arrived");
+  });
+
+  it("says where Send again goes and sends to one destination alone when asked", async () => {
+    const unsure = { kind: "webhook", url: "https://unsure.example/private" } as const;
+    const refuses = { kind: "webhook", url: "https://refuses.example/private" } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [unsure, refuses], store_local_output: false },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [{ ...RUN, state: "failed", error_message: "Not all of it arrived.", deliveries: [
+      { position: 0, target: unsure, status: "uncertain", problem: "it did not answer", at: RUN.created_at },
+      { position: 1, target: refuses, status: "failed", problem: "Status 503", next_to_send: true, at: RUN.created_at },
+    ] }] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    expect(item.querySelector("ol li")!.textContent).toContain(
+      "Send again goes to refuses.example (web address 2). It leaves out unsure.example (web address 1), which may have it already, until nothing else is left to send.",
+    );
+    const alone = item.querySelector<HTMLButtonElement>('button[aria-label="Send again to unsure.example (web address 1) only"]')!;
+    vi.mocked(operatorApi.sendScheduleRunAgain).mockResolvedValue();
+    alone.click();
+    await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, RUN.id, 0);
+  });
+
+  it("says that a schedule's agent was deleted and what to do", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, agent_missing: true }] });
+    render();
+    await flushUi();
+    expect(scheduleItem(SCHEDULE.message).querySelector(".notice.error")?.textContent).toContain(
+      "The agent this schedule runs as, “gateway”, has been deleted",
+    );
+  });
+
+  it("heads a schedule by the opening of a long instruction, with the whole a click away", async () => {
+    const long = `Read the inbox folder. ${"Summarise each new message in a line. ".repeat(10)}`.trim();
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, message: long }] });
+    render();
+    await flushUi();
+    const item = scheduleItem("Read the inbox folder.");
+    expect(item.querySelector(".instruction")?.textContent?.length).toBeLessThanOrEqual(120);
+    expect(item.querySelector("details .whole-instruction")?.textContent).toBe(long);
+  });
+
+  it("formats an agent's reply and leaves a script's output as it was written", async () => {
+    const script = { command: "./report.sh", then: "deliver_output" } as const;
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        {
+          ...RUN, id: "run-script", session_id: null, output_text: "# Report\n**2** files",
+          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "# Report\n**2** files\n", errors: "" },
+        },
+        { ...RUN, id: "run-agent", output_text: "**Three** items <img src=x onerror=alert(1)>" },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [agentRun, scriptRun] = item.querySelectorAll("ol li.run");
+    expect(agentRun.querySelector("strong")?.textContent).toBe("Three");
+    expect(agentRun.querySelector("[onerror]")).toBeNull();
+    // A line that opens with "# " is the script's own, never a heading.
+    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("# Report\n**2** files");
+    expect(scriptRun.querySelector("h1, h2, strong")).toBeNull();
+  });
+
+  it("does not say a run woke the agent where the check turned it down", async () => {
+    const script = { command: "./check.sh", then: "wake_agent" } as const;
+    const woke: ScriptRun = {
+      script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "wake_agent", exit_code: 0, output: "", errors: "",
+    };
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        {
+          ...RUN, id: "run-skipped", state: "skipped", skip_reason: "gate", session_id: null, output_text: null, script: woke,
+          gate: { model: "cheap", verdict: "skip", reasoning: "Nothing new." },
+        },
+        { ...RUN, id: "run-woke", script: woke },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [wokeRun, skippedRun] = item.querySelectorAll("ol li.run");
+    // The script wrote nothing, so the page says only what it did not say.
+    expect(wokeRun.textContent).toContain("The script ran first and did not say there was nothing to do, so the agent was woken.");
+    expect(wokeRun.textContent).not.toContain("found work");
+    expect(skippedRun.textContent).not.toContain("the agent was woken");
+  });
+
+  it("says of a check that let a run go ahead only that it did not skip it", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        // As the gateway records a reply it could not read (`parse_gate_reply`).
+        {
+          ...RUN, id: "run-unread",
+          gate: { model: "cheap", verdict: "run", reasoning: "The check's reply could not be read, so the run went ahead: I cannot decide." },
+        },
+        { ...RUN, id: "run-decided", gate: { model: "cheap", verdict: "run", reasoning: "Two new files are in the inbox." } },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [decided, unread] = item.querySelectorAll("ol li.run");
+    expect(unread.textContent).toContain(
+      "The check did not skip this run. The check's reply could not be read, so the run went ahead: I cannot decide.",
+    );
+    expect(decided.textContent).toContain("The check did not skip this run. Two new files are in the inbox.");
+    expect(item.textContent).not.toContain("passed");
   });
 
   it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {
@@ -934,7 +1461,7 @@ describe("SchedulesPage", () => {
     ] });
     render();
     await flushUi();
-    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
     await flushUi();
     expect(document.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toContain(":43");
     setFieldValue(fieldLabelled("Instruction"), "Check again.");
@@ -946,7 +1473,7 @@ describe("SchedulesPage", () => {
   it("re-arms a changed interval without overwriting the instruction or gate", async () => {
     render();
     await flushUi();
-    buttonIn(scheduleItem(SCHEDULE.message), "Change")!.click();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
     await flushUi();
     setFieldValue(fieldLabelled("Every"), "3");
     buttonContaining("Save changes").click();
@@ -979,10 +1506,10 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
 
-    buttonIn(scheduleItem("Review the queue."), "Change")!.click();
+    buttonIn(scheduleItem("Review the queue."), "Edit")!.click();
     await flushUi();
 
-    expect(document.querySelector("form h2")?.textContent).toBe("Change this schedule");
+    expect(document.querySelector("form h2")?.textContent).toBe("Edit schedule");
     expect(fieldLabelled("Instruction").value).toBe("Review the queue.");
     expect(fieldLabelled("Every").value).toBe("1");
     const gateToggle = switchNamed("Check first");
@@ -1005,7 +1532,7 @@ describe("SchedulesPage", () => {
       message: "Review the whole queue.",
       gate: { action: "clear" },
     });
-    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule changed.");
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("Schedule updated.");
     expect(document.querySelector("form")).toBeNull();
   });
 
@@ -1138,6 +1665,12 @@ describe("passed one-shot cards", () => {
     expect(statusOf(card)).toBe(words);
     expect(card.querySelector("ol")).toBeNull();
   });
+  it("keeps the missing-agent explanation beside Run again", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...schedule, agent_missing: true }] });
+    const card = await renderCard();
+    expect(card.textContent).toContain("Restore the agent where it was deleted");
+    expect(buttonIn(card, "Run again")).toBeDefined();
+  });
   it("runs the passed one-shot again through the manual trigger", async () => {
     vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({ run: { ...latest, state: "completed" } });
     const card = await renderCard();
@@ -1159,7 +1692,7 @@ describe("passed one-shot cards", () => {
     const card = await renderCard();
     const actions = [...card.querySelectorAll("button")]
       .map(button => button.textContent?.trim())
-      .filter(label => !["Change", "Show its runs", "Hide its runs", "Delete"].includes(label ?? ""));
+      .filter(label => !["Edit", "Show runs", "Hide runs", "Delete"].includes(label ?? ""));
     expect(actions).toEqual(["Run again"]);
   });
   it("re-reads a running card's history until the run settles", async () => {

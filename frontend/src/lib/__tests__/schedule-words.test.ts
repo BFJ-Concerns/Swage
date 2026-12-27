@@ -3,6 +3,9 @@ import { channelName } from "../channel-names";
 import type { ScheduleRun } from "../protocol/ScheduleRun";
 import type { ScriptRun } from "../protocol/ScriptRun";
 import {
+  agentMissingWords,
+  deliveryWords,
+  destinationWords,
   intervalParts,
   intervalText,
   momentWords,
@@ -11,11 +14,17 @@ import {
   runRegister,
   runStateWords,
   runTriggerWords,
+  scheduleDestinations,
+  scheduleName,
   scheduleRegister,
   scheduleStatusWords,
+  scriptRunning,
   scriptRunWords,
   scriptTrouble,
   scriptWrote,
+  LOCAL_LOG,
+  sendAgainWords,
+  undeliveredWords,
   whenWords,
 } from "../schedule-words";
 import { makeSchedule } from "./fixtures/schedules";
@@ -114,10 +123,10 @@ const SCRIPT_RUN: ScriptRun = {
 describe("script words", () => {
   it.each([
     ["nothing_to_do", "found nothing to do"],
-    ["wake_agent", "handed on to the agent"],
-    ["done", "did its job"],
+    ["wake_agent", "finished"],
+    ["done", "completed"],
     ["failed", "failed"],
-    ["stopped", "was stopped before it finished"],
+    ["stopped", "stopped before finishing"],
     [null, "still running"],
   ] as const)("says when a script last ran and that it came to %s", (result, words) => {
     expect(scriptRunWords({ ...SCRIPT_RUN, result })).toBe(`${localMoment(AT)}, ${words}`);
@@ -148,6 +157,104 @@ describe("script words", () => {
   });
 });
 
+const TELEGRAM = { kind: "channel", integration: "telegram", account: "bot", conversation: "42" } as const;
+
+describe("destination words", () => {
+  it("names a chat, and cuts a web address to its host", () => {
+    expect(destinationWords(TELEGRAM)).toBe("Telegram · 42 via bot");
+    expect(destinationWords({ kind: "webhook", url: "https://hooks.example.com/in?key=abc" })).toBe("hooks.example.com");
+    expect(destinationWords({ kind: "webhook", url: "not an address" })).toBe("invalid address");
+  });
+
+  it("counts the log and other destinations once across routing fields", () => {
+    const schedule = makeSchedule({
+      routing: { deliver_to_origin: false, home_target: TELEGRAM, explicit_targets: [TELEGRAM, { kind: "local_storage" }], store_local_output: true },
+    });
+    expect(scheduleDestinations(schedule)).toEqual([TELEGRAM, { kind: "local_storage" }]);
+    expect(scheduleDestinations(makeSchedule())).toEqual([{ kind: "local_storage" }]);
+  });
+
+  it("says what became of a delivery, and why where it did not arrive", () => {
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "sent", at: AT })).toBe("Sent to Telegram · 42 via bot");
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached.", at: AT })).toBe(
+      "Could not be sent to Telegram · 42 via bot: Telegram could not be reached.",
+    );
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "failed", problem: null, at: AT })).toBe(
+      "Could not be sent to Telegram · 42 via bot.",
+    );
+  });
+
+  it("says what may have arrived, what has yet to be sent and what arrived in part", () => {
+    const at = { position: 0, target: TELEGRAM, at: AT };
+    const uncertain = { ...at, status: "uncertain", problem: "Swage stopped before it was answered." } as const;
+    expect(deliveryWords(uncertain)).toBe(
+      "May have reached Telegram · 42 via bot: Swage stopped before it was answered. Check there before sending it again.",
+    );
+    expect(deliveryWords({ ...at, status: "waiting" })).toBe("Not sent to Telegram · 42 via bot yet");
+    expect(deliveryWords({ ...at, status: "failed", problem: "Refused", partly_received: true })).toBe(
+      "Could not be sent to Telegram · 42 via bot: Refused. The first part arrived. Send again sends the rest.",
+    );
+    const partly = { ...at, status: "waiting", partly_received: true } as const;
+    expect(deliveryWords(partly)).toBe("Only the first part was sent to Telegram · 42 via bot. Send again sends the rest.");
+    expect(undeliveredWords(makeSchedule({ undelivered: { run_id: "run-1", deliveries: [partly] } }))).toBe(
+      "Only the first part of what it last had to send has reached Telegram · 42 via bot.",
+    );
+    expect(undeliveredWords(makeSchedule({ undelivered: { run_id: "run-1", deliveries: [uncertain, { ...at, status: "waiting" }] } }))).toBe(
+      "What it last sent may not have reached Telegram · 42 via bot: Swage stopped before it was answered. " +
+        "What it last had to send has not been sent to Telegram · 42 via bot yet.",
+    );
+  });
+
+  it("says where Send again goes only where there is a choice", () => {
+    const at = { target: TELEGRAM, at: AT };
+    const web = { kind: "webhook", url: "https://a.example/key" } as const;
+    const unsure = { ...at, position: 0, status: "uncertain" } as const;
+    const refused = { ...at, position: 1, target: web, status: "failed", next_to_send: true } as const;
+    const sent = { ...at, position: 2, target: LOCAL_LOG, status: "sent" } as const;
+    expect(sendAgainWords([unsure, refused, sent])).toBe(
+      "Send again goes to a.example. It leaves out Telegram · 42 via bot, which may have it already, until nothing else is left to send.",
+    );
+    expect(sendAgainWords([refused, { ...refused, position: 3, target: TELEGRAM }])).toBe(
+      "Send again goes to a.example and Telegram · 42 via bot.",
+    );
+    expect(sendAgainWords([refused, sent])).toBeNull();
+    // Nothing can be asked for while the run is still sending.
+    expect(sendAgainWords([{ ...unsure, status: "waiting" }, { ...refused, next_to_send: false }])).toBeNull();
+  });
+
+  it("says what a schedule last sent that did not arrive", () => {
+    const undelivered = {
+      run_id: "run-1",
+      deliveries: [{ position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: AT }],
+    } as const;
+    expect(undeliveredWords(makeSchedule({ undelivered: { ...undelivered, deliveries: [...undelivered.deliveries] } }))).toBe(
+      "What it last sent did not reach Telegram · 42 via bot: Telegram could not be reached.",
+    );
+    expect(undeliveredWords(makeSchedule())).toBeNull();
+  });
+});
+
+describe("a schedule's name and agent", () => {
+  it("is called by the opening of a long instruction", () => {
+    expect(scheduleName(makeSchedule())).toBe("Review the queue.");
+    const name = scheduleName(makeSchedule({ message: "Read every message. ".repeat(20) }), 30);
+    expect(name).toBe("Read every message. Read ever…");
+  });
+
+  it("says that its agent was deleted and what to do", () => {
+    expect(agentMissingWords(makeSchedule())).toBeNull();
+    const words = agentMissingWords(makeSchedule({ agent_missing: true }));
+    expect(words).toContain("“gateway”, has been deleted");
+    expect(words).toContain("Restore the agent where it was deleted, or delete this schedule");
+  });
+
+  it("knows when a script is running", () => {
+    expect(scriptRunning(makeSchedule())).toBe(false);
+    expect(scriptRunning(makeSchedule({ last_script_run: SCRIPT_RUN }))).toBe(false);
+    expect(scriptRunning(makeSchedule({ last_script_run: { ...SCRIPT_RUN, ended_at: null, result: null } }))).toBe(true);
+  });
+});
+
 describe("run words", () => {
   it.each([
     ["pending", "Waiting to start", "not-yet"],
@@ -155,6 +262,7 @@ describe("run words", () => {
     ["completed", "Finished", "calm"],
     ["completed_empty", "Finished, nothing said", "calm"],
     ["failed", "Failed", "trouble"],
+    ["stopped", "Stopped", "not-yet"],
     ["skipped", "Skipped", "not-yet"],
   ] as const)("gives a %s run the expected words and register", (state, words, register) => {
     const run = { ...RUN, state };
@@ -164,8 +272,9 @@ describe("run words", () => {
   });
 
   it.each([
-    ["manual", "Started by hand"],
-    ["tick", "Started on time"],
+    ["manual", "Manual run"],
+    ["agent", "Started by an agent"],
+    ["tick", "Scheduled run"],
   ] as const)("explains how a %s run started", (trigger, words) => {
     expect(runTriggerWords({ ...RUN, trigger })).toBe(words);
   });
@@ -178,7 +287,7 @@ describe("run words", () => {
 
   it("explains a failure with no recorded error", () => {
     expect(runOutcomeWords({ ...RUN, state: "failed", error_message: null })).toBe(
-      "The run failed and recorded no reason.",
+      "The run failed with no reason recorded.",
     );
   });
 
@@ -204,7 +313,7 @@ describe("run words", () => {
 
   it("explains a run skipped because the previous run was still going", () => {
     expect(runOutcomeWords({ ...RUN, state: "skipped", skip_reason: "overlap" })).toBe(
-      "The run before it was still going.",
+      "Previous run was still running.",
     );
   });
 
@@ -218,7 +327,7 @@ describe("run words", () => {
     const script: ScriptRun = { ...SCRIPT_RUN, script: { command: "true", then: "deliver_output" }, result: "done" };
 
     expect(runOutcomeWords({ ...RUN, state: "completed_empty", output_text: "", script })).toBe(
-      "The script wrote nothing, so nothing was sent.",
+      "The script had nothing to send.",
     );
   });
 
@@ -233,7 +342,7 @@ describe("run words", () => {
   it("shows a run whose script was stopped as stopped and not as trouble", () => {
     const stopped = {
       ...RUN,
-      state: "failed",
+      state: "stopped",
       error_message: "You stopped the script before it finished.",
       script: { ...SCRIPT_RUN, result: "stopped" },
     } as const;

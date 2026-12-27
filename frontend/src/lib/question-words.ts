@@ -31,6 +31,9 @@ export function answerWords(subject: QuestionSubject): Record<"allow" | "allowin
       return { allow: "Switch", allowing: "Switching…", deny: "Don’t switch", denying: "Answering…" };
     case "unsandboxed":
       return { allow: "Run without the sandbox", allowing: "Allowing…", deny: "Don’t run", denying: "Answering…" };
+    case "sign_in":
+      // Asked for something only the person can do, they go and do it.
+      return { allow: "Open the page", allowing: "Opening…", deny: "Not now", denying: "Telling the agent…" };
     default:
       return { allow: "Allow", allowing: "Allowing…", deny: "Don’t allow", denying: "Answering…" };
   }
@@ -91,6 +94,8 @@ export function allowedWords(subject: QuestionSubject): string {
       return `Keep ${subject.change}`;
     case "unsandboxed":
       return "Run commands without the sandbox";
+    case "sign_in":
+      return `Use ${subject.site} yourself when an agent asks`;
     case "unrestricted":
       return "Switch a session to unrestricted without confirming";
   }

@@ -1,4 +1,7 @@
 import type { OperatorOverview } from "../types";
+import type { CreateSecretRequest } from "../protocol/CreateSecretRequest";
+import type { ChangeSecretRequest } from "../protocol/ChangeSecretRequest";
+import type { SecretResponse } from "../protocol/SecretResponse";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { OperatorHistoryResponse } from "../protocol/OperatorHistoryResponse";
 import type { AuditEventListResponse } from "../protocol/AuditEventListResponse";
@@ -6,6 +9,7 @@ import type { ModelCallCursor } from "../protocol/ModelCallCursor";
 import type { ModelCallListResponse } from "../protocol/ModelCallListResponse";
 import type { ScheduleListResponse } from "../protocol/ScheduleListResponse";
 import type { ScheduleRunListResponse } from "../protocol/ScheduleRunListResponse";
+import type { SendRunAgainRequest } from "../protocol/SendRunAgainRequest";
 import type { TriggerScheduleResponse } from "../protocol/TriggerScheduleResponse";
 import type { UpdateScheduleRequest } from "../protocol/UpdateScheduleRequest";
 import { gatewayRequestInit } from "../protocol/client";
@@ -21,8 +25,14 @@ async function request(
   path: string,
   method: string,
   body?: unknown,
+  headers?: Record<string, string>,
 ): Promise<Response> {
-  const response = await fetch(`${baseUrl}${path}`, gatewayRequestInit(method, body));
+  const init = gatewayRequestInit(method, body);
+  if (headers) {
+    init.headers = new Headers(init.headers);
+    for (const [name, value] of Object.entries(headers)) init.headers.set(name, value);
+  }
+  const response = await fetch(`${baseUrl}${path}`, init);
 
   if (!response.ok) {
     throw await ApiError.fromResponse(response, method, path);
@@ -113,6 +123,19 @@ export async function rejectPendingAction(
   });
 }
 
+/** Add without answering a question, including one arriving during an unlock. */
+export async function createSeparateLogin(body: CreateSecretRequest): Promise<void> {
+  await request("/api/secrets", "POST", body, { "X-Swage-Separate-Login": "1" });
+}
+
+/** The generated changeSecret call cannot send the version the edit was based on. */
+export async function changeLogin(current: SecretResponse, body: ChangeSecretRequest): Promise<SecretResponse> {
+  const response = await request(`/api/secrets/${encodeURIComponent(current.id)}/details`, "PUT", body, {
+    "X-Swage-Secret-Version": current.updated_at,
+  });
+  return response.json() as Promise<SecretResponse>;
+}
+
 export async function listSchedules(): Promise<ScheduleListResponse> {
   const response = await request("/api/schedules", "GET");
   return response.json() as Promise<ScheduleListResponse>;
@@ -128,6 +151,12 @@ export async function triggerSchedule(
 /** Stop the script a schedule is running; the schedule stays as it is. */
 export async function stopScheduleScript(scheduleId: string): Promise<void> {
   await request(`/api/schedules/${scheduleId}/script/stop`, "POST");
+}
+
+/** Send again what a run could not send: to the one destination at a position, or to each marked as next. */
+export async function sendScheduleRunAgain(scheduleId: string, runId: string, destination?: number): Promise<void> {
+  const body: SendRunAgainRequest = { destination };
+  await request(`/api/schedules/${scheduleId}/runs/${runId}/send`, "POST", body);
 }
 
 export async function pauseSchedule(scheduleId: string): Promise<void> {

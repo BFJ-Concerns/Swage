@@ -126,9 +126,9 @@ describe("TurnGraphPanel", () => {
     expect(placed.textContent).toContain("Refused: hook at 'turn_start' supports observe mode");
 
     const list = document.querySelector('[aria-label="Turn graph revisions"]')!;
-    expect(list.textContent).toContain("Serving");
+    expect(list.textContent).toContain("Active");
     expect(list.textContent).toContain("Failed: step 'succession' is used twice");
-    await vi.waitFor(() => expect(list.textContent).toContain("succession: the kernel's own → plugin summariser"));
+    await vi.waitFor(() => expect(list.textContent).toContain("succession: built in → plugin summariser"));
     expect(list.textContent).toContain("hook guard at tool_call (veto)");
     expect(list.textContent).toContain("hook normalise (default basic-normaliser) at message_inbound (rewrite)");
     expect(list.textContent).toContain("branch trial from succession");
@@ -142,7 +142,7 @@ describe("TurnGraphPanel", () => {
     expect(detail.textContent).toContain("guard at tool_call — veto");
     expect(detail.textContent).toContain("normalise (default basic-normaliser) at message_inbound — rewrite");
     expect(detail.textContent).toContain("turn-log at turn_end — observe · placed by plugin turn-log");
-    expect(detail.textContent).toContain("a shadow, recorded and never served");
+    expect(detail.textContent).toContain("recorded only, not returned");
     expect(detail.querySelector("button.btn")).toBeNull();
 
     // A failed revision shows what it declared, duplicate step id and all.
@@ -157,7 +157,7 @@ describe("TurnGraphPanel", () => {
     flushSync(() => zero.click());
     const zeroDetail = document.querySelector('[aria-label="Revision 0 details"]')!;
     const serve = zeroDetail.querySelector<HTMLButtonElement>("button.btn")!;
-    expect(serve.textContent).toContain("Make it serve");
+    expect(serve.textContent).toContain("Use this revision");
     flushSync(() => serve.click());
     await vi.waitFor(() => {
       const activated = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");

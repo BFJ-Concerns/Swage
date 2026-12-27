@@ -19,6 +19,7 @@ use crate::{
     subscription::SubscriptionState,
 };
 
+use super::arrivals::Arrival;
 use super::hold::HeldConversation;
 use super::{ServerEvent, dispatch_client_message_on_view, error_codes};
 
@@ -68,7 +69,7 @@ pub(crate) async fn check_upgrade_preconditions(
 ///
 /// Missing conversations fail the upgrade. The upgraded socket is given the
 /// conversation, or told that another view holds it and closed. The query
-/// names the channels in force from the socket's first frame.
+/// names the channels in force from the socket's first frame, and the view.
 pub async fn ws_handler(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
@@ -80,7 +81,8 @@ pub async fn ws_handler(
     }
 
     ws.on_upgrade(move |socket| async move {
-        let Some((socket, held, asked)) = hold_conversation(&state, socket, session_id).await
+        let Some((socket, held, asked)) =
+            hold_conversation(&state, socket, session_id, query.view).await
         else {
             return;
         };
@@ -112,9 +114,10 @@ async fn hold_conversation(
     state: &AppState,
     mut socket: WebSocket,
     session_id: Uuid,
+    view: Option<Uuid>,
 ) -> Option<(WebSocket, HeldConversation, mpsc::UnboundedReceiver<()>)> {
     loop {
-        let holder = match state.view_holds.take(session_id) {
+        let holder = match state.view_holds.take(session_id, view) {
             Ok((held, asked)) => return Some((socket, held, asked)),
             Err(holder) => holder,
         };
@@ -236,13 +239,15 @@ async fn handle_connection(
     // Dispatch incoming client frames sequentially in a dedicated task so a
     // slow request (e.g. model selection or skill activation) never stalls
     // heartbeat sending or silence detection, and disconnecting does not cancel
-    // a dispatch already in flight.
-    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<String>();
+    // a dispatch already in flight. A message is listed as arriving from the
+    // moment it is read, so that the conversation's record never leaves it
+    // out unsaid, whatever becomes of the socket.
+    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<(String, Option<Arrival>)>();
     {
         let state = state.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            while let Some(text) = dispatch_rx.recv().await {
+            while let Some((text, _arrival)) = dispatch_rx.recv().await {
                 crate::presence::record_client_seen(&state, session_id).await;
                 dispatch_client_message_on_view(text.as_str(), &state, session_id, tx.clone())
                     .await;
@@ -297,15 +302,22 @@ async fn handle_connection(
                         break false;
                     }
                     Some(Ok(Message::Close(_))) => break true,
-                    // The view's answer to a heartbeat is no act of the
-                    // person's: it leaves the idle timer and their presence
-                    // as they were.
-                    Some(Ok(Message::Text(text))) if is_heartbeat(text.as_str()) => {}
                     Some(Ok(Message::Text(text))) => {
+                        let arrival = match serde_json::from_str::<ClientEvent>(text.as_str()) {
+                            // The view's answer to a heartbeat is no act of
+                            // the person's: it leaves the idle timer and
+                            // their presence as they were.
+                            Ok(ClientEvent::Heartbeat) => continue,
+                            Ok(ClientEvent::SendMessage {
+                                client_id: Some(client_id),
+                                ..
+                            }) => Some(state.arrivals.take_in(session_id, client_id)),
+                            _ => None,
+                        };
                         // Only actual messages reset the idle timer —
                         // an open but silent connection does not count.
                         state.activity_tracker.record_activity();
-                        let _ = dispatch_tx.send(text.to_string());
+                        let _ = dispatch_tx.send((text.to_string(), arrival));
                     }
                     Some(Ok(_)) => {
                         // Ignore binary, ping, and pong frames.
@@ -330,16 +342,9 @@ async fn handle_connection(
     }
 }
 
-fn is_heartbeat(frame: &str) -> bool {
-    matches!(
-        serde_json::from_str::<ClientEvent>(frame),
-        Ok(ClientEvent::Heartbeat)
-    )
-}
-
 /// Forward the connection's ordered session stream and unrelated broadcasts,
 /// each frame masked against the registered secret values as every answer is,
-/// but for the model's words as it writes them
+/// including words already masked across pieces by LiveTurn
 /// ([`crate::answer_masking::mask_server_event`]).
 ///
 /// The first item from `rx` (the opening `attached` frame on a live socket) is
@@ -525,7 +530,7 @@ mod tests {
     use swage_core::{FinishReason, StreamChunk};
 
     /// An in-memory store masking `values`, as the socket's forwarder reads it.
-    fn store_masking(values: &[&str]) -> Arc<dyn SecretStore> {
+    fn store_masking(values: &[&str]) -> Arc<swage_storage::SqliteStorage> {
         let store = swage_storage::SqliteStorage::in_memory().unwrap();
         store
             .registered_secret_values()
@@ -586,11 +591,152 @@ mod tests {
         assert_eq!(event["call_id"], "call-1");
     }
 
-    /// The model's words reach the person as it writes them: nothing waits
-    /// for what may follow, and a registered value among them is shown.
     #[tokio::test]
-    async fn the_models_words_reach_the_socket_as_they_are_written() {
-        let value = "verifier-canary-7F29";
+    async fn tool_previews_and_replies_mask_mixed_encodings_before_delivery() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["pass/word", "café bleu"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        for (i, ch) in r#"{"key":"pass%5Cu002Fword","note":"caf\u00e9\\ bleu"}"#
+            .chars()
+            .enumerate()
+        {
+            assert!(
+                live.show(
+                    turn,
+                    AgentEvent::ToolPreparing {
+                        index: 0,
+                        name: (i == 0).then(|| "shell".into()),
+                        arguments: ch.to_string()
+                    }
+                )
+                .is_none()
+            );
+            assert!(
+                live.show(
+                    turn,
+                    AgentEvent::Token {
+                        content: ch.to_string()
+                    }
+                )
+                .is_none()
+            );
+        }
+        let mut preview = String::new();
+        let mut reply = String::new();
+        while let Ok(event) = shown.try_recv() {
+            match event {
+                ServerEvent::ToolArguments { content, .. } => preview += &content,
+                ServerEvent::Token { content } => reply += &content,
+                ServerEvent::ToolPreparing { .. } => {}
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        for text in [preview, reply] {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                serde_json::json!({"key":"[REDACTED_SECRET]","note":"[REDACTED_SECRET]"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_keeps_text_beside_encoded_values() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["pass/word"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        let content = "Public start pass%5Cu002Fword Public end.";
+        for event in [
+            AgentEvent::Token {
+                content: content.into(),
+            },
+            AgentEvent::Reasoning {
+                content: content.into(),
+            },
+            AgentEvent::ToolPreparing {
+                index: 0,
+                name: Some("shell".into()),
+                arguments: content.into(),
+            },
+        ] {
+            assert!(live.show(turn, event).is_none());
+        }
+        let mut streams = [String::new(), String::new(), String::new()];
+        while let Ok(event) = shown.try_recv() {
+            match event {
+                ServerEvent::Token { content } => streams[0] += &content,
+                ServerEvent::Reasoning { content } => streams[1] += &content,
+                ServerEvent::ToolArguments { content, .. } => streams[2] += &content,
+                ServerEvent::ToolPreparing { .. } => {}
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        for text in streams {
+            assert_eq!(text, "Public start [REDACTED_SECRET] Public end.");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_long_json_as_it_is_written() {
+        use std::fmt::Write;
+        use swage_agent::AgentEvent;
+
+        let store = store_masking(&["stored-key-1234", "Autumn's pears"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        let mut document = String::from("{\n");
+        for row in 0..200 {
+            writeln!(
+                document,
+                r#"  "row{row}": "50% + sales %20 and stored-key-public","#
+            )
+            .unwrap();
+        }
+        document.push_str(r#"  "last": "done"}"#);
+        let mut reply = String::new();
+        let mut reasoning = String::new();
+        let mut received = 0;
+        for bytes in document.as_bytes().chunks(4) {
+            let piece = std::str::from_utf8(bytes).unwrap();
+            received += piece.len();
+            for event in [
+                AgentEvent::Token {
+                    content: piece.into(),
+                },
+                AgentEvent::Reasoning {
+                    content: piece.into(),
+                },
+            ] {
+                assert!(live.show(turn, event).is_none());
+            }
+            while let Ok(event) = shown.try_recv() {
+                match event {
+                    ServerEvent::Reasoning { content } => reasoning += &content,
+                    ServerEvent::Token { content } => reply += &content,
+                    _ => panic!("unexpected event {event:?}"),
+                }
+            }
+            for text in [&reply, &reasoning] {
+                assert!(received - text.len() <= 16, "stalled at {received}");
+            }
+        }
+        assert_eq!(reply, document);
+        assert_eq!(reasoning, document);
+    }
+
+    /// Reasoning and reply fragments reach the view as soon as they
+    /// are safe, with matches held across the two independent streams.
+    #[tokio::test]
+    async fn the_socket_forwards_each_safe_piece_as_it_arrives() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["verifier-canary-7F29"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store.clone(), "model");
+        let turn_id = Uuid::new_v4();
         let (sender, receiver) = mpsc::unbounded_channel();
         let (_hb_tx, hb_rx) = mpsc::unbounded_channel();
         let (_broadcast_sender, broadcast) = broadcast::channel(4);
@@ -602,24 +748,42 @@ mod tests {
             hb_rx,
             broadcast,
             SubscriptionState::new(false),
-            store_masking(&[value]),
+            store,
         ));
         let words = [
-            ServerEvent::Reasoning {
-                content: "Look for verifier-".into(),
-            },
-            ServerEvent::Reasoning {
-                content: format!("canary-7F29, which is {value}."),
-            },
-            ServerEvent::Token {
-                content: "[the key is verifier-canary-".into(),
-            },
-            ServerEvent::Token {
-                content: format!("7F29, or {value}"),
-            },
+            (
+                AgentEvent::Reasoning {
+                    content: "Look for verifier-".into(),
+                },
+                "reasoning",
+                "Look for ",
+            ),
+            (
+                AgentEvent::Token {
+                    content: "[the key is verifier-canary-".into(),
+                },
+                "token",
+                "[the key is ",
+            ),
+            (
+                AgentEvent::Reasoning {
+                    content: "canary-7F29.".into(),
+                },
+                "reasoning",
+                "[REDACTED_SECRET].",
+            ),
+            (
+                AgentEvent::Token {
+                    content: "7F29, or verifier-canary-7F29".into(),
+                },
+                "token",
+                "[REDACTED_SECRET], or [REDACTED_SECRET]",
+            ),
         ];
-        for event in words {
-            let expected = serde_json::to_value(&event).unwrap();
+        for (piece, kind, content) in words {
+            assert!(live.show(turn_id, piece).is_none());
+            let event = shown.try_recv().unwrap();
+            let expected = serde_json::json!({"type":kind,"content":content});
             sender.send(ViewFrame::event(event)).unwrap();
             // Each piece arrives before the next is written.
             let Some(Message::Text(frame)) = output.next().await else {
@@ -865,6 +1029,7 @@ mod tests {
                 arguments: serde_json::json!({}),
                 parent_call_id: None,
                 summary: None,
+                began_ms_ago: None,
             })
         };
 

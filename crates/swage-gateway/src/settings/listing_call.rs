@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
+use swage_outbound_tls::ConnectFailure;
 use swage_provider::CallWrapper;
 use swage_provider::call_wrapper::{SendError, stopped_in};
 
@@ -22,6 +23,21 @@ pub(super) fn listing_failure(message: impl Into<String>) -> ApiError {
     ApiError::new(
         swage_protocol::client::error::ErrorCode::ProviderError,
         message,
+    )
+}
+
+/// A listing `endpoint` would not give because it did not take the request
+/// as authorised (`status`), whether it refuses the key it was sent or was
+/// sent none and wants one. It is told apart from every other failure,
+/// since a key the endpoint accepts is what mends it and nothing else
+/// about the provider is wrong.
+pub(super) fn key_refused(endpoint: &str, status: impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        swage_protocol::client::error::ErrorCode::ProviderRefusedKey,
+        format!(
+            "{endpoint} did not give its list of models: it refuses the key it was sent, or \
+             wants one and was sent none ({status})"
+        ),
     )
 }
 
@@ -143,6 +159,11 @@ impl ListingCall {
                     "model discovery at {} was withdrawn before it was sent",
                     self.endpoint
                 )),
+                failure @ SendError::AfterRedirect(_) => listing_failure(format!(
+                    "model discovery at {} failed: {}",
+                    self.endpoint,
+                    swage_core::ProviderError::from(failure)
+                )),
                 SendError::Transport(error) => self.failed(error),
                 SendError::Connection(error) => listing_failure(format!(
                     "model discovery at {} failed: {}",
@@ -221,14 +242,25 @@ impl ListingCall {
         }
     }
 
-    /// A reply with a failure status. Its body is read only so that what
-    /// stands around the call reads it whole, and may stop the call there.
+    /// A reply with a failure status. Its body is read so that what stands
+    /// around the call reads it whole, and may stop the call there, and
+    /// where the status alone does not say whether the key is what the
+    /// endpoint refused ([`swage_provider::http::key_refused`]). None of it is
+    /// repeated in the error.
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
-        if swage_provider::http::reply_is_wrapped(&response)
-            && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
+        let said = if status == reqwest::StatusCode::BAD_REQUEST
+            || swage_provider::http::reply_is_wrapped(&response)
         {
-            return listing_failure(self.stopped(&stopped.reason));
+            match swage_provider::http::failure_text(response, &self.address).await {
+                Ok(said) => said,
+                Err(stopped) => return listing_failure(self.stopped(&stopped.reason)),
+            }
+        } else {
+            String::new()
+        };
+        if swage_provider::http::key_refused(status.as_u16(), &said, true) {
+            return key_refused(&self.endpoint, format_args!("HTTP {status}"));
         }
         listing_failure(format!(
             "model discovery at {} returned HTTP {status}",
@@ -236,11 +268,16 @@ impl ListingCall {
         ))
     }
 
+    /// A request that got no reply: no connection to the endpoint could be
+    /// made, which way being said, or one that was made failed.
     fn failed(&self, error: reqwest::Error) -> ApiError {
+        let why = match ConnectFailure::beneath(&error) {
+            Some(why) => why.to_string(),
+            None => error.without_url().to_string(),
+        };
         listing_failure(format!(
-            "model discovery at {} failed: {}",
-            self.endpoint,
-            error.without_url()
+            "model discovery at {} failed: {why}",
+            self.endpoint
         ))
     }
 
@@ -383,6 +420,64 @@ mod tests {
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_the_request_arrived_before_the_next_connection_failed() {
+        let (origin, next) = crate::test_support::spawn_redirect_to_closed_port().await;
+        let url = reqwest::Url::parse(&format!("{origin}/v1/models")).unwrap();
+        let call = ListingCall::new("office: backup", &url, url.as_str(), None);
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let error = call.send(client.get(url)).await.unwrap_err();
+        let words = error.to_string();
+        for expected in [
+            origin.as_str(),
+            "received the request",
+            "redirected",
+            next.as_str(),
+            "nothing is listening",
+        ] {
+            assert!(words.contains(expected), "{words}");
+        }
+        assert!(
+            !words.contains("private") && !words.contains("hidden"),
+            "{words}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_which_way_its_connection_failed() {
+        let free = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let untrusted = swage_outbound_tls::test_peer::old::serve(
+            swage_outbound_tls::test_peer::old::OldPeer::tls10(),
+        )
+        .await;
+        for (address, said) in [
+            (format!("http://{free}"), "nothing is listening there"),
+            (
+                format!("https://localhost:{}", untrusted.port),
+                "its certificate is not one this machine trusts",
+            ),
+        ] {
+            let url = reqwest::Url::parse(&format!("{address}/v1/models")).unwrap();
+            let call = ListingCall::new("hosted", &url, url.as_str(), None);
+            let client = call
+                .client(&url, reqwest::redirect::Policy::default)
+                .unwrap();
+            let error = call.send(client.get(url.clone())).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("model discovery at {address} failed: {said}")),
+                "{error}"
+            );
+        }
     }
 
     /// Lets every request go once its time has passed.

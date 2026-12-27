@@ -11,8 +11,8 @@ use axum::{
 use uuid::Uuid;
 
 use swage_protocol::client::conversation::{
-    ConversationEffortResponse, ConversationModelResponse, SetConversationEffortRequest,
-    SetConversationModelRequest,
+    ConversationDetail, ConversationEffortResponse, ConversationModelResponse,
+    SetConversationEffortRequest, SetConversationModelRequest,
 };
 use swage_protocol::client::permission::{PermissionPresetResponse, SwitchPermissionPresetRequest};
 
@@ -119,7 +119,16 @@ pub async fn get_conversation(
     let config = state.active_config();
     let svc = ConversationService::new(state.storage.clone(), state.topic_store.clone())
         .with_config(config, state.config_root.clone());
-    let detail = svc.get_conversation(id).await?;
+    // A message goes from its view's socket to the arrivals and from there to
+    // the store, so they are read in that order: one on its way as this
+    // begins is met in at least one of the three.
+    let view = state.view_holds.view_of(id);
+    let arriving = state.arrivals.of(id);
+    let detail = ConversationDetail {
+        view,
+        arriving,
+        ..svc.get_conversation(id).await?
+    };
     Ok(typed_response(
         state.storage.as_ref(),
         detail,

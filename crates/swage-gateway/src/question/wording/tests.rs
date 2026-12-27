@@ -271,15 +271,11 @@ async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
     let call = json!({
         "action": "save",
         "scope": "install",
-        "waits_for_yes": ["unconfined", "private", "login:Bank"],
+        "waits_for_yes": ["unconfined", "private"],
     });
     let question = asked(&gateway, limits, ("security_settings", call)).await;
     assert!(
         question.contains("agents no longer ask you before they use administrator rights"),
-        "{question}"
-    );
-    assert!(
-        question.contains("agents ask you before they use the login “Bank”"),
         "{question}"
     );
     assert!(!question.contains("outside Swage"), "{question}");

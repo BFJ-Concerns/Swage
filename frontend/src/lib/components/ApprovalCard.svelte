@@ -13,6 +13,9 @@
   Where the question was refused, or ran out, the same card lets the person
   allow it after all (`refused`), and has no refusal to give again.
 
+  Where the agent asks the person to do something themselves in its browser,
+  the card takes them to the page. The question is answered as they leave it.
+
   A question a session owns rather than a turn (confirming a switch of the
   session's permissions) is shown and answered by the same card.
 -->
@@ -20,6 +23,7 @@
   import { approvePendingAction, rejectPendingAction } from "../api/operator";
   import type { AnswerScope } from "../protocol/AnswerScope";
   import type { PendingApproval } from "../stores/streaming";
+  import { takeSessionPage } from "../browser-page";
   import QuestionAnswers from "./QuestionAnswers.svelte";
   import QuestionArguments from "./QuestionArguments.svelte";
 
@@ -29,14 +33,20 @@
     refused?: boolean;
     /** Told once an answer was taken. */
     onAnswered?: () => void;
+    onNavigate?: (path: string) => void;
   }
 
-  let { approval, refused = false, onAnswered }: Props = $props();
+  let { approval, refused = false, onAnswered, onNavigate }: Props = $props();
 
   let busy = $state<"allow" | "deny" | null>(null);
   let error = $state<string | null>(null);
 
   async function allow(scope: AnswerScope): Promise<void> {
+    const { subject } = approval;
+    if (subject.kind === "sign_in") {
+      await decide("allow", async () => onNavigate?.(await takeSessionPage(subject.session_id, subject.site)));
+      return;
+    }
     await decide("allow", () => approvePendingAction(approval.approval_id!, "approval card", scope));
   }
 
@@ -68,7 +78,9 @@
   // The first line is the question; what follows it is what it is about.
   const lines = $derived(approval.prompt.split("\n"));
   const detail = $derived(lines.slice(1).join("\n").trim());
-  const hasCall = $derived(approval.tool_arguments != null || approval.tool_name != null);
+  const hasCall = $derived(
+    approval.subject.kind !== "sign_in" && (approval.tool_arguments != null || approval.tool_name != null),
+  );
 </script>
 
 <div class="approval-card float" role="dialog" aria-label={refused ? "Allow after all" : "Your answer is needed"}>
@@ -149,6 +161,7 @@
     font-weight: 500;
     line-height: 1.35;
     overflow-wrap: anywhere;
+    white-space: pre-line;
   }
 
   .skill-directory {

@@ -46,6 +46,11 @@ import type {
 
 type MountedComponent = ReturnType<typeof mount>;
 
+vi.mock("../lib/protocol/client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/protocol/client")>(),
+  selectWebActions: async () => ({ modules: {} }),
+}));
+
 const websocketHarness = vi.hoisted(() => {
   type HarnessClient = {
     connect: ReturnType<typeof vi.fn>;
@@ -201,6 +206,7 @@ vi.mock("../lib/api/settings", () => ({
   })),
   discoverModels: vi.fn(),
   fetchSettings: vi.fn(),
+  fetchSettingsChoices: vi.fn(),
   fetchProviderSecrets: vi.fn(),
   fetchProviderWrappers: vi.fn(async () => ({ file: "", saved: [], restart_required: false, offered: [] })),
   restartGateway: vi.fn(),
@@ -311,7 +317,9 @@ function makeSettings(
     sessions: { archive_after_days: 7, max_delegation_depth: 4 },
     memory: { curator: true, curator_idle_minutes: 10 },
     judge: { model: "" },
+    logins: { save_command: "", read_command: "", remove_command: "" },
     attachments: { accepted_schemes: ["https", "data"] },
+    connections: { old_servers: [] },
     voice: {},
     restart_required: false,
     can_restart: false,
@@ -535,6 +543,7 @@ describe("App", () => {
       secrets: [],
       problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
     });
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [] });
     vi.mocked(settingsApi.fetchSettings).mockRejectedValue(
       new Error("settings are not configured in this test"),
     );
@@ -1146,7 +1155,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
     await chooseDraftTopic("proj-default");
@@ -1237,7 +1246,7 @@ describe("App", () => {
     );
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(
       websocketHarness.clientFor(deletedConversation.id)?.connect,
@@ -1319,7 +1328,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "That conversation no longer exists. It may have been deleted.",
+      "That session no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
   });
@@ -1530,12 +1539,12 @@ describe("App", () => {
       await settleUi();
       if (outcome === "land") {
         expect(effort().value).toBe("high");
-        expect(document.body.textContent).not.toContain("The effort was not changed");
+        expect(document.body.textContent).not.toContain("Could not change effort");
       } else {
         expect(effort().value).toBe("low");
-        expect(document.body.textContent).toContain("The effort was not changed: gateway away");
+        expect(document.body.textContent).toContain("Could not change effort: gateway away");
       }
-      expect(document.body.textContent).not.toContain("Changing the effort…");
+      expect(document.body.textContent).not.toContain("Updating effort…");
       unmount(component);
       component = undefined;
       addEventListenerSpy.mockRestore();
@@ -1729,7 +1738,7 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
 
-  const NO_MODEL_GUIDANCE = "No chat models are available.";
+  const NO_MODEL_GUIDANCE = "No models are enabled.";
 
   /** Chooses the default model on the Providers settings page. */
   function chooseDefaultModel(modelId: string) {
@@ -1813,7 +1822,7 @@ describe("App", () => {
     await settleUi();
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("new-model");
-    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved automatically. Changes apply to new turns.");
+    await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved. Changes apply to new turns.");
     // Back to the unstarted session, still in its topic.
     flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
@@ -2643,7 +2652,10 @@ describe("App", () => {
     read.resolve(reconnectDetail());
     await settleUi();
 
-    expect.soft(requestText("Sent after reconnect")).toBeDefined();
+    // Because a queued message was held on the thread when this message was
+    // sent, it waits behind the queue rather than jumping ahead of it.
+    const waiting = document.querySelector('[aria-label="Waiting message"]');
+    expect.soft(waiting?.textContent).toContain("Sent after reconnect");
     const queue = document.querySelector('[aria-label="Queued message"]');
     expect(queue?.textContent).toContain("Newly held");
   });
@@ -2768,17 +2780,21 @@ describe("App", () => {
 
   it("refreshes the selected branch transcript and the session queue together on reconnect", async () => {
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([branch]);
-    vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
-    await openForReconnect(reconnectDetail({ queued: [queuedInput("Stale branch queue", branchThread)] }));
+    const initialQueue = [queuedInput("Stale branch queue", branchThread)];
+    vi.mocked(conversationsApi.getThread).mockResolvedValue({ ...branchDetail, queued: initialQueue });
+    await openForReconnect(reconnectDetail({ queued: initialQueue }));
     await switchReconnectThread(branchThread, "Branch history");
     expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain("Stale branch queue");
 
+    // The queue changed between snapshots. The branch transcript and the
+    // session queue returned with it describe the same instant.
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
       messages: [{ ...recoveredRequest, content: "Root history" }],
-      queued: [queuedInput("Current branch queue", branchThread), queuedInput("Only on root")],
+      queued: initialQueue,
     }));
     vi.mocked(conversationsApi.getThread).mockResolvedValue({
       ...branchDetail, messages: [{ ...branchDetail.messages[0], content: "Updated branch history" }],
+      queued: [queuedInput("Current branch queue", branchThread), queuedInput("Only on root")],
     });
     reconnectConversation();
     await vi.waitFor(() => expect(requestText("Updated branch history")).toBeDefined());
@@ -2787,6 +2803,14 @@ describe("App", () => {
     const queue = document.querySelectorAll('[aria-label="Queued message"]');
     expect(queue).toHaveLength(1);
     expect(queue[0].textContent).toContain("Current branch queue");
+
+    // An omitted queue means it emptied. The older root read cannot refill it.
+    vi.mocked(conversationsApi.getThread).mockResolvedValue({
+      ...branchDetail, messages: [{ ...branchDetail.messages[0], content: "Branch after drain" }],
+    });
+    reconnectConversation();
+    await vi.waitFor(() => expect(requestText("Branch after drain")).toBeDefined());
+    expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
   });
 
   it("keeps a reconnected root reply off the branch selected during the turn", async () => {
@@ -2857,7 +2881,7 @@ describe("App", () => {
   });
 
   const INCOMPLETE_RECORD_NOTICE =
-    "Some of this session could not be read, so the messages and queued messages shown may be incomplete.";
+    "Some messages in this session could not be loaded, so the history or queue may be incomplete.";
   it("shows a usable partial reply when the reconnect record cannot be read", async () => {
     const listeners: Array<(event: ServerEvent) => void> = [];
     const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
@@ -2897,6 +2921,56 @@ describe("App", () => {
       expect(requestText("A send after the read failed")).toBeDefined();
       expect(document.querySelector(".action.stop")).not.toBeNull();
     } finally {
+      signals.mockRestore();
+    }
+  });
+
+  it("shows a reply that ended in another tab while its conversation was being opened in this one", async () => {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    const branches = Promise.withResolvers<[]>();
+    try {
+      vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+      vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+        makeConversationSummary({ id: reconnectId }),
+      ]);
+      // The record is read while the reply is still being written, in the
+      // tab that holds the conversation.
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [{ ...recoveredRequest, turn_state: "processing" }],
+      }));
+      vi.mocked(conversationsApi.listBranches).mockReturnValueOnce(branches.promise);
+      setPath(`/conversations/${reconnectId}`);
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => expect(conversationsApi.listBranches).toHaveBeenCalled());
+
+      // The reply ends before this tab has the conversation in view, and
+      // the gateway's signal of it comes while the rest is still being read.
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [
+          { ...recoveredRequest, turn_state: "completed" },
+          {
+            id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+            timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The reply finished elsewhere",
+          },
+        ],
+      }));
+      for (const listener of listeners) listener({ type: "session_updated", session_id: reconnectId });
+      await settleUi();
+      branches.resolve([]);
+      await vi.waitFor(() => expect(websocketHarness.clientFor(reconnectId)).toBeDefined());
+      // The other tab holds the conversation: this one's socket is refused.
+      websocketHarness.fireStatus("error");
+
+      await vi.waitFor(() => expect(document.querySelector(".message-display")?.textContent)
+        .toContain("The reply finished elsewhere"));
+      expect(requestText(recoveredRequest.content)).toBeDefined();
+    } finally {
+      branches.resolve([]);
       signals.mockRestore();
     }
   });
@@ -3156,7 +3230,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/new-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
 
     flushSync(() => placeButton("Sessions")!.click());
@@ -3195,7 +3269,7 @@ describe("App", () => {
     await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
     chooseDefaultModel("local/existing-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
-      "Saved automatically. Changes apply to new turns.",
+      "Saved. Changes apply to new turns.",
     );
     expect(document.body.textContent).not.toContain(
       "transient catalogue failure",
@@ -3273,7 +3347,7 @@ describe("App", () => {
 
     setPath("/settings/topic/default/workspaces");
     component = mount(App, { target: document.body });
-    await waitForText("This folder is no longer at that path.");
+    await waitForText("This folder is no longer at this path.");
 
     const relinkInput = document.querySelector<HTMLInputElement>(
       'input[aria-label="Replacement path for Codebase, last at /missing/codebase"]',
@@ -3371,7 +3445,7 @@ describe("App", () => {
 
     expect(window.location.pathname).toBe("/settings/voice");
     expect(labelledControl("Transcription model")).not.toBeNull();
-    expect(document.body.textContent).toContain("OpenAI protocol");
+    expect(document.body.textContent).toContain("OpenAI-compatible provider");
   });
 
   // ---- Deletion -------------------------------------------------------------
@@ -3634,14 +3708,14 @@ describe("App", () => {
     });
   });
 
-  it("says nothing more of a deletion that kept no folder and deleted no schedule", async () => {
+  it("confirms a deletion even when it kept no folder and deleted no schedule", async () => {
     await openForReconnect();
     vi.mocked(conversationsApi.deleteConversation).mockResolvedValue({ ...nothingBesides, stopped_work: true, folders_removed: ["/data/workspaces/report"] });
     await deleteOpenSession();
 
     await vi.waitFor(() => expect(window.location.pathname).toBe("/"));
     await settleUi();
-    expect(deletionNotices()).toEqual([]);
+    expect(deletionNotices().map((notice) => notice.querySelector("p")?.textContent)).toEqual(["The session was deleted."]);
     expect(document.querySelector('.toasts [role="alert"]')).toBeNull();
   });
 
@@ -3669,12 +3743,15 @@ describe("App", () => {
       const answer = Promise.withResolvers<Awaited<ReturnType<typeof topicsApi.deleteTopic>>>();
       vi.mocked(topicsApi.deleteTopic).mockReturnValue(answer.promise);
       flushSync(() => button("Delete topic…").click());
+      expect(document.body.textContent).toContain("settings, agents and memory stay in topics/default");
       flushSync(() => button("Delete default").click());
       // The topic's sessions go first, and the gateway says so as they do.
       deleteAtGateway();
       vi.mocked(topicsApi.listTopics).mockResolvedValue([]);
       signal({ type: "session_updated", session_id: reconnectId });
+      signal({ type: "settings_changed" });
       await settleUi();
+      expect(document.body.textContent).not.toContain("Topic not found");
       answer.resolve({
         conversations_deleted: 1,
         conversations_stopped: [reconnectId],

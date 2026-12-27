@@ -54,6 +54,7 @@ pub fn new_session(topic_id: Uuid) -> NewSession {
 /// that reported neither usage, nor its cache, nor a cost.
 pub fn new_model_call(model: &str, outcome: &str) -> NewModelCall {
     NewModelCall {
+        sent: true,
         turn_id: None,
         purpose: None,
         model: model.to_owned(),
@@ -132,6 +133,7 @@ pub fn new_message(
 /// when history is rebuilt; a replayed tool result needs its call's id set.
 pub fn message(thread_id: Uuid, role: Role, content: impl Into<String>, position: i32) -> Message {
     Message {
+        workflow_run_id: None,
         id: Uuid::new_v4(),
         client_id: None,
         thread_id,

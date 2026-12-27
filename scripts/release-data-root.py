@@ -70,7 +70,72 @@ parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}
     "plugin.js": f'''swage.provide.tool("{PLUGIN_TOOL}", async (given) => "Plugin: " + given.text);
 ''',
 }
+# Stand-ins for the programs that keep a conversation themselves. Each answers
+# in the conversation it is told to go on with or in one it begins, and notes
+# which beside itself.
+PROGRAMS = {
+    "claude": ("claude-subscription", """#!/usr/bin/env python3
+import json, sys, uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[-1] == "status":
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
+                      "apiProvider": "firstParty"}))
+    sys.exit()
+asked = sys.stdin.read()
+began = "--resume" not in args
+conversation = str(uuid.uuid4()) if began else args[args.index("--resume") + 1]
+with Path(__file__).with_suffix(".ran").open("a") as ran:
+    print(json.dumps([conversation, asked]), file=ran)
+for said in (
+    {"type": "system", "subtype": "init", "session_id": conversation,
+     "mcp_servers": [{"name": "session", "status": "connected"}]},
+    {"type": "stream_event", "event": {"type": "message_start", "message": {
+        "id": "m1", "model": "stand-in"}}},
+    {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+     "delta": {"type": "text_delta", "text": "@ANSWER@"}}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": ""},
+):
+    print(json.dumps(said), flush=True)
+"""),
+    "agy": ("antigravity", """#!/usr/bin/env python3
+import json, sys, uuid
+from pathlib import Path
+
+if "acp" not in sys.argv:
+    print("Signed in as someone@example.com (Google OAuth).")
+    sys.exit()
+
+
+def say(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+
+for line in sys.stdin:
+    asked = json.loads(line)
+    result = {}
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": 1}
+    elif asked["method"] in ("session/new", "session/resume"):
+        conversation = asked["params"].get("sessionId") or str(uuid.uuid4())
+        result = {"sessionId": conversation}
+    elif asked["method"] == "session/set_config_option":
+        result = {"configOptions": [{"id": "model", "currentValue": "stand-in"}]}
+    elif asked["method"] == "session/prompt":
+        with Path(__file__).with_suffix(".ran").open("a") as ran:
+            print(json.dumps([conversation, json.dumps(asked["params"])]), file=ran)
+        say({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+            "content": {"type": "text", "text": "@ANSWER@"}}}})
+        result = {"stopReason": "end_turn"}
+    say({"id": asked["id"], "result": result})
+"""),
+}
 SECONDS_FOR_SHELL = 45
+# A skill every release ships switched on, for a person to have switched off.
+# Every other skill is left as the release has it.
+SWITCHED_OFF = "research"
 
 
 class Failed(Exception):
@@ -314,9 +379,11 @@ def save_settings(gateway):
     gateway.call("PUT", "/api/settings", save)
 
 
-def take_turn(gateway, conversation, question=QUESTION):
-    turn = gateway.call("POST", "/api/turns",
-                        {"conversation_id": conversation, "message": question})["turn_id"]
+def take_turn(gateway, conversation, question=QUESTION, model=None):
+    asked = {"conversation_id": conversation, "message": question}
+    if model:
+        asked["model"] = model
+    turn = gateway.call("POST", "/api/turns", asked)["turn_id"]
 
     def settled():
         polled = gateway.call("GET", f"/api/turns/{turn}")
@@ -332,6 +399,13 @@ def messages(gateway, conversation):
     going missing shows."""
     read = gateway.call("GET", f"/api/conversations/{conversation}")
     return [(message["role"], message["content"]) for message in read["messages"]]
+
+
+def skills(gateway):
+    """Whether each skill is switched on. Release 0.0.8 and those before it
+    switch none, and say nothing of it."""
+    return {skill["name"]: skill.get("switched_on", True)
+            for skill in gateway.call("GET", "/api/skills")["skills"]}
 
 
 def pair(gateway):
@@ -357,7 +431,10 @@ def use(gateway, work):
     gateway.call("POST", "/api/plugins", {"source_path": str(package)})
     # The install keeps a copy of its own.
     shutil.rmtree(package)
+    with contextlib.suppress(NoSuchRoute):
+        gateway.call("PUT", f"/api/skills/{SWITCHED_OFF}/switch", {"switched_on": False})
     return {"topic": topic, "conversation": conversation, "secret": secret,
+            "skills": skills(gateway),
             "messages": messages(gateway, conversation), "token": pair(gateway)}
 
 
@@ -393,6 +470,15 @@ def found(gateway, kept):
         take_turn(gateway, kept["conversation"], PLUGIN_QUESTION)
         read = call("GET", f"/api/conversations/{kept['conversation']}")
         return f"Plugin: {PLUGIN_SAYS}" in json.dumps(read["messages"][-2:])
+
+    def each_skill():
+        now = skills(gateway)
+        changed = [f"{name} was {'on' if on else 'off'} and is "
+                   + {True: "on", False: "off", None: "gone"}[now.get(name)]
+                   for name, on in kept["skills"].items() if now.get(name) != on]
+        if changed:
+            raise Failed("; ".join(changed))
+        return True
 
     def paired_client():
         # With the token it was given before the upgrade, carried each way a
@@ -433,6 +519,7 @@ def found(gateway, kept):
         "the memory entry": memory,
         "the stored secret, which still opens": secret,
         "the installed plugin, by running it": plugin,
+        "each skill, on or off as it was": each_skill,
         "the paired client, served without pairing again": paired_client,
         "a new turn in the same conversation": another_turn,
     }.items():
@@ -461,6 +548,70 @@ def upgrade(work, old, new):
             raise Failed("the upgrade lost what is named above")
 
 
+def upgrade_all(work, old, new):
+    for step in (upgrade, upgrade_programs):
+        (work / step.__name__).mkdir()
+        try:
+            step(work / step.__name__, old, new)
+        finally:
+            log = work / step.__name__ / "gateway.log"
+            if log.exists():
+                shutil.copyfile(log, work / "gateway.log")
+
+
+def install_programs(work):
+    """A data root whose providers are the stand-ins alone."""
+    root = work / "root"
+    root.mkdir(parents=True)
+    config = ['[providers]\ndefault = "claude"\n[models]\ndefault = "claude/stand-in"\n']
+    for name, (protocol, program) in PROGRAMS.items():
+        path = work / name
+        path.write_text(program.replace("@ANSWER@", ANSWER))
+        path.chmod(0o755)
+        config.append(f'[providers.entries.{name}]\nprotocol = "{protocol}"\n'
+                      f'command = "{path}"\n[models.entries."{name}/stand-in"]\n'
+                      f'provider_id = "{name}"\nmodel_id = "stand-in"\n')
+    (root / "config.toml").write_text("".join(config))
+
+
+def upgrade_programs(work, old, new):
+    """Whether each program that keeps a conversation itself goes on in it,
+    and is told of a change made as Swage was upgraded to what it was told of
+    before. Nothing can bring a conversation back that was begun again."""
+    install_programs(work)
+    guidance = work / "root" / "AGENTS.md"
+    guidance.write_text("Release on Mondays.\n")
+    conversations = {}
+    with Gateway(old, work) as gateway:
+        for name in PROGRAMS:
+            topic = gateway.call("POST", "/api/topics", {"name": name})["id"]
+            conversations[name] = gateway.call(
+                "POST", f"/api/topics/{topic}/sessions", {})["id"]
+            take_turn(gateway, conversations[name], model=f"{name}/stand-in")
+        guidance.write_text("Release on Tuesdays.\n")
+        for name, conversation in conversations.items():
+            take_turn(gateway, conversation, model=f"{name}/stand-in")
+    guidance.write_text("Release on Wednesdays.\n")
+    with Gateway(new, work) as gateway:
+        for name, conversation in conversations.items():
+            take_turn(gateway, conversation, model=f"{name}/stand-in")
+    lost = []
+    for name in PROGRAMS:
+        ran = (work / f"{name}.ran").read_text().splitlines()
+        (first, _), (second, told), (after, told_after) = map(json.loads, ran)
+        if first != second or "Tuesdays" not in told:
+            raise Failed(f"the earlier release did not go on in {name}'s conversation, "
+                         "telling it of a change")
+        kept = after == first and "Wednesdays" in told_after
+        print(f"  {'found' if kept else 'LOST '}  the conversation {name} keeps, "
+              "told of the latest change")
+        if not kept:
+            lost.append(name)
+    if lost:
+        raise Failed("the upgrade began a program's own conversation again, or left it "
+                     "with instructions that have changed")
+
+
 def record(work, swage, directory):
     with stub_model(RECORDED_PORT) as base_url:
         configure(work, base_url)
@@ -474,7 +625,7 @@ def record(work, swage, directory):
 
 
 def main():
-    commands = {"upgrade": upgrade, "record": record}
+    commands = {"upgrade": upgrade_all, "record": record}
     if len(sys.argv) != 4 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     work = Path(tempfile.mkdtemp(prefix="swage-data-root."))

@@ -4,7 +4,7 @@
 //! What a question is about, the answers it offers and what a remembered
 //! answer covers are defined once, in `swage_protocol::client::question`.
 //! Nothing here restates them, and nothing here differs by kind of question:
-//! the route that takes an answer keeps it with [`remember_answer`], and a
+//! the route that takes an answer keeps [`answers_to_remember`] of it, and a
 //! turn reads what applies to it with [`SessionAnswers::load`].
 //!
 //! Only the person allows anything, so every answer kept now is theirs. A
@@ -169,26 +169,46 @@ pub(crate) async fn answers_to_remember(
         .collect()
 }
 
-/// Keep an allowing answer to `approval` for the scope it was given with.
-pub(crate) async fn remember_answer(
+/// The login `subject` is about, by its id.
+fn login_of(subject: &QuestionSubject) -> Option<Uuid> {
+    use swage_protocol::client::resource::ResourceItem;
+    match subject {
+        QuestionSubject::Secret { secret_id, .. } => Some(*secret_id),
+        QuestionSubject::Resource { resource } => match resource.item {
+            ResourceItem::Login { id, .. } => id,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How often the login `subject` is about has been marked to wait for a yes.
+/// `None` where it is about no login, or one that is gone.
+pub(crate) async fn login_marks(
     state: &AppState,
-    approval: &ApprovalRequest,
-    scope: AnswerScope,
-) -> Result<(), ApiError> {
-    let answers = answers_to_remember(state, approval, scope).await?;
-    if answers.is_empty() {
-        return Ok(());
-    }
-    for answer in answers {
-        state
-            .storage
-            .remember_answer(answer, Some(approval.id))
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?;
-    }
-    // A remembered location is a grant the turn's sandbox is derived from.
-    state.sandbox_grants.changed();
-    Ok(())
+    subject: &QuestionSubject,
+) -> Result<Option<u32>, GatewayError> {
+    let Some(id) = login_of(subject) else {
+        return Ok(None);
+    };
+    let login = state.storage.get_secret(id).await?;
+    Ok(login.map(|login| login.times_marked))
+}
+
+/// The login `subject` is about with its marks, read as its yes is given. A
+/// login that is gone takes no yes.
+pub(crate) async fn login_at_answer(
+    state: &AppState,
+    subject: &QuestionSubject,
+) -> Result<Option<(Uuid, u32)>, ApiError> {
+    let Some(id) = login_of(subject) else {
+        return Ok(None);
+    };
+    let marks = login_marks(state, subject)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .ok_or_else(|| ApiError::not_found("login", id))?;
+    Ok(Some((id, marks)))
 }
 
 /// The root through which a remembered answer opens `path` for `access` in
@@ -321,6 +341,7 @@ pub(crate) async fn forget_remembered_answer(
         | QuestionSubject::Secret { .. }
         | QuestionSubject::Resource { .. }
         | QuestionSubject::ScheduleNeeds { .. }
+        | QuestionSubject::SignIn { .. }
         | QuestionSubject::Unrestricted
         | QuestionSubject::KeepChange { .. } => {}
     }
@@ -505,6 +526,7 @@ impl SessionAnswers {
                 | QuestionSubject::Secret { .. }
                 | QuestionSubject::Resource { .. }
                 | QuestionSubject::ScheduleNeeds { .. }
+                | QuestionSubject::SignIn { .. }
                 | QuestionSubject::Unsandboxed
                 | QuestionSubject::Unrestricted
                 | QuestionSubject::KeepChange { .. } => None,

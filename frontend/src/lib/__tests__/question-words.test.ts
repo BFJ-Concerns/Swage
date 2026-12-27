@@ -38,6 +38,9 @@ describe("the words for an answer", () => {
     expect(answerWords({ kind: "tool_call", tool: "shell" })).toMatchObject({ allow: "Allow", deny: "Don’t allow" });
     expect(answerWords({ kind: "keep_change", change: "the model" })).toMatchObject({ allow: "Keep it", deny: "Put it back" });
     expect(answerWords({ kind: "unrestricted" })).toMatchObject({ allow: "Switch", deny: "Don’t switch" });
+    expect(answerWords({ kind: "sign_in", site: "https://example.org", session_id: "s1" })).toMatchObject({
+      allow: "Open the page", deny: "Not now",
+    });
   });
 
   it("says whom a kept one is for", () => {

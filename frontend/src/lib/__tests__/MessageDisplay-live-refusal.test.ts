@@ -30,7 +30,7 @@ afterEach(async () => {
 
 it("shows a live socket refusal and lets the user resend the original request without refetching", async () => {
   const getResendButton = () => Array.from(document.querySelectorAll("button"))
-    .find((button) => button.textContent?.trim() === "Send the request again");
+    .find((button) => button.textContent?.trim() === "Send again");
   installMockWebSocket();
   vi.mocked(getConversation).mockResolvedValue({
     id: "conv-1", agent_id: "gateway",

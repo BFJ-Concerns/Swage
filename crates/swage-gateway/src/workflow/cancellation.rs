@@ -253,9 +253,11 @@ async fn cancel_detached(
                             .create_audit_event(event)
                             .await
                             .map_err(internal)?;
+                        let asked_by = asking_conversation(&cancellation);
                         generation.request_stop(cancellation, true);
+                        drop(active);
+                        crate::resumption::stop_what_follows(state, id, asked_by).await;
                     }
-                    drop(active);
                     #[cfg(test)]
                     workflow_test_hook::pause_once(id).await;
                     return run_wire(run);
@@ -269,6 +271,14 @@ async fn cancel_detached(
     Err(ApiError::conflict(format!(
         "workflow run {id} has no active execution to cancel"
     )))
+}
+
+/// The conversation of the agent that asked for a run to be stopped. Its own
+/// turn goes on, even where it took up what the run asked for.
+fn asking_conversation(
+    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> Option<Uuid> {
+    cancellation.actor.as_ref().and(cancellation.session_id)
 }
 
 /// End a run that has no engine — parked, or interrupted and not yet
@@ -310,6 +320,8 @@ pub(super) async fn cancel_without_engine(
     }
     if let Some(ended) = &ended {
         announce_ending(state, ended.id).await;
+        crate::resumption::stop_what_follows(state, ended.id, asking_conversation(cancellation))
+            .await;
     }
     Ok(ended)
 }

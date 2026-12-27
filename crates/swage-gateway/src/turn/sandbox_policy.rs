@@ -1,7 +1,7 @@
 //! A turn's sandbox policy, kept current with the record between tool calls.
 //!
 //! What a turn's commands may reach is derived in one place,
-//! [`PolicySource::reach`], from what the record holds when it is called. A
+//! [`PolicySource::derive`], from what the record holds when it is called. A
 //! turn derives it when its dispatcher is built and again at the first tool
 //! call after [`SandboxGrants::changed`] — never during a call — so at every
 //! call the turn's sandbox is the one a turn starting at that moment would be
@@ -15,7 +15,7 @@
 //!
 //! Two rules make a change reach the turns that are running:
 //!
-//! - **Whatever a policy depends on is read inside [`PolicySource::reach`]**,
+//! - **Whatever a policy depends on is read inside [`PolicySource::derive`]**,
 //!   from the record or from what the turn itself has taken
 //!   ([`TurnAccess`]), never handed to a running sandbox by the code that
 //!   changed it. A grant a later derivation would not find is not a grant.
@@ -142,6 +142,7 @@ impl PolicySource {
         };
         let mut sandbox = reach.clone();
         self.credentials.configure(&mut sandbox)?;
+        self.access.open_logins_to(&mut sandbox)?;
         if let Some(signer) = &signer {
             signer.configure(&mut sandbox)?;
         }
@@ -387,12 +388,8 @@ impl TurnSandbox {
         let (Some(_), Some(turn_id)) = (&self.egress, self.source.turn_id) else {
             return Vec::new();
         };
-        crate::egress::hosts_refused_since(
-            self.source.access.state.storage.as_ref(),
-            turn_id,
-            since,
-        )
-        .await
+        let storage = &self.source.access.state.storage;
+        crate::egress::hosts_refused_since(storage.as_ref(), turn_id, since).await
     }
 
     /// Whether the turn's tool calls run in a sandbox process, and so
@@ -543,11 +540,12 @@ impl Sandbox for TurnSandbox {
         Ok(())
     }
 
-    async fn execute_tool_with_stop(
+    async fn execute_tool_in_call(
         &self,
         tool_name: &str,
         params: serde_json::Value,
         stop: Option<&swage_tool::call_stop::CallStop>,
+        environment: &[(String, String)],
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         if self.ended.is_cancelled() {
             return Err(swage_core::SandboxError::Unavailable {
@@ -564,7 +562,7 @@ impl Sandbox for TurnSandbox {
                 message: "this turn runs no sandbox process".into(),
             })?;
         sandbox
-            .execute_tool_with_stop(tool_name, params, stop)
+            .execute_tool_in_call(tool_name, params, stop, environment)
             .await
     }
 
@@ -665,14 +663,18 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let (_, held) = crate::startup::hold_provider_call_placement(&root).unwrap();
         let config = sandboxed_turn_config();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let secrets = crate::secret::SecretManager::new(storage.clone());
         let state = crate::startup::gateway_state(
-            Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
-            Arc::new(MockProvider::new(Vec::new())),
+            storage,
+            &crate::provider_keys::ProviderKeys::new(&secrets),
+            None,
             config.clone(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             root.path().to_owned(),
             held,
-        );
+        )
+        .await;
         let credentials = crate::git_credential::CredentialServer::start(
             state.storage.clone(),
             None,
@@ -696,6 +698,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             credentials,
             skill_files: Default::default(),
@@ -783,6 +786,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,
@@ -857,6 +861,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,
@@ -922,6 +927,7 @@ mod tests {
                 session_id: None,
                 handed_on: None,
                 taken: Default::default(),
+                logins: Default::default(),
             }),
             skill_files: Default::default(),
             turn_id: None,
@@ -1092,6 +1098,7 @@ mod tests {
                     session_id: Some(session.id),
                     handed_on: None,
                     taken: Default::default(),
+                    logins: Default::default(),
                 }),
                 skill_files: Default::default(),
                 turn_id: Some(turn.id),
@@ -1127,9 +1134,17 @@ mod tests {
             })
             .await
             .unwrap();
-        crate::question::remember_answer(&state, &approval, AnswerScope::Session)
+        let answer = crate::question::answers_to_remember(&state, &approval, AnswerScope::Session)
+            .await
+            .unwrap()
+            .pop()
+            .expect("an answer for the session is kept");
+        state
+            .storage
+            .approve_and_remember(approval.id, None, answer, None)
             .await
             .unwrap();
+        state.sandbox_grants.changed();
         let allowed = sandbox.policy().await.unwrap().unwrap();
         assert!(reaches(&allowed), "{:?}", allowed.reach());
         assert!(!allowed.reach().write_paths.contains(&reference));
@@ -1201,6 +1216,7 @@ mod tests {
                         session_id: None,
                         handed_on: None,
                         taken: Default::default(),
+                        logins: Default::default(),
                     }),
                     skill_files: Default::default(),
                     turn_id: None,
@@ -1283,6 +1299,7 @@ mod tests {
                     session_id: None,
                     handed_on: None,
                     taken: Default::default(),
+                    logins: Default::default(),
                 }),
                 skill_files: Default::default(),
                 turn_id: None,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { listSkills } from "../api/skills";
   import type { SkillItem } from "../protocol/SkillItem";
 
@@ -20,16 +20,31 @@
   const matches = $derived(skills?.filter(({ name, switched_on }) => switched_on && name.startsWith(query)) ?? []);
   const selected = $derived(matches[index]);
 
-  $effect(() => {
-    let current = true;
+  // Read for each place the composer writes for, and again with each
+  // change to what is typed while the last reading stands failed: typing
+  // on is the one thing a person can do here without leaving the composer.
+  let reading = 0;
+  function read(): void {
+    const asked = ++reading;
     skills = undefined;
     failed = false;
     void listSkills(topicId, agentId).then((items) => {
-      if (current) skills = items.sort((a, b) => a.name.localeCompare(b.name));
+      if (asked === reading) skills = items.sort((a, b) => a.name.localeCompare(b.name));
     }).catch(() => {
-      if (current) failed = true;
+      if (asked === reading) failed = true;
     });
-    return () => { current = false; };
+  }
+
+  $effect(() => {
+    void topicId;
+    void agentId;
+    untrack(read);
+    return () => { reading += 1; };
+  });
+
+  $effect(() => {
+    void query;
+    if (untrack(() => failed)) untrack(read);
   });
 
   $effect(() => {
@@ -62,8 +77,8 @@
 </script>
 
 <div class="suggestions">
-  <div class="heading">Commands and skills <span>Enter to insert · Esc to close</span></div>
-  <div {id} role="listbox" aria-label="Commands and skills">
+  <div class="heading">Skills <span>Enter to insert · Esc to close</span></div>
+  <div {id} role="listbox" aria-label="Skills">
     {#each matches as skill (skill.name)}
       <button
         type="button"
@@ -82,7 +97,7 @@
   </div>
   {#if !matches.length}
     <div class="notice" role="status">
-      {failed ? "Could not load commands. Type / again to retry." : !skills ? "Loading commands…" : "No matching command. Send as text or press Esc to close."}
+      {failed ? "Could not load skills. Keep typing to try again, or send as text." : !skills ? "Loading skills…" : "No matching skill. Send as text or press Esc to close."}
     </div>
   {/if}
 </div>

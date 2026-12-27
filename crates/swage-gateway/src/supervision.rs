@@ -156,6 +156,7 @@ async fn get_turn_detail(
         input_tokens: turn.input_tokens,
         output_tokens: turn.output_tokens,
         cost_microcents: turn.cost_microcents,
+        known_cost_microcents: turn.known_cost_microcents,
         structured_output: turn.structured_output,
     };
     Ok(if kind == RunKind::DelegatedTurn {
@@ -300,6 +301,7 @@ fn classify_schedule_run_status(
         }
         ScheduleRunState::Completed | ScheduleRunState::CompletedEmpty => RunStatus::Completed,
         ScheduleRunState::Failed => RunStatus::Failed,
+        ScheduleRunState::Stopped => RunStatus::Cancelled,
         ScheduleRunState::Skipped => RunStatus::Skipped,
     }
 }

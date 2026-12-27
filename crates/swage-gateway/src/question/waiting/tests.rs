@@ -1,5 +1,6 @@
 use serde_json::json;
 use swage_protocol::client::question::LocationAccess;
+use swage_storage::ThreadState;
 
 use super::*;
 use crate::question::fixture::{Fixture, started};
@@ -25,6 +26,7 @@ async fn ask_from(gateway: &Fixture, turn_id: Option<Uuid>) -> QuestionError {
         timeout_secs: None,
         timeout_policy: None,
         hook_name: None,
+        under_way: None,
     };
     leave(
         &gateway.state,
@@ -241,6 +243,7 @@ async fn asks_to_run(gateway: &Fixture, command: &str) -> QuestionError {
         timeout_secs: Some(3600),
         timeout_policy: None,
         hook_name: None,
+        under_way: None,
     };
     leave(
         &gateway.state,

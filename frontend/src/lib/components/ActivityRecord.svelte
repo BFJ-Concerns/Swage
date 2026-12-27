@@ -5,7 +5,7 @@
   changed.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { conversationPath, type ModelCallsAddress } from "../router";
   import { momentWords } from "../schedule-words";
   import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
@@ -29,7 +29,7 @@
     { id: "variants", label: "Variants chosen" },
     { id: "context", label: "Turn context" },
   ];
-  let view = $state<RecordView>("events");
+  let view = $state<RecordView>(untrack(() => (modelCalls ? "calls" : "events")));
 
   // An address that asks for model calls opens their view.
   $effect(() => {
@@ -37,6 +37,7 @@
   });
 
   let history = $state<OperatorHistoryResponse | null>(null);
+  let historyRequested = false;
   let errorMessage = $state<string | null>(null);
   let inspectorTarget: HTMLDivElement | undefined = $state();
 
@@ -51,6 +52,7 @@
   let auditNextCursor = $state<AuditEventCursor | null>(null);
   let auditError = $state<string | null>(null);
   let auditLoaded = $state(false);
+  let auditRequested = false;
 
   function formatState(state: unknown): string {
     return JSON.stringify(state, null, 2);
@@ -104,7 +106,7 @@
       auditEvents = page.events;
       auditNextCursor = page.next_cursor ?? null;
     } catch (error) {
-      auditError = error instanceof Error ? error.message : "The events could not be read.";
+      auditError = error instanceof Error ? error.message : "Could not load events.";
     } finally {
       auditLoaded = true;
     }
@@ -118,7 +120,7 @@
       auditEvents = [...auditEvents, ...page.events];
       auditNextCursor = page.next_cursor ?? null;
     } catch (error) {
-      auditError = error instanceof Error ? error.message : "The events could not be read.";
+      auditError = error instanceof Error ? error.message : "Could not load events.";
     }
   }
 
@@ -131,19 +133,34 @@
     }
   }
 
-  onMount(async () => {
-    void loadAudit();
+  async function loadHistory(): Promise<void> {
+    errorMessage = null;
     try {
       history = await fetchOperatorHistory();
     } catch (error) {
-      errorMessage = error instanceof Error ? error.message : "The record could not be read.";
+      errorMessage = error instanceof Error ? error.message : "Could not load record.";
     }
+  }
+
+  // Read each view's data only when that view is opened, so opening Model
+  // calls never waits on the audit stream or operator history.
+  $effect(() => {
+    const active = view;
+    untrack(() => {
+      if (active === "events" && !auditRequested) {
+        auditRequested = true;
+        void loadAudit();
+      } else if ((active === "settings" || active === "variants" || active === "context") && !historyRequested) {
+        historyRequested = true;
+        void loadHistory();
+      }
+    });
   });
 </script>
 
 {#snippet sessionLink(sessionId: string | null | undefined)}
   {#if sessionId}
-    <a href={conversationPath(sessionId)} onclick={follow}>Open the session</a>
+    <a href={conversationPath(sessionId)} onclick={follow}>Open session</a>
   {/if}
 {/snippet}
 
@@ -164,16 +181,16 @@
         void loadAudit();
       }}
     >
-      <label><span>Session id</span><input class="input mono" bind:value={auditSessionId} spellcheck="false" /></label>
-      <label><span>Kind of thing</span><input class="input mono" bind:value={auditEntityKind} placeholder="turn, surface" spellcheck="false" /></label>
-      <label><span>Its id</span><input class="input mono" bind:value={auditEntityId} spellcheck="false" /></label>
-      <label><span>Kind of event</span><input class="input mono" bind:value={auditEventKind} placeholder="tool_call, completion" spellcheck="false" /></label>
-      <button type="submit" class="btn small">Show matching</button>
+      <label><span>Session ID</span><input class="input mono" bind:value={auditSessionId} spellcheck="false" /></label>
+      <label><span>Entity type</span><input class="input mono" bind:value={auditEntityKind} placeholder="turn, surface" spellcheck="false" /></label>
+      <label><span>Entity ID</span><input class="input mono" bind:value={auditEntityId} spellcheck="false" /></label>
+      <label><span>Event type</span><input class="input mono" bind:value={auditEventKind} placeholder="tool_call, completion" spellcheck="false" /></label>
+      <button type="submit" class="btn small">Filter</button>
     </form>
     {#if auditError}
       <p class="notice error" role="alert"><span>{auditError}</span></p>
     {:else if !auditLoaded}
-      <p class="quiet" aria-live="polite">Reading the events…</p>
+      <p class="quiet" aria-live="polite">Loading events…</p>
     {:else if auditEvents.length === 0}
       <p class="quiet">No event matches.</p>
     {:else}
@@ -197,12 +214,12 @@
             {/if}
             {#if returned !== null}
               <details class="returned">
-                <summary>What it returned</summary>
+                <summary>Output</summary>
                 <pre>{returned}</pre>
               </details>
             {/if}
             <details>
-              <summary>Everything recorded</summary>
+              <summary>Full record</summary>
               <pre>{formatState(event.metadata)}</pre>
             </details>
           </li>
@@ -217,7 +234,7 @@
   {:else if errorMessage}
     <p class="notice error" role="alert"><span>{errorMessage}</span></p>
   {:else if !history}
-    <p class="quiet" aria-live="polite">Reading the record…</p>
+    <p class="quiet" aria-live="polite">Loading record…</p>
   {:else if view === "settings"}
     <p class="lead">Each change to a setting, with what it was before and after.</p>
     {#if history.configuration_changes.length === 0}
@@ -236,7 +253,7 @@
               {@render sessionLink(event.session_id)}
             </p>
             {#if event.changes.length === 0}
-              <p class="quiet">Nothing differs between the two recorded states.</p>
+              <p class="quiet">No changes recorded.</p>
             {:else}
               <table class="changed-fields prose-tables">
                 <thead><tr><th scope="col">Setting</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
@@ -248,7 +265,7 @@
               </table>
             {/if}
             <details>
-              <summary>The whole state before and after</summary>
+              <summary>Full state before and after</summary>
               <div class="state-grid">
                 <section><h4>Before</h4><pre>{formatState(event.prior_state)}</pre></section>
                 <section><h4>After</h4><pre>{formatState(event.new_state)}</pre></section>
@@ -297,7 +314,7 @@
               {@render sessionLink(entry.session_id)}
               <TurnContextInspectorTrigger
                 turnId={entry.turn_id}
-                label="Read the turn context"
+                label="View turn context"
                 presentation="history"
                 {inspectorTarget}
               />

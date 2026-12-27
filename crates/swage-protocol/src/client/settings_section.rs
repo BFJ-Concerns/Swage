@@ -132,7 +132,11 @@ pub trait SettingsSection: Sized + Default {
 /// [`runtime_settings`](crate::client::runtime_settings). A labelled field
 /// names the levels that can set it. Its optional inclusive range, or a lower
 /// bound alone (`at_least`), drives the schema and the value check. A string
-/// can instead name its accepted choices.
+/// can instead name its accepted choices. A field whose values name things
+/// the installation keeps a list of says which list (`offers`, a
+/// [`SettingsCatalogue`](crate::client::settings_choices::SettingsCatalogue)):
+/// a page then offers what that list holds and still takes any other value,
+/// since the list limits nothing.
 /// Section rules handle semantics specific to the section.
 ///
 /// Field attributes are applied to the section struct only (the partial
@@ -152,6 +156,7 @@ macro_rules! settings_section {
                         $(, range: ($min:expr, $max:expr))?
                         $(, at_least: $floor:expr)?
                         $(, choices: $choices:expr)?
+                        $(, offers: $offers:ident)?
                         $(, input_label: $input:literal)?
                         $(, quantity: $quantity:literal)?
                         $(, unit: $unit:literal)?
@@ -178,6 +183,7 @@ macro_rules! settings_section {
                     $(, "x-quantity" = $quantity)?
                     $(, "x-unit" = $unit)?
                     $(, "x-item-rule" = $item_rule)?
+                    $(, "x-settings-offers" = $crate::client::settings_choices::SettingsCatalogue::$offers)?
                 ))]
                 $(#[schemars(range(min = $min, max = $max))])?
                 $(#[schemars(range(min = $floor))])?
@@ -238,6 +244,18 @@ macro_rules! settings_section {
                 self.resolve_over($name::default())
             }
 
+            /// Write the change from `before` to `after` into this layer:
+            /// each field the two hold differently, by its type's own
+            /// rule, and nothing of a field they hold alike.
+            pub fn write_changes(&mut self, before: &$name, after: &$name) {
+                $(if before.$field != after.$field {
+                    <$ty as $crate::client::settings_section::SettingsField>::write_change(
+                        &mut self.$field, &before.$field, &after.$field,
+                        stringify!($field), || $default);
+                })+
+                $(self.$group.write_changes(&before.$group, &after.$group);)*
+            }
+
             fn resolve_over(self, base: $name) -> $name {
                 $name {
                     $($field: match self.$field {
@@ -258,6 +276,9 @@ macro_rules! settings_section {
             fn into_layer(self) -> Self::Layer { self.into() }
             fn merge(base: Self::Layer, child: Self::Layer) -> Self::Layer { base.overlay(child) }
             fn resolve(layer: Self::Layer, base: Self) -> Self { layer.resolve_over(base) }
+            fn write_change(file: &mut Option<Self::Layer>, before: &Self, after: &Self, _: &str, _: impl FnOnce() -> Self) {
+                file.get_or_insert_with(Default::default).write_changes(before, after);
+            }
 
             fn child_problems(&self) -> Vec<$crate::client::settings_section::SettingsProblem> {
                 <Self as $crate::client::settings_section::SettingsSection>::problems(self)

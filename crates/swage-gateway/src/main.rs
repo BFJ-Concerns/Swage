@@ -165,6 +165,11 @@ async fn run(
             }
         }
     }
+    // A program an agent runs asks for a stored login by a command of its
+    // own name, which is this binary.
+    if swage_gateway::login::is_invocation(&args) {
+        return Some(swage_gateway::login::run_program(&args[1..]).await);
+    }
     // Git calls its SSH signing program with ssh-keygen's arguments; the
     // binary recognises that shape by the leading `-Y`.
     if swage_gateway::git_signer::is_signing_invocation(&args) {

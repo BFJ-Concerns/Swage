@@ -33,6 +33,7 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use uuid::Uuid;
 
 use super::question::LocationAccess;
 
@@ -59,8 +60,16 @@ pub enum ResourceItem {
     },
     /// A tool, by the name it is registered under.
     Tool { name: String },
-    /// A stored login, by the name the person gave it.
-    Login { name: String },
+    /// A stored login. It is known by `id`, the id of its entry among the
+    /// stored secrets, and shown by the name the person gave it, which another
+    /// login may have later. Text that names one has no id until the name is
+    /// looked up, and a login with none is one nobody has.
+    Login {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        id: Option<Uuid>,
+    },
     /// Something a person can change in Swage.
     Setting { name: String },
     /// A site the browser opens, by its host name in lower case.
@@ -193,6 +202,10 @@ impl ResourceItem {
             (Self::LocalService { path }, Self::LocalService { path: asked }) => {
                 Path::new(asked).starts_with(path)
             }
+            (Self::Login { id: Some(id), .. }, Self::Login { id: asked, .. }) => {
+                Some(id) == asked.as_ref()
+            }
+            (Self::Login { id: None, .. }, _) => false,
             (
                 Self::Folder { .. }
                 | Self::LocalService { .. }
@@ -226,7 +239,7 @@ impl fmt::Display for Resource {
                 access: LocationAccess::Read,
             } => write!(f, "folder.read:{path}"),
             ResourceItem::Tool { name } => write!(f, "tool:{name}"),
-            ResourceItem::Login { name } => write!(f, "login:{name}"),
+            ResourceItem::Login { name, .. } => write!(f, "login:{name}"),
             ResourceItem::Setting { name } => write!(f, "setting:{name}"),
             ResourceItem::Site { host } => write!(f, "site:{host}"),
             ResourceItem::LocalService { path } => write!(f, "service:{path}"),
@@ -248,9 +261,12 @@ impl FromStr for Resource {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let unreadable = || UnreadableName(text.to_owned());
-        // A path may hold `::` itself, but only after the colon of its kind.
+        // A login name may start with a colon. The listed local reference
+        // takes precedence even when the rest looks like another resource.
         let (machine, name) = match text.split_once("::") {
-            Some((machine, name)) if !machine.is_empty() && !machine.contains(':') => {
+            Some((machine, name))
+                if !machine.is_empty() && machine != "login" && !machine.contains(':') =>
+            {
                 (Some(machine.to_owned()), name)
             }
             _ => (None, text),
@@ -270,7 +286,10 @@ impl FromStr for Resource {
                         access: LocationAccess::Read,
                     },
                     "tool" => ResourceItem::Tool { name: which },
-                    "login" => ResourceItem::Login { name: which },
+                    "login" => ResourceItem::Login {
+                        name: which,
+                        id: None,
+                    },
                     "setting" => ResourceItem::Setting { name: which },
                     "site" => ResourceItem::Site {
                         host: which.to_ascii_lowercase(),
@@ -329,8 +348,13 @@ pub enum UnreadableWaitsForYes {
     #[error("`{0}` is a tool: a tool that waits for approval goes in `require_approval`")]
     Tool(String),
     #[error(
-        "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined`, \
-         `private` and `login:<name>`"
+        "`{0}` is a login: whether it waits for a yes is kept with the login, in Settings under \
+         Logins"
+    )]
+    Login(String),
+    #[error(
+        "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined` and \
+         `private`"
     )]
     NotHeld(String),
 }
@@ -345,10 +369,12 @@ impl FromStr for WaitsForYes {
         let resource: Resource = text.parse()?;
         match (&resource.machine, &resource.item) {
             (_, ResourceItem::Tool { .. }) => Err(UnreadableWaitsForYes::Tool(text.to_owned())),
-            (
-                None,
-                ResourceItem::Administrator | ResourceItem::Unconfined | ResourceItem::Login { .. },
-            ) => Ok(Self::Resource(resource)),
+            // By a name, another login stored under it later would take the
+            // mark over.
+            (_, ResourceItem::Login { .. }) => Err(UnreadableWaitsForYes::Login(text.to_owned())),
+            (None, ResourceItem::Administrator | ResourceItem::Unconfined) => {
+                Ok(Self::Resource(resource))
+            }
             // Nothing asks about these where an agent has them already, and
             // an entry would say that something does.
             _ => Err(UnreadableWaitsForYes::NotHeld(text.to_owned())),
@@ -384,12 +410,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             listed
         );
-        for name in listed.into_iter().chain(["login:Bank"]) {
+        for name in listed {
             let read: WaitsForYes = serde_json::from_value(name.into()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), name);
         }
         let tool = "tool:web_fetch".parse::<WaitsForYes>().unwrap_err();
         assert!(tool.to_string().contains("require_approval"), "{tool}");
+        let login = "login:Bank".parse::<WaitsForYes>().unwrap_err();
+        assert!(login.to_string().contains("under Logins"), "{login}");
         for name in [
             "notes",
             "folder:/srv/notes",
@@ -436,6 +464,21 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_colon_belongs_to_the_login_name() {
+        for name in [":mail", ":login:mail", "::mail"] {
+            let login = Resource::here(ResourceItem::Login {
+                name: name.into(),
+                id: None,
+            });
+            assert_eq!(named(&login.to_string()), login);
+        }
+        assert_eq!(
+            named("desktop::login::mail").machine.as_deref(),
+            Some("desktop")
+        );
+    }
+
+    #[test]
     fn having_one_thing_is_having_what_lies_inside_it_and_nothing_else() {
         let notes = named("folder:/srv/notes");
         assert!(notes.covers(&named("folder.read:/srv/notes/in")));
@@ -445,5 +488,21 @@ mod tests {
         assert!(!notes.covers(&named("service:/srv/notes")));
         assert!(named("service:/run/app").covers(&named("service:/run/app/a.sock")));
         assert!(!named("administrator").covers(&named("unconfined")));
+    }
+
+    #[test]
+    fn a_login_is_the_one_with_its_id_whatever_either_is_called() {
+        let login = |name: &str, id| {
+            Resource::here(ResourceItem::Login {
+                name: name.into(),
+                id,
+            })
+        };
+        let (one, other) = (Some(Uuid::new_v4()), Some(Uuid::new_v4()));
+        assert!(login("mail", one).covers(&login("post", one)));
+        assert!(!login("mail", one).covers(&login("mail", other)));
+        assert!(!login("mail", one).covers(&login("mail", None)));
+        assert!(!login("mail", None).covers(&login("mail", one)));
+        assert!(!login("mail", None).covers(&login("mail", None)));
     }
 }

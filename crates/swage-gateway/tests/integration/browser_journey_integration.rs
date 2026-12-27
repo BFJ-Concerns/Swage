@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,7 +20,9 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use swage_config::{BrowserScreenshotPolicy, BrowserToolConfig, ToolPermissionConfig};
 use swage_core::{FinishReason, StreamChunk};
-use swage_gateway::browser::{BrowserConfig, BrowserHost, BrowserTurn, render_snapshot};
+use swage_gateway::browser::{
+    BrowserConfig, BrowserHost, BrowserObservation, BrowserTurn, RefTable, render_snapshot,
+};
 use swage_gateway::fixtures::ChannelProvider;
 use swage_gateway::secret::{CreateSecretRequest, RotateSecretRequest, SecretManager};
 use swage_gateway::{server::build_router, state::AppState};
@@ -36,6 +38,7 @@ use tower::ServiceExt;
 
 use crate::support::{ProcessEnvGuard, start_live_server};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 static BROWSER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -346,6 +349,40 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/opens-question",
+                get(move || async move {
+                    Html(format!(
+                        r#"<button onclick="open('http://localhost:{port}/question', 'other', 'width=400,height=300')">Open question</button>
+                            <button onclick="open('http://localhost:{port}/inline', 'other', 'width=400,height=300')">Open inline</button>
+                            <button onclick="open('http://localhost:{port}/empty-frame', 'other', 'width=400,height=300')">Open empty frame</button>
+                            <a target="_blank" rel="noopener" href="http://localhost:{port}/question">Open apart</a>"#
+                    ))
+                }),
+            )
+            .route("/with-widget", get(move || async move {
+                Html(format!(r#"<iframe width="300" height="250" src="http://localhost:{port}/widget"
+                    onload="document.querySelector('h1').textContent='Ready'"></iframe><h1>Loading</h1>"#))
+            }))
+            .route("/widget", get(|| async {
+                Html(r#"<button style="width:240px;height:180px" onclick="fetch('/hold-input').then(() => {
+                    const w = open('', '_blank', 'width=400,height=300');
+                    w.prompt('Widget asks?');
+                })">Ask</button>"#)
+            }))
+            .route("/empty-frame", get(|| async {
+                Html(r#"<iframe></iframe><script>setTimeout(() => frames[0].alert('We use cookies.'), 600)</script>"#)
+            }))
+            .route("/inline", get(|| async {
+                Html(r#"<iframe srcdoc="<script>setTimeout(() => alert('We use cookies.'), 600)</script>"></iframe>"#)
+            }))
+            .route("/question", get({
+                let requests = Arc::clone(&landed);
+                move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async { Html(r#"<title>Question</title><script>setTimeout(() => alert('We use cookies.'), 600)</script>"#) }
+                }
+            }))
+            .route(
                 "/to-embed",
                 get(|| async {
                     Html(r#"<title>Contents</title><main><a href="/embed">Open the article</a></main>"#)
@@ -370,7 +407,10 @@ impl CrossSiteFixture {
             .route(
                 "/pending-input",
                 get(|| async {
-                    Html(r#"<title>Pending input</title><main><button onclick="const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started');">Send</button></main>"#)
+                    Html(r#"<title>Pending input</title><main>
+                        <script>function wait() { const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started'); }</script>
+                        <button onclick="wait()">Send</button>
+                        <label>Name <input oninput="this.oninput=null; wait()"></label></main>"#)
                 }),
             )
             .route(
@@ -1669,6 +1709,469 @@ async fn browser_act_clicks_selects_and_submits_typed_text() {
     );
 }
 
+/// Give a browser call far less time than a page left waiting would take.
+async fn soon<T>(what: &str, call: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .unwrap_or_else(|_| panic!("{what} was left waiting"))
+}
+
+/// Click what `page` calls `name`, and return what the browser then shows.
+async fn click_on(turn: &BrowserTurn, page: &str, name: &str) -> String {
+    let reference =
+        extract_ref_for_name(page, name).unwrap_or_else(|| panic!("no {name} in {page}"));
+    soon(name, turn.click(&reference))
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
+        .0
+        .output
+}
+
+/// The ref of a message box's field, which has no name.
+fn box_field(shown: &str) -> String {
+    shown
+        .lines()
+        .find(|line| line.trim_start().starts_with("- textbox"))
+        .and_then(|line| line.split("ref=").nth(1))
+        .unwrap_or_else(|| panic!("no field in {shown}"))
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_windows_question_needs_its_own_site_allowed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let turn = host.turn("window-site");
+    let (asker, asked) = answer_sites(Err("refused here".into()));
+    let _hold = host.hold_sites("window-site", asker, true, unrestricted());
+    for name in ["Open question", "Open apart"] {
+        let page = turn
+            .navigate(&fixture.url("/opens-question"))
+            .await
+            .unwrap();
+        let button = extract_ref_for_name(&page.output, name).unwrap();
+        let result = turn.click(&button).await;
+        if let Ok((view, _)) = &result {
+            assert!(!view.output.contains("We use cookies."), "{}", view.output);
+        }
+        let error = result.expect_err("the window's site was refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(fixture.landed(), 0, "{name} reached the refused site");
+        assert_eq!(
+            asked.lock().unwrap().pop(),
+            Some((
+                "localhost".into(),
+                format!("http://localhost:{}/question", fixture.port)
+            ))
+        );
+    }
+    host.shutdown().await;
+}
+
+/// A site's permission can change between the click and the answer.
+/// The agent and the action record see the address of the question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_is_named_and_checked_again_when_answered() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    for (button, path) in [
+        ("Open question", "/question"),
+        ("Open inline", ""),
+        ("Open empty frame", ""),
+    ] {
+        let turn = host.turn("question");
+        let page = turn
+            .navigate(&fixture.url("/opens-question"))
+            .await
+            .unwrap();
+        let button = extract_ref_for_name(&page.output, button).unwrap();
+        let (mut question, audit) = turn.click(&button).await.unwrap();
+        assert_eq!(audit.url_after, question.url);
+        for _ in 0..20 {
+            if question.output.contains("We use cookies.") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            question = turn.snapshot().await.unwrap();
+        }
+        let url = format!("http://localhost:{}{path}", fixture.port);
+        assert_eq!(question.url, url);
+        assert!(question.output.contains(&url), "{}", question.output);
+        let ok = extract_ref_for_name(&question.output, "OK").unwrap();
+
+        let mut settings = host.settings.clone();
+        settings.allow_hosts.pop();
+        let restricted = BrowserTurn::new(host.host.clone(), "question".into(), &settings);
+        let (asker, asked) = answer_sites(Err("refused here".into()));
+        let _hold = host.hold_sites("question", asker, true, unrestricted());
+        let error = restricted
+            .click(&ok)
+            .await
+            .expect_err("the answer is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let error = restricted
+            .snapshot()
+            .await
+            .expect_err("the question is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        let (_, audit) = turn.click(&ok).await.expect("still there to answer");
+        assert_eq!(audit.url_before.as_deref(), Some(url.as_str()));
+    }
+    host.shutdown().await;
+}
+
+/// A frame Chromium runs separately can open a window with no address
+/// of its own, including after the person has handed the page back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_window_belongs_to_the_site_of_the_frame_that_opened_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let pages = TakenPages::start(&binary).await;
+    let site = format!("http://localhost:{}", fixture.port);
+    for hand_back in [false, true] {
+        let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap().to_owned();
+        let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+        agent.navigate(&fixture.url("/with-widget")).await.unwrap();
+        let (_, taken) = send_json(
+            &pages.router,
+            "/api/browser-pages",
+            json!({"session_id":session}),
+        )
+        .await;
+        let page = taken["id"].as_str().unwrap();
+        view_until(&pages.router, page, |v| {
+            part(v, "heading", "Ready").is_some()
+        })
+        .await;
+        act(
+            &pages.router,
+            page,
+            json!([
+                {"kind":"pointer","phase":"down","x":100,"y":100},
+                {"kind":"pointer","phase":"up","x":100,"y":100}
+            ]),
+        )
+        .await;
+        if !hand_back {
+            fixture.release_input.notify_one();
+            let view = view_until(&pages.router, page, |v| v["dialog"].is_object()).await;
+            assert_eq!(view["dialog"]["message"], "Widget asks?");
+            assert_eq!(view["address"], site);
+            let (_, listed) = http(&pages.router, "GET", "/api/browser-pages").await;
+            assert_eq!(listed["pages"][0]["site"], site);
+            act(&pages.router, page, answer_box(&view)).await;
+            close_page(&pages.router, page, false).await;
+            continue;
+        }
+
+        assert_eq!(
+            close_page(&pages.router, page, true).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let mut settings = pages.browser.clone();
+        settings.allow_hosts.retain(|host| host != "localhost");
+        let restricted = BrowserTurn::new(pages.host.clone(), session.clone(), &settings);
+        let (asker, asked) = answer_sites(Err("refused here".into()));
+        let _hold = pages.host.hold_sites(&session, asker, true, unrestricted());
+        fixture.release_input.notify_one();
+        let error = soon("checking the widget's question", async {
+            loop {
+                match restricted.snapshot().await {
+                    Ok(view) => assert!(!view.output.contains("Widget asks?"), "{}", view.output),
+                    Err(error) => break error,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(error.to_string().contains("refused here"), "{error}");
+        assert_eq!(
+            asked.lock().unwrap().pop(),
+            Some(("localhost".into(), site.clone()))
+        );
+
+        let question = agent.snapshot().await.unwrap();
+        assert_eq!(question.url, site);
+        let error = restricted
+            .type_text(&box_field(&question.output), "Ada", true, true)
+            .await
+            .expect_err("typing and submitting are refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let ok = extract_ref_for_name(&question.output, "OK").unwrap();
+        let error = restricted
+            .click(&ok)
+            .await
+            .expect_err("the answer is refused");
+        assert!(error.to_string().contains("refused here"), "{error}");
+        let (_, audit) = agent.click(&ok).await.expect("still there to answer");
+        assert_eq!(audit.url_before.as_deref(), Some(site.as_str()));
+    }
+    pages.host.shutdown().await;
+}
+
+/// An agent is told of each kind of message box a website opens and answers
+/// it by its buttons, and what the page made of the answer comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_answers_each_kind_of_message_box() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        fixture.host(),
+        BrowserScreenshotPolicy::default(),
+    ));
+    let turn = host.turn("boxes");
+
+    let loading = soon("a box on load", turn.navigate(&fixture.url("/box-on-load")))
+        .await
+        .expect("the box is returned");
+    assert!(
+        loading.output.contains("We use cookies."),
+        "{}",
+        loading.output
+    );
+    let page = click_on(&turn, &loading.output, "OK").await;
+    assert!(page.contains("The page itself"), "{page}");
+
+    let page = soon("opening the page", turn.navigate(&fixture.url("/boxes")))
+        .await
+        .expect("open the page")
+        .output;
+    let notice = click_on(&turn, &page, "Notice").await;
+    assert!(notice.contains("Saved."), "{notice}");
+    assert!(!notice.contains("Cancel"), "{notice}");
+    let page = click_on(&turn, &notice, "OK").await;
+    assert!(page.contains("notice read"), "{page}");
+
+    for (answer, outcome) in [("Cancel", "files kept"), ("OK", "files deleted")] {
+        let page = soon("reading", turn.snapshot()).await.expect("read").output;
+        let asked = click_on(&turn, &page, "Delete").await;
+        assert!(asked.contains("Delete 3 files?"), "{asked}");
+        let page = click_on(&turn, &asked, answer).await;
+        assert!(page.contains(outcome), "{page}");
+    }
+
+    let page = soon("reading", turn.snapshot()).await.expect("read").output;
+    let asked = click_on(&turn, &page, "Name").await;
+    assert!(asked.contains("[value=\"Ada\"]"), "{asked}");
+    let typed = soon(
+        "typing",
+        turn.type_text(&box_field(&asked), " Lovelace", false, false),
+    )
+    .await
+    .expect("type in the box")
+    .0
+    .output;
+    assert!(typed.contains("[value=\"Ada Lovelace\"]"), "{typed}");
+    let page = click_on(&turn, &typed, "OK").await;
+    assert!(page.contains("called Ada Lovelace"), "{page}");
+    let asked = click_on(&turn, &page, "Name").await;
+    let page = soon(
+        "typing and accepting",
+        turn.type_text(&box_field(&asked), "Grace", true, true),
+    )
+    .await
+    .expect("answer the box")
+    .0
+    .output;
+    assert!(page.contains("called Grace"), "{page}");
+
+    let asked = click_on(&turn, &page, "Send").await;
+    let told = click_on(&turn, &asked, "OK").await;
+    assert!(told.contains("Sent."), "the page's next box: {told}");
+    let page = click_on(&turn, &told, "OK").await;
+    assert!(page.contains("sent and told"), "{page}");
+    host.shutdown().await;
+}
+
+/// A page that asks before it is left keeps an address from opening until the
+/// agent has said which it wants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_decides_whether_to_leave_a_page_that_asks() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("leaving");
+    let page = turn
+        .navigate(&fixture.url("/unsent"))
+        .await
+        .expect("open the form");
+    let note = extract_ref_for_name(&page.output, "Note").expect("Note");
+    turn.type_text(&note, "half a thought", true, false)
+        .await
+        .expect("type a note");
+
+    for (answer, heading) in [("Stay", "Unsent form"), ("Leave", "Nothing answered")] {
+        let asked = soon("leaving", turn.navigate(&fixture.url("/boxes")))
+            .await
+            .expect("the question is returned");
+        assert_eq!(asked.url, fixture.url("/unsent"));
+        let page = click_on(&turn, &asked.output, answer).await;
+        assert!(page.contains(heading), "{answer}: {page}");
+    }
+    let next = soon("the next page", turn.navigate(&fixture.url("/help")))
+        .await
+        .expect("a later address opens");
+    assert_eq!(next.url, fixture.url("/help"));
+    host.shutdown().await;
+}
+
+/// A page nobody has used for a while closes without its question whether to
+/// be left, which would keep it open for an answer nobody gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unused_page_that_asks_about_being_left_closes_all_the_same() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let mut settings = browser_config(&binary, temp.path(), fixture.host());
+    settings.page_idle_secs = 1;
+    let host = FixtureBrowser::new(settings);
+    let turn = host.turn("unused");
+    let page = turn
+        .navigate(&fixture.url("/unsent"))
+        .await
+        .expect("open the form");
+    let note = extract_ref_for_name(&page.output, "Note").expect("Note");
+    turn.type_text(&note, "half a thought", true, false)
+        .await
+        .expect("type a note");
+    let calls = || STILL_OPEN.load(Ordering::SeqCst);
+    let before = calls();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(calls() > before, "the page is open and says so");
+
+    soon("closing unused pages", host.sweep_idle()).await;
+    // One it sent as it closed may still be on its way.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let closed = calls();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(calls(), closed, "the page is still open");
+    host.shutdown().await;
+}
+
+/// A box that opens between two calls turns away whatever does not answer
+/// it, and reading the page shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_box_nobody_was_told_of_is_told_to_the_next_call() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("late-box");
+    let page = turn
+        .navigate(&fixture.url("/boxes"))
+        .await
+        .expect("open the page")
+        .output;
+    let page = click_on(&turn, &page, "Wait").await;
+    let delete = extract_ref_for_name(&page, "Delete").expect("Delete");
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+
+    let click = soon("a click", turn.click(&delete)).await.unwrap_err();
+    let open = soon("an address", turn.navigate(&fixture.url("/help")))
+        .await
+        .unwrap_err();
+    for refused in [click, open] {
+        assert_eq!(
+            refused.execution(),
+            swage_protocol::client::conversation::ToolExecution::refused(),
+            "{refused}"
+        );
+        assert!(
+            refused.to_string().contains("message box open"),
+            "{refused}"
+        );
+    }
+    let shown = soon("reading", turn.snapshot()).await.expect("read").output;
+    assert!(shown.contains("Time is up."), "{shown}");
+    let page = click_on(&turn, &shown, "OK").await;
+    assert!(page.contains("time was up"), "{page}");
+    host.shutdown().await;
+}
+
+/// A stored secret goes into a message box of the website it is for and no
+/// other's, and is not shown back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_typed_in_a_message_box_is_kept_to_its_website() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = FixtureServer::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
+    let turn = host.turn("box-secret");
+    let page = turn
+        .navigate(&fixture.url("/boxes"))
+        .await
+        .expect("open the page")
+        .output;
+    let asked = click_on(&turn, &page, "Name").await;
+    let field = box_field(&asked);
+    let elsewhere = soon(
+        "typing",
+        turn.type_secret(
+            &field,
+            "s3cret-word",
+            "https://elsewhere.example",
+            true,
+            true,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        elsewhere.to_string().contains("was not entered"),
+        "{elsewhere}"
+    );
+    let site = fixture.url("");
+    let typed = soon(
+        "typing",
+        turn.type_secret(&field, "s3cret-word", &site, true, false),
+    )
+    .await
+    .expect("type the secret")
+    .0
+    .output;
+    assert!(!typed.contains("s3cret-word"), "{typed}");
+    let page = click_on(&turn, &typed, "OK").await;
+    assert!(!page.contains("s3cret-word"), "{page}");
+    assert!(!page.contains("alertdialog"), "{page}");
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn browser_survives_settings_save_and_grant_update() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -2093,7 +2596,13 @@ async fn the_agents_browser_never_reaches_the_gateways_own_address() {
         .await
         .unwrap();
     let open = extract_ref_for_name(&popup.output, "Open").expect("open button");
-    turn.click(&open).await.expect("the page itself stays");
+    let error = turn
+        .click(&open)
+        .await
+        .expect_err("opening the gateway in a window is refused")
+        .to_string();
+    assert!(error.contains("Swage's own address"), "{error}");
+    assert_eq!(turn.snapshot().await.unwrap().url, popup.url);
 
     turn.navigate(&format!("{test_server}/script"))
         .await
@@ -2561,6 +3070,2380 @@ async fn real_browser_drives_fixture_and_persists_profile() {
     relaunched.shutdown().await;
 }
 
+/// An agent that meets a sign-in asks the person to do it. They sign in
+/// through the web client's routes, code and all, while the agent is kept
+/// from the page, and it goes on from the page they hand back. Nothing they
+/// typed reaches a model or a record, and the site knows them after the
+/// browser and the gateway have both been started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_signs_in_for_an_agent_and_the_site_stays_signed_in() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let (router, addr, host) =
+        start_browser_tool_server(temp.path(), provider, browser.clone(), Arc::clone(&storage))
+            .await;
+    let (conversation, kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
+    let question = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    assert_eq!(
+        question["subject"],
+        json!({
+            "kind": "sign_in",
+            "site": site.url(""),
+            "session_id": conversation,
+        })
+    );
+    assert!(
+        question["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("The site asks you to sign in."),
+        "{question}"
+    );
+
+    let (status, page) = send_json(
+        &router,
+        "/api/browser-pages",
+        json!({"session_id": conversation}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["site"], site.url(""));
+    let page = page["id"].as_str().expect("page id").to_owned();
+
+    // The person has it, so no call of the agent's sees it.
+    let agent = BrowserTurn::new(host.clone(), conversation.clone(), &browser);
+    let kept_out = agent.snapshot().await.expect_err("the person has the page");
+    assert!(
+        matches!(kept_out, swage_core::ToolError::BeforeExecution { .. }),
+        "{kept_out}"
+    );
+
+    // From the keyboard alone: a field, Tab to the next, Enter to send.
+    let form = view_until(&router, &page, |view| {
+        part(view, "field", "Password").is_some()
+    })
+    .await;
+    assert!(form["picture"]["jpeg_base64"].is_string(), "{form}");
+    let password = part(&form, "field", "Password").unwrap();
+    assert_eq!(password["secret"], true, "{password}");
+    assert_eq!(password["autocomplete"], "current-password", "{password}");
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": reference(&form, "field", "Email"), "text": "ada@example.org"},
+            {"kind": "key", "key": "Tab"},
+            {"kind": "text", "text": SITE_PASSWORD},
+        ]),
+    )
+    .await;
+    let typed = view_until(&router, &page, |view| {
+        part(view, "field", "Password").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    assert!(
+        part(&typed, "field", "Password").unwrap()["value"].is_null(),
+        "a field that hides what is typed tells it to nobody"
+    );
+    act(&router, &page, json!([{"kind": "key", "key": "Enter"}])).await;
+
+    // The second step: a wrong code is told as the page tells it.
+    let second = view_until(&router, &page, |view| part(view, "field", "Code").is_some()).await;
+    let code = part(&second, "field", "Code").unwrap();
+    assert_eq!(code["autocomplete"], "one-time-code", "{code}");
+    assert_eq!(code["input_mode"], "numeric", "{code}");
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": code["reference"], "text": "000000"},
+            {"kind": "press", "reference": reference(&second, "button", "Continue")},
+        ]),
+    )
+    .await;
+    let wrong = view_until(&router, &page, |view| {
+        parts(view).any(|part| part["kind"] == "alert")
+    })
+    .await;
+    assert!(
+        parts(&wrong).any(|part| part["text"] == "That code is wrong."),
+        "{}",
+        wrong["parts"]
+    );
+    // With a pointer: the button is where the page's style puts it.
+    act(
+        &router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": reference(&wrong, "field", "Code"), "text": SITE_CODE},
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+        ]),
+    )
+    .await;
+    view_until(&router, &page, |view| {
+        part(view, "heading", "Signed in as Ada").is_some()
+    })
+    .await;
+
+    let (status, body) = send_json(
+        &router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let handed_back = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(handed_back["status"], "success", "{handed_back}");
+    let output = handed_back["result"]["output"].as_str().unwrap();
+    assert!(output.contains("Signed in as Ada"), "{output}");
+    // The page repeats the password, as a careless site might.
+    assert!(output.contains("Your password is"), "{output}");
+    assert!(output.contains("ada@example.org"), "{output}");
+    assert_nothing_typed("the page the agent has back", &handed_back.to_string());
+    agent
+        .snapshot()
+        .await
+        .expect("the agent has the page again");
+
+    for chunk in [
+        StreamChunk::Delta {
+            content: "Your account is in order.".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ] {
+        finish.send(chunk).await.expect("finish the turn");
+    }
+    let completed = ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
+    let turn_id = uuid::Uuid::parse_str(completed["turn_id"].as_str().unwrap()).unwrap();
+    for call in storage.list_tool_calls_by_turn(turn_id).await.unwrap() {
+        assert_nothing_typed("a recorded call", &format!("{call:?}"));
+    }
+    let audits = storage.list_audit_events().await.expect("audit rows");
+    for audit in &audits {
+        assert_nothing_typed("an audit event", &format!("{audit:?}"));
+    }
+    let of_page = |kind: &str| {
+        audits
+            .iter()
+            .find(|event| event.entity_id == page && event.event_kind == kind)
+            .unwrap_or_else(|| panic!("no {kind} event"))
+    };
+    assert_eq!(
+        of_page("browser_page_taken").metadata,
+        json!({"site": site.url("")})
+    );
+    assert_eq!(
+        of_page("browser_page_returned").metadata["handed_back"],
+        true
+    );
+    drop(kept_up);
+    host.shutdown().await;
+
+    // Another gateway over the same root, with a browser of its own.
+    let (_router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    let later = BrowserTurn::new(host.clone(), "later".into(), &browser)
+        .navigate(&site.url("/account"))
+        .await
+        .expect("open the account again");
+    assert!(
+        later.output.contains("Signed in as Ada"),
+        "the site forgot them:\n{}",
+        later.output
+    );
+    host.shutdown().await;
+}
+
+/// Send a message whose agent opens the site's account page and asks the
+/// person to sign in there.
+async fn agent_asks_for_a_sign_in(
+    router: &Router,
+    addr: SocketAddr,
+    address: String,
+    navigate: tokio::sync::mpsc::Sender<StreamChunk>,
+    hand_over: tokio::sync::mpsc::Sender<StreamChunk>,
+) -> (String, AbortOnDropHandle<()>, WsStream) {
+    let (_, body) = http(router, "POST", "/api/conversations").await;
+    let conversation = body["id"].as_str().expect("conversation id").to_owned();
+    let (mut ws_write, ws_read) = connect_ws(addr, &conversation).await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "subscribe", "channels": ["tools"]}),
+    )
+    .await;
+    ws_send(
+        &mut ws_write,
+        json!({"type": "send_message", "content": "Read my account"}),
+    )
+    .await;
+    for (round, call_id, name, arguments) in [
+        (
+            navigate,
+            "open-account",
+            "browser_navigate",
+            json!({"url": address}),
+        ),
+        (
+            hand_over,
+            "ask-person",
+            "browser_hand_over",
+            json!({"reason": "The site asks you to sign in."}),
+        ),
+    ] {
+        for chunk in [
+            StreamChunk::ToolUse {
+                call_id: call_id.into(),
+                name: name.into(),
+                arguments,
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ] {
+            round.send(chunk).await.expect("send the agent's call");
+        }
+    }
+    // A view that answers none of the gateway's heartbeats is let go.
+    let kept_up = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            ws_send(&mut ws_write, json!({"type": "heartbeat"})).await;
+        }
+    });
+    (conversation, AbortOnDropHandle::new(kept_up), ws_read)
+}
+
+/// The time set for an answer stands still while the person has the page, and
+/// an agent whose page they leave lying is told that the step was not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_waits_for_a_person_who_is_part_way_through_what_it_asks() {
+    const TIME_TO_ANSWER: std::time::Duration = std::time::Duration::from_secs(4);
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    for finished in [true, false] {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        config.runtime.hitl.timeout = Some(TIME_TO_ANSWER.as_secs());
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        );
+        let (router, addr, host) = serve_browser_tools(state.clone()).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
+        let asked = ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": conversation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page["id"].as_str().expect("page id").to_owned();
+
+        tokio::time::sleep(TIME_TO_ANSWER * 2).await;
+        // Nor does a yes from elsewhere say that they have finished.
+        let question = asked["approval_id"].as_str().expect("the question's id");
+        let (status, refused) = send_json(
+            &router,
+            &format!("/api/approvals/{question}"),
+            json!({"decision": "approved"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(refused.to_string().contains("hand it back"), "{refused}");
+        let (_, waiting) = http(&router, "GET", "/api/approvals").await;
+        assert!(waiting.to_string().contains("sign_in"), "{waiting}");
+        if finished {
+            let (status, body) = send_json(
+                &router,
+                &format!("/api/browser-pages/{page}/close"),
+                json!({"finished": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        } else {
+            let half_an_hour = std::time::Duration::from_secs(30 * 60);
+            swage_gateway::handlers::browser_pages::close_unseen_pages(
+                &state,
+                std::time::Instant::now() + half_an_hour,
+            )
+            .await;
+        }
+        let answered = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "ask-person"
+        })
+        .await;
+        if finished {
+            assert_eq!(answered["status"], "success", "{answered}");
+        } else {
+            // Leaving it lying is no refusal.
+            assert!(
+                answered
+                    .to_string()
+                    .contains("ran out before they said the step was done"),
+                "{answered}"
+            );
+        }
+        host.shutdown().await;
+    }
+}
+
+/// An agent that needs nobody's leave still cannot sign in for the person, so
+/// it asks them to, and carries on from the page they hand back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_that_needs_no_leave_still_asks_the_person_to_sign_in() {
+    use swage_protocol::client::permission::PermissionPreset;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    for (preset, skips_permissions) in [
+        (PermissionPreset::Unrestricted, false),
+        (PermissionPreset::Workspace, true),
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+        config.permission_preset = preset;
+        config.dangerously_skip_permissions = skips_permissions;
+        let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+        let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+        let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+        let state = browser_tool_state(
+            temp.path(),
+            ChannelProvider::new(
+                "browser-channel-model",
+                vec![navigate_round, hand_over_round, finish_round],
+            ),
+            config,
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        );
+        let (router, addr, host) = serve_browser_tools(state).await;
+        let (conversation, _kept_up, mut ws_read) =
+            agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over)
+                .await;
+        let asked = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "approval_required"
+                || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
+        })
+        .await;
+        assert_eq!(asked["type"], "approval_required", "{preset:?}: {asked}");
+        let (status, page) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"session_id": conversation}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let (status, body) = send_json(
+            &router,
+            &format!(
+                "/api/browser-pages/{}/close",
+                page["id"].as_str().expect("page id")
+            ),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let answered = ws_recv_until(&mut ws_read, |event| {
+            event["type"] == "tool_end" && event["call_id"] == "ask-person"
+        })
+        .await;
+        assert_eq!(answered["status"], "success", "{preset:?}: {answered}");
+        host.shutdown().await;
+    }
+}
+
+/// A gateway over a [`SignInSite`] whose agents' pages the person takes.
+struct TakenPages {
+    site: SignInSite,
+    router: Router,
+    host: Arc<BrowserHost>,
+    browser: BrowserToolConfig,
+    _root: TempDir,
+}
+
+/// What a session's agent has of a page the person used and handed back.
+struct HandedBack {
+    agent: BrowserTurn,
+    read: String,
+    refs: RefTable,
+    picture: bool,
+}
+
+impl TakenPages {
+    async fn start(binary: &str) -> Self {
+        let root = TempDir::new().expect("tempdir");
+        let mut browser = browser_config_with_screenshots(
+            binary,
+            root.path(),
+            "127.0.0.1".into(),
+            BrowserScreenshotPolicy::default(),
+        );
+        browser.allow_hosts.push("localhost".into());
+        let (router, _addr, host) = start_browser_tool_server(
+            root.path(),
+            ChannelProvider::new("browser-channel-model", vec![]),
+            browser.clone(),
+            Arc::new(SqliteStorage::in_memory().expect("storage")),
+        )
+        .await;
+        Self {
+            site: SignInSite::spawn().await,
+            router,
+            host,
+            browser,
+            _root: root,
+        }
+    }
+
+    /// Open `path` as the person, with no agent asking.
+    async fn open(&self, path: &str) -> String {
+        let (status, page) = send_json(
+            &self.router,
+            "/api/browser-pages",
+            json!({"address": self.site.url(path)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["id"].as_str().expect("page id").to_owned()
+    }
+
+    /// Have a new session's agent open `path`, take the page, do `steps` on
+    /// it, each once the page shows what the last one did, and hand it back.
+    async fn used(&self, path: &str, steps: &[&dyn Fn(&Value) -> Value]) -> HandedBack {
+        let (_, body) = http(&self.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().expect("conversation id").to_owned();
+        let agent = BrowserTurn::new(self.host.clone(), session.clone(), &self.browser);
+        agent.navigate(&self.site.url(path)).await.expect("open");
+        let (status, page) = send_json(
+            &self.router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let page = page["id"].as_str().expect("page id").to_owned();
+        for step in steps {
+            let shown = view_until(&self.router, &page, |view| {
+                parts(view).any(|part| part["kind"] == "heading")
+            })
+            .await;
+            act(&self.router, &page, step(&shown)).await;
+        }
+        let (status, body) = send_json(
+            &self.router,
+            &format!("/api/browser-pages/{page}/close"),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let BrowserObservation { output, refs, .. } =
+            agent.snapshot().await.expect("the page is back");
+        let picture = pictured(&agent).await;
+        HandedBack {
+            agent,
+            read: output,
+            refs,
+            picture,
+        }
+    }
+}
+
+async fn pictured(agent: &BrowserTurn) -> bool {
+    agent
+        .screenshot_after_action()
+        .await
+        .expect("capture")
+        .is_some()
+}
+
+fn fill(field: &'static str, text: &'static str) -> impl Fn(&Value) -> Value {
+    move |view| json!([{"kind": "fill", "reference": reference(view, "field", field), "text": text}])
+}
+
+fn press(button: &'static str) -> impl Fn(&Value) -> Value {
+    move |view| json!([{"kind": "press", "reference": reference(view, "button", button)}])
+}
+
+/// A click where a page puts its frame's field, and `text` typed there.
+fn type_in_frame(text: &'static str) -> impl Fn(&Value) -> Value {
+    move |_| {
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+            {"kind": "text", "text": text},
+        ])
+    }
+}
+
+/// `text` typed where the cursor is now, `back` characters before the end.
+fn put_right(back: usize, text: &'static str) -> impl Fn(&Value) -> Value {
+    move |_| {
+        let mut inputs = vec![json!({"kind": "key", "key": "ArrowLeft"}); back];
+        inputs.push(json!({"kind": "text", "text": text}));
+        Value::Array(inputs)
+    }
+}
+
+/// A box an agent's click opened is there for the person who takes the page,
+/// and the agent reads what came of their answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_answers_the_message_box_an_agent_left_open() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let page = agent
+        .navigate(&pages.site.url("/boxes"))
+        .await
+        .expect("open the page");
+    let (asked, _) = agent
+        .click(&extract_ref_for_name(&page.output, "Delete").expect("Delete"))
+        .await
+        .expect("the click returns the box");
+    assert!(asked.output.contains("Delete 3 files?"), "{}", asked.output);
+
+    let (status, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{taken}");
+    let taken = taken["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &taken, |view| view["dialog"].is_object()).await;
+    assert_eq!(shown["dialog"]["kind"], "confirm");
+    act(&pages.router, &taken, answer_box(&shown)).await;
+    view_until(&pages.router, &taken, |view| {
+        part(view, "heading", "files deleted").is_some()
+    })
+    .await;
+    let (status, body) = send_json(
+        &pages.router,
+        &format!("/api/browser-pages/{taken}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let read = agent.snapshot().await.expect("the page is back");
+    assert!(read.output.contains("files deleted"), "{}", read.output);
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_person_gets_the_answer_started_in_the_question() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for secret in [false, true] {
+        let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+        let session = body["id"].as_str().unwrap().to_owned();
+        let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+        let page = agent.navigate(&pages.site.url("/boxes")).await.unwrap();
+        let asked = click_on(&agent, &page.output, "Name").await;
+        let field = box_field(&asked);
+        if secret {
+            agent
+                .type_secret(&field, "private-word", &pages.site.url(""), true, false)
+                .await
+                .unwrap();
+        } else {
+            agent
+                .type_text(&field, " Lovelace", false, false)
+                .await
+                .unwrap();
+        }
+        let (_, taken) = send_json(
+            &pages.router,
+            "/api/browser-pages",
+            json!({"session_id": session}),
+        )
+        .await;
+        let page = taken["id"].as_str().unwrap();
+        let shown = view_until(&pages.router, page, |view| view["dialog"].is_object()).await;
+        assert_eq!(
+            shown["dialog"]["suggestion"],
+            if secret { "" } else { "Ada Lovelace" }
+        );
+        assert!(!shown.to_string().contains("private-word"));
+        close_page(&pages.router, page, false).await;
+    }
+    pages.host.shutdown().await;
+}
+
+/// The agent reads the names and addresses a person typed as it reads any
+/// page, in the fields and where the page says them again. A password, a
+/// code, and text typed where no field says what it is for are kept from it,
+/// and so is any picture of the page while a field holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_is_kept_from_the_passwords_and_codes_a_person_typed_and_reads_the_rest() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let given = async |path: &str, inputs: &dyn Fn(&Value) -> Value| {
+        let HandedBack {
+            agent,
+            read,
+            picture,
+            ..
+        } = pages.used(path, &[inputs]).await;
+        (agent, read, picture)
+    };
+
+    for (field, text) in [
+        ("Email", "ada@example.org"),
+        ("Name", "Ada Lovelace"),
+        ("About", "Writes notes"),
+        ("Phone", "02079460000"),
+    ] {
+        let (_, read, picture) = given("/fields", &|view| {
+            assert!(part(view, "choice", "Language").is_some(), "{view}");
+            fill(field, text)(view)
+        })
+        .await;
+        assert!(read.contains(&format!("Typed: {text}")), "{field}: {read}");
+        assert!(
+            read.contains(&format!("value=\"{text}\"")),
+            "{field}: {read}"
+        );
+        assert!(picture, "{field}: a picture is taken");
+    }
+
+    for (field, text) in [
+        ("Password", "correct-horse"),
+        ("Shown password", "battery-staple"),
+        ("One-time code", "493817"),
+        ("Digits", "602214"),
+    ] {
+        let (agent, read, picture) = given("/fields", &fill(field, text)).await;
+        assert!(read.contains("Typed: "), "{field}: {read}");
+        assert!(!read.contains(text), "{field}: {read}");
+        assert!(!picture, "{field}: no picture is taken");
+        // The website goes on, and shows none of it.
+        let on = agent
+            .navigate(&pages.site.url("/fields"))
+            .await
+            .expect("go on");
+        assert!(on.output.contains("Every kind of field"), "{}", on.output);
+        assert!(
+            pictured(&agent).await,
+            "{field}: a picture of the next page"
+        );
+    }
+
+    // A password put right part-way through is the one the page says again,
+    // though it was never typed from end to end.
+    let back = |times: usize| vec![json!({"kind": "key", "key": "ArrowLeft"}); times];
+    for (typed, from_the_end, put_right, then) in [
+        (
+            "corret-horse",
+            7,
+            json!({"kind": "text", "text": "c"}),
+            None,
+        ),
+        (
+            "correctt-horse",
+            7,
+            json!({"kind": "key", "key": "Backspace"}),
+            None,
+        ),
+        (
+            "corxrect-horse",
+            10,
+            json!({"kind": "key", "key": "Backspace"}),
+            Some(json!({"kind": "key", "key": "Tab"})),
+        ),
+    ] {
+        let (_, read, _) = given("/fields", &|view| {
+            let mut inputs = vec![
+                json!({"kind": "fill", "reference": reference(view, "field", "Shown password"), "text": typed}),
+            ];
+            inputs.extend(back(from_the_end));
+            inputs.push(put_right.clone());
+            inputs.extend(then.clone());
+            Value::Array(inputs)
+        })
+        .await;
+        assert!(read.contains("Typed: "), "{typed}: {read}");
+        assert!(!read.contains("correct-horse"), "{typed}: {read}");
+    }
+
+    // A box for each digit, which the page moves along by itself: none is
+    // long enough to look for, and together they are the code.
+    let (_, read, picture) = given("/fields", &|view| {
+        json!([
+            {"kind": "press", "reference": reference(view, "button", "Go to the boxes")},
+            {"kind": "text", "text": "8675"},
+        ])
+    })
+    .await;
+    assert!(read.contains("Boxes: "), "{read}");
+    for typed in ["8675", "\"8\"", "\"6\"", "\"7\"", "\"5\""] {
+        assert!(!read.contains(typed), "{read}");
+    }
+    assert!(!picture, "no picture is taken of the boxes");
+
+    // A script turns the password into plain text and back as it is asked to.
+    let (_, read, _) = given("/fields", &|view| {
+        json!([
+            {"kind": "press", "reference": reference(view, "button", "Show it")},
+            {"kind": "fill", "reference": reference(view, "field", "Password"), "text": "open-sesame"},
+        ])
+    })
+    .await;
+    assert!(!read.contains("open-sesame"), "{read}");
+
+    // The frame is another website's, so nothing says what its field is for.
+    // It sends what is typed to the page around it.
+    let (_, read, _) = given("/around-a-frame", &|_| {
+        json!([
+            {"kind": "pointer", "phase": "down", "x": 60.0, "y": 20.0},
+            {"kind": "pointer", "phase": "up", "x": 60.0, "y": 20.0},
+            {"kind": "text", "text": "elsewhere-typed"},
+            {"kind": "key", "key": "Enter"},
+        ])
+    })
+    .await;
+    assert!(read.contains("Framed: "), "{read}");
+    assert!(!read.contains("elsewhere-typed"), "{read}");
+    pages.host.shutdown().await;
+}
+
+/// What was typed in a field that is kept from the agent stays so when the
+/// page makes the field one for text, draws it again, or answers for it with a
+/// script of its own, down to the three digits of a PIN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_something_was_hidden_in_stays_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+
+    let pin = pages
+        .used("/fields", &[&fill("Password", "428"), &press("Show it")])
+        .await;
+    assert!(pin.read.contains("Password"), "{}", pin.read);
+    assert!(!pin.read.contains("value=\"428\""), "{}", pin.read);
+    assert!(!pin.picture, "no picture shows a PIN");
+    // It is too short to look for in a picture of whatever comes next.
+    pin.agent
+        .navigate(&pages.site.url("/fields"))
+        .await
+        .expect("go on");
+    assert!(!pictured(&pin.agent).await, "nor of the page after it");
+
+    // The code's field says it is for a name by the time it is handed back,
+    // and the page answers for every field that it is one for text.
+    let renamed = pages
+        .used(
+            "/changing-fields",
+            &[&fill("Code", "731"), &press("Call it a name")],
+        )
+        .await;
+    assert!(renamed.read.contains("textbox"), "{}", renamed.read);
+    assert!(!renamed.read.contains("731"), "{}", renamed.read);
+    assert!(
+        renamed.read.contains("Nothing of Swage's is here"),
+        "{}",
+        renamed.read
+    );
+
+    let boxes = pages
+        .used(
+            "/changing-fields",
+            &[
+                &press("Go to the boxes"),
+                &|_| json!([{"kind": "text", "text": "8675"}]),
+            ],
+        )
+        .await;
+    let draw = &boxes
+        .refs
+        .values()
+        .find(|entry| entry.name == "Draw them again")
+        .expect("the button")
+        .reference;
+    let (drawn, _) = boxes.agent.click(draw).await.expect("draw them again");
+    assert!(drawn.output.contains("Drawn again"), "{}", drawn.output);
+    for digit in ["8", "6", "7", "5"] {
+        assert!(
+            !drawn.output.contains(&format!("value=\"{digit}\"")),
+            "{}",
+            drawn.output
+        );
+    }
+    // The page's own number is no part of the code.
+    assert!(
+        drawn.output.contains("value=\"6 of 9\""),
+        "{}",
+        drawn.output
+    );
+    assert!(!pictured(&boxes.agent).await, "no picture of them either");
+    pages.host.shutdown().await;
+}
+
+/// A site's Back button restores what the person typed, even though
+/// a different document was handed back to the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_back_to_a_code_keeps_the_fields_masked() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let given = pages
+        .used("/restore-code", &[&fill("Pin", "428"), &press("Continue")])
+        .await;
+    let restored = click_on(&given.agent, &given.read, "Back").await;
+    assert!(restored.contains("Restored"), "{restored}");
+    assert!(!restored.contains("428"), "{restored}");
+    assert!(!pictured(&given.agent).await);
+    pages.host.shutdown().await;
+}
+
+/// The outline an agent reads leaves frames out, so a picture is where it
+/// would see what the person typed in one. It gets none, then or later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_picture_is_taken_once_a_frame_holds_something_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (path, typed) in [
+        // The website's own frame, with a box for each digit.
+        ("/around-boxes", "8675"),
+        // Another website's, as for the three digits on a card.
+        ("/around-a-frame", "428"),
+    ] {
+        let framed = pages.used(path, &[&type_in_frame(typed)]).await;
+        assert!(framed.read.contains("Around"), "{path}: {}", framed.read);
+        assert!(!framed.picture, "{path}: a picture was taken");
+        framed
+            .agent
+            .navigate(&pages.site.url("/fields"))
+            .await
+            .expect("go on");
+        assert!(
+            !pictured(&framed.agent).await,
+            "{path}: a picture was taken of the page after it"
+        );
+    }
+    // An email address in the website's own frame hides nothing.
+    let open = pages
+        .used("/around-an-email", &[&type_in_frame("ada@example.org")])
+        .await;
+    assert!(open.picture, "an ordinary field keeps no picture back");
+    pages.host.shutdown().await;
+}
+
+/// What the person is told before they hand a page back is so: the field is
+/// masked, and the page's words where they repeat what was typed as it was
+/// typed. What the page makes of it, or was given in a field that nothing
+/// marks, is read with the rest of the page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reads_what_the_page_itself_goes_on_showing() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+
+    let unmarked = pages.used("/fields", &[&fill("Name", "493817")]).await;
+    assert!(
+        unmarked.read.contains("value=\"493817\""),
+        "{}",
+        unmarked.read
+    );
+
+    let repeated = pages
+        .used("/repeats", &[&fill("Password", "correcthorse")])
+        .await
+        .read;
+    assert!(!repeated.contains("correcthorse"), "{repeated}");
+    for shown in [
+        "Starts: correc",
+        "Loud: CORRECTHORSE",
+        "Spaced: c o r r e c t h o r s e",
+    ] {
+        assert!(repeated.contains(shown), "{shown}: {repeated}");
+    }
+
+    // Corrected where Swage cannot read the field, or in the plain field a
+    // page swaps in for the one that hid the password.
+    let passed_on = pages
+        .used(
+            "/around-a-frame",
+            &[&type_in_frame("corrct-horse"), &put_right(8, "e")],
+        )
+        .await;
+    assert!(
+        passed_on.read.contains("Framed: correct-horse"),
+        "{}",
+        passed_on.read
+    );
+    assert!(!passed_on.picture, "a frame had it");
+    let swapped = pages
+        .used(
+            "/swaps-fields",
+            &[
+                &fill("Password", "corrct-horse"),
+                &press("Show it"),
+                &fill("Password as text", "correct-horse"),
+            ],
+        )
+        .await
+        .read;
+    assert!(swapped.contains("value=\"correct-horse\""), "{swapped}");
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_draft_stops_when_the_site_moves_the_cursor() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/interrupts").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Pin").is_some()
+    })
+    .await;
+    let pin = reference(&shown, "field", "Pin");
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind":"text", "into":pin, "text":"12345"}]),
+    )
+    .await;
+    assert_eq!(got["done"], 0, "{got}");
+    assert_eq!(got["typed"], 2, "{got}");
+    assert!(got["stopped"].as_str().unwrap().contains("cursor"));
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Other").is_some_and(|field| field["focused"] == true)
+    })
+    .await;
+    assert_eq!(part(&shown, "field", "Other").unwrap()["filled"], false);
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_code_can_follow_the_cursor_along_its_boxes() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for kind in ["text", "fill"] {
+        for path in ["/digits?unlimited", "/digits?advance"] {
+            let page = pages.open(path).await;
+            let view = view_until(&pages.router, &page, |v| {
+                part(v, "field", "Digit 1").is_some()
+            })
+            .await;
+            let first = reference(&view, "field", "Digit 1");
+            let input = if kind == "text" {
+                json!([{"kind":"text","into":first,"text":SITE_CODE}])
+            } else {
+                fill("Digit 1", SITE_CODE)(&view)
+            };
+            act(&pages.router, &page, input).await;
+            view_until(&pages.router, &page, |v| {
+                part(v, "text", "Your code: 493817").is_some()
+            })
+            .await;
+            close_page(&pages.router, &page, false).await;
+        }
+    }
+    let page = pages.open("/digits?jump").await;
+    let view = view_until(&pages.router, &page, |v| {
+        part(v, "field", "Digit 1").is_some()
+    })
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind":"text","into":reference(&view,"field","Digit 1"),"text":SITE_CODE}]),
+    )
+    .await;
+    assert_eq!(got["typed"], 1, "{got}");
+    assert_eq!(got["done"], 0, "{got}");
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_submitted_during_typing_stays_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let corrected = pages
+        .used(
+            "/automatic-code",
+            &[&fill("Code", "49817"), &put_right(3, "3")],
+        )
+        .await;
+    assert!(corrected.read.contains("Your code:"), "{}", corrected.read);
+    assert!(!corrected.read.contains(SITE_CODE), "{}", corrected.read);
+    let boxes = pages
+        .used(
+            "/digits?then=go&unlimited",
+            &[&|_| {
+                json!([
+                    {"kind": "pointer","phase":"down","x":20,"y":20},
+                    {"kind": "pointer","phase":"up","x":20,"y":20},
+                    {"kind": "text", "text":SITE_CODE}
+                ])
+            }],
+        )
+        .await;
+    assert!(boxes.read.contains("Your code:"), "{}", boxes.read);
+    assert!(!boxes.read.contains(SITE_CODE), "{}", boxes.read);
+    let restored = click_on(&boxes.agent, &boxes.read, "Back").await;
+    assert!(restored.contains("Restored"), "{restored}");
+    for digit in SITE_CODE.chars() {
+        assert!(
+            !restored.contains(&format!("value=\"{digit}\"")),
+            "{restored}"
+        );
+    }
+    assert!(!pictured(&boxes.agent).await);
+    pages.host.shutdown().await;
+}
+
+/// What a page did not take is told as such, so that it is kept to send again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_is_told_when_a_page_does_not_take_what_they_typed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": pages.site.url("/busy")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    let view = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    let typed = fill("Name", "Ada Lovelace")(&view);
+    let got = try_to(&pages.router, &page, typed.clone()).await;
+    assert_eq!(got["done"], 0, "{got}");
+    assert!(got["stopped"].to_string().contains("is slow"), "{got}");
+
+    // Sent again, it takes the place of what did arrive.
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    act(&pages.router, &page, typed).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some_and(|field| field["value"] == "Ada Lovelace")
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
+/// A code is masked where the page says it whole, however its digits were
+/// typed: a box at a time, from the list, with the pointer moving about
+/// between them, or with one put right after the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_typed_a_digit_at_a_time_is_masked_where_the_page_repeats_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let from_the_list = |digit: char, at: usize| {
+        move |view: &Value| {
+            let name = format!("Digit {}", at + 1);
+            json!([{"kind": "fill", "reference": reference(view, "field", &name), "text": digit}])
+        }
+    };
+    // The boxes stand side by side along the top of the page.
+    let in_the_picture = |digit: char, at: usize| {
+        move |_: &Value| {
+            let x = 20.0 + 40.0 * at as f64;
+            json!([
+                {"kind": "pointer", "phase": "down", "x": x, "y": 20.0},
+                {"kind": "pointer", "phase": "up", "x": x, "y": 20.0},
+                {"kind": "text", "text": digit},
+                {"kind": "pointer", "phase": "move", "x": x + 15.0, "y": 90.0},
+            ])
+        }
+    };
+    type Step = Box<dyn Fn(&Value) -> Value>;
+    let list = |code: &str| -> Vec<Step> {
+        code.char_indices()
+            .map(|(at, digit)| Box::new(from_the_list(digit, at)) as Step)
+            .collect()
+    };
+    let picture = |code: &str| -> Vec<Step> {
+        code.char_indices()
+            .map(|(at, digit)| Box::new(in_the_picture(digit, at)) as Step)
+            .collect()
+    };
+    let mut put_right = list("491817");
+    put_right.push(Box::new(from_the_list('3', 2)));
+    for (path, how, steps) in [
+        ("/digits", "from the list", list(SITE_CODE)),
+        ("/digits", "in the picture", picture(SITE_CODE)),
+        ("/digits", "one put right", put_right),
+        // The page is gone with the last of them.
+        ("/digits?then=go", "in the picture", picture(SITE_CODE)),
+    ] {
+        let steps: Vec<&dyn Fn(&Value) -> Value> = steps.iter().map(|step| &**step as _).collect();
+        let read = pages.used(path, &steps).await.read;
+        assert!(read.contains("Your code: "), "{path} {how}: {read}");
+        assert!(!read.contains(SITE_CODE), "{path} {how}: {read}");
+    }
+    pages.host.shutdown().await;
+}
+
+/// A field that asks for digits by a pattern, or over several lines, is one
+/// for a code as much as one that says so by its type. One that takes letters
+/// too is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_that_takes_digits_alone_is_kept_from_the_agent() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (field, kept) in [
+        ("Six digits", true),
+        ("Any digits", true),
+        ("Digits over lines", true),
+        ("Letters and digits", false),
+    ] {
+        let read = pages
+            .used("/asks-for-digits", &[&fill(field, "602214")])
+            .await
+            .read;
+        assert!(read.contains("Typed: "), "{field}: {read}");
+        assert_eq!(!read.contains("602214"), kept, "{field}: {read}");
+    }
+    pages.host.shutdown().await;
+}
+
+/// The person's list hides what the page's own field hides, whichever way the
+/// page does it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_the_page_hides_by_its_styling_is_hidden_in_the_list() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/asks-for-digits").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Styled").is_some()
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        fill("Styled", "correct-horse")(&shown),
+    )
+    .await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Styled").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    let styled = part(&shown, "field", "Styled").expect("the field");
+    assert_eq!(styled["secret"], true, "{styled}");
+    assert_eq!(styled["value"], Value::Null, "{styled}");
+    pages.host.shutdown().await;
+}
+
+/// A frame Swage cannot look in keeps a picture back for as long as the page
+/// is the one a password was typed on, and no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_is_taken_again_once_the_website_has_moved_on() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let same_page = pages
+        .used(
+            "/gives-way-to-a-frame",
+            &[&fill("Password", "correct-horse"), &press("Go on")],
+        )
+        .await;
+    assert!(
+        same_page.read.contains("Around another website"),
+        "{}",
+        same_page.read
+    );
+    assert!(!same_page.picture, "the frame may have been given it");
+    let next = same_page
+        .agent
+        .navigate(&pages.site.url("/around-a-frame"))
+        .await
+        .expect("go on");
+    assert!(next.output.contains("Around another"), "{}", next.output);
+    assert!(
+        pictured(&same_page.agent).await,
+        "the next page was never given the password"
+    );
+    pages.host.shutdown().await;
+}
+
+/// What a person types for a field goes there, wherever the page's cursor has
+/// gone since, and nowhere once the field has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_typed_for_a_field_goes_to_no_other() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/fields").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    let field = |name: &str| reference(&shown, "field", name);
+    act(
+        &pages.router,
+        &page,
+        json!([
+            {"kind": "fill", "reference": field("Name"), "text": "Ada"},
+            {"kind": "text", "text": "correct-horse", "into": field("Shown password")},
+            {"kind": "text", "text": "-battery", "into": field("Shown password")},
+        ]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some_and(|name| name["value"] == "Ada")
+            && part(view, "field", "Shown password")
+                .is_some_and(|password| password["value"] == "correct-horse-battery")
+    })
+    .await;
+
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "open", "address": pages.site.url("/long-field")}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Letter").is_some()
+    })
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "correct-horse", "into": field("Shown password")}]),
+    )
+    .await;
+    assert_eq!((&got["done"], &got["typed"]), (&json!(0), &json!(0)));
+    assert!(
+        got["stopped"].to_string().contains("no longer has"),
+        "{got}"
+    );
+    pages.host.shutdown().await;
+}
+
+/// The first character has reached the website when the client goes away.
+/// Finish that input before taking the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_already_started_finishes_when_the_client_leaves() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let fixture = CrossSiteFixture::spawn().await;
+    let (_, opened) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": fixture.url("/pending-input")}),
+    )
+    .await;
+    let page = opened["id"].as_str().expect("page id");
+    let shown = view_until(&pages.router, page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    tokio::select! {
+        () = act(&pages.router, page, fill("Name", "Ada")(&shown)) => panic!("the site is still waiting"),
+        () = soon("first key", async {
+            while fixture.landed() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }) => {}
+    }
+    fixture.release_input.notify_one();
+    act(
+        &pages.router,
+        page,
+        json!([{"kind":"text","text":" Lovelace"}]),
+    )
+    .await;
+    let view = view_until(&pages.router, page, |view| {
+        part(view, "field", "Name").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    assert_eq!(
+        part(&view, "field", "Name").unwrap()["value"],
+        "Ada Lovelace"
+    );
+    close_page(&pages.router, page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// Typing that a message or a closing window cuts short says how much of it
+/// the page took, so that the rest and no more is typed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_that_is_cut_short_says_how_much_was_taken() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/interrupts").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    let into = reference(&shown, "field", "Name");
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "Lovelace", "into": into}]),
+    )
+    .await;
+    assert_eq!((&got["done"], &got["typed"]), (&json!(0), &json!(3)));
+    assert!(got["stopped"].to_string().contains("a message"), "{got}");
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "elace", "into": into}]),
+    )
+    .await;
+    // No key was left down by the message that came as one was pressed.
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Name").is_some_and(|name| name["value"] == "Lovelace")
+            && part(view, "text", "Keys down: 0").is_some()
+    })
+    .await;
+
+    // A field that shows a message as it takes the cursor has none of it yet.
+    let town = fill("Town", "London")(
+        &view_until(&pages.router, &page, |view| {
+            part(view, "field", "Town").is_some()
+        })
+        .await,
+    );
+    let got = try_to(&pages.router, &page, town.clone()).await;
+    assert_eq!((&got["done"], &got["typed"]), (&json!(0), &json!(0)));
+    assert!(got["stopped"].to_string().contains("a message"), "{got}");
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    act(&pages.router, &page, town).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "field", "Town").is_some_and(|town| town["value"] == "London")
+    })
+    .await;
+
+    for (typed, taken) in [("12", None), ("12345", Some(2))] {
+        let shown = view_until(&pages.router, &page, |view| view["popup"] == false).await;
+        act(&pages.router, &page, press("Ask in a window")(&shown)).await;
+        let window = view_until(&pages.router, &page, |view| {
+            view["popup"] == true && part(view, "field", "Code").is_some()
+        })
+        .await;
+        let got = try_to(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": typed, "into": reference(&window, "field", "Code")}]),
+        )
+        .await;
+        match taken {
+            None => assert_eq!(got["done"], 1, "{got}"),
+            Some(taken) => {
+                assert_eq!((&got["done"], &got["typed"]), (&json!(0), &json!(taken)));
+                assert!(
+                    got["stopped"].to_string().contains("window closed"),
+                    "{got}"
+                );
+            }
+        }
+    }
+    pages.host.shutdown().await;
+}
+
+/// The pointer's button does not stay down on a page that showed a message as
+/// it was pressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_button_held_as_a_message_opens_is_let_go() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/holds-the-button").await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Not pressed").is_some()
+    })
+    .await;
+    let at = |phase: &str| json!([{"kind": "pointer", "phase": phase, "x": 60.0, "y": 60.0}]);
+    act(&pages.router, &page, at("down")).await;
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, at("up")).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    act(&pages.router, &page, at("move")).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Let go, and moved with 0").is_some()
+    })
+    .await;
+    // The answer was to that message and is to no other.
+    let got = try_to(&pages.router, &page, answer_box(&asked)).await;
+    assert!(got["stopped"].to_string().contains("had closed"), "{got}");
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inline_question_has_a_site_to_hand_over() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    for (path, host) in [
+        ("/asks-inline", Some("127.0.0.1")),
+        ("/nested-question", Some("localhost")),
+        ("/nested-question?asks-empty", Some("localhost")),
+        ("/asks-without-site", None),
+    ] {
+        check_inline_question(&binary, path, host).await;
+    }
+}
+
+async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&str>) {
+    let temp = TempDir::new().expect("browser profile directory");
+    let site = SignInSite::spawn().await;
+    let mut browser = browser_config(binary, temp.path(), "127.0.0.1".into());
+    browser.allow_hosts.push("localhost".into());
+    let expected = asking_host.map(|name| format!("http://{name}:{}", site.addr.port()));
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory audit store"));
+    let (router, addr, host) =
+        start_browser_tool_server(temp.path(), provider, browser.clone(), storage.clone()).await;
+    let (session, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url(path), navigate, hand_over).await;
+    let question = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "approval_required"
+            || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
+    })
+    .await;
+    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+    if let Some(origin) = &expected {
+        assert_eq!(question["subject"]["site"], *origin, "{question}");
+        let shown = agent.snapshot().await.expect("read an allowed message");
+        assert!(shown.output.contains("Framed?"), "{}", shown.output);
+        assert_eq!(shown.url, *origin);
+        // Inheriting a site does not make the frame a destination for a login.
+        let field = box_field(&shown.output);
+        assert!(
+            agent
+                .type_secret(&field, "private-word", origin, true, false)
+                .await
+                .is_err()
+        );
+        if asking_host == Some("localhost") {
+            let mut settings = browser.clone();
+            settings.allow_hosts.retain(|name| name != "localhost");
+            let restricted = BrowserTurn::new(host.clone(), session.clone(), &settings);
+            let (asker, asked) = answer_sites(Err("refused here".into()));
+            let _hold = host.hold_sites(&session, asker, true, unrestricted());
+            let error = restricted.snapshot().await.expect_err("reading is refused");
+            assert!(error.to_string().contains("refused here"), "{error}");
+            assert_eq!(
+                asked.lock().expect("site questions").pop(),
+                Some(("localhost".into(), origin.clone()))
+            );
+            let ok = extract_ref_for_name(&shown.output, "OK").expect("the prompt's OK button");
+            let error = restricted
+                .click(&ok)
+                .await
+                .expect_err("answering is refused");
+            assert!(error.to_string().contains("refused here"), "{error}");
+        }
+    } else {
+        assert_eq!(question["subject"]["site"], site.url(""), "{question}");
+        assert!(
+            question["prompt"]
+                .as_str()
+                .expect("hand-over question")
+                .contains("could not identify"),
+            "{question}"
+        );
+        for error in [
+            agent
+                .snapshot()
+                .await
+                .expect_err("an unknown message is private"),
+            agent
+                .navigate(&site.url("/"))
+                .await
+                .expect_err("the message holds up navigation"),
+            agent
+                .click("e1")
+                .await
+                .expect_err("the agent cannot answer the message"),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("could not be identified"), "{message}");
+            assert!(
+                !message.contains("Framed?") && !message.contains("`browser_act`"),
+                "{message}"
+            );
+        }
+    }
+    let (_, taken) = send_json(&router, "/api/browser-pages", json!({"session_id":session})).await;
+    assert_eq!(taken["site"], json!(expected), "{taken}");
+    let page = taken["id"].as_str().expect("id of the page taken");
+    let view = view_until(&router, page, |v| v["dialog"].is_object()).await;
+    assert_eq!(view["address"], expected.as_deref().unwrap_or_default());
+    assert_eq!(view["dialog"]["message"], "Framed?");
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed["pages"][0]["site"], json!(expected));
+    act(&router, page, answer_box(&view)).await;
+    assert_eq!(
+        close_page(&router, page, true).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let handed_back = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(handed_back["status"], "success", "{handed_back}");
+    finish
+        .send(StreamChunk::Delta {
+            content: "Done.".into(),
+        })
+        .await
+        .expect("send the last reply");
+    finish
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .expect("finish the turn");
+    ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
+    let audits = storage
+        .list_audit_events()
+        .await
+        .expect("read the audit trail");
+    let taken = audits
+        .iter()
+        .find(|event| event.entity_id == page && event.event_kind == "browser_page_taken")
+        .expect("record of the person taking the page");
+    assert_eq!(taken.metadata, json!({"site": expected}));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_window_answers_the_press_that_closed_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/opens-windows").await;
+    for how in ["list", "keyboard", "custom", "picture"] {
+        let shown = view_until(&pages.router, &page, |v| {
+            part(v, "button", "Open to finish").is_some()
+        })
+        .await;
+        act(&pages.router, &page, press("Open to finish")(&shown)).await;
+        let window = view_until(&pages.router, &page, |v| {
+            part(v, "button", "Finish").is_some()
+        })
+        .await;
+        let inputs = match how {
+            "list" => press("Finish")(&window),
+            "custom" => press("Finish another way")(&window),
+            "keyboard" => json!([{"kind":"key","key":"Tab"},{"kind":"key","key":"Enter"}]),
+            _ => {
+                json!([{"kind":"pointer","phase":"down","x":40,"y":30},{"kind":"pointer","phase":"up","x":40,"y":30}])
+            }
+        };
+        act(&pages.router, &page, inputs).await;
+        view_until(&pages.router, &page, |v| v["popup"] == false).await;
+    }
+    pages.host.shutdown().await;
+}
+
+/// A window can ask something as it loads, which holds up the page that opened
+/// it as well. The agent and the person are each told, and answer it, as they
+/// do for a window that runs apart from the page. That one opens without a
+/// wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_asks_as_it_loads_is_answered() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for (button, says) in [
+        ("Open a window", "Ready?"),
+        ("Open one apart", "Ready?"),
+        ("Ask in an empty window", "Empty?"),
+        ("Ask in a local document", "Local?"),
+    ] {
+        let agent = BrowserTurn::new(
+            pages.host.clone(),
+            format!("agent-{button}"),
+            &pages.browser,
+        );
+        let opened = soon("opening", agent.navigate(&pages.site.url("/opens-windows")))
+            .await
+            .expect("open the page")
+            .output;
+        let clicked = std::time::Instant::now();
+        let mut shown = click_on(&agent, &opened, button).await;
+        // The window opens a moment after the click that opened it.
+        for _ in 0..20 {
+            if shown.contains(says) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            shown = soon("reading", agent.snapshot())
+                .await
+                .expect("read")
+                .output;
+        }
+        assert!(shown.contains(says), "{button}: {shown}");
+        let address = pages.site.url(match button {
+            "Open a window" => "/asks-as-it-loads",
+            "Open one apart" => "/asks-once-loaded",
+            _ => "",
+        });
+        assert!(
+            shown.contains(&format!("url: {address}\n")),
+            "{button}: {shown}"
+        );
+        assert!(
+            clicked.elapsed() < std::time::Duration::from_secs(5),
+            "{button} was held up"
+        );
+        let (answered, audit) = agent
+            .click(&extract_ref_for_name(&shown, "OK").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(audit.url_before.as_deref(), Some(address.as_str()));
+        let page = answered.output;
+        assert!(
+            page.contains("A page that opens windows"),
+            "{button}: {page}"
+        );
+        let page = click_on(&agent, &page, "Count").await;
+        assert!(page.contains("Counted 1"), "{button}: {page}");
+
+        let page = pages.open("/opens-windows").await;
+        let shown = view_until(&pages.router, &page, |view| {
+            part(view, "button", button).is_some()
+        })
+        .await;
+        act(&pages.router, &page, press(button)(&shown)).await;
+        let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+        assert_eq!(asked["dialog"]["message"], says, "{button}");
+        assert_eq!(asked["address"], address);
+        act(&pages.router, &page, answer_box(&asked)).await;
+        view_until(&pages.router, &page, |view| {
+            view["popup"] == true && view["dialog"].is_null() && view["picture"].is_object()
+        })
+        .await;
+        act(&pages.router, &page, json!([{"kind": "close_popup"}])).await;
+        view_until(&pages.router, &page, |view| {
+            view["popup"] == false && part(view, "button", button).is_some()
+        })
+        .await;
+        close_page(&pages.router, &page, false).await;
+    }
+    pages.host.shutdown().await;
+}
+
+/// A window that runs apart from the page, and asks something before it can be
+/// heard, holds up nothing else: the person sees that it is there, and closes
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_cannot_be_heard_is_closed_like_any_other() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/opens-windows").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Open one that asks at once").is_some()
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        press("Open one that asks at once")(&shown),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| view["popup"] == true).await;
+    act(&pages.router, &page, json!([{"kind": "close_popup"}])).await;
+    let shown = view_until(&pages.router, &page, |view| {
+        view["popup"] == false && part(view, "button", "Count").is_some()
+    })
+    .await;
+    act(&pages.router, &page, press("Count")(&shown)).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Counted 1").is_some()
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
+/// A page goes back to its agent as the person sees it: not from under a
+/// window that is in view, nor with a message unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_is_not_handed_back_from_under_a_window_or_a_message() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    agent
+        .navigate(&pages.site.url("/elsewhere"))
+        .await
+        .expect("open");
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    let page = taken["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Sign in with another account").is_some()
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        press("Sign in with another account")(&shown),
+    )
+    .await;
+    let window = view_until(&pages.router, &page, |view| {
+        view["popup"] == true && part(view, "button", "Allow").is_some()
+    })
+    .await;
+    let (status, refused) = close_page(&pages.router, &page, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused.to_string().contains("a window of its own"),
+        "{refused}"
+    );
+
+    act(&pages.router, &page, press("Allow")(&window)).await;
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    let (status, refused) = close_page(&pages.router, &page, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused.to_string().contains("showing a message"),
+        "{refused}"
+    );
+    assert!(agent.snapshot().await.is_err(), "it is still the person's");
+
+    act(&pages.router, &page, answer_box(&asked)).await;
+    view_until(&pages.router, &page, |view| view["popup"] == false).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "heading", "Signed in as Ada").is_some()
+    })
+    .await;
+    let (status, body) = close_page(&pages.router, &page, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let read = agent.snapshot().await.expect("the page is back").output;
+    assert!(read.contains("Signed in as Ada"), "{read}");
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn back_from_an_address_that_did_not_open_shows_the_site_again() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/boxes").await;
+    let address = pages.site.url("/boxes");
+    view_until(&pages.router, &page, |view| view["address"] == address).await;
+    // Chromium refuses this port without making a request.
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"open","address":"http://127.0.0.1:1/"}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        view["problem"].is_string() && view["address"] != address
+    })
+    .await;
+    act(&pages.router, &page, json!([{"kind":"back"}])).await;
+    let returned = view_until(&pages.router, &page, |view| view["address"] == address).await;
+    assert!(returned["problem"].is_null(), "{returned}");
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reloading_a_failed_address_clears_the_notice_only_when_it_opens() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/boxes").await;
+    view_until(&pages.router, &page, |view| {
+        view["address"] == pages.site.url("/boxes")
+    })
+    .await;
+
+    // Keep the port reserved while the server is not listening.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let hello = format!("{address}/hello");
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"open","address":hello}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |v| {
+        v["problem"].is_string() && v["address"] == "chrome-error://chromewebdata/"
+    })
+    .await;
+    act(&pages.router, &page, json!([{"kind":"reload"}])).await;
+    let failed = view_until(&pages.router, &page, |v| {
+        v["address"] == "chrome-error://chromewebdata/"
+    })
+    .await;
+    assert!(failed["problem"].is_string());
+
+    let listener = socket.listen(16).unwrap();
+    let server = Router::new()
+        .route(
+            "/hello",
+            get(|| async { Html(r#"<a href="/next">Next</a>"#) }),
+        )
+        .route("/next", get(|| async { Html("<h1>Finished</h1>") }));
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, server).await.unwrap()
+    }));
+    act(&pages.router, &page, json!([{"kind":"reload"}])).await;
+    let opened = view_until(&pages.router, &page, |view| {
+        view["address"] == hello && part(view, "link", "Next").is_some()
+    })
+    .await;
+    assert!(opened["problem"].is_null(), "{}", opened["problem"]);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"press","reference":reference(&opened,"link","Next")}]),
+    )
+    .await;
+    let next = view_until(&pages.router, &page, |view| {
+        part(view, "heading", "Finished").is_some()
+    })
+    .await;
+    assert!(next["problem"].is_null(), "{}", next["problem"]);
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+/// A page that stops answering holds the person up for no longer than it
+/// takes to say so, and closes when they are done with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_stops_answering_can_still_be_closed() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/stuck").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Hang").is_some()
+    })
+    .await;
+    let pressed = {
+        let (router, page) = (pages.router.clone(), page.clone());
+        tokio::spawn(async move {
+            // The button takes the key that presses it and never answers.
+            try_to(&router, &page, press("Hang")(&shown)).await;
+            try_to(&router, &page, json!([{"kind": "back"}])).await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (status, body) = soon("closing", close_page(&pages.router, &page, false)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    pressed.abort();
+
+    pages.host.shutdown().await;
+}
+
+/// A person who finishes on a stuck page is not refusing the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_is_finished_even_if_the_page_cannot_be_returned() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().expect("tempdir");
+    let site = SignInSite::spawn().await;
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let (router, addr, host) = start_browser_tool_server(
+        temp.path(),
+        provider,
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    )
+    .await;
+    let (session, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, site.url("/account"), navigate, hand_over).await;
+    ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
+    let (_, taken) = send_json(
+        &router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    let page = taken["id"].as_str().expect("page id").to_owned();
+    act(
+        &router,
+        &page,
+        json!([{"kind":"open","address":site.url("/stuck")}]),
+    )
+    .await;
+    let shown = view_until(&router, &page, |view| {
+        part(view, "button", "Hang").is_some()
+    })
+    .await;
+    for input in [
+        press("Hang")(&shown),
+        json!([{"kind":"key","key":"Enter"}]),
+        json!([{"kind":"pointer","phase":"down","x":5,"y":5}]),
+    ] {
+        let got = try_to(&router, &page, input).await;
+        assert_eq!(got["done"], 0, "{got}");
+        assert!(got["stopped"].is_string(), "{got}");
+    }
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        close_page(&router, &page, true),
+    )
+    .await
+    .expect("handing back ends");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body.to_string().contains("did not go back to the agent"),
+        "{body}"
+    );
+    assert!(agent.snapshot().await.is_err(), "the agent has no page");
+    let answered = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(answered["status"], "error", "{answered}");
+    assert!(
+        answered.to_string().contains("person finished the step"),
+        "{answered}"
+    );
+    host.shutdown().await;
+}
+
+/// A field is replaced as a whole, so the person is given all of what is in it
+/// to correct, however long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_corrects_a_long_text_without_losing_its_end() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": pages.site.url("/long-field")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    let view = view_until(&pages.router, &page, |view| {
+        part(view, "field", "Letter").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    let letter = part(&view, "field", "Letter").expect("the letter");
+    let corrected = letter["value"]
+        .as_str()
+        .expect("what is in it")
+        .replacen("Deer", "Dear", 1);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "fill", "reference": letter["reference"], "text": corrected}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["text"] == "5019 long, from Dear Ada to yours, Bo")
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
+/// A page handed back is on a website the agent may open without another
+/// question. One on the gateway's own network is still refused where the
+/// browser's settings do not name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_handed_back_is_read_with_no_question_about_its_website() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let mut pages = TakenPages::start(&binary).await;
+    pages.browser.allow_hosts.clear();
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session, "address": pages.site.url("/fields")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["kind"] == "heading")
+    })
+    .await;
+    let (status, body) = send_json(
+        &pages.router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let (asker, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = pages
+        .host
+        .hold_sites(&session, asker, false, unrestricted());
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(20), agent.snapshot())
+        .await
+        .expect("no question holds the call")
+        .expect_err("this site is on the gateway's own network");
+    assert!(refused.to_string().contains("private"), "{refused}");
+    assert!(asked.try_recv().is_err(), "nobody is asked");
+    pages.host.shutdown().await;
+}
+
+/// The browser stopped by itself with an agent's page in it. The person who
+/// asks for that page finds none, which leaves the agent still to be told; the
+/// person who opens a website for the conversation has it in a new browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_opens_a_page_after_the_browser_stopped() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    let lose_the_page = async || {
+        agent
+            .navigate(&pages.site.url("/fields"))
+            .await
+            .expect("the agent opens a page");
+        let pid = pages.host.browser_pid_for_tests().await.expect("a browser");
+        unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+
+    lose_the_page().await;
+    let (status, body) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert!(body.to_string().contains("no page open"), "{body}");
+    let told = agent.snapshot().await.expect_err("the page is gone");
+    assert!(told.to_string().contains("has stopped"), "{told}");
+
+    lose_the_page().await;
+    let (status, page) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session, "address": pages.site.url("/fields")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let page = page["id"].as_str().expect("page id").to_owned();
+    view_until(&pages.router, &page, |view| {
+        parts(view).any(|part| part["kind"] == "heading")
+    })
+    .await;
+    let (status, body) = send_json(
+        &pages.router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    agent.snapshot().await.expect("the page was handed back");
+    pages.host.shutdown().await;
+}
+
+/// A page drawn again and again for a phone that looks on lays itself out in
+/// the room the phone gave it, and takes each touch where the picture shows
+/// it. The phone gives the size as the website opens, and each page is watched
+/// from its start, which is when the browser loses a drawing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_takes_each_touch_where_its_picture_shows_it() {
+    const TOUCHES: usize = 5;
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let (router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser_config(&binary, temp.path(), "127.0.0.1".into()),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+    for _ in 0..6 {
+        let (status, opened) = send_json(
+            &router,
+            "/api/browser-pages",
+            json!({"address": site.url("/touch")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let page = opened["id"].as_str().expect("page id").to_owned();
+        let touched = format!("Touched {TOUCHES}");
+        let touching = async {
+            act(
+                &router,
+                &page,
+                json!([{"kind": "resize", "width": 390, "height": 600, "scale": 3.0}]),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            for _ in 0..TOUCHES {
+                act(
+                    &router,
+                    &page,
+                    json!([
+                        {"kind": "pointer", "phase": "down", "x": 340.0, "y": 30.0},
+                        {"kind": "pointer", "phase": "up", "x": 340.0, "y": 30.0},
+                    ]),
+                )
+                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let watching = view_until(&router, &page, |view| {
+            parts(view).any(|part| part["text"] == touched)
+        });
+        let (view, ()) = tokio::join!(watching, touching);
+        assert!(
+            parts(&view).any(|part| part["text"] == "390 wide"),
+            "{view}"
+        );
+        assert_eq!(view["picture"]["width"], 390, "{view}");
+        let (status, body) = send_json(
+            &router,
+            &format!("/api/browser-pages/{page}/close"),
+            json!({"finished": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    host.shutdown().await;
+}
+
+/// The person opens a site themselves, with no agent asking, and signs in
+/// through a window it opens, as a sign-in with another account does. The
+/// page's question is put to them, and an agent then finds the site signed
+/// in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_signs_in_through_a_window_with_no_agent_asking() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let site = SignInSite::spawn().await;
+    let temp = TempDir::new().expect("tempdir");
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let (router, _addr, host) = start_browser_tool_server(
+        temp.path(),
+        ChannelProvider::new("browser-channel-model", vec![]),
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().expect("storage")),
+    )
+    .await;
+
+    let (status, opened) = send_json(
+        &router,
+        "/api/browser-pages",
+        json!({"address": site.url("/elsewhere")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let page = opened["id"].as_str().expect("page id").to_owned();
+
+    let start = view_until(&router, &page, |view| {
+        part(view, "button", "Sign in with another account").is_some()
+    })
+    .await;
+    assert_eq!(start["popup"], false, "{start}");
+    act(
+        &router,
+        &page,
+        json!([{
+            "kind": "press",
+            "reference": reference(&start, "button", "Sign in with another account"),
+        }]),
+    )
+    .await;
+    let window = view_until(&router, &page, |view| {
+        view["popup"] == true && part(view, "button", "Allow").is_some()
+    })
+    .await;
+    act(
+        &router,
+        &page,
+        json!([{"kind": "press", "reference": reference(&window, "button", "Allow")}]),
+    )
+    .await;
+    let asked = view_until(&router, &page, |view| view["dialog"].is_object()).await;
+    assert_eq!(
+        asked["dialog"],
+        json!({"id": 1, "kind": "confirm", "message": "Share your name?", "suggestion": null})
+    );
+    act(&router, &page, answer_box(&asked)).await;
+    // The window closes itself, and the page it was opened from goes on.
+    view_until(&router, &page, |view| {
+        view["popup"] == false && part(view, "heading", "Signed in as Ada").is_some()
+    })
+    .await;
+
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed["pages"][0]["id"], page.as_str(), "{listed}");
+    assert_eq!(listed["pages"][0]["site"], site.url(""), "{listed}");
+    let (status, _) = send_json(
+        &router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({"finished": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed, json!({"pages": []}));
+
+    let agents = BrowserTurn::new(host.clone(), "an-agent".into(), &browser)
+        .navigate(&site.url("/account"))
+        .await
+        .expect("an agent opens the site");
+    assert!(
+        agents.output.contains("Signed in as Ada"),
+        "{}",
+        agents.output
+    );
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn served_fixture_get_full_ax_tree_is_rich() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
@@ -2733,7 +5616,8 @@ async fn browser_reports_dynamic_stale_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn browser_recovers_after_process_crash_with_lost_state_error() {
+async fn a_browser_that_ended_by_itself_is_said_to_have_stopped_and_starts_again() {
+    const STOPPED: &str = "the browser has stopped, and the page that was open in it is gone";
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
         return;
@@ -2741,42 +5625,66 @@ async fn browser_recovers_after_process_crash_with_lost_state_error() {
     let fixture = FixtureServer::spawn().await;
     let temp = TempDir::new().expect("tempdir");
     let host = FixtureBrowser::new(browser_config(&binary, temp.path(), fixture.host()));
-
-    host.turn("crash-session")
-        .navigate(&fixture.url("/login"))
-        .await
-        .expect("navigate before crash");
+    for session in ["reads", "navigates", "busy"] {
+        host.turn(session)
+            .navigate(&fixture.url("/login"))
+            .await
+            .expect("navigate before the browser ends");
+    }
     let pid = host
         .browser_pid_for_tests()
         .await
         .expect("browser process should be running");
+
+    // A call under way as it ends is answered then, and not once the
+    // DevTools client gives up waiting.
+    let busy = tokio::spawn({
+        let turn = host.turn("busy");
+        async move {
+            loop {
+                if let Err(error) = turn.snapshot().await {
+                    return error;
+                }
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-    let crash_error = host
-        .turn("crash-session")
-        .navigate(&fixture.url("/whoami"))
+    let within = std::time::Duration::from_secs(5);
+    let error = tokio::time::timeout(within, busy)
         .await
-        .expect_err("first call after browser crash should report lost state");
-    assert!(
-        crash_error
-            .to_string()
-            .contains("the browser restarted and page state was lost"),
-        "unexpected crash recovery error: {crash_error}"
-    );
+        .expect("the call under way is answered as the browser ends")
+        .unwrap();
+    assert!(error.to_string().contains(STOPPED), "{error}");
 
-    let recovered = host
-        .turn("crash-session")
+    // Told once, a session's next navigation opens its page.
+    let reopened = host
+        .turn("busy")
         .navigate(&fixture.url("/login"))
         .await
-        .expect("fresh navigate after crash should respawn browser");
-    assert!(
-        recovered.output.contains("heading \"Sign in\""),
-        "expected recovered browser to navigate freshly, got:\n{}",
-        recovered.output
-    );
+        .expect("a session already told navigates at once");
+    assert!(reopened.output.contains("heading \"Sign in\""));
+
+    // The others are told too, though a new browser runs by now.
+    let error = tokio::time::timeout(within, host.turn("reads").snapshot())
+        .await
+        .expect("a page that is gone is answered for at once")
+        .expect_err("the page went with its browser");
+    assert!(error.to_string().contains(STOPPED), "{error}");
+    let error = host
+        .turn("navigates")
+        .navigate(&fixture.url("/whoami"))
+        .await
+        .expect_err("a session is told that its page was lost");
+    assert!(error.to_string().contains(STOPPED), "{error}");
+    for session in ["reads", "navigates"] {
+        host.turn(session)
+            .navigate(&fixture.url("/login"))
+            .await
+            .expect("navigate in the new browser");
+    }
     host.shutdown().await;
 }
 
@@ -2812,6 +5720,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             metadata: None,
             value: Some("resolved-fixture-password".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("create secret");
@@ -2826,6 +5735,7 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
             metadata: None,
             value: Some("resolved-fixture-password-longer".into()),
             external_reference: None,
+            details: Default::default(),
         })
         .await
         .expect("register the longer secret");
@@ -2948,10 +5858,11 @@ async fn browser_tools_run_through_dispatcher_storage_and_secret_hygiene() {
         .await
         .expect("rotate the secret to a shorter value");
     assert!(
-        !storage
+        storage
             .registered_secret_values()
             .current()
-            .contains(&"resolved-fixture-password".to_owned())
+            .contains(&"resolved-fixture-password".to_owned()),
+        "the page has the old value, which is hidden for as long as it can show it"
     );
 
     // The page still holds the old value, so the scroll writes no screenshot.
@@ -3146,6 +6057,7 @@ async fn a_secret_whose_scope_does_not_cover_the_page_is_never_typed() {
                 metadata: None,
                 value: Some(format!("value of {name}")),
                 external_reference: None,
+                details: Default::default(),
             })
             .await
             .expect("create secret");
@@ -3395,6 +6307,7 @@ fn browser_permission_bundles_split_read_from_actions() {
     };
     assert!(check_permission(&read_only, "browser_snapshot").is_ok());
     assert!(check_permission(&read_only, "browser_navigate").is_ok());
+    assert!(check_permission(&read_only, "browser_hand_over").is_ok());
     assert!(check_permission(&read_only, "browser_act").is_err());
     let actions = PermissionConfig {
         allow: vec!["browser_actions".into()],
@@ -3599,6 +6512,16 @@ async fn start_browser_tool_server(
 ) -> (Router, SocketAddr, Arc<BrowserHost>) {
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.browser = browser;
+    let state = browser_tool_state(root, provider, config, storage);
+    serve_browser_tools(state).await
+}
+
+fn browser_tool_state(
+    root: &std::path::Path,
+    provider: impl LlmProvider + 'static,
+    mut config: swage_config::ResolvedConfig,
+    storage: Arc<SqliteStorage>,
+) -> AppState {
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(
         swage_gateway::tool::browser::browser_tools(None),
     );
@@ -3607,7 +6530,7 @@ async fn start_browser_tool_server(
         vec![swage_config::model::RequireApprovalEntry::Simple(
             "browser_act".to_string(),
         )];
-    let state = AppState::new_with_config_root(
+    AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(provider),
@@ -3615,7 +6538,10 @@ async fn start_browser_tool_server(
         dispatcher,
         None,
         root.to_path_buf(),
-    );
+    )
+}
+
+async fn serve_browser_tools(state: AppState) -> (Router, SocketAddr, Arc<BrowserHost>) {
     let browser = state
         .browser_host_for_tests()
         .await
@@ -3643,6 +6569,116 @@ async fn http(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
         .expect("response bytes");
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, body)
+}
+
+async fn send_json(router: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request body"),
+        )
+        .await
+        .expect("HTTP request");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response bytes");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Do `inputs` on a page the person has open.
+async fn act(router: &Router, page: &str, inputs: Value) {
+    let done = inputs.as_array().map(Vec::len);
+    let got = try_to(router, page, inputs).await;
+    assert_eq!(got["stopped"], Value::Null, "{got}");
+    assert_eq!(got["done"], json!(done), "{got}");
+}
+
+/// Do `inputs` on a page the person has open, as far as it takes them.
+async fn try_to(router: &Router, page: &str, inputs: Value) -> Value {
+    let (status, body) = send_json(
+        router,
+        &format!("/api/browser-pages/{page}/input"),
+        json!({ "inputs": inputs }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// Answer the message a view shows.
+fn answer_box(shown: &Value) -> Value {
+    json!([{"kind": "answer_dialog", "id": shown["dialog"]["id"], "accept": true}])
+}
+
+async fn close_page(router: &Router, page: &str, finished: bool) -> (StatusCode, Value) {
+    send_json(
+        router,
+        &format!("/api/browser-pages/{page}/close"),
+        json!({ "finished": finished }),
+    )
+    .await
+}
+
+/// What a page the person has open shows once it shows what is wanted.
+async fn view_until(router: &Router, page: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = Value::Null;
+    loop {
+        let query = match last["stamp"].as_str() {
+            Some(stamp) => format!("?seen={stamp}"),
+            None => String::new(),
+        };
+        let uri = format!("/api/browser-pages/{page}/view{query}");
+        let (status, view) = tokio::time::timeout_at(deadline, http(router, "GET", &uri))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the page never showed what was wanted; it shows {} and {}",
+                    last["dialog"], last["parts"]
+                )
+            });
+        assert_eq!(status, StatusCode::OK, "{view}");
+        if wanted(&view) {
+            return view;
+        }
+        last = view;
+    }
+}
+
+fn parts(view: &Value) -> impl Iterator<Item = &Value> {
+    view["parts"].as_array().expect("parts").iter()
+}
+
+/// The part of `kind` that is called `name`.
+fn part<'a>(view: &'a Value, kind: &str, name: &str) -> Option<&'a Value> {
+    parts(view).find(|part| part["kind"] == kind && (part["label"] == name || part["text"] == name))
+}
+
+fn reference(view: &Value, kind: &str, name: &str) -> String {
+    part(view, kind, name)
+        .and_then(|part| part["reference"].as_str())
+        .unwrap_or_else(|| panic!("no {kind} called {name} in {}", view["parts"]))
+        .to_owned()
+}
+
+/// What the person types on [`SignInSite`].
+const SITE_PASSWORD: &str = "correct-horse-battery";
+const SITE_CODE: &str = "493817";
+
+fn assert_nothing_typed(surface: &str, text: &str) {
+    for typed in [SITE_PASSWORD, SITE_CODE] {
+        assert!(
+            !text.contains(typed),
+            "{surface} holds what was typed:\n{text}"
+        );
+    }
 }
 
 type WsSink = futures::stream::SplitSink<
@@ -3874,6 +6910,15 @@ impl FixtureServer {
             .route("/help", get(help_page))
             .route("/fallback-mask", get(fallback_mask_page))
             .route("/single-action", get(single_action_page))
+            .route("/boxes", get(boxes_page))
+            .route("/box-on-load", get(box_on_load_page))
+            .route("/unsent", get(unsent_page))
+            .route(
+                "/still-open",
+                get(|| async {
+                    STILL_OPEN.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
             .route("/mutate", get(mutate_page))
             .route("/set-cookie", get(set_cookie))
             .route("/signed-in", get(signed_in))
@@ -4188,6 +7233,54 @@ async fn single_action_page() -> Html<&'static str> {
     )
 }
 
+/// A button for each kind of message box, with what came of it said in the
+/// heading.
+async fn boxes_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Boxes</title>
+        <h1 id="said">Nothing answered</h1>
+        <button onclick="alert('Saved.'); say('notice read')">Notice</button>
+        <button onclick="say(confirm('Delete 3 files?') ? 'files deleted' : 'files kept')">Delete</button>
+        <button onclick="say('called ' + prompt('What is your name?', 'Ada'))">Name</button>
+        <button onclick="if (confirm('Send it?')) { alert('Sent.'); say('sent and told') }">Send</button>
+        <button onclick="setTimeout(() => { alert('Time is up.'); say('time was up') }, 2500)">Wait</button>
+        <script>
+        function say(text) { document.getElementById('said').textContent = text; }
+        </script>"#,
+    )
+}
+
+async fn box_on_load_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Welcome</title>
+        <script>alert('We use cookies.');</script>
+        <h1>The page itself</h1>"#,
+    )
+}
+
+/// Asks before it is left once anything has been done on it.
+/// How often the unsent form has said that it is open.
+static STILL_OPEN: AtomicUsize = AtomicUsize::new(0);
+
+async fn unsent_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Unsent</title>
+        <h1>Unsent form</h1>
+        <label for="note">Note</label>
+        <input id="note">
+        <script>
+        addEventListener('beforeunload', event => {
+            event.preventDefault();
+            event.returnValue = 'unsent';
+        });
+        setInterval(() => fetch('/still-open'), 100);
+        </script>"#,
+    )
+}
+
 async fn mutate_page() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
@@ -4231,4 +7324,645 @@ async fn whoami(headers: HeaderMap) -> impl IntoResponse {
     } else {
         Redirect::to("/login").into_response()
     }
+}
+
+/// A site with an account behind a password and then a code, or behind a
+/// window of its own. It knows who is signed in by a cookie that names no
+/// date to end on, as most sites' do.
+struct SignInSite {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+}
+
+const PASSWORD_GIVEN: &str = "sign_in_site=password-given";
+const SIGNED_IN: &str = "sign_in_site=signed-in";
+
+#[derive(serde::Deserialize)]
+struct PasswordStep {
+    email: String,
+    password: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CodeStep {
+    code: String,
+}
+
+impl SignInSite {
+    async fn spawn() -> Self {
+        let app = Router::new()
+            .route("/account", get(account_page))
+            .route("/sign-in", get(password_page).post(password_step))
+            .route("/code", get(code_page).post(code_step))
+            .route("/elsewhere", get(elsewhere_page))
+            .route("/window", get(window_page))
+            .route("/fields", get(fields_page))
+            .route("/around-a-frame", get(around_a_frame_page))
+            .route("/framed", get(framed_page))
+            .route("/changing-fields", get(changing_fields_page))
+            .route("/repeats", get(repeats_page))
+            .route("/swaps-fields", get(swaps_fields_page))
+            .route("/long-field", get(long_field_page))
+            .route("/busy", get(busy_page))
+            .route("/around-boxes", get(|| around_own_frame("/framed-boxes")))
+            .route("/framed-boxes", get(framed_boxes_page))
+            .route(
+                "/around-an-email",
+                get(|| around_own_frame("/framed-email")),
+            )
+            .route("/framed-email", get(framed_email_page))
+            .route("/touch", get(touch_page))
+            .route("/boxes", get(boxes_page))
+            .route("/digits", get(digits_page))
+            .route("/restore-code", get(|| async {
+                Html(r#"<h1 id="title">Code</h1>
+                    <label>Pin <input inputmode="numeric" id="pin"></label>
+                    <button onclick="sessionStorage.pin=pin.value; location.assign('/continue')">Continue</button>
+                    <script>if(sessionStorage.pin) { pin.value=sessionStorage.pin; document.getElementById('title').textContent='Restored' }</script>"#)
+            }))
+            .route("/continue", get(|| async {
+                Html(r#"<h1>Finished</h1><button onclick="location.assign('/restore-code')">Back</button>"#)
+            }))
+            .route("/automatic-code", get(|| async {
+                Html(r#"<h1>Enter code</h1><label>Code <input inputmode="numeric"
+                    oninput="if(this.value.length===6) location.assign('/digits?code='+this.value)"></label>"#)
+            }))
+            .route("/asks-for-digits", get(asks_for_digits_page))
+            .route("/gives-way-to-a-frame", get(gives_way_to_a_frame_page))
+            .route("/interrupts", get(interrupts_page))
+            .route("/closes-itself", get(closes_itself_page))
+            .route("/holds-the-button", get(holds_the_button_page))
+            .route("/opens-windows", get(opens_windows_page))
+            .route("/nested-question", get(|| async {
+                Html(r#"<iframe></iframe><script>frames[0].location = 'http://localhost:' + location.port + (location.search || '/asks-inline').replace('?', '/')</script>"#)
+            }))
+            .route("/asks-without-site", get(|| async {
+                Html(r#"<iframe src="data:text/html,%3Cscript%3EsetTimeout(()=>prompt('Framed%3F'),300)%3C/script%3E"></iframe>"#)
+            }))
+            .route("/asks-empty", get(|| async {
+                Html(r#"<iframe></iframe><script>setTimeout(() => frames[0].prompt('Framed?'), 300)</script>"#)
+            }))
+            .route("/asks-inline", get(|| async {
+                Html(r#"<iframe srcdoc="<script>setTimeout(() => prompt('Framed?'), 300)</script>"></iframe>"#)
+            }))
+            .route("/close-on-press", get(|| async {
+                Html(r#"<button style="width:150px;height:70px" onclick="window.close()">Finish</button>
+                    <div role="button" onclick="window.close()">Finish another way</div>"#)
+            }))
+            .route("/asks-as-it-loads", get(asks_as_it_loads_page))
+            .route("/asks-once-loaded", get(asks_once_loaded_page))
+            .route("/stuck", get(stuck_page))
+            .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
+            .route("/allowed", get(allowed_page));
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the sign-in site");
+        let addr = listener.local_addr().expect("the sign-in site's address");
+        let shutdown = CancellationToken::new();
+        let stopped = shutdown.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stopped.cancelled_owned())
+                .await
+                .expect("serve the sign-in site");
+        });
+        Self { addr, shutdown }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+impl Drop for SignInSite {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn sent_on(cookie: &str, to: &'static str) -> impl IntoResponse {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            ("set-cookie", format!("{cookie}; Path=/; HttpOnly")),
+            ("location", to.to_owned()),
+        ],
+    )
+}
+
+fn holds(headers: &HeaderMap, cookie: &str) -> bool {
+    headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|held| held.contains(cookie))
+}
+
+async fn account_page(headers: HeaderMap) -> impl IntoResponse {
+    if holds(&headers, SIGNED_IN) {
+        Html(format!(
+            "<!doctype html><title>Account</title><h1>Signed in as Ada</h1>\
+             <p>ada@example.org</p><p>Your password is {SITE_PASSWORD}</p>"
+        ))
+        .into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+async fn password_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Sign in</title>
+        <h1>Sign in</h1>
+        <form method="post" action="/sign-in">
+            <label>Email <input name="email" type="email" autocomplete="username"></label>
+            <label>Password <input name="password" type="password" autocomplete="current-password"></label>
+            <button>Sign in</button>
+        </form>"#,
+    )
+}
+
+async fn password_step(axum::Form(step): axum::Form<PasswordStep>) -> impl IntoResponse {
+    if step.email == "ada@example.org" && step.password == SITE_PASSWORD {
+        sent_on(PASSWORD_GIVEN, "/code").into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+fn code_form(alert: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Enter the code</title>
+        <style>button {{ position: fixed; left: 0; top: 0; width: 120px; height: 40px }}
+        main {{ margin-top: 60px }}</style>
+        <main>
+            {alert}
+            <form method="post" action="/code">
+                <label>Code <input name="code" inputmode="numeric" autocomplete="one-time-code"></label>
+                <button>Continue</button>
+            </form>
+        </main>"#
+    ))
+}
+
+async fn code_page(headers: HeaderMap) -> impl IntoResponse {
+    if holds(&headers, PASSWORD_GIVEN) {
+        code_form("").into_response()
+    } else {
+        Redirect::to("/sign-in").into_response()
+    }
+}
+
+async fn code_step(
+    headers: HeaderMap,
+    axum::Form(step): axum::Form<CodeStep>,
+) -> impl IntoResponse {
+    if !holds(&headers, PASSWORD_GIVEN) {
+        Redirect::to("/sign-in").into_response()
+    } else if step.code == SITE_CODE {
+        sent_on(SIGNED_IN, "/account").into_response()
+    } else {
+        code_form(r#"<p role="alert">That code is wrong.</p>"#).into_response()
+    }
+}
+
+async fn elsewhere_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Welcome</title>
+        <button onclick="open('/window', 'sign-in', 'width=400,height=500')">
+            Sign in with another account
+        </button>
+        <script>
+        addEventListener('message', () => location.assign('/account'));
+        </script>"#,
+    )
+}
+
+async fn window_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Another account</title>
+        <button onclick="if (confirm('Share your name?')) location.assign('/allow')">Allow</button>"#,
+    )
+}
+
+async fn allowed_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Allowed</title>
+        <script>
+        opener.postMessage('signed in', location.origin);
+        close();
+        </script>"#,
+    )
+}
+
+/// A field of each kind, and what is typed in them said again by the page.
+async fn fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Fields</title>
+        <h1>Every kind of field</h1>
+        <p id="typed"></p><p id="boxes"></p>
+        <label>Email <input type="email"></label>
+        <label>Name <input></label>
+        <label>About <textarea></textarea></label>
+        <label>Language <select><option>English</option><option>French</option></select></label>
+        <label>Phone <input type="tel" autocomplete="tel"></label>
+        <label>Password <input id="password" type="password"></label>
+        <button onclick="password.type = 'text'">Show it</button>
+        <label>Shown password <input autocomplete="current-password"></label>
+        <label>One-time code <input autocomplete="one-time-code"></label>
+        <label>Digits <input inputmode="numeric"></label>
+        <button onclick="box[0].focus()">Go to the boxes</button>
+        <div>
+            <input name="box" aria-label="First" maxlength="1"><input name="box" aria-label="Second" maxlength="1">
+            <input name="box" aria-label="Third" maxlength="1"><input name="box" aria-label="Fourth" maxlength="1">
+        </div>
+        <script>
+        const box = document.getElementsByName("box");
+        addEventListener("input", (event) => {
+            const boxes = Array.from(box);
+            const at = boxes.indexOf(event.target);
+            if (at < 0) {
+                typed.textContent = "Typed: " + event.target.value;
+                return;
+            }
+            boxes[at + 1]?.focus();
+            document.getElementById("boxes").textContent = "Boxes: " + boxes.map((one) => one.value).join("");
+        });
+        </script>"#,
+    )
+}
+
+/// A box for each digit of a code, which the page says whole: on itself, or,
+/// where it is asked to go on, on the page the last digit takes it to.
+async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<String> {
+    if let Some(code) = asked.get("code") {
+        return Html(format!(
+            r#"<!doctype html><title>Taken</title><h1>Taken</h1><p>Your code: {code}</p>
+            <button onclick="location.assign('/digits?unlimited')">Back</button>"#
+        ));
+    }
+    let limit = if asked.contains_key("unlimited") {
+        ""
+    } else {
+        "maxlength=1"
+    };
+    let boxes: String = (0..6)
+        .map(|at| {
+            format!(
+                r#"<input aria-label="Digit {}" {limit} inputmode="numeric" style="left: {}px">"#,
+                at + 1,
+                at * 40
+            )
+        })
+        .collect();
+    let goes = asked.contains_key("then");
+    let advance = asked.contains_key("advance") || asked.contains_key("unlimited");
+    let jump = asked.contains_key("jump");
+    Html(format!(
+        r#"<!doctype html>
+        <title>Digits</title>
+        <style>input {{ position: fixed; top: 0; width: 36px; height: 36px; box-sizing: border-box }}
+        body {{ margin-top: 60px }}</style>
+        {boxes}
+        <h1>A box for each digit</h1>
+        <p id="whole"></p>
+        <script>
+        if (sessionStorage.digits) {{
+            document.querySelectorAll("input").forEach((box, at) => box.value = sessionStorage.digits[at]);
+            whole.textContent = "Restored";
+        }}
+        addEventListener("input", (event) => {{
+            if ({advance}) event.target.nextElementSibling?.focus();
+            if ({jump}) document.querySelectorAll("input")[4].focus();
+            const code = Array.from(document.querySelectorAll("input"), (box) => box.value).join("");
+            whole.textContent = "Your code: " + code;
+            if ({goes} && code.length === 6) {{
+                sessionStorage.digits = code;
+                location.assign("/digits?code=" + code);
+            }}
+        }});
+        </script>"#
+    ))
+}
+
+async fn asks_for_digits_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Asks for digits</title>
+        <h1>Digits, asked for in other ways</h1>
+        <label>Six digits <input pattern="[0-9]{6}"></label>
+        <label>Any digits <input pattern="\d*"></label>
+        <label>Digits over lines <textarea inputmode="numeric"></textarea></label>
+        <label>Letters and digits <input pattern="[A-Z0-9 ]+"></label>
+        <label>Styled <input style="-webkit-text-security: disc"></label>
+        <p id="typed"></p>
+        <script>
+        addEventListener("input", (event) => { typed.textContent = "Typed: " + event.target.value; });
+        </script>"#,
+    )
+}
+
+/// A password's field that another website's frame takes the place of.
+async fn gives_way_to_a_frame_page(headers: HeaderMap) -> Html<String> {
+    let port = headers["host"]
+        .to_str()
+        .expect("the host this site was asked for by")
+        .rsplit(':')
+        .next()
+        .expect("the site's port");
+    Html(format!(
+        r#"<!doctype html>
+        <title>Gives way to a frame</title>
+        <h1 id="heading">Sign in</h1>
+        <div id="step">
+            <label>Password <input type="password"></label>
+            <button onclick="heading.textContent = 'Around another website';
+                step.innerHTML = '<iframe src=&quot;http://localhost:{port}/framed&quot;></iframe>'">Go on</button>
+        </div>"#
+    ))
+}
+
+/// Shows a message at the third character typed in one field and as another
+/// takes the cursor, and asks for a code in a window that closes at the
+/// second.
+async fn interrupts_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <label>Pin <input type="password" oninput="if(this.value.length===2) other.focus()"></label>
+        <label>Other <input id="other"></label>
+        <title>Interrupts</title>
+        <label>Name <input id="name"></label>
+        <label>Town <input onfocus="this.onfocus = null; alert('In full, please')"></label>
+        <button onclick="open('/closes-itself', '_blank', 'width=400,height=300')">Ask in a window</button>
+        <p id="down"></p>
+        <script>
+        const field = document.getElementById("name");
+        const keys = new Set();
+        const tell = () => { down.textContent = "Keys down: " + keys.size; };
+        addEventListener("keydown", (event) => { keys.add(event.code); tell(); });
+        addEventListener("keyup", (event) => { keys.delete(event.code); tell(); });
+        field.addEventListener("input", () => { if (field.value.length === 3) alert("Three already"); });
+        </script>"#,
+    )
+}
+
+async fn closes_itself_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Closes itself</title>
+        <label>Code <input id="code"></label>
+        <script>
+        code.addEventListener("input", () => { if (code.value.length === 2) close(); });
+        </script>"#,
+    )
+}
+
+async fn holds_the_button_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Holds the button</title>
+        <style>html, body { height: 100% }</style>
+        <p id="told">Not pressed</p>
+        <script>
+        let once = false;
+        let went = "Held";
+        addEventListener("mousedown", () => { if (!once) { once = true; alert("Pressed"); } });
+        addEventListener("mouseup", () => { went = "Let go"; });
+        addEventListener("mousemove", (event) => {
+            if (once) told.textContent = went + ", and moved with " + event.buttons;
+        });
+        </script>"#,
+    )
+}
+
+/// Opens windows that ask something: one of its own as it loads, one that is
+/// not told what opened it once it has, and an empty one it asks in itself.
+async fn opens_windows_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Opens windows</title>
+        <h1>A page that opens windows</h1>
+        <button onclick="open('/asks-as-it-loads', 'one', 'width=400,height=300')">Open a window</button>
+        <button onclick="open('/asks-once-loaded', '_blank', 'noopener,width=400,height=300')">Open one apart</button>
+        <button onclick="open('/asks-as-it-loads', '_blank', 'noopener,width=400,height=300')">Open one that asks at once</button>
+        <button onclick="const one = open('', 'two', 'width=400,height=300'); one.alert('Empty?')">Ask in an empty window</button>
+        <button onclick="open(window.URL.createObjectURL(new Blob(['&lt;script&gt;alert(&quot;Local?&quot;)&lt;/script&gt;'], {type:'text/html'})), '_blank', 'width=400,height=300')">Ask in a local document</button>
+        <button onclick="open('/close-on-press', '_blank', 'width=400,height=300')">Open to finish</button>
+        <button onclick="count.textContent = 'Counted ' + ++counted">Count</button>
+        <p id="count"></p>
+        <script>let counted = 0;</script>"#,
+    )
+}
+
+async fn asks_as_it_loads_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Asks as it loads</title>
+        <script>alert("Ready?");</script>
+        <h1>Loaded</h1>"#,
+    )
+}
+
+async fn asks_once_loaded_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Asks once loaded</title>
+        <h1>Loaded</h1>
+        <script>setTimeout(() => alert("Ready?"), 500);</script>"#,
+    )
+}
+
+async fn stuck_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Stuck</title>
+        <button onclick="while (true);">Hang</button>"#,
+    )
+}
+
+/// Fields the page changes once they are filled, with scripts that answer for
+/// a field's kind and look for anything Swage left where they could see it.
+async fn changing_fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Changing fields</title>
+        <h1>Fields that change</h1>
+        <label>Code <input id="code" type="password"></label>
+        <button onclick="code.type = 'text'; code.autocomplete = 'name'; look()">Call it a name</button>
+        <label>Step <input value="6 of 9"></label>
+        <button onclick="document.querySelector('[data-box]').focus()">Go to the boxes</button>
+        <div id="boxes"></div>
+        <button onclick="draw(typed); told.textContent = 'Drawn again'">Draw them again</button>
+        <p id="told"></p>
+        <script>
+        let typed = ["", "", "", ""];
+        const boxes = document.getElementById("boxes");
+        const draw = (values) => {
+            boxes.innerHTML = values.map((value, at) =>
+                `<input data-box="${at}" aria-label="Digit ${at + 1}" maxlength="1" value="${value}">`).join("");
+        };
+        draw(typed);
+        boxes.addEventListener("input", (event) => {
+            typed[event.target.dataset.box] = event.target.value;
+            event.target.nextElementSibling?.focus();
+        });
+        const before = new Set(Object.getOwnPropertyNames(globalThis));
+        const look = () => {
+            const found = Object.getOwnPropertyNames(globalThis).filter((name) => /swage/i.test(name));
+            told.textContent = found.length ? "Found " + found : "Nothing of Swage's is here";
+        };
+        Object.defineProperty(HTMLInputElement.prototype, "type", { get: () => "text", set(type) { this.setAttribute("type", type); } });
+        WeakSet.prototype.has = () => false;
+        </script>"#,
+    )
+}
+
+/// A password said again in part, in capitals and spaced out.
+async fn repeats_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Repeats</title>
+        <h1>A page that repeats a password</h1>
+        <label>Password <input type="password"></label>
+        <p id="whole"></p><p id="starts"></p><p id="loud"></p><p id="spaced"></p>
+        <script>
+        addEventListener("input", ({ target: { value } }) => {
+            whole.textContent = "Whole: " + value;
+            starts.textContent = "Starts: " + value.slice(0, 6);
+            loud.textContent = "Loud: " + value.toUpperCase();
+            spaced.textContent = "Spaced: " + [...value].join(" ");
+        });
+        </script>"#,
+    )
+}
+
+/// A plain field that takes the place of the one for the password.
+async fn swaps_fields_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Swaps fields</title>
+        <h1>A page that swaps its fields</h1>
+        <input id="hides" type="password" aria-label="Password">
+        <input id="shows" hidden aria-label="Password as text">
+        <button onclick="shows.value = hides.value; hides.hidden = true; shows.hidden = false">Show it</button>"#,
+    )
+}
+
+/// A field that has a long text in it, which the page can say the end of.
+async fn long_field_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>A long text</title>
+        <h1>A long text to correct</h1>
+        <label>Letter <textarea id="letter"></textarea></label>
+        <p id="told"></p>
+        <script>
+        letter.value = "Deer Ada, " + "word ".repeat(1000) + "yours, Bo";
+        letter.addEventListener("input", () => {
+            told.textContent = `${letter.value.length} long, from ${letter.value.slice(0, 8)} to ${letter.value.slice(-9)}`;
+        });
+        </script>"#,
+    )
+}
+
+/// Takes no more typing for a while after the first character.
+async fn busy_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy</title>
+        <label>Name <input id="name"></label>
+        <script>
+        addEventListener("input", () => {
+            const until = Date.now() + 7000;
+            while (Date.now() < until);
+        }, { once: true });
+        </script>"#,
+    )
+}
+
+/// A frame of the website's own, at the top of the page.
+async fn around_own_frame(source: &'static str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html>
+        <title>Around a frame</title>
+        <style>iframe {{ position: fixed; left: 0; top: 0; width: 300px; height: 60px; border: 0 }}
+        body {{ margin-top: 80px }}</style>
+        <iframe title="A step" src="{source}"></iframe>
+        <h1>Around the website's own frame</h1>"#
+    ))
+}
+
+async fn framed_boxes_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 60px; height: 40px }</style>
+        <input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1">
+        <script>
+        addEventListener("input", (event) => event.target.nextElementSibling?.focus?.());
+        </script>"#,
+    )
+}
+
+async fn framed_email_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 280px; height: 40px }</style>
+        <input type="email" aria-label="Email">"#,
+    )
+}
+
+/// Another website's frame, with what is typed in it said again by the page
+/// around it.
+async fn around_a_frame_page(headers: HeaderMap) -> Html<String> {
+    let port = headers["host"]
+        .to_str()
+        .expect("the host this site was asked for by")
+        .rsplit(':')
+        .next()
+        .expect("the site's port");
+    Html(format!(
+        r#"<!doctype html>
+        <title>Around another website</title>
+        <style>iframe {{ position: fixed; left: 0; top: 0; width: 300px; height: 60px; border: 0 }}
+        body {{ margin-top: 80px }}</style>
+        <iframe title="Another website" src="http://localhost:{port}/framed"></iframe>
+        <h1>Around another website</h1>
+        <p id="framed"></p>
+        <script>
+        addEventListener("message", (event) => {{ framed.textContent = "Framed: " + event.data; }});
+        </script>"#
+    ))
+}
+
+/// A button at the edge of whatever room the page has, counting its presses.
+async fn touch_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Touch</title>
+        <style>button { position: fixed; right: 20px; top: 10px; width: 60px; height: 40px }</style>
+        <p id="wide"></p><p id="touched"></p>
+        <button onclick="touched.textContent = 'Touched ' + ++presses">Press</button>
+        <script>
+        let presses = 0;
+        const say = () => { wide.textContent = innerWidth + " wide"; };
+        addEventListener("resize", say);
+        say();
+        </script>"#,
+    )
+}
+
+async fn framed_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <style>body { margin: 0 } input { width: 280px; height: 40px }</style>
+        <input aria-label="Framed field">
+        <script>
+        addEventListener("input", (event) => parent.postMessage(event.target.value, "*"));
+        </script>"#,
+    )
 }

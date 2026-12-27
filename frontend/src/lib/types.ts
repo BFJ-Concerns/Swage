@@ -61,6 +61,9 @@ export type ProviderSettings = Omit<
   api_key_secret_ref?: string | null;
   api_key_env?: string | null;
   api_key?: string;
+  // The choice a paste hides when it cannot follow a saved provider.
+  // Both fields empty means no key. Never keep a copy of the paste here.
+  keyBeforePaste?: Pick<WireProviderSettings, "api_key_secret_ref" | "api_key_env">;
   command?: string | null;
   state_dir?: string | null;
 };
@@ -93,7 +96,7 @@ export type SettingsPayload = Omit<
   models: Record<string, ModelSettings>;
   generation_presets: Record<string, GenerationPresetConfig>;
 };
-export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "api_key">;
+export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "api_key" | "keyBeforePaste">;
 
 import type { ConversationSummary as WireConversationSummary } from "./protocol/ConversationSummary";
 import type { ConversationDetail as WireConversationDetail } from "./protocol/ConversationDetail";
@@ -116,7 +119,7 @@ export type { QueuedMessageView } from "./protocol/QueuedMessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "./protocol/QueuedMessageView";
 export type ConversationDetail = Omit<
   WireConversationDetail,
-  "messages" | "selected_model_id" | "root_thread_id" | "queued" | "permission_preset"
+  "messages" | "selected_model_id" | "root_thread_id" | "most_recent_thread_id" | "queued" | "permission_preset"
 > & {
   selected_model_id?: string | null;
   // The preset the session runs under; a detail built locally for a
@@ -125,7 +128,13 @@ export type ConversationDetail = Omit<
   // The thread the detail's messages belong to; a detail built locally for
   // a just-created conversation learns it on the first fetch.
   root_thread_id?: string;
+  // The thread something last happened on, among the root and the branches
+  // not set aside: where the conversation opens when nothing names a thread.
+  // A just-created conversation has only its root.
+  most_recent_thread_id?: string;
   messages: MessageView[];
+  // A branch can already be working before it has any message rows.
+  processing?: boolean;
   // Messages held behind a running turn; absent when nothing waits.
   queued?: WireQueuedMessageView[];
   input_tokens?: number | null;
@@ -152,6 +161,9 @@ export type ToolCallView = Omit<
   parent_call_id?: string | null;
   summary?: string | null;
   sub_calls?: ToolCallView[];
+  // When a call still running began, by this page's clock: its time so far
+  // is counted from here, wherever the page was when the call started.
+  started_at_ms?: number;
 };
 
 export type MessageView = Omit<

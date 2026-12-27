@@ -47,18 +47,40 @@ and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
-override, `null` clears it so the scope beneath decides, and a supplied
-list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
-could never name a socket or a host is refused. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the registered and
-serving plugin tool names the approval picker offers; a save checks only
-that no entry is blank, and an entry may also name a bundle, which applies
-to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the settings in force plus two read-only ones: `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway, and
-`environment_passthrough`), the
-scope's own `overrides`, and `relaxed`: each check below the shipped default
-with the scope that relaxed it. An allowed local socket is one
+override and `null` clears it so the scope beneath decides. A `local_sockets`
+or `egress_hosts` entry that could never name a socket or a host is refused.
+
+For list edits, `GET` the same scope first. In the `PUT` body, copy each
+list you change (`local_sockets`, `egress_hosts`, `require_approval`) into
+`list_baseline` under its own name, exactly as it appears in `overrides`
+(even `[]`) or, where that field is absent, in `effective`. Send the edited
+array at the top level, preserving unchanged approval fields including
+`timeout` and `timeout_policy`, or send `null` there to reset the override.
+Swage applies the differences separately to the running installation and
+its file, which can hold changes waiting for a restart. A conflict (409)
+stops the whole save. Read again and rebuild the edit and baseline from
+the fresh response. Where that would undo another edit, ask which to keep
+before saving.
+
+HTTP clients can deliberately replace a whole list by supplying it without
+a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
+requires a baseline for every list edit and reset.
+
+Both routes return a `SecuritySettingsResponse` with the following fields.
+
+- `scope` identifies the installation or topic.
+- `available_tools` lists tool and bundle names for approval rules. A bundle
+  rule applies to its member tools. A save refuses a blank name but accepts
+  names outside the list.
+- `effective` (`EffectiveSecurityChecks`) gives the settings in force,
+  including two read-only fields. `questions_skipped` is true when
+  `dangerously_skip_permissions` is set for the scope or the gateway.
+  `environment_passthrough` lists the gateway variables passed to commands.
+- `overrides` holds the scope's own saved settings.
+- `relaxed` names each check below its shipped default and the scope that
+  relaxed it.
+
+An allowed local socket is one
 (`local_sockets`, where the sandbox is on), and so is a variable of the
 gateway's environment passed to commands (`command_environment`); a save's
 summary tells a change to either by what joined and left the list. A save that changes the scope's overrides writes one
@@ -113,7 +135,7 @@ to one, is exempt from pairing on every forwarded request. Enforce downstream ac
 
 Every HTTPS and secure WebSocket connection the `swage` binary opens (provider
 calls, model listings, the fetch and search tools, channels, deliveries,
-webhooks, `swage run` and a device's link to its gateway) offers:
+webhooks, `swage run` and a device's link to its gateway) first offers:
 
 | What | Order |
 |---|---|
@@ -123,8 +145,30 @@ webhooks, `swage run` and a device's link to its gateway) offers:
 | Signature schemes | ML-DSA, then ECDSA P-384 and P-521, then the rest |
 | Cipher suites | AEAD suites only, SHA-384 before SHA-256 |
 
-- A peer that offers only finite-field DHE or RSA key exchange, only CBC
-  suites, or only TLS 1.0 or 1.1 is refused.
+- A server that fails that handshake as an old one does is dialled again and
+  offered older algorithms after the ones above. Each later connection starts
+  again at the first offer.
+
+| Server's best | Result |
+|---|---|
+| TLS 1.0 or 1.1; RSA or finite-field DHE key exchange; an AES-CCM or CBC suite (AES or 3DES); a SHA-1 signature; an RSASSA-PSS key; RSA keys from 1024 bits; DH keys from 1008 bits | Connects with nothing set |
+| RC4 and other suites no current system enables; RSA keys under 1024 bits; DH keys under 1008 bits where the server has no other key exchange; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
+| SSL 3.0 or older; single DES, export, unencrypted or anonymous suites | Refused always |
+
+- `connections.old_servers` (**Settings → Tools → Old servers**, or
+  `[connections] old_servers` in `config.toml`) is a list of `host` or
+  `host:port`, port 443 where none is given, global only. A save applies to the
+  next connection; removing an entry closes the connections that needed it.
+  `swage run` and `swage device connect` read the list from the `config.toml`
+  of the machine they run on; `swage device connect` follows changes to it
+  while it runs.
+- An old server's certificate is checked against the same roots, for its host
+  and its dates. Someone on the network between can read or change what is sent
+  to a server that connects only by `old_servers`.
+- Every handshake offers TLS 1.3 and 1.2 beside anything older, so interfering
+  with one never brings a server to an older version than its newest, nor to a
+  weaker suite, unless the server itself prefers an old suite to a stronger
+  one it also has.
 - A peer's certificate is checked against the machine's certificate store.
   Where that store cannot be read, HTTPS and `wss` connections cannot be
   made, nor can a delivery to a webhook target at any address; other plain
@@ -148,6 +192,56 @@ writing to it:
 |---|---|---|
 | `just data-root-algorithms <data root>` | Names the algorithm of each hash and key Swage keeps in the data root to protect something, and how it was read | 0 when every algorithm it read is allowed: SHA-384 or SHA-512 for a hash, post-quantum, P-384 or P-521 for a public-key algorithm Swage chose. Digests, files and keys it could not read are listed and counted in the last line without failing it, so 0 with an unread count above zero does not cover the whole data root; the operator's own keys under `secrets` never fail it. 1 when one it read is not allowed; 2 when the data root cannot be read |
 
+## What Settings offers as choices
+
+A setting that names something the installation holds is picked from a list
+in place of typed as an exact name. `GET /api/settings/choices`
+(`settings/choices.rs`, `SettingsChoicesResponse` in
+`swage-protocol/src/client/settings_choices.rs`) returns every
+`SettingsCatalogue` as the gateway stands when asked. Each `SettingsChoice`
+has the `value` the setting holds and, where there is one, a `label` to show
+in its place, a `description` and a `group` heading:
+
+| Catalogue | Offers | Read from |
+|---|---|---|
+| `tool` | Every tool an agent can be offered, with the opening sentence of the description an agent is given | The active tool registry, then each serving plugin's tools; `EXPLICIT_GRANT_TOOLS` under a heading of their own |
+| `offered_model` | Switched-on model keys, under their provider | `models.entries` |
+| `completion_model` | Those of them a plugin completion can use | The same, less providers that run an installed program |
+| `context_assembly` | `default` and every `assemblies/<name>.js`, saying which scopes keep it | The installation's directory, each topic's and each of their agents' |
+| `voice_provider` | Providers whose protocol has the audio API | `providers.entries` |
+| `voice_model` | The voice provider's listed model ids, those that answer no chat first | The provider's saved listing |
+| `image_reference_scheme` | `https`, `data` and `http` | A fixed list |
+
+A catalogue lists what is known and limits nothing for Swage's own settings:
+each still takes a value its catalogue lacks, such as `*`, a deny pattern or
+a model no listing names, and is validated as before. A setting declares its
+catalogue with `offers: <Catalogue>` in `settings_section!`, which emits
+`x-settings-offers` into the runtime settings schema and so into the
+generated `settings-controls.ts`; `RuntimeSettingsFields.svelte` draws any
+such field as a picker without naming the setting. A plugin's settings field
+names its catalogue in `selector` and is limited to it (see [Reply controls
+and plugin settings](#reply-controls-and-plugin-settings)). A new kind of
+choice is a new `SettingsCatalogue` variant and its arm in
+`settings::choices::read`.
+
+The pickers are `frontend/src/lib/components/choices/`: `ChoiceCombobox`
+(an editable combobox with a list box, which matches what is typed against
+each choice's name, value, description and heading), `ChoiceField` for one
+value and `ChoiceList` for several. Nothing is taken while a person types: a
+choice is taken when it is picked, and typed text on Enter or, in a
+`ChoiceField`, on leaving the field. The Settings page counts text typed and
+not yet taken as an unsaved change and takes it when the page is left. It
+reads the choices when it opens and again after each save, since a save can
+change what is offered.
+
+`settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
+neither renames nor removes a bundle that an entry of
+`tools.require_approval` names: Security saves that list by its own route, so
+the entry would keep the old name, which `expanded_permissions`
+(`turn/workspace.rs`) no longer finds among the bundles, and the bundle's
+tools would run without their gate. A bundle's new name is taken when its
+field is left, and counts as unsaved until then.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and
@@ -164,9 +258,17 @@ in. `memory.curator_idle_minutes` sets the quiet time before an idle pass.
 The sweep (`curate_due_sessions` in `memory_curation.rs`) runs at start and
 60 seconds after each sweep ends, and begins at most `PASSES_PER_SWEEP` (3) passes, in
 sequence, latest-spoken conversation first; a failed pass counts. Archived
-conversations are not swept. A pass's turn runs on the model the curator's
-configuration names as the turn starts (`TurnInput::on_configured_model`):
-it ignores the curator session's `selected_model_id` and pins none. A
+conversations are not swept. A pass over a conversation runs on the model that
+conversation's next turn would run on, read afresh for each pass
+(`pass_model`, `ModelFrom::Conversation`), with the entry, endpoint and
+generation settings the conversation's configuration gives it; a model that
+turn would be refused for fails the pass, never replaced by another. Where
+the curator's agent file names a model (`models.default`), a pass runs on
+that (`ModelFrom::AgentConfiguration`); a topic's or the installation's
+default does not count as one. An instruction follows no conversation and
+runs on the curator's resolved configuration. The steps around the pass and
+the hooks at its `turn_end` read the same model. Every pass ignores the
+curator session's `selected_model_id` and pins none. A
 failed pass keeps `memory_curation_retry` `{failures, not_before}` in the
 attended session's metadata: 5 minutes, doubling, at most 6 hours; a
 completed pass removes it.
@@ -197,9 +299,16 @@ for a message on the conversation's root thread and as
 a branch, `<n>` being the message's `position` and `<thread-uuid>` the
 branch's thread id (`transcript_brief` in `memory_curation.rs`). The Memory
 tab renders each citation in a page body as a link: to
-`/conversations/<uuid>#message-<n>` for the root thread, and to
+`/conversations/<uuid>?branch=main#message-<n>` for the root thread, and to
 `/conversations/<uuid>?branch=<thread-uuid>#branch-<thread-uuid>-message-<n>`
-for a branch. The conversation view opens the thread `?branch=` names, gives
+for a branch. The conversation view opens the thread `?branch=` names
+(`main` is the root thread), and where the address has no `?branch=`, the
+thread `most_recent_thread_id` names, or the root thread for an address
+that carries a `#message-<n>` fragment (`threadNamedBy` in `router.ts`). It
+writes the thread into its own address once a branch is shown or a thread
+is chosen (`shownThreadPath`), and by the same rule (`addressedThread`)
+into the surface links its replies carry and into an address it is sent to
+that names no thread. It gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
 fragment's message into view on load and outlines it. An instruction pass
@@ -228,7 +337,7 @@ is stored. The list reads none of an event: what it shows of a call is
 written beside the event, in the same transaction, as a row of
 `model_calls` (`AuditStore::record_model_call`), so a page and its totals
 cost the same whatever the calls were sent. A turn run in an installed
-program (`codex/`, `installed_program/`) writes no `completion` event, so
+program (`installed_program/`) writes no `completion` event, so
 its calls are not listed; `turn/runtime_launch.rs` records each such turn
 as an `installed_program_turn` event, and the response's `program_turns`
 gives, by program, how many turns the list covers and what the program
@@ -301,7 +410,7 @@ left) and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
-completion can carry a session ID with no turn ID. **What it returned**
+completion can carry a session ID with no turn ID. **Output**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
@@ -322,11 +431,13 @@ given, the script does not run and `problem` says which name to put in
 id, and the session it opens in the one named by its own.
 
 Exit status 0 with a last output line of `{"wakeAgent": false}` is
-`nothing_to_do` (run `skipped`, `skip_reason` `script`). Any other exit
+`nothing_to_do` (run `skipped`, `skip_reason` `script`) for either `then`; a
+line whose object has other keys is ordinary output. Any other exit
 status 0 is `wake_agent`, or `done` for `deliver_output`. Everything else is
 `failed`, except `stopped`, for a script ended by hand, by the gateway
 stopping, by its schedule being deleted or by its session's permissions
-narrowing. Both of those fail the run.
+narrowing. `failed` fails the run and `stopped` ends it as `stopped`. A script
+whose schedule was deleted while it ran sends nothing and wakes nobody.
 
 `POST /api/schedules/{id}/script/stop` ends the script the schedule is running
 through `AppState.running_scripts`, answers `202` with the run, and refuses
@@ -351,8 +462,22 @@ starts and again as it ends; the run stays `pending` in between.
 `stopped`. An ending also writes a `script_ended` audit event on the
 `schedule_run`. `Schedule.last_script_run` is the newest of them, its output
 cut to an opening. A failure notice goes to the schedule's delivery targets
-for the first `failed` result after one that was not, `stopped` left out of
-the count.
+once, until the script works again. `schedule_notices_sent` keeps a record
+for each unresolved problem (`ScheduleTrouble`), independent of which runs
+are still kept.
+
+### A schedule whose agent is gone
+
+`refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
+run begins and again after its gate. Where no agent has that id, or the
+schedule ran as a topic's own agent that was deleted while a global one has the
+same id (`requires_topic_agent`), the run fails before a session opens, with an `error_message` that names the agent and what to
+do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
+Creating a schedule for an agent that does not exist answers `validation_error`.
+`Schedule.agent_missing` says so on a list, including for a finished one-off
+that can be run again. Deleting an agent definition answers with
+`schedules_without_agent`, the schedules that ran as it; the
+`agent_definition` tool gives them as `schedules_that_no_longer_run`.
 
 ### Prompt cache
 
@@ -434,7 +559,7 @@ The inspector panel displays:
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
-| Declared omissions | `declared_omissions` is non-empty | Element and reason |
+| Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -470,7 +595,16 @@ it completes.
 
 A conversation can be branched from any message. The conversation's detail
 carries a `root_thread_id` — the thread it started on — and its `messages`
-are that thread's messages. A branch is a sibling thread
+are that thread's messages. It also carries `most_recent_thread_id`, the
+thread something last happened on among the root and the branches not
+abandoned (`most_recent_thread` in `thread_selection.rs`): the latest of
+a thread's making, a message recorded on it, and a turn of its own starting
+or ending (`ThreadStore::latest_activity_by_session`). A branch's copies of
+its parent's messages and turns keep their first times, so a branch dates
+from its making until something is said on it. A view that was told no
+thread opens there. A request that names no thread, a `POST /api/turns`
+without `thread_id` among them, still resolves the root
+(`resolve_thread_for_session`). A branch is a sibling thread
 (`ConversationBranchResponse`) that carries the parent's messages up to the
 message it was branched from, then diverges. A branch's messages are read
 from `GET /api/threads/{id}` (`ConversationThreadDetail`).
@@ -535,23 +669,81 @@ stores none of it.
 `GET /api/access` (`AccessStatusResponse`) carries `kept_for` on an
 admitted request: a name for the install and its token together, derived
 one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
-its store under that name and clears a store kept under another before
-reading it, so a browser shows what it kept only to the install and pairing
-it was written under. Redeeming a pairing code in the page deletes the
-store. Absent `kept_for`, or where the browser refuses storage, the page
-keeps the same things in memory until it is closed.
+its store under that name, clears a store kept under another before
+reading it, and re-checks ownership inside every read and write transaction
+so a tab left open on an earlier install never writes into another's storage.
+A small synchronous `localStorage` write-ahead journal holds one entry for
+each record with a change pending (`swage-kept-pending:<key>`), from the
+change until its IndexedDB transaction commits. Reads lay the pending
+changes over what the database holds, so a cleared draft does not reappear
+after an immediate reload, and a store that cannot be written, as where the
+browser has no room left, can still be read. Opening the store tries each
+pending change again in a transaction of its own; one that fails stays
+pending. Each entry carries a token, and only the change that wrote it
+clears it, so one tab never clears what another has just written.
+`Shelf.together` commits several changes as one. When the journal cannot
+hold the whole transfer, Send, Queue, Send again and restoration of a
+refused message wait for IndexedDB. If that write fails too, the original
+stays in place and nothing is dispatched. Redeeming a pairing code in the
+page deletes the store and journal. Absent `kept_for`, or where the browser
+refuses storage, the page keeps the same things in memory until it is
+closed.
 
 - **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
   conversation, shared by its threads, and one for the session not yet
   started, as `draft-text:<conversation>` and `draft-pictures:<conversation>`.
-  A component that takes a secret does not use this store.
-- **Sent messages** (`KeptSend`, `sent:<client_id>`): each `send_message`
-  from the send until a frame naming its `client_id` accounts for it. Its
-  `state` is `waiting` before it is written to a socket, `written` after,
-  and `returned` once it is given back with a reason. On load, `waiting`
-  becomes a returned message and is not sent; `written` is looked for by
-  `client_id` in its thread's record, and shown as not sent where an idle
-  record lacks it.
+  Each conversation carries a local revision so a stale cross-tab read
+  never resurrects a deleted draft. A component that takes a secret does
+  not use this store.
+- **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
+  `sent:<client_id>`): one ledger decides who owns a kept message and when
+  it may be forgotten: only when the agent has it, when the person takes it
+  back into their draft, clears it, or sends it again, or when its
+  conversation is confirmed deleted. The agent has it once a
+  `request_recorded` frame names its `client_id`, sent as soon as storage
+  holds the message and its attachments on an admitted turn, once a turn
+  followed continuously from the live queue drain replies to it, or once
+  the record shows it on a turn that has ended. A branch copy carries
+  the client id without the turn and cannot confirm delivery. After a
+  reconnect, an answer can cover just the other inputs in the batch, so
+  the page checks each held message by client id. A turn that ends in any way
+  (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
+  neither leaves the send kept, and its thread's record decides whether it
+  is given back. Another turn replaying drops no kept send either.
+  Its `state` is `waiting` before it is written to a socket, `written`
+  after, `held` while the gateway has it in the queue or on a turn that has
+  yet to admit it, `unconfirmed` once an idle record lacks it, and
+  `returned` once given back with a reason. A `held` message is kept with
+  its attachments because a plugin may still refuse it: `message_refused`
+  gives it back, and so does an idle record that lacks it where nobody was
+  connected to be told. `retry_of` is preserved across refusals and
+  resends. `page` names the open page responsible for a socket write.
+  Every page checks queued and refused messages against the record.
+  A write still on its way passes to another page once the sender is
+  gone, which `frontend/src/lib/open-pages.ts` tells by
+  the browser's locks, or by asking over a `BroadcastChannel` where the page
+  is served over plain HTTP and has none. Silence may mean the page is
+  frozen. Both waiting and written messages from a silent page are checked
+  against the record and shown as uncertain if absent. A message is not
+  called missing while the record names it in `arriving`, or while a
+  frame may still be on its way from the page named by `view`. In either
+  case, or when a running turn prevents a decision about a missing
+  message, the record is read again after two seconds, as it is if the
+  read fails. Notices are tracked per
+  message and thread. On load, startup verifies kept sends per conversation
+  in the background so one slow read never blocks the page. Each is looked
+  for by `client_id` in its thread's record before it can be offered back.
+  A saved `waiting` can outlast a socket write. Only an idle record without
+  the message lets the page restore it or a saved refusal to the composer.
+  A working conversation is checked again on `session_updated` too.
+  The same check asks whether a conversation out of view that holds a
+  returned message or a draft still exists, and moves both to the unstarted
+  session's draft where it does not. A saved picture has its own
+  `picture:<uuid>` record. Drafts and sends refer to it, so the journal
+  can record a transfer without copying the picture. The shelf removes
+  the picture once no saved or pending record refers to it. Where neither
+  store holds the picture, `left_out: ["attachments"]` tells the page to
+  report it missing.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
@@ -645,7 +837,7 @@ protocol is the ceiling: over a protocol that cannot carry images
   Settings model row shows a **Reads images** choice only where the
   protocol carries images.
 - `model_provider` — `list`/`update` report `reads_images` and
-  `reads_images_source` (`model`, `listing`, `protocol_default`); `update` sets or clears it (action
+  `reads_images_source` (a `CapabilitySource`); `update` sets or clears it (action
   `set_model_reads_images`) and refuses `true` for a provider that cannot
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
@@ -706,7 +898,7 @@ listing (`GET /v1beta/models`) offers the models that serve
 | File | Holds | Written by |
 |---|---|---|
 | `config.toml` | A `[models.entries.<key>]` row for each model the owner decided something about, and the owner's `[models] default`. `offered = false` switches a model off | Settings, `model_provider`, `settings`, or by hand |
-| `model-listings.json`, beside the install's `config.toml` | What each provider last listed, and a default Swage chose | The gateway alone; do not edit it. A file that cannot be read counts as empty, with a warning at start |
+| `model-listings.json`, beside the install's `config.toml` | What each provider last listed, a default Swage chose, and what [checks of a model](#checks-of-a-model) found (`checks`) | The gateway alone; do not edit it. A file that cannot be read counts as empty, with a warning at start |
 
 An unknown key in a row, its `capabilities` or its `effort_parameters` is a
 configuration problem.
@@ -728,10 +920,17 @@ key, else the first offered key in sort order. A save that names another
 
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
-Settings opens a saved provider's models, on **Read listing**, and
+a saved provider's section is opened in Settings (a closed one is not
+asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
-(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read). No read changes an owner setting or
+(`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
+where the configured key could not be read locally, 502 `provider_error`
+where the provider cannot be read, and 502 `provider_refused_key` where its
+endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
+reason or an `INVALID_ARGUMENT` whose message names the API key, or its
+adapter reported an authentication failure; an `openrouter` provider with a
+key is also asked at `<base>/key`, since its listing answers any key, and a
+401 or 403 there is the same refusal). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -845,16 +1044,36 @@ choose a kind. For **OpenAI compatible**, enter **Provider name** and
 **Base URL**, then choose **Connect**. Paste the credential into **API key**.
 This tab autosaves; wait for the saved notice and stored-credential indicator
 before continuing.
-A new key becomes an encrypted managed `provider_key` secret and the saved
-provider entry receives its `api_key_secret_ref`. No shell export is needed.
+A provider's section (`section[data-provider-id]`, header
+`button.provider-collapse`) starts closed on every visit; one added on that
+visit, one a link names (`/settings/providers?provider=<id>`) and one
+holding a refused Base URL start open. **Base URL** is the first field of
+every provider that takes a key, above **API key**.
+A new key becomes an encrypted managed `provider_key` secret named
+`<provider display name> API key`, with `metadata.provider_id` and a
+`metadata.description` line, and the saved provider entry receives its
+`api_key_secret_ref`. No shell export is needed. The key field replaces
+that secret on a later paste; over a key read from the environment or a
+file, one whose `metadata.provider_id` is another provider's, or one
+another provider also names, the page sends the pasted key with no
+`api_key_secret_ref`, which stores a new secret for this provider and
+leaves the other where it is. The save holds to the same rule for any
+client: a pasted key sent with an `api_key_secret_ref` that another provider
+in the request also names is stored as a new secret, never as a rotation of
+the shared one. **Use another saved
+key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
+with `provider_refused_key` is said at the key field (**Key refused**) while
+the provider has a key, and beside the models as a key not yet entered
+while it has none. A local failure to read the configured key
+(`provider_key_unavailable`) appears at the key field as **Key unavailable**.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
 | Settings kind | `protocol` | Endpoint contract |
 |---|---|---|
-| OpenAI Responses | `openai-responses` | Responses API for GPT-family models; appends `/responses` to the base URL |
-| OpenAI | `openai` | Chat Completions; appends `/chat/completions` to the base URL |
-| OpenAI compatible | `openai` | Appends `/chat/completions` to the supplied base URL |
+| OpenAI | `openai` | Chat Completions or Responses, found by asking each model ([Checks of a model](#checks-of-a-model)); appends `/chat/completions` or `/responses` to the base URL |
+| OpenAI compatible | `openai` | The same, on the supplied base URL |
+| None; a release stored it | `openai-responses` | Responses for every model, never asked; shown as **OpenAI** or **OpenAI compatible** with **OpenAI API** set to **Responses** |
 | Anthropic | `anthropic` | Anthropic Messages |
 | Google | `google` | Google generative language API |
 | OpenRouter | `openrouter` | OpenRouter's Chat Completions endpoint |
@@ -869,16 +1088,17 @@ every property, so an optional argument would arrive with an invented value
 and two that exclude one another would arrive together. The tool's own
 `required` list and its local validation decide what a call must carry.
 
-For a GPT-family Responses route choose **OpenAI Responses**. An OpenAI-family
-proxy's **Base URL** must include its API prefix (for example
-`https://api.example.com/v1`); a Responses route must serve Responses.
-Anthropic and Google base URLs precede the protocol paths the adapter adds
-(`/v1/messages` and `/v1beta/models/...`, respectively). **OpenAI compatible** selects Chat Completions; it does
-not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
+An OpenAI-family proxy's **Base URL** must include its API prefix (for example
+`https://api.example.com/v1`). `providers.entries.<id>.api`
+(`chat_completions` or `responses`; **OpenAI API** under **More connection
+options**) sets the API for every model on an `openai` provider and is refused
+on any other protocol. Anthropic and Google base URLs precede the protocol
+paths the adapter adds (`/v1/messages` and `/v1beta/models/...`,
+respectively). The **OpenAI** kind defaults to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
-cannot answer chat; **Read listing** reads it
+cannot answer chat; **Refresh models** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row opens with a switch (`role="switch"`,
 no visible label, accessible name `Offer <key>`) that withholds the model
@@ -888,7 +1108,15 @@ as a diagnosis model is kept on and its switch disabled;
 provider's models, or to the ones a typed search found. **Make default** on
 a row (or the **Default model** selector) chooses the default; on the row
 of a default Swage chose, **Keep as default** makes it the person's choice;
-a chosen default's row has neither. Wait for autosave confirmation. Discovery reads the saved credential;
+a chosen default's row has neither. A row's settings open with **Name**
+(`input[aria-label="Name for <key>"]`), the first of the model's `aliases`
+and what the composer, the default and Light work choices, an agent's
+definition and a topic's settings show in place of the key (`frontend/src/lib/model-names.ts`;
+`ModelEndpointConfig::shown_name` for the names served with a
+conversation's model choices); other aliases are listed under it, and
+with the field emptied the first of them is the name. A save
+that gives a model a name another model has as key or alias is refused with
+422, naming the other model. Wait for autosave confirmation. Discovery reads the saved credential;
 an endpoint that lists without one does not prove a credential works.
 Successful Settings saves apply provider/model changes to new turns without
 a gateway restart. Restart the gateway after hand-editing `config.toml`.
@@ -959,9 +1187,10 @@ the returned `reference` verbatim. The IDs below are placeholders:
 
 ```toml
 [providers.entries.gpt]
-protocol = "openai-responses"
+protocol = "openai"
 api_key_secret_ref = "secret://file/<returned-id>"
-# base_url = "https://api.example.com/v1" # only for a Responses-serving proxy
+# base_url = "https://api.example.com/v1" # only for a proxy
+# api = "responses" # or "chat_completions"; unset, each model is asked
 
 [models]
 default = "gpt"
@@ -1052,14 +1281,16 @@ Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
 (`swage-protocol/src/client/settings.rs`), resolved by
 `ModelEndpointConfig::accepts_supplied_reasoning` and
 `::drops_earlier_reasoning` (`swage-config/src/model.rs`) to a
-`SettledAnswer { answer, source }` (`source`: `Model`, `Listing` or
-`ProtocolDefault`; `why()` words it, and it converts to the
+`SettledAnswer { answer, source }` (`source`: a `CapabilitySource`;
+`why()` words it, and it converts to the
 `ModelAnswer { answer, source, why }` that `swage.model()` gives): the
 model's own value, else, for `accepts_supplied_reasoning` alone, `false`
 from the `Listing` where the listing says the model does not reason
 (`listed.reasons == Some(false)`; a listing saying it does reason leaves
-the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
-`::drops_earlier_reasoning`. No listing answers
+the rest to answer), else what a check found
+([Checks of a model](#checks-of-a-model)), else
+`Protocol::accepts_supplied_reasoning` / `::drops_earlier_reasoning` of the
+protocol the model is served over. No listing answers
 `drops_earlier_reasoning`. The
 `model_provider` tool reads its `_source` fields from the same resolution.
 
@@ -1074,9 +1305,9 @@ the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
 
 - Settings: `POST /api/settings/provider-capabilities`
   (`describe_provider_capabilities`, `settings.rs`) answers each protocol's
-  two defaults as `ProtocolDefault { answer, grounds }`; the model row
-  (`ProviderModelManagement.svelte`) shows them as its **Protocol default**
-  choice and sets or clears the model's own value in
+  two defaults as `ProtocolDefault { answer, grounds }`, which the model row
+  (`ProviderModelManagement.svelte`) shows for a row not yet saved; a saved
+  row shows its `found` answers with their sources. The row sets or clears the model's own value in
   `capabilities`, which a save carries whole.
 - `ProviderConfig::with_supplied_reasoning` (set in `startup.rs` provider
   construction) carries the resolved answer; `with_accepted_reasoning`
@@ -1110,8 +1341,8 @@ the protocol to answer), else `Protocol::accepts_supplied_reasoning` /
 `ModelCapabilitiesConfig::short_replies` (`Option<bool>`) says whether
 requests ask the model for short replies, resolved by
 `ModelEndpointConfig::asks_for_short_replies(&ProviderEndpointConfig)` to a
-`SettledAnswer`: the model's own value, else true only for an
-`openai-responses` provider whose `request_base_url()` host is
+`SettledAnswer`: the model's own value, else true only for a
+model served over Responses on a provider whose `request_base_url()` host is
 `api.openai.com` and a model id `gpt-<n>…` with `n` ≥ 5 and no `-chat`
 part. A session's draw at `turn.short_replies_default` answers for a model that
 sets none (see agents-and-permissions.md).
@@ -1119,25 +1350,132 @@ sets none (see agents-and-permissions.md).
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
 reply-length preference. Config validation refuses `short_replies = true`
-(`false` and unset are accepted) on a row whose provider protocol is not
-`openai-responses` (`Protocol::carries_short_replies`), at
+(`false` and unset are accepted) on a row whose provider is not
+`openai-responses` or `openai` with `api` unset or `responses`, at
 `models.entries.<id>.capabilities.short_replies`.
+
+### Checks of a model
+
+`settings/model_check/` (gateway) finds what neither a person nor a listing
+says by asking the model. `asking.rs` sends the requests and reads the replies,
+`when.rs` decides when, and `mod.rs` keeps the findings.
+
+- **Where answers live.** `ModelListings.checks` in `model-listings.json`, by
+  provider and model for the endpoint asked (`ListingEndpoint`): `found` for the
+  endpoint itself, `upstreams` by the name a relay's replies give
+  (`provider` in OpenRouter's). `ModelListings::found_of` gives a row what holds:
+  `CheckedCapabilities::agreed` over upstreams, and `holding_over` the API the
+  model is spoken to in, since `asked_over` names the API the other answers were
+  asked over. Each answer is a `Checked { answer, failed, checked_at }`; no
+  `answer` is "not known", and a `failed` one never replaces a found one.
+- **Sources** (`CapabilitySource`): `model`, `provider` (the provider's `api`,
+  or `openai-responses`), `listing`, `check`, `protocol_default`, `not_known`.
+- **API.** `ProviderEndpointConfig::settled_api` gives the model's `served_api`
+  and `ModelEndpointConfig::served_over(&Protocol)` the protocol its requests are
+  made in. Every per-model accessor applies `served_over` itself, so pass it the
+  provider's protocol. An adapter, a reasoning format or anything else chosen
+  from a protocol for one model must go through it.
+- **When.** `before_use` runs before a model's provider is built (in
+  `coordinate_turn`, a delegated child and `selected_model_provider`): it asks
+  the API where unknown, waits for it, and queues the rest, which waits until no
+  turn has run for five seconds (ten minutes at most). A save queues up to three
+  models newly offered as rows of the person's, or made Default or Light work.
+  Nothing runs before the gateway serves (`ModelChecks::start`), so a test's
+  scripted endpoint gets no extra request unless it calls that.
+- **Asked again.** A failed API question after 60 seconds, at a use; another
+  failed question after 30 minutes, at a use; an answer of "could not tell"
+  only by `POST /api/settings/providers/{id}/models/check` (`{ model_id }`;
+  **Check again**), which asks everything the listing leaves open.
+- **API question.** A greeting capped at 16 tokens, again without the cap where
+  that is refused with 400 or 422. Any other 4xx, a 5xx or a body that holds no
+  reply tries the other API; 401, 402, 403, 408, 409, 425, 429, a timeout or no
+  connection stops, since neither API would answer.
+- **Reasoning questions.** A code word is put in reasoning alone, then asked for.
+  Naming it is a yes. Otherwise the prompt's token count with and without the
+  reasoning decides: 10 or more apart it reached the model, 3 or fewer it did
+  not, anything between or no counts is "could not tell". So is a small
+  difference for earlier reasoning where the reply that gave it came to fewer
+  than 20 tokens, or the provider did not say: too little to show either way.
+- **Images and tools.** A two-colour picture whose colours must be named; two
+  tool calls asked for at once with `parallel_tool_calls` true where the API
+  takes it. A refusal counts as a no only where the same request without the
+  picture or the tool is answered. A turn's own requests keep
+  `parallel_tool_calls: false`.
+- **Record.** Each request is a `completion` event and a model call with purpose
+  `model_check`, made outside a session and naming the session that set it off.
+  The wording of a check's requests is chosen and recorded for each check at the
+  experiment location `prompts.model_check`.
+  Keeping findings is a configuration change by `model_check`.
 
 ## Providers that run an installed program
 
 `codex`, `antigravity` and `claude-subscription` providers take no address and no
-key: a program installed on the gateway's machine holds the sign-in and runs the
+key: a program installed on the gateway's machine (`codex`, `agy`, `claude`; the
+provider's `command` overrides the name) holds the sign-in and runs the
 turn's model loop. They serve conversation turns only. Work that asks for one
 completion, and a delegated agent, is refused on them.
 
+One path runs all three (`swage-gateway/src/installed_program/mod.rs`,
+`run_turn`). `HostedTurn` (`swage-agent/src/agent/hosted_turn.rs`) owns the
+Swage side of the turn, so its tool calls, questions, stop and stored reply
+take the paths of a native turn. A program's driver is a `Worker`
+(`program.rs`): it works on one prompt and says what it hears as `Heard`;
+everything else is shared:
+
+- **Steps.** `model_call` before-steps run once a turn, over the whole
+  context, before anything is handed over. A step that takes out all there was
+  to answer fails the turn. Where a step changed what was said before the
+  prompt, the program's kept conversation is neither resumed nor kept. An
+  after-step's text is held until the steps return; a required step that failed
+  leaves a reply neither shown nor stored.
+- **Conversation.** `threads.program_conversation_json` keeps the program's
+  conversation id, the setup it was held under (provider, command, folders and
+  what the driver's `opens_with` adds), the last turn it served, and what was
+  said and which tools were called in the thread before it began, which goes
+  with the instructions of every turn that resumes it. A turn resumes it only
+  when that is the thread's previous turn, the setup is unchanged and the
+  driver can still go on with it (`kept_conversation`, `Worker::still_has`);
+  a program that finds its conversations by folder (`keeps_by_folder`) never
+  does where the session's tools run on a paired remote device. A resume that
+  fails before anything comes of it starts over once with the whole
+  conversation. A call or an action the turn took up counts as something that
+  came of it. The model is no part of the setup: each prompt names its own.
+- **Calls.** `HostedTurn::call_tool` runs a call of the session's tools as a
+  native call, its record opened first and refused where that fails.
+  `tools.max_identical_failures` ends the turn as on a native one.
+- **Leave.** `requests.rs` reviews an action of the program's own with
+  `HostedTurn::review`, all but one on files the program keeps for itself
+  (Antigravity's notes on the conversation, the descriptions of the session's
+  tools), which is let go ahead. Requests are served one at a time in arrival
+  order. Each answer is recorded first as an `installed_program_action` audit
+  event (`request`, `reviewed_as` with each tool and its arguments, `allowed`,
+  `reason`); if the record cannot be written, the action is declined.
+- **What nobody waits for.** An action or a call the program no longer waits
+  on is stopped and settled as cancelled, and its question withdrawn, so
+  neither holds the turn open.
+- **Own actions.** What a program did itself is a tool call of the turn
+  (`HostedTurn::began_itself`, `did_itself`), and is kept as the program told
+  it in an `installed_program_item` audit event, whose summary is the tool or
+  the kind of thing. What it has begun and not ended when the turn does is
+  recorded as it then stood (`Worker::rest`) and settled as cancelled.
+- **Record.** Each prompt is a provider attempt with `route_id`
+  `installed-program`, whose `request` is what the program was handed, and
+  `works_on` in it what the program runs on where that is not the person's
+  plan. It is no model call: the program makes those out of the gateway's
+  sight, so the turn has no `completion` event, and its
+  `installed_program_turn` event says so. The usage of every model call the
+  program reports is a row of `prompt_cache_observations`, and is summed, for
+  a turn that failed or was stopped too; a completed round that reports none
+  leaves the turn without a total.
+
 ### Codex
 
-A Codex provider (`protocol = "codex"`) has the gateway spawn
-`codex app-server` and drive it over stdio (`swage-codex`;
-`swage-gateway/src/codex/`). It needs no `base_url` and no key. Codex owns the
-model loop; `HostedTurn` (`swage-agent/src/agent/hosted_turn.rs`) owns the
-Swage side of the turn, so its tool calls, questions, stop and stored reply
-take the paths of a native turn:
+Codex (`installed_program/codex/`) is one `codex app-server` process for the
+whole gateway, spoken to over stdio (`swage-codex`). A changed `command` or
+`state_dir` starts another at the next use (`AppServerSupervisor::reconfigure`)
+and leaves the former to the turns on it. `turn/start` names the model and
+carries the instructions on every turn, because `thread/resume` ignores both
+on a thread Codex has loaded. In its terms:
 
 - `item/tool/call` runs one of the session's tools as a native call does,
   questions included. Tools under `require_approval` are offered.
@@ -1148,7 +1486,7 @@ take the paths of a native turn:
   the patch amounts to, because Codex applies a patch whole: `file_edit` with
   the changes that alter an existing file's text, `file_write` with those that
   create, delete or move a file, and both for a move that also alters the
-  text. `HostedTurn::review_all` allows it only where each part is allowed,
+  text. `HostedTurn::review` allows it only where each part is allowed,
   and declines it unasked where any part is refused; otherwise each part that
   asks raises its own question. The answer to Codex is always a plain `accept`
   or `decline`: remembered answers are Swage's.
@@ -1159,25 +1497,49 @@ take the paths of a native turn:
   Codex runs without a request.
 - Declined without a question: a command whose `cwd` is outside the workspace,
   a change with any path, move target or `grantRoot` outside it or where the
-  session may not write (`confinement::may_write`, over the turn's reach
+  session may not write (`reach::may_write`, over the turn's reach
   derived at that moment, and again once the person has allowed it), a change
   whose files are unknown, network access, and
   `item/permissions/requestApproval`. Codex applies an accepted patch whatever
   its sandbox says, so this check is the only one it meets.
-- Requests are served one at a time in arrival order. Each answer is recorded
-  first as a `codex_approval` audit event (`reviewed_as` lists the tools it
-  was reviewed as, with their arguments); if the record cannot be written, the
-  answer is `decline`.
-- Only this turn's requests are served (`codex/turns.rs`): those naming a
+- Only this turn's requests are served (`installed_program/codex/turns.rs`): those naming a
   Codex turn it started, or a turn whose `rootTurnId` is one of those, which
   is how the agents Codex spawns on threads of their own are known. Any other
-  gets a JSON-RPC error and touches nothing of the turn. When the turn ends,
-  however it ends, `turn/interrupt` goes to every Codex turn still running and
-  `thread/backgroundTerminals/clean` to every thread, since an interrupted
-  turn leaves its commands running.
+  gets a JSON-RPC error and touches nothing of the turn. A request of a spawned
+  agent still waiting when the turn's own model is done is one nobody waits
+  for. When the turn ends, however it ends,
+  `turn/interrupt` goes to every Codex turn still running, and
+  `thread/backgroundTerminals/clean` to every thread in the same moment, so
+  no thread waits on another; a thread that had a turn running is sent the
+  second again once that turn is over, since an interrupted turn leaves its
+  commands running. This goes on until every thread known has been asked,
+  those of agents that start, or start and end, meanwhile included. A Stop
+  sends them before anything is recorded. A refused request
+  is sent again. What Codex still did not stop is recorded as
+  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  `may_have_started_a_turn`. A command cut off is recorded as cancelled only
+  where Codex has said that nothing of its thread goes on. Otherwise, a gateway
+  that is shutting down included, it is recorded as Codex told its end, or with
+  `completion` `unknown` and a `note` that it may still be running.
+- A `turn/start` that Codex does not answer in time fails the turn and is not
+  sent again, since Codex may be at work on it. If the answer comes within ten
+  minutes of the turn's end, the turn it names is stopped with the agents it
+  started, and what they did joins the record.
+- A Stop is heard while Codex is being started, and until the turn is recorded
+  as completed: one accepted while the end of a reply waits on Codex ends the
+  turn as cancelled, with its reply. The reply is written before the turn
+  counts as completed, so a turn whose reply cannot be written fails.
+- The ending of a turn cut short waits up to two seconds for Codex to stop.
+  What Codex says meanwhile joins the turn: the last of its reply, its usage,
+  and items first heard of then. A gateway that is shutting down does not
+  wait. Where Codex has yet to answer `turn/start` then, what it has told of a
+  turn on the thread is taken for that turn's, and
+  `may_have_started_a_turn` is recorded at once.
+- Codex's error output goes to the gateway's debug log with stored secrets
+  masked. Of a line on its output that is no JSON, only the length is logged.
 
 What Codex may do without a request is `Confinement`
-(`codex/confinement.rs`), sent as `config` and a permission profile named
+(`installed_program/codex/confinement.rs`), sent as `config` and a permission profile named
 `session` when the thread starts or resumes:
 
 - The profile's filesystem is a projection of the turn's one derivation of
@@ -1216,85 +1578,87 @@ What Codex may do without a request is `Confinement`
   them; its image viewer is on only where `shell` is allowed without a
   question. Its commands get the variable names `constructed_environment`
   gives a sandboxed command.
-- Codex ignores `config` on a thread it has loaded, so a thread is resumed only
-  while `threads.codex_thread_setup_json` (tools and settings) is unchanged
-  and the app server that started it still runs
-  (`AppServerClient::has_started`); otherwise, as after a gateway restart, a
-  new one is started, and is handed the conversation's messages without the
-  output of commands Codex ran earlier. A resumed thread cannot be asked for the raw events
-  the record needs (below). A response that does not name the `session`
+- Codex ignores `config` on a thread it has loaded, so the tools and settings
+  are part of the setup (`opens_with`) and a change in them starts a new
+  thread. So does a new app server, as after a gateway restart
+  (`AppServerClient::has_started`), since a resumed thread cannot be asked for
+  the raw events the record needs (below). A response that does not name the `session`
   profile as active fails the turn before anything is sent to the model.
 - The profile is fixed for the turn, since Codex takes no narrower one while a
   turn runs. When `SandboxGrants` changes, the reach is derived again
-  (`check_still_granted`): one that closes a place the profile leaves open to
-  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), and any
+  (`holds_too_much`): one that closes a place the profile leaves open to
+  Codex's commands stops Codex and fails the turn (`AccessWithdrawn`), between
+  two requests to Codex as during one, and any
   other change reaches its sandbox at the next turn.
 
 `require_approval` is empty by default, so by default only a request to
 leave the sandbox asks.
 
-Codex's own commands and file changes, and those of the agents it starts,
-are recorded as `codex_item` audit events and do not appear as tool calls in the conversation.
+Codex's own commands, file changes and other actions, and those of the agents
+it starts, are tool calls of the turn (`installed_program/codex/items.rs`). The usage of those
+agents is not counted, and a model call cut off partway is reported by nobody.
 Codex announces no item for a command its sandbox stopped as it started, so
 threads are started with `experimentalRawEvents`, and a call its model made
-that was answered with no item announced is recorded from those
-(`codex/work.rs`): the event's summary is the tool's name, such as
-`exec_command`, and its `item` is the call with its answer under `output`.
-What has started and not finished when the turn ends, however it ends, is
-recorded then as it was last announced: a command left running or cut off by
+that was answered with no item announced is taken from those
+(`installed_program/codex/work.rs`): a command or a patch is a failed call of the turn, with
+what Codex's model was told as its result, and any other is in the audit
+record alone. Where a Codex sends none of these events, the turn's record
+says what it lacks (`turn_record_degraded`).
+In the `installed_program_item` event of what had started and not finished
+when the turn ended, a command left running or cut off by
 Stop has `status` `inProgress`, and under `output` what Codex's model had been
 told of it.
 
-GPT/Codex-family models are also reachable by API key: `openai-responses`
-where they are served over Responses, `openai` only for an endpoint serving
-Chat Completions. Add the upstream model ID under that provider and select it
+`account/read` names what Codex is signed in with, which the sign-in state
+gives as `account.kind`. An access token in `CODEX_ACCESS_TOKEN`, where
+the gateway is started with one, is used in place of Codex's sign-in. Codex
+uses no key such as `OPENAI_API_KEY` from its environment, whether or not it is
+signed in, so none is kept from it.
+
+GPT/Codex-family models are also reachable by API key through an `openai`
+provider, over whichever of OpenAI's APIs the endpoint answers. Add the upstream model ID under that provider and select it
 with **Make default**. A Codex sign-in supplies no credential for these routes.
 
 ### Antigravity and Claude subscription
 
-An `antigravity` or `claude-subscription` provider runs each turn in the
-installed `agy` or `claude` (`swage-gateway/src/installed_program/`; the
-provider's `command` overrides the name). It needs no `base_url` and no key.
-One process per prompt: the program's agent owns the model loop and
-`HostedTurn` the Swage side, as with Codex.
+Antigravity and Claude Code are started once for each prompt:
 
 - `link.rs` serves the session's tools over MCP (Streamable HTTP, single JSON
   answers) at a loopback port with a bearer token, both made for one run of the
   program. The server is named `session`. Calls run one at a time, and one
   still open when the program fails is stopped with the turn.
 - `claude.rs` runs `claude -p` with `stream-json` output, `--tools ""`,
-  `--strict-mcp-config` and `--setting-sources ""`. The instructions and the
-  MCP configuration are passed in files of mode 0600, removed after the run.
+  `--strict-mcp-config` and `--setting-sources ""`. With `program_setup` on,
+  the part of the person's `settings.json` (in `CLAUDE_CONFIG_DIR`, which is
+  passed on to the program, or else `~/.claude`) that connects the program
+  to its model goes in by `--settings` (`OwnSetup`, which names the settings
+  and variables handed on; anything else in the file stays out of the turn),
+  for the turn, `auth status` and the list of models alike. That part, the
+  instructions and the MCP configuration are passed in files of mode 0600 under
+  `program-runs/` in the data root, removed after the run, or as the gateway
+  starts where it was cut off in one. A key in that part is masked like a stored
+  secret (`Launcher::conceal`), in what a sign-in check or a model listing
+  answers too: `claude::secrets_in` knows one by its name (variables, headers,
+  each cookie, query values, JSON members), by its place in an address, or by a
+  run of 16 or more letters and digits. A key that a helper command prints or a
+  wrapper script sets is not known.
 - `antigravity.rs` speaks the Agent Client Protocol to `agy acp --sandbox`
   under `--cli_dir_name swage`, whose settings
   (`~/.gemini/antigravity-cli/swage/settings.json`) have it ask leave for every
   action. `agy` ends a tool call after three minutes but waits any length for
   leave, so a session tool is run while leave is pending and its result handed
   over when the call comes (`ToolLink::run_ahead`).
-- `requests.rs` reviews an action of the program's own with
-  `HostedTurn::review`, all but one on files the program keeps for itself (its
-  notes on the conversation, the descriptions of the session's tools), which
-  is let go ahead. It records each answer first as an
-  `installed_program_action` audit event (`request`, `reviewed_as`, `allowed`,
-  `reason`); if the record cannot be written, the action is declined. Actions
-  the program carried out are `installed_program_item` events, not tool calls.
-- `threads.program_conversation_json` keeps the program's conversation id, the
-  setup it was held under (the provider and the session's folders among it),
-  the last turn it served, and what was said and which tools were called in the
-  thread before it began, which goes with the instructions of every turn that
-  resumes it. A turn
-  resumes it only when that is the thread's previous turn and the setup is
-  unchanged, and never where the session's tools run on a paired remote
-  device (`kept_conversation`); a resume that fails before anything comes of it starts over once
-  with the whole conversation. A call or an action the turn took up counts as
-  something that came of it.
 - Sign-in: `GET` of the provider's sign-in state runs `agy login --status` or
-  `claude --setting-sources "" auth status`. Starting a sign-in or signing out
-  through Swage is refused.
-- Billing: every run asks the same first (`account::ensure_on_plan`) and stops
+  `claude auth status`, with the settings of a turn. Starting a sign-in or
+  signing out through Swage is refused.
+- Billing: every run asks the same first (`account::ensure_allowed`) and stops
   with `Failure::NotOnPlan` unless the answer is `authMethod: "claude.ai"` with
   `apiProvider: "firstParty"`, or `Signed in as … (Google OAuth)`. The
-  sign-in state is then `not_on_plan`. A program nobody is signed in to, or
+  sign-in state is then `not_on_plan`. With `program_setup = true` on a
+  `claude-subscription` provider (a choice of the person's, refused from an
+  agent; ignored on any other protocol) the turn runs on whatever Claude Code
+  is set up with, the state is `signed_in`, `account.kind` is `own_setup` and
+  `account.named` says it as the program does. A program nobody is signed in to, or
   whose answer cannot be read, is given no turn either. The programs are started with
   `CommandPlacement::OperatorAccount`, which leaves out
   `sandbox.environment_passthrough`. A Google sign-in that pays by use through
@@ -1403,6 +1767,7 @@ underneath is current at the next access.
 | Managed | `managed` | Encrypted at rest in the gateway's SQLite store |
 | Environment | `env` | `external_reference` names an environment variable |
 | File | `file` | `external_reference` names a file path; `metadata.json_pointer` (RFC 6901) optionally selects one field of a JSON document |
+| Command | `command` | `external_reference` is a shell command line, run on the gateway's host (`secret/other_store.rs`), whose output less its line ending is the value; `SWAGE_LOGIN_ID` identifies the entry and `SWAGE_LOGIN_NAME` names the secret |
 
 Startup normally creates or reuses `<data-root>/secrets/managed-secret.key`
 for managed-secret encryption; `SWAGE_MANAGED_SECRET_KEY` can supply the key
@@ -1419,6 +1784,8 @@ records anything. A secret that cannot be read keeps the last value read for
 it and leaves the others alone. `store_value` holds a new value in the set
 from before the store is written. Readings are ordered by when they began,
 so one that a change or a newer reading overtook never drops a stored value.
+A value handed to a program or a tool (`keep_given`) stays in the set until the
+process ends, whatever becomes of its secret.
 A value under four characters (`SHORTEST_MASKED_SECRET`) is not masked,
 because it occurs by chance in ordinary text.
 
@@ -1426,7 +1793,7 @@ because it occurs by chance in ordinary text.
 secret that is `unreadable` or `too_short_to_hide`, with `secret_id`, `name`
 and a `detail` for the person. Secrets owned by `harness` are left out, since
 an installed program that nobody has signed in to has none to read. Settings
-→ Security shows them (`StoredSecretProblems.svelte`).
+→ Logins shows them (`StoredSecretProblems.svelte`).
 
 ### File backend
 
@@ -1462,12 +1829,13 @@ The request fields (`CreateSecretRequest` in `secret.rs`):
 | `name` | Yes | Human-readable label |
 | `material_kind` | Yes | What the secret is — `"provider_key"` for provider credentials |
 | `owner_kind` | Yes | Who owns it — `"operator"`, `"harness"`, etc. `"agent"` is the gateway's mark on a secret an agent stored, and is refused from anyone else with `validation_error` |
-| `backend_kind` | Yes | `"file"`, `"env"`, or `"managed"` |
+| `backend_kind` | Yes | `"file"`, `"env"`, `"command"` or `"managed"` |
 | `scope_kind` | Yes | Scope category — `"provider"`, `"plugin"`, `"site"`, `"global"`, etc. `"provider"` keeps the key from plugins and websites and does not hold it to the provider in `scope_id`: every provider entry that names the reference sends it |
 | `scope_id` | For `site` | Scope within the category. For `site`, the site's address alone (`https://example.org`), stored as its origin; anything else is refused with `validation_error` |
-| `external_reference` | No | File path (for `file`) or env var name (for `env`) |
+| `external_reference` | No | File path (for `file`), env var name (for `env`) or command line (for `command`) |
 | `metadata` | No | Backend-specific; `{"json_pointer": "..."}` for `file` |
 | `value` | No | The secret material (for `managed` backend) |
+| `details` | No | What is kept with a login (`LoginDetails`): `purpose`, `username`, `agents`, `waits_for_yes`, `kept_until` |
 
 The response includes a `reference` field (`secret://file/{id}`). Point the
 provider entry's `api_key_secret_ref` at this reference:
@@ -1504,13 +1872,30 @@ without it.
 `POST /api/secrets/{id}/rotate` (`RotateSecretRequest`: `value?`,
 `external_reference?`, `metadata?`) holds the secret to what creation
 checks (`validate_backing` in `secret.rs`) and changes nothing where it
-refuses. A `managed` secret needs a `value` that suits its `material_kind`;
-an `env` or `file` secret refuses a `value`, and keeps the
+refuses. A `managed` secret and a login with `in_own_store: true`
+require a non-empty `value` that suits the `material_kind`. A login saved
+through `[logins]` refuses a change of `external_reference` and can be
+replaced only while all three commands match. A directly registered
+`env`, `file` or `command` secret refuses a `value` and keeps the
 `external_reference` and `metadata` the request leaves out.
+
+`PUT /api/secrets/{id}/details` (`ChangeSecretRequest`: `name`, `details`)
+replaces the name and every detail, recorded as `changed` with both states.
+The optional `X-Swage-Secret-Version` header carries the previous
+`updated_at`. A mismatch refuses the write. The separate Add forms send
+`X-Swage-Separate-Login: 1` on `POST /api/secrets`, so a creation that would
+answer a waiting request is refused at commit.
+`DELETE /api/secrets/{id}` removes the row and its value, recorded as
+`removed`, and answers a `SecretRemovalResponse`, whose `value_left_in` says
+where the value still is for a secret read from the environment, from a file
+or with a directly registered command. It also names the password store
+entry when the commands have changed or removal is unconfirmed. A detached
+entry has a `left_in_own_store` problem with its own `secret_id` absent
+from `secrets`. A person's `DELETE` on that id clears only the notice.
 
 `POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
 `material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
-`metadata?`) generates a managed secret and answers `201` with a
+`metadata?`, `details?`) generates a managed secret and answers `201` with a
 `SecretResponse`. `length` is the total length, default 32; above 1024
 (`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
 ("generated secret length must be at most 1024 characters"), and below the
@@ -1537,9 +1922,9 @@ call before anyone is asked where the secret's scope does not cover it:
 | Any other `scope_kind` | None |
 | `material_kind` in `KINDS_SWAGE_PRESENTS` (`provider_key`, `channel_token`, `device_credential`, `shared_token`, `plugin_secret`, `oauth_access_token`, `oauth_refresh_token`), at any scope | None |
 
-Settings → Security → Website passwords (`WebsitePasswords.svelte`) lists
-the secrets at the `site` scope and stores a `password` at it, giving the
-origin of whatever address is typed as `scope_id`.
+A `totp_secret` is resolved for a site as the code that holds then
+(`secret/one_time_code.rs`, RFC 6238), and the key itself is handed to
+nothing.
 
 An origin is scheme, host and port. A call names one secret at most. A tool
 that names no destination has no reference resolved. A reviewed call is
@@ -1549,12 +1934,150 @@ checks the field's own `location.origin` again as it types. A use is
 audited as `accessed` and a refusal as `access_failed` with `reason`
 `outside_scope`, each with `site`, in the event's `metadata.detail`.
 
+### Logins
+
+A login is a row of `secrets` whose `material_kind` is not in
+`KINDS_SWAGE_PRESENTS` (`secret::is_login`). There is no second store. Settings
+→ Logins (`LoginsPanel.svelte`) shows them all, and what is shown beside a
+value is `LoginDetails`:
+
+| Detail | Meaning |
+|---|---|
+| `agents` | Ids of the agents that may use it. Absent, any agent may, as far as its preset goes; an empty list lets none. Rows from 0.1.0 have none |
+| `waits_for_yes` | The person is asked before an agent uses it, except under the `unrestricted` preset |
+| `kept_until` | `{kind: "date", at}`, `{kind: "conversation", session_id}` or `{kind: "schedule", schedule_id}`. The login is refused from its end on (`SecretManager::active_secret`), and `login::spawn_removal_loop_until_cancelled` checks for removals every minute. `ended_at` keeps that it has ended, so a conversation reopened or a schedule run again by hand brings none back. Changing the end to one still to come does. A provider's key that ends leaves the running provider |
+
+`last_used_at` is written where a value is read to be used. A login's name is
+unique among logins without regard to case. An agent changes neither `agents`,
+`waits_for_yes` nor `kept_until` of a stored login, and removes only a secret
+owned by `agent`.
+
+Whether a run may use a login is `RunAccess::standing` on `login:<name>`
+([what a run may use](agents-and-permissions.md#what-a-run-may-use)):
+`login::add_to` puts each login's details into the account the rule reads. The
+rule goes by the login's id: one stored later under the same name takes nothing
+over, and a new name keeps what was allowed. Where the list of logins cannot be
+read, the run has none, under every preset.
+
+Marking a login with `waits_for_yes` counts in `times_marked`. It forgets every
+remembered answer about the login and ends a running turn's hold on it. A yes
+given after the mark counts. The mark count at the answer guards both
+recording and delivery. A browser sign-in uses a `secret` question for
+the login and origin, which grants no program access.
+
+#### Fetching one from a program
+
+`swage-login [--username] NAME` is the `swage` binary under another name
+(`login/program.rs`). A leading `login:` introduces the name, so
+`login:login:mail` names `login:mail` and `login::mail` names `:mail`.
+It sends one `LoginFetchRequest` as a JSON line over the
+Unix socket in `SWAGE_LOGIN_SOCKET` and prints the answer. A turn starts one
+`LoginServer` (`login/server.rs`) with its first command, and the socket goes
+when the turn does. Bubblewrap mounts the socket and the directory that holds
+the command, which is put on `PATH`. A command run with no sandbox, and the
+Python worker, get the same two through `ToolContext::program_environment`.
+Commands on another device, and those a Codex, Claude Code or Antigravity
+model runs under its own confinement, get neither.
+
+`TurnAccess::admit_fetch` and `finish_fetch` check permission before and
+after reading the store (`turn/access/logins.rs`). A disconnect or the end
+of a one-command grant cancels a pending read. Nobody is asked
+there: a login that waits for a yes is refused unless the call that runs the
+program named it in `needs`. A login at the `site` scope, or any scope but
+`global`, is refused. Each fetch is an `accessed` event whose
+`metadata.detail` has `by` `swage-login`, `part`, `agent_id` and `turn_id`; a
+refusal is a `resource_decided` event and is told in the `refused` field of
+the result of the command whose output names the login. The refusal of a login
+the agent may not use says that it exists. The value is registered for masking
+when it is stored, so a printed one is blanked, one under four characters
+excepted. A one-time code is registered while the turn goes on and for ten
+minutes from when it is given.
+
+#### Asking the person for one
+
+`login` with `action` `ask` writes a `login_requests` row (`login/request.rs`),
+which holds the name, purpose, kind, user name and site and never a value, and
+returns at once. `GET /api/login-requests?session_id=` lists those waiting.
+`POST /api/login-requests/{id}/store` creates the login, adding the asking
+agent to `agents` where that is a list.
+`POST /api/login-requests/{id}/decline` declines. None of these is offered to an
+agent (`THE_PERSONS_ALONE`).
+
+A request is met by a usable login of its name, at the `global` or `site`
+scope, that the asking agent may use. `request::settle_met` settles every
+request so met whenever a login is created, generated, changed or restored,
+unless a separate addition was requested. A login that leaves the agent out meets
+nothing: the list gives it to the person as `already_stored`,
+`POST /api/login-requests/{id}/allow` adds the agent to it, and the answer to
+`ask` does not mention it. The same agent asking again in the same conversation
+makes the same request unless the original work was stopped. In that case
+the new request replaces the old one under a fresh id.
+
+The conversation is then queued a message of platform origin with the login's
+name, or word that it was declined (`resumption::take_up`). The message
+carries the destinations and attendance of the inputs that turn admitted, so
+the reply goes to the chats they came from and to whatever they named, and to
+where its schedule sends output, though its history has been cleared since.
+Whether a chat is still linked to the conversation is asked as the reply is
+sent (`channel_gateway::reply_targets`). A
+request made by a delegated agent or a workflow's worker belongs to the
+conversation that handed the work on (`resumption::conversation_of`). The
+message keeps the permission limits of the work that asked, and names every
+turn and workflow run behind it, those of an earlier answer included
+(`QueuedTurnOptions.resume_turns`, `resume_runs`).
+A stop or a missing link in the chain prevents resumption through admission.
+A Stop that lands later takes a waiting answer out of its queue, with a
+`messages_removed` event, and stops a turn already running on one
+(`resumption::stop_what_follows`).
+A settled request answers `validation_error`. The settlement, any grant and
+`pending_name` commit together. The gateway retries pending answers at
+startup and every 30 seconds. The `login_answer_queued` receipt commits
+with the queued input and prevents repeat delivery after consumption.
+The question and answer events are `login_request_asked`,
+`login_request_stored` and `login_request_declined`.
+
+`SessionLogins.svelte` is the box in a conversation, over the composer where an
+approval stands, and rereads the list on `session_updated`. The same
+`LoginForm.svelte` is on the Logins page.
+
+#### Another password store
+
+`[logins]` (`LoginsConfig`) names `save_command`, `read_command` and
+`remove_command`, all or none, which only the person sets. Where they are set,
+a managed login that is created is saved with the first and listed with
+`backend_kind` `command` and `read_command` as its `external_reference`. Its
+value is read at each use, once as the gateway starts and as it is restored
+(`SecretManager::read_other_stores`), and the last value read stays in memory
+for masking. Listing the secrets reads none, and `problems` names one by what
+came of its last reading. Logins stored earlier stay where they are. One saved
+before any of the three commands changed is not removed at its end:
+`SecretListResponse.problems` names it as `left_in_own_store`. A command that
+runs past its minute is killed with its process group.
+
+`SWAGE_LOGIN_ID` is the entry id, initially the login id and fresh on
+each replacement. `metadata.kept_with` records it and the id of a notice
+written to `password_store_notices` before the save command starts. The
+local write switches the pointer, ownership and grants together. Only
+detached entries appear as notices. Confirmed removal clears the notice.
+An interrupted save or unconfirmed removal leaves it for manual checking
+without running another command on a later sweep or restart.
+
+`publish_entry` first runs `read_command` for the new entry, under
+`SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME`, and refuses the save where it prints
+something: the store files entries by name, and the save would write over the
+one in use. `metadata.kept_with.entry_name` keeps the name an entry was saved
+under, which every later command for it is given, so a renamed login is still
+found. After a replacement the old entry is removed only where the store is
+known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or a
+read under an id nobody has finds nothing.
+
 ### Codex auth store registration
 
 At startup the gateway registers `<data-root>/codex/auth.json` under the file
 backend as two records. The data root is `~/.swage` or `SWAGE_HOME`; the
 normal path is `~/.swage/codex/auth.json`, not `~/.codex/auth.json`. A Codex
-provider's `state_dir` replaces `<data-root>/codex`. The app server runs with
+provider's `state_dir` replaces `<data-root>/codex`, and one changed while the
+gateway runs is registered before Codex is next started. The app server runs with
 this directory as its `CODEX_HOME`. Registration occurs whether or not a Codex
 provider is configured, and does not sign in: sign-in is Settings → Providers,
 or `POST /api/settings/providers/{id}/sign-in`.
@@ -1610,7 +2133,16 @@ The description is required — it is what an agent chooses by.
 `GET /api/surface-library?tag=` is the catalogue (`LibraryListResponse`:
 names, descriptions, tags, origin; no module content);
 `GET /api/surface-library/{entry_id}` reads an entry with its module rows;
-`DELETE` removes it, leaving surfaces added from it untouched.
+`PUT` (`UpdateLibraryEntryRequest`: `name`, `description`, `tags`, each
+optional) changes how the entry is catalogued and leaves a field it does not
+name as it is; `DELETE` removes the entry. Neither touches the surfaces added
+from it, and `PUT` leaves the entry's saved modules as they are. A change
+and its `surface_library_entry_updated` audit event are written in one
+transaction (`SurfaceStore::update_library_entry`); the event's metadata
+holds the entry's name, description and tags as they now stand and, under
+`prior`, as they were. The store settles both from its own read inside the
+transaction, so the record of a change that met another is still true. A
+request that asks for what the entry already has writes and records nothing.
 
 Creating a surface with `library_entry_id` set seeds it from the entry
 (`library_entry_id`, `seeded_at`, and `seeded_from_name` on
@@ -1628,8 +2160,11 @@ default entries; the gateway opens them in every person-opened session of
 the topic (sessions with origin `direct`). Schedule runs and other
 automated sessions do not open default surfaces. General uses its own
 defaults. `topics.tags` (`UpdateTopicRequest.tags`) are the
-labels the `surface_library` tool narrows the catalogue by for a topic's
-sessions.
+labels the `surface_library` tool orders the catalogue by for a topic's
+sessions: it lists the whole library, the entries carrying one of the tags
+first and each marked `carries_topic_tag`. Its `tag` argument lists one
+tag's entries alone, and `entries_not_shown` in the result is the number of
+entries that left out.
 
 Library entries carry an `origin_topic_deleted` boolean, set when the entry's
 origin topic is deleted. Deleting a topic keeps the entries saved from it
@@ -1638,7 +2173,7 @@ catalogue marks the origin as deleted (`origin_topic_deleted: true`), and a
 surface seeded from such an entry carries its shape only, because the
 entry's content travels to no session once its origin topic is gone.
 
-A save or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
+A save, change or delete broadcasts `ServerEvent::LibraryUpdated { entry_id }` on
 the work-surface channel (`/api/work-surface/ws`), delivered like
 `surface_updated`: identity only, no content. The frontend's surfaces store
 answers it by refetching the catalogue, so the library page
@@ -1646,6 +2181,57 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+An addition is kept in the drafts by session and entry
+(`drafts.addition`), so an entry stays busy through a visit elsewhere, and
+one that settles after the person has left the page is said beside its
+entry in place of a navigation. `createSurface` on the store always gives
+back the surface it made, and turns the list on show to that session's if
+another's was. A `404` from the create route means the session is gone,
+and goes to `onSessionGone`.
+**Edit** on an entry changes its name, description and tags through the
+`PUT` route, sending only the fields the person altered. The route takes
+the tags as one whole list, so the form keeps the person's change as the
+tags taken off and the tags added (`EntryEdit.removed`, `added`) and
+applies it at the save to the tags the entry has by the later of the
+catalogue's reading and the form's own last save (`updated_at`): a tag
+somebody else added meanwhile is in that list and stays, and one added
+after the page's last reading is not, so the whole-list write drops it. A
+save gives the catalogue the entry as it was saved
+(`refreshLibrary(known)`), so a change begun before the next read starts
+from those tags. Tags are entered one at a time and kept whole
+(`TagsField.svelte`), since a tag may hold a comma, and are shown in the
+gateway's canonical form, trimmed and lower-cased (`tagAsKept` in
+`tag-lists.ts`).
+
+The store keeps the open surface, the session's list of surfaces and the
+catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
+A kept read holds the value and the state of its latest read (`pending`, `read` or
+`failed`), never lets an answer that comes late replace a newer one, and
+makes a read that failed again by itself, after one second and then at
+doubling intervals up to thirty, unless the gateway refused the request. A
+read never rejects, so a save that worked is not reported as failed because
+the read after it was. The store reads all three again on a `lagged` signal and
+when the channel reconnects. A view shows "could not load" from the state,
+and "none yet" only for a list that was read and is empty. A view or store
+that reads something the gateway holds and shows it keeps it the same way.
+
+What a person is writing in the surfaces pane or on the library's page and
+has not saved is the store's as well (`drafts`,
+`frontend/src/lib/stores/surface-drafts.ts`): the new-surface form by
+session, the change to a library entry by entry (`drafts.entries`), and by
+surface the new name, the library form, and the module edits, notes and
+rewordings, each by its module or note. `SurfacesPane` and `SurfaceLibrary`
+hold no form of their own, so a draft goes only when the person saves or
+drops it. A save's answer reaches only the draft it was sent from:
+`send` on a kind of draft marks the one held as saving and gives back the
+function that settles the save, which does nothing where that draft was
+dropped or another begun in its place. Every save goes through it, so a
+new kind of draft has no other way to take an answer. A form closes after
+a save only if it still holds what was sent, and a refused save leaves its
+reason in the draft, shown beside the text. A module edit that goes on
+after its save takes its revision from the write's own answer
+(`WriteSurfaceModuleResponse`), not from a later read of the surface.
+Drafts last for the life of the page.
 
 ### Annotations
 
@@ -1674,6 +2260,18 @@ annotation and returns `{deleted: true}`. The
 `SurfacesPane` opens the routed surface once the session's list is loaded
 and reports the surface the user opens (`onOpenSurface`) so the shell keeps
 the URL in step; a deep link or Back restores the surface with the session.
+
+`/library?session={id}` (`Route.librarySessionId`; `libraryPath(id)`) is the
+library as opened from a session. `AppLayout` adds entries to that session
+and returns to it from the address when the page holds no open
+conversation, as after a reload. With a conversation open the library acts
+on that one, and an address that names another session or none is replaced
+in place with one that names it, so a reload acts on the same session.
+With none open the router asks whether the named session exists
+(`applyLocation`), and where it does not, or is deleted later
+(`conversationDeleted`), the address becomes `/library` with the
+not-found notice. **Sessions** in the rail leaves the library by the same
+path as **Back to session**.
 
 ### Work-surface reconnect
 
@@ -1714,6 +2312,50 @@ target kinds:
 alongside any explicit targets, so the output is always retained locally
 when set.
 
+`ScheduleRun.deliveries` gives what each destination of a run has received
+(`RunDelivery`: `position`, `target`, `status`, `problem`, `at`, `partly_received`
+where a long Telegram message stopped part-way, and `next_to_send` where a
+request that names no destination would send). One row for each destination is
+written to `schedule_deliveries` with the content before anything is sent, and
+kept as the sending goes (`schedule/delivery.rs`). `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | Not sent yet |
+| `sending` | On its way |
+| `sent` | Received |
+| `not_sent` | The destination takes no messages |
+| `failed` | Refused, or never reached |
+| `uncertain` | Sent with no answer to say whether it arrived: the connection broke or timed out, a proxy answered 504, or the gateway stopped first |
+
+`Schedule.undelivered` names the latest run that tried to send anything if a
+destination on the current schedule is `waiting`, `failed` or `uncertain`. A run
+keeps its original targets.
+`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content to
+each `waiting` or `failed` destination, going on from the last part received,
+and answers with the run. An `uncertain` destination is sent to only by a
+request made when nothing else is left, or by one that names it:
+`{"destination": <position>}` (`SendRunAgainRequest`) sends to that destination
+alone, whatever else is outstanding. The request answers `delivery_failed` where
+a destination, or the one named, still lacks the output or may, and
+`validation_error` where nothing is left to send there.
+
+Sending ends when the gateway begins to shut down, when the agent that asked is
+stopped, and, for a run sending as its last work, when the run is over, as
+deleting its conversation makes it (`delivery::Until`). It is asked before each
+destination and each part of a Telegram message: the request already made is
+answered and recorded, and what is left stays `waiting`. Shutdown waits up to
+15 seconds for that answer (`AppState::drain_sends`).
+
+The receipts settle what a run came to where nothing else could be written. A
+run whose output every destination has is `completed`, though its conversation
+was deleted or the gateway stopped before it was marked so. A run sending word
+of its own failure keeps that failure as its `error_message`, and that the
+trouble was told is recorded in the same write as the receipt. A run that failed only because its
+output could not be sent becomes `completed` once all of it has arrived. The
+`schedule` tool's `list` answers with `linked_chats`, each with a `target` that
+can be given in `routing` as it stands.
+
 For a schedule's HTTP request, set `routing.deliver_to_origin: false`
 when supplying a routing object. `DeliveryRoutingRequest` defaults it to
 `true`; schedules have no origin, so target resolution otherwise fails
@@ -1724,20 +2366,36 @@ the field is omitted.
 
 When a schedule run produces no output delivery, the channel gateway
 records a no-delivery entry (`channel_gateway::record_no_delivery`) with target `{"kind": "no_delivery"}`, status
-`"not_delivered"`, and the reason as the error field. Four outcomes
+`"not_delivered"`, and the reason as the error field. These outcomes
 produce this record:
 
 | Outcome | Run state | Reason recorded |
 |---|---|---|
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
+| Script skip | `skipped` (`skip_reason: script`) | "the schedule's script found nothing to do" |
+| The script or the agent wrote nothing to send | `completed_empty` | "the run wrote nothing to send" |
+| Script stopped | `stopped` | Who or what stopped it |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 | Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
 
 `SkipReason` (`swage-protocol::client::schedule`) is the enum behind the
-first two. A run that fails after delivery has already been attempted does
+first three. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
 controls this (`schedule.rs`).
+
+### What a chat is sent
+
+A message from a channel runs as a turn of its own or, where the session is
+busy, waits in its queue. Either way the chat is sent what that turn came to,
+read from the turn itself (`channel_gateway/reply.rs`, `Reply::of`): its reply,
+or word that no answer came, with the reason where one is known that means
+something outside Swage. The delivery is recorded under that turn. A queued
+message refused on admission is told of under its own turn, while the rest of
+its batch is answered. A turn whose delegated work goes on after a restart
+sends nothing: the turn that takes up the results answers.
+`ChannelInboundResponse.answered` tells the development routes' caller whether
+`response` is the agent's answer.
 
 ## Devices
 
@@ -2018,7 +2676,11 @@ A `--host` or `--port` given then still applies; one left out is read again from
 `service.json` (`swage gateway set-defaults`), so a value saved since applies.
 A gateway set to port `0` listens again on the port it had, unless something
 else has taken it.
-A stop asked for meanwhile is a stop.
+A stop asked for meanwhile is a stop. When an agent called `restart_gateway`,
+that turn completes cleanly without a fault during shutdown (other running
+turns are interrupted as usual), and once the fresh gateway starts it posts
+one confirmation line ("Swage restarted and is running.") to that
+conversation's thread from `restart-notice.json` and removes the file.
 
 ## Recovery exports
 
@@ -2075,6 +2737,8 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
+| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
@@ -2134,7 +2798,17 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
-A name the gateway does not recognise is ignored. A `subscribe` frame
+`view=<uuid>` in the same query names the view the socket belongs to, the
+same on each socket that view opens. `GET /api/conversations/<id>` answers
+with the name of the view holding the conversation's socket (`view`) and
+with the `client_id` of each `send_message` the gateway has read and not yet
+recorded, queued or refused (`arriving`). Both are read before the messages
+and the queue. Both this route and `GET /api/threads/<id>` read the
+thread's messages, turn states and session queue in one snapshot. A branch
+uses the queue read with its own messages, so a Stop returning a message to
+the queue between requests cannot make it look missing.
+
+A channel name the gateway does not recognise is ignored. A `subscribe` frame
 (`{"type":"subscribe","channels":["tools"]}`) adds channels to an open
 socket and is acknowledged with `subscribed`, whose `channels` array lists
 the recognised names from the request. It carries only what is sent after
@@ -2151,6 +2825,17 @@ a view it has not heard from for one interval less than the silence limit,
 which releases the conversation to another view. The answer does not count
 as activity in the conversation.
 
+Every turn's frames reach the sockets attached to its conversation, whatever
+started it: a person, an HTTP submission, a schedule, a channel, a memory
+pass, a workflow or a delegating agent. The coordinator
+(`turn.rs`, `coordinate_turn`) opens each turn it runs on the conversation
+through `turn_queue::deliver_turn_to_session`, and a delegated child's turn is
+opened by `turn/delegation.rs`, `track_delegated_session`; nothing that starts a
+turn has to ask for it. Something that also reads a turn's frames for itself,
+as a workflow does to decide whether another model may be tried, passes a
+`TurnEventReader`. The frames of a turn nobody watches are kept only for the
+replay below, and dropped when the turn ends.
+
 Where a turn is running when the socket attaches, the gateway then sends
 that turn from its start: `turn_replay_started`, the turn's frames in the
 order they were sent — with each run of `token` or `reasoning` frames
@@ -2158,7 +2843,13 @@ coalesced separately, and oversized tool arguments or results replaced by a shor
 notice if the turn's retained tool payloads exceed the replay budget (the
 full values remain in the record) — then `turn_replay_ended`. Build the
 replay separately, replace the running output when the replay ends and
-read subsequent frames as live. A turn's
+read subsequent frames as live. In a replay, the frames that begin something —
+`turn_started`, `queue_drained`, `tool_preparing`, and `context_compaction` with
+`active: true` — carry `began_ms_ago`, how many milliseconds ago it began, so
+count a wait from then. The web UI times "Preparing reply" from the start of
+the turn, and "Preparing" a tool or "Summarising conversation history" from the
+start of that. A second window, whose socket is refused while the first holds
+the conversation, counts from when the turn's request was recorded. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
 `output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`
@@ -2214,7 +2905,10 @@ conversation's model is switched off — neither starts a turn nor joins the
 queue, and nothing of it is recorded. The gateway answers that socket with
 `message_refused` (`client_id` as the frame carried it, `code`
 `request_failed`, `message` saying why); a running turn carries on. Give
-the message's text and attachments back to the composer. A send that has
+the message's text and attachments back to the composer. The same frame
+follows for a message that was queued and that a plugin then vetoed as its
+turn began, so keep a queued message's text and attachments until its turn
+answers. A send that has
 its turn and then fails ends that turn's frames with `turn_failed` or a
 turn-ending `error`, on the turn's own stream.
 
@@ -2257,7 +2951,8 @@ message ID. A request that turn refuses ends it `failed`, with
 - Refused at admission, or blocked by an inbound hook from the gateway's
   hook registry (`InboundRefusal::Refused`, which also covers attachments the
   turn's provider does not accept): the message is
-  kept on the failed turn, and `request_recorded` carries it; read it from
+  kept on the failed turn with its attachments, out of the model's history,
+  and `request_recorded` carries it; read it from
   the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
   (`ConversationThreadDetail`). `GET /api/conversations/<id>`
   (`ConversationDetail.messages`) reads the root thread alone, so it does
@@ -2265,7 +2960,9 @@ message ID. A request that turn refuses ends it `failed`, with
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept stands for it on the failed turn.
+  the request was refused and not kept stands for it on the failed turn. For
+  each one sent with a `client_id`, `message_refused` follows on the
+  conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
 deleted, polls as `state: "discarded"` with `failure_message` saying how.
@@ -2499,7 +3196,11 @@ one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required
-step failed. `step_failure_notices` carries reasons
+step failed. For a key or connection failure or a call stopped by a
+wrapper, the live `turn_failed` event and that message also carry
+`provider_failure`. Its `cause`, `model` and optional `provider_id` give
+the heading and link to provider settings independently of the full
+diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
@@ -2584,14 +3285,14 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     `step_message_value` names a tool result without its `id`, a
     `supplied_reasoning` that is not a string, and text that keeps
     `reasoning` beside `supplied_reasoning`. It runs every round, after the `context_program`
-    after steps. On Codex and an installed program's turn it runs once per
+    after steps. On an installed program's turn it runs once per
     turn, over the context the program is handed. A failed or refused step leaves the messages unchanged.
   - `model_call`, after: receives each round's `ModelReply`
     `{text, tool_calls, finish_reason}` and returns the reply the turn
     keeps and the calls that run, under the session's grants and
     approvals. Call IDs must be non-empty and unique, and
     `finish_reason` must not change. The round's text is held until the
-    steps return. On Codex and an installed program's turn the reply
+    steps return. On an installed program's turn the reply
     carries no calls in or out. A failed
     or refused step leaves the reply unchanged.
   - `curator`, before: receives `CuratorInput` `{brief}` and returns the
@@ -2914,6 +3615,7 @@ call raises `swage.ToolError`, whose `result` holds any returned data.
 | `browser_navigate` | Open a URL. |
 | `browser_snapshot` | Inspect the current page. |
 | `browser_act` | Click, type, select or scroll on the current page. |
+| `browser_hand_over` | Ask the person to use the current page themselves, for the `reason` given, and wait until they hand it back. |
 
 Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
 snapshot's `ref` to click an element, type `text` into a field or choose
@@ -2923,7 +3625,128 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
-Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
+A page showing a JavaScript dialog (`alert`, `confirm`, `prompt` or the
+`beforeunload` question) answers nothing else until the dialog is answered, so
+the call that met it returns at once with the dialog as its snapshot: an
+`alertdialog` with the dialog's message, a `button` for each answer and, for a
+`prompt`, a `textbox`, each with a `ref`. `click` and `type` on those refs
+answer it, with the effect and the approval those actions always have; `submit`
+on the `textbox` accepts. The result is the page after the answer, or its next
+dialog. Until then `browser_navigate` and any other action are refused before
+they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
+gives it to the person with the page. An address opened from a page that asks
+whether to be left opens once its `Leave` is clicked. The call's audit event
+holds the dialog under `message_box`. The address shown with a dialog is
+the document's own. An empty window or inline frame with an inherited
+site names that site. A window's document requests go through the opener's
+site decision in `watch_browser`. Showing or answering a dialog requires
+a fresh check of its site and is refused if the site is unknown.
+`browser/message_box.rs` listens for the
+dialogs of every page and of the windows it opens, for the agent and the
+person alike (`MessageBoxes`): a window's dialog holds up its opener too. A
+dialog is told of once, as it opens, so each window is held before anything in
+it runs until it is listened to (`DevToolsPipe::hold_windows`,
+`ListenedPages::listen_to_windows`). A window that cannot reach its opener
+(`noopener`, as a `target="_blank"` link opens) starts no renderer while it is
+held, so it is not held; a dialog it shows as its document first loads can go
+unheard, and holds up nothing but that window.
+
+`browser_hand_over` raises a `sign_in` question on every preset, and where
+permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
+a snapshot of the page once the person hands it back. It is refused, with
+nobody asked, in an unattended turn and where the session has no website
+open. While the person has a session's page, because of this or because they
+took it unasked, every browser call of that session is refused before it
+runs (`Slot::with_person` in `browser/session_pages.rs`).
+
+#### Pages the person uses
+
+`browser/person.rs` gives the person a page through the client API, which no
+agent's tool reaches (`GET` and `POST /api/browser-pages`,
+`GET /api/browser-pages/{id}/view`, `POST /api/browser-pages/{id}/input` and
+`/close`; wire types in `swage-protocol`'s `client/browser_page.rs`):
+
+- Opening with a `session_id` takes that session's page as it stands, or
+  opens `address` where it has none. Without one the page belongs to no
+  session. A page already taken is the same page again, so it can be carried
+  on from another device.
+- A view holds a picture and the page's parts, read by a script in an
+  isolated world of the document (`person/read_parts.js`). `view?seen=<stamp>`
+  waits up to 20 seconds for a view with another stamp. Frames of other
+  origins and closed shadow roots are in the picture alone (`parts_missing`).
+- Inputs are pointer, wheel, key and text events, or act on a part by its
+  `reference`. `text` with `into` gives that field the cursor where it has
+  lost it and checks it before each stroke. Both `text` and `fill` follow
+  the cursor to the next box of a recognised code. The first input that cannot be done ends
+  the request, and the response tells how far it got: `done` inputs, `typed`
+  characters of the `text` after them, and `stopped`, the reason in words for
+  the person. A window the page opens is shown in its place. A JavaScript
+  dialog of the page or of any of its windows takes the place of the view's
+  picture and parts, and `answer_dialog` names it by its `id`.
+- The person may open any `http` or `https` address except the gateway's own.
+  Handing a page back gives its host to the session (`BrowserHost::give_site`):
+  every later call of that session's opens it unasked, on every preset and
+  after a change of preset, until the gateway restarts or an answer about the
+  host is forgotten. The address checks still apply, so a private address is
+  refused unless `allow_hosts` names it.
+- Closing with `finished` hands a session's page back and allows the waiting
+  `sign_in` question; with a window of the page's open or a dialog showing it
+  is refused (`validation_error`) and the page stays the person's. Where
+  handover fails after that, the question is allowed but the page closes
+  and the tool reports that the person finished without a readable page. Closing
+  without it closes the page and refuses the question. A page not viewed for
+  30 minutes is closed, and the question expires. No other answer allows the
+  question: `approved` on it is refused by every route
+  (`approval_scope::decide_approval`).
+- The timer of a `sign_in` question stands still while the person has the
+  page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
+  `timeout_at` is null meanwhile. It runs on if the browser stops.
+- What the agent is kept from is decided by the field typed in
+  (`person/field_kind.js`), asked before and after the typing, in Swage's
+  isolated world of the document, which the page's scripts can neither see nor
+  answer for. That world remembers a field once kept, so it stays kept whatever
+  the page makes of it. Kept: a password field, one that was one earlier or
+  that hides its text, `autocomplete` of `one-time-code`, `current-password`
+  or `new-password`, a field for digits (by `type`, `inputmode` or a `pattern`
+  that takes nothing else) or one character with no `autocomplete` purpose, a
+  JavaScript prompt, and anywhere a script cannot find the field, as in a
+  frame of another origin. Everything else is read as the page shows it.
+- What is kept is held in memory only: each run of keys, and what the field
+  held whenever the person left off typing in it
+  (`PersonPage::leave_off_typing`), since a correction makes the value none of
+  the runs. A code spread over single-character fields is held as those fields
+  have it together, worked out before each character is typed, since the last
+  may take the page away (`CursorField::boxes`). When the page is handed back,
+  strings of four characters or more join `SiteGate::typed_secrets`. Fields of
+  those kinds left filled are masked by element, and no screenshot is taken
+  while one is on the page (`PageSession::kept_fields`). A field restored
+  later, even in another document, is masked where it is of those kinds
+  and holds what was typed (`keep_fields_drawn_again`).
+- No screenshot is taken for as long as the page is open
+  (`PageSession::no_pictures`) once a kept value went into a frame or a
+  JavaScript prompt, is shorter than four characters, or went into fields that
+  take fewer or a recognised group of code boxes. A frame that cannot be
+  read keeps a screenshot back only on the document that was handed back.
+  After a secret the agent had entered, this applies on every later one too
+  (`SiteGate::entered_secret`).
+- What the page does to a value itself is not followed: cut, spaced, recased or
+  copied to an unmarked field and corrected there, it is read. The person is
+  told so beside the button that hands the page back.
+- The inputs themselves are neither recorded nor logged: the debug output of
+  these requests names their kind alone, and the log filter caps the
+  browser's transport libraries at `info`, below the level at which they
+  write messages (`startup.rs::build_log_filter`). What was typed and is not
+  kept from the agent is recorded where the agent then reads it, in the
+  tool's result and the full snapshot's file, as any page's text is.
+- `browser_page_taken` and `browser_page_returned` audit events (entity kind
+  `browser_page`) record the site's origin, whether it was finished, handed
+  back or left unused, and how long it was open.
+
+Chromium starts with `--restore-last-session`, which keeps cookies that name
+no end date across a restart; the saved tabs themselves are deleted first
+(`forget_open_tabs`), so none reopens.
+
+Each browser tool returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided
 (`truncate_snapshot` in `browser/render.rs`):
 
@@ -2969,7 +3792,7 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
+| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Workers are summarised unless the request names both `run_id` and `worker_id` from `workers[].id`, which selects one full worker entry. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -2977,14 +3800,14 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 |---|---|
 | `surface_read` | `surface.rs` — the calling session's surfaces |
 | `surface_write` | `surface.rs` — create, write, annotate, or save to the library |
-| `surface_library` | `surface.rs` — the catalogue narrowed by the session's topic tags, widened on request; add an entry to the session |
+| `surface_library` | `surface.rs` — the whole catalogue, the entries carrying one of the session's topic tags first; one tag's entries on request, with a count of those left out; add an entry to the session |
 | `run_event_post` | Post an event to a workflow run. |
 
 ### Scheduling
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped` or `failed` where it never began; `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left, or sends to the one destination whose `position` is given as `destination` (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
@@ -3002,11 +3825,17 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 `turn_graph`, `secret`, `remembered_answer` and `recovery_export`: see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
+### Stored logins
+
+| Tool | Use |
+|---|---|
+| `login` | `list` the logins the turn may use or ask to, each with its standing, its `secret://` reference and no value; `ask` the person to store one, with `name`, `purpose` and optional `kind`, `username` and `site`. See [Logins](#logins). |
+
 ### Plugins
 
 | Tool | Use |
 |---|---|
-| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
+| `plugin_package` | `tool/plugin_package/` — `list` (no arguments); `install` with `source_path`; `enable`, `disable` or `remove` with `plugin`; `grant_secret` with `plugin`, `revision`, `secret_name` and `secret_id`; `revoke_secret` with the first three of those. `revision` is the one `list` gives; any other is refused. A secret to grant must be active, managed or saved by Swage in the person's store, owned by `agent`, and scoped `global` or to the plugin. Each change returns `changed`, a sentence, and all but `remove` return `plugin` as `list` shows it. Optional on `install`, `enable` and `disable`: `scope` `topic` (with `topic_id` from the topic list to target another topic; without, the session's topic), `install` (no `topic_id`; every topic that has not switched the plugin off), or, for `install` only, `none` (installs and enables nowhere new). `topic_id` with no `scope` is `scope` `topic` on that topic; `topic_id` with `install` or `none` is refused. Neither `scope` nor `topic_id`: the session's topic, or the install for a session in the general scope; `scope` `topic` without `topic_id` in the general scope is refused. A `source_path` outside the places the session may read is refused: call `file_list` on it first, which asks the person, then install. Calls `plugin::installation`, the service `/api/plugins` calls; outside the `configuration` bundle |
 
 ### Session and memory
 
@@ -3143,9 +3972,10 @@ the `images` of a process's `result` value
 seconds), which overrides `[tools].shell_timeout_secs` (default 300) for one
 call and is `tools.shell_timeout_secs` in Settings → Tools and
 `change_settings`, and an optional `needs`, the names of folders outside the
-turn's own that the command writes to ([what a run may
-use](agents-and-permissions.md#what-a-run-may-use)). A command stopped at
-such a folder it did not name carries `refused` in its result. Python exposes `swage.shell(command, timeout_secs=None)`.
+turn's own that the command writes to and of logins that wait for a yes
+([what a run may use](agents-and-permissions.md#what-a-run-may-use)). A
+command stopped at such a folder it did not name carries `refused` in its
+result. Python exposes `swage.shell(command, timeout_secs=None)`.
 Each call runs a fresh non-interactive `sh -c` in the working directory.
 
 `output` holds stdout followed by labelled stderr. On failure, check
@@ -3313,8 +4143,9 @@ and the note says the install will be refused. The tool raises no
 let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, secrets and target scope beneath an install or
-enable question. A removal's note names the plugin and what is cleared, a
+tools, hooks, placements, browser controls offered and their settings in the
+requested scope, secrets and target scope beneath an install or enable question.
+A removal's note names the plugin and what is cleared, a
 grant's the plugin and the secret; a revocation has none.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway
@@ -3481,7 +4312,7 @@ swage.provide.tool("echo", async (params, context) => {
 The top-level `variant_of` array lists the shared function locations this
 revision implements. Omit it for a package with no shared functions.
 The location names are `tools.<name>`, `providers.<name>`,
-`reply_controls.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
+`reply_controls.<name>`, `web_actions.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
 `provider_wrappers.<name>`. A session chooses independently at each location.
 
 ### Plugin process messages
@@ -3586,7 +4417,7 @@ The `request` handler receives:
 |---|---|
 | `{ action: "continue" }` | Passed on as built |
 | `{ action: "rewrite", body?, headers? }` | `body` replaces the body; each of `headers` is set. Omit `body` to change headers only |
-| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason` |
+| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason`, after who gave it |
 
 The `reply` handler receives `{ call_id, part }`:
 
@@ -3601,7 +4432,7 @@ The `reply` handler receives `{ call_id, part }`:
 |---|---|
 | `{ action: "continue" }` | The original part is passed on |
 | `{ action: "rewrite", bytes }` | `bytes` stand in the part's place; empty bytes hold back what has arrived until a later part |
-| `{ action: "veto", reason }` | No more is read and the call fails with `reason` |
+| `{ action: "veto", reason }` | No more is read and the call fails with `reason`, after who gave it |
 
 - A request passes the wrappers in placement order and its reply in reverse.
 - Parts of several calls may interleave. Keep state under `call_id` and drop it
@@ -3644,11 +4475,11 @@ attempt with no wrapper asked. `connection` holds:
 |---|---|
 | `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
 | `tls` | `null` over plain `http`; otherwise the fields below |
-| `tls.version` | `"1.2"` or `"1.3"` |
-| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` |
+| `tls.version` | `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"` |
+| `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`; `group` is `null` for an RSA key exchange or a finite field of the server's own |
 | `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
 | `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |
-| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` on TLS 1.2 |
+| `tls.exporter` | RFC 9266 `tls-exporter` (label `EXPORTER-Channel-Binding`, empty context, 32 bytes), lower-case hex; `null` before TLS 1.3 |
 
 The peer is verified against the machine's certificate store for the endpoint's
 host, with resumption off. The request leaves on that connection or not at all,
@@ -3714,22 +4545,49 @@ outcome.
   name, or the start fails; a missing one is created empty. A placement that
   differs from the last recorded one is recorded as a `configuration_change` under
   `provider_call_placement`.
-- `GET`/`PUT /api/settings/provider-wrappers` read and replace the saved list, on
-  **Settings → Providers** and through the `settings` tool. The answer has `saved`,
-  `offered` (what serving plugins declare) and `restart_required`, true while the
-  saved list differs from the one in force, as the file stands when it is asked:
-  the same answer `GET /api/settings` and `GET /api/settings/restart-required`
-  give.
-- A save may carry `replaces`, the saved list it was made from, as the page does,
-  and is answered 409 where another has been saved since. It sends
-  `settings_changed`, refuses an added wrapper that could not be met, keeps one
-  already listed whatever its state, and records a `configuration_change` under
-  `provider_call_placement` (`action` `save_provider_wrappers`).
+- `GET` and `PUT` on `/api/settings/provider-wrappers` read and replace the saved
+  list for **Settings → Providers** and the `settings` tool. Both return `saved`
+  in request order, `offered` (the revisions available to add or switch to) and
+  `restart_required`, true while the saved list differs from the one in force.
+  `GET /api/settings` and `GET /api/settings/restart-required` report the same
+  restart status.
+- Each `saved` entry includes its `evidence` sources and a `problem` if it cannot
+  run. Such a wrapper blocks provider calls while in force. A save refuses to add
+  one but allows it to stay. Leave it in place unless the person chooses to
+  change its revision or remove it.
+- A change sends `settings_changed` and records a `configuration_change` under
+  `provider_call_placement` (action `save_provider_wrappers`).
 - `GET /api/plugins` carries `provider_calls`: the file's path and each placed
   wrapper with its `problem` and `evidence` sources.
 - No file tool writes the file, under any grant or by another name. A sandbox that
   is granted the data root mounts it read-only, and refuses to start a command so
   granted while the path holds nothing it can bind.
+
+#### Saving wrappers with the `settings` tool
+
+Call `get_provider_wrappers` first. If a top-level `problem` says Swage could
+not read the file named in `file`, `saved` is `[]` even if the file contains
+wrappers. In that case, explain the problem and that saving will overwrite the
+file. Save with `replaces: []` only if the person chooses to replace it. If
+they repair the file, read it again before making the change.
+
+Send both arrays in the `body` of `save_provider_wrappers`. Each entry in
+either array has only `plugin`, `wrapper` and `revision`.
+
+- `replaces` holds every entry from `saved` in the original order, including
+  any that cannot run. Send `[]` for an empty list.
+- `wrappers` holds the complete list in the order requests should pass through
+  it. Keep unchanged entries, take new revisions from `offered` and list each
+  plugin's wrapper at most once. An empty array removes all wrappers.
+
+If the list has changed, the save is refused (HTTP 409). Read it again and
+use the fresh list for `replaces`. Build `wrappers` from that same list,
+applying only the requested change. If it conflicts with someone else's edit,
+ask the person which to keep before saving.
+
+The page also sends `replaces`. The general HTTP API makes it optional, so
+`explain` may show it as optional even though the tool requires it. A PUT
+without `replaces` over an unreadable file is refused (HTTP 409).
 
 #### Records of a wrapped call
 
@@ -3808,14 +4666,19 @@ section's dimension when declared and returns the offered model keys
 as unknown by both while it is off (`plugin/settings.rs`, `target`); its
 override is kept.
 
-A text field with `selector = "completion_model"` requires `default = ""`.
-To change the selection, send an exact offered catalogue key for a provider
-that supports plugin completions, or the empty string for the conversation
-model. For the latter, the plugin omits `model` when calling
-`swage.complete`. The tool lists the selector by field in `selectors`
-and its choices in `keys.completion_model`. If a saved key becomes unavailable,
-reads still return it. A save may keep that field's current value when
-editing other fields. Once replaced or cleared, the key must be available
+A text field's `selector` names the `SettingsCatalogue` its value is chosen
+from (see [What Settings offers as
+choices](#what-settings-offers-as-choices)) and requires `default = ""`
+(`swage-plugin/src/manifest.rs`). To change the selection, send a value the
+catalogue offers now, or the empty string for nothing chosen. For
+`completion_model` that is an offered catalogue key for a provider that
+supports plugin completions, and the empty string is the conversation model:
+the plugin omits `model` when calling `swage.complete`. The tool lists the
+selector by field in `selectors` and each used catalogue's values in `keys`
+under the catalogue's name, such as `keys.completion_model`. If a saved value
+stops being offered, reads still return it. A save may keep that field's
+current value when editing other fields (`plugin/settings.rs`,
+`validate_settings`). Once replaced or cleared, the value must be offered
 again before it can be selected.
 
 SQLite keys settings by plugin, section, dimension and catalogue key.

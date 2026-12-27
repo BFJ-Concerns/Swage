@@ -427,7 +427,14 @@ impl Tool for AgentDefinitionTool {
          definition falls back to the configuration's defaults, except where a topic's \
          definition is deleted and a global one has the same id: the global one then governs \
          that session, and stands as the starting agent wherever the deleted one was \
-         chosen. `list` returns every \
+         chosen. A schedule that ran as the deleted agent stays in place but none of its runs \
+         will start, and a global agent with the same id does not run it in a deleted topic \
+         agent's place. The answer lists each such schedule, \
+         by `id` and `message`, in `schedules_that_no_longer_run`, which is absent where there \
+         are none. Tell the person which they are: each can run again once the agent is created \
+         again where it was deleted, or can be removed and made anew for another agent with \
+         `schedule`. \
+         `list` returns every \
          definition this session's topic can see, the shipped ones included. Each row's \
          `selectable` says whether the new-session picker offers it, and `is_default` marks \
          the one new conversations in this topic start with.\n\n\
@@ -520,11 +527,11 @@ impl Tool for AgentDefinitionTool {
                     "description": "Narrows the tools sessions under this agent may call. The result intersects with what the configuration grants: it can only remove tools, never add them, and a name here that the configuration does not grant gives the agent nothing, which the result reports under `tools_without_effect`. Left out on create, the configuration's grants apply unchanged. Approval requirements cannot be set here.",
                     "properties": {
                         "allow": string_array(&format!("The tools the agent keeps: tool names, names of bundles defined in `bundles` beside this list, or `*` for the tools the configuration grants. The agent keeps a tool only where this list and the installation's {allow_rules} both reach it. A bundle defined in the installation's settings is not read here, so its name gives the agent nothing: name the tools wanted from it, or define the bundle in `bundles`.")),
-                        "deny": string_array("Tool names withheld even when allowed."),
+                        "deny": string_array("Tool names, bundles from this definition and patterns withheld even when allowed."),
                         "bundles": {
                             "type": "object",
                             "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                            "description": "Bundle name to the tool names it stands for. These are the only bundles `allow` reads; an empty object when none are defined here."
+                            "description": "Bundle name to the tool names it stands for. Only these bundles apply to `allow` and `deny`. The object is empty when none are defined here."
                         }
                     },
                     "required": ["allow", "deny", "bundles"],
@@ -754,11 +761,19 @@ impl Tool for AgentDefinitionTool {
                     service::delete_agent_definition(gateway, &id, topic_id, NAME, session_id(ctx))
                         .await
                         .map_err(map)?;
-                Ok(json!({
+                let mut answer = json!({
                     "id": change.agent_id,
                     "scope": scope_word(change.topic_id),
                     "summary": change.summary,
-                }))
+                });
+                if !change.schedules_without_agent.is_empty() {
+                    answer["schedules_that_no_longer_run"] = change
+                        .schedules_without_agent
+                        .iter()
+                        .map(|schedule| json!({ "id": schedule.id, "message": schedule.message }))
+                        .collect();
+                }
+                Ok(answer)
             }
             other => Err(invalid(format!(
                 "unknown action '{other}'; use one of {}",
@@ -831,9 +846,11 @@ mod tests {
                 default_effort: None,
                 capabilities: ModelCapabilitiesConfig::default(),
                 listed: Default::default(),
+                checked: Default::default(),
                 missing_from_listing: false,
                 offered: true,
                 from_listing: false,
+                served_api: None,
             },
         );
         let provider = Arc::new(MockProvider::new(vec![]));

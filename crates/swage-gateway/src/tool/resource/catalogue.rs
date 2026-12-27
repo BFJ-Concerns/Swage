@@ -1,12 +1,13 @@
 //! Which resource each route belongs to.
 //!
-//! Every manifest route that changes something is in exactly one of four
+//! Every manifest route that changes something is in exactly one of five
 //! places, and the tests here hold the manifest to that: a resource in
 //! [`RESOURCES`], whose tool offers it to an allowed agent;
 //! [`SERVED_BY_A_SIBLING`], where a sibling route in a resource makes the
-//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`], with
-//! the reason; or [`WITHOUT_A_RESOURCE`]. None is kept from agents: what an
-//! agent may not decide for itself waits for the person's yes.
+//! same change in a shape an agent can call; [`NOT_A_PERSONS_CHANGE`] or
+//! [`THE_PERSONS_ALONE`], each with the reason; or [`WITHOUT_A_RESOURCE`].
+//! What an agent may not decide for itself waits for the person's yes, so
+//! none is kept from agents but what is itself the person's answer.
 //! A route added to the manifest therefore cannot be left out unnoticed.
 
 use super::ResourceRoutes;
@@ -39,11 +40,56 @@ const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_setting
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
 #[cfg(test)]
-const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
-    "pair_client",
-    "A client on another machine redeems a pairing code for its own token. \
-     The code is the person's to issue, with `issue_pairing_code`.",
-)];
+const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
+    (
+        "preview_plugin_controls",
+        "Reading a package for the install form changes nothing.",
+    ),
+    (
+        "select_web_actions",
+        "A page records the session's configured choices when it loads its controls. \
+         No action is invoked and the page supplies no choices.",
+    ),
+    (
+        "pair_client",
+        "A client on another machine redeems a pairing code for its own token. \
+         The code is the person's to issue, with `issue_pairing_code`.",
+    ),
+];
+
+/// What the person says or does in answer to an agent, which no agent does
+/// for them, each with why. None is owed a resource, and none may be reached
+/// through a tool written by hand either.
+#[cfg(test)]
+const THE_PERSONS_ALONE: &[(&str, &str)] = &[
+    (
+        "store_requested_login",
+        "The person enters the login in a box of Swage's own so that no model has it. \
+         An agent with the value in hand stores it with `create_secret`.",
+    ),
+    (
+        "allow_stored_login",
+        "Which agents may use a login is the person's to say, and this opens one to an agent \
+         that asked for it.",
+    ),
+    (
+        "decline_login_request",
+        "It is the person's answer to an agent that asked them for a login.",
+    ),
+    (
+        "open_browser_page",
+        "The person takes the browser to do what is theirs alone, such as signing in. \
+         An agent has its own browser tools.",
+    ),
+    (
+        "use_browser_page",
+        "What the person does on a page they have taken, whose agent sees nothing of it.",
+    ),
+    (
+        "close_browser_page",
+        "Only the person using a page can say that they are done with it.",
+    ),
+];
 
 /// Changing routes no resource here calls. A person can make each of these
 /// changes, so each is owed a resource. Some are open to an agent through a
@@ -106,6 +152,12 @@ mod tests {
                 .or_default()
                 .push("NOT_A_PERSONS_CHANGE");
         }
+        for (operation, _) in THE_PERSONS_ALONE {
+            placed
+                .entry(operation)
+                .or_default()
+                .push("THE_PERSONS_ALONE");
+        }
         for operation in WITHOUT_A_RESOURCE {
             placed
                 .entry(operation)
@@ -150,7 +202,8 @@ mod tests {
             assert!(
                 placed.contains_key(route.operation_id),
                 "{} changes something and is in no resource: add it to the resource whose \
-                 screen calls it, or say in NOT_A_PERSONS_CHANGE why no person makes this change",
+                 screen calls it, say in NOT_A_PERSONS_CHANGE why no person makes this change, or in \
+                 THE_PERSONS_ALONE why no agent makes it for them",
                 route.operation_id
             );
         }

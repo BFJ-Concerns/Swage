@@ -266,6 +266,18 @@ pub struct ConversationSummary {
     pub latest_turn_state: Option<TurnState>,
 }
 
+/// The model a helper keeps until a message explicitly chooses one from
+/// its own catalogue. Its key may mean something else in that catalogue.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct InheritedModel {
+    pub key: String,
+    pub name: String,
+    pub effort_choices: super::settings::EffortChoices,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationDetail {
@@ -280,6 +292,8 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<InheritedModel>,
     /// A previous release's model choice that could not be matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmatched_model_choice: Option<String>,
@@ -295,12 +309,28 @@ pub struct ConversationDetail {
     /// The thread the conversation started on. `messages` are its messages;
     /// a branch's messages are read from `GET /api/threads/{id}`.
     pub root_thread_id: Uuid,
+    /// The thread with the most recent activity, among the root and the
+    /// branches not abandoned: where a view that was told no thread opens
+    /// the conversation. It is the root where nothing newer was said, made
+    /// or run on a branch.
+    pub most_recent_thread_id: Uuid,
     pub messages: Vec<MessageView>,
     /// Messages accepted while a turn was running, waiting in arrival order
     /// to be the next turn's input. Empty when nothing waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub queued: Vec<QueuedMessageView>,
+    /// The client ids of messages sent on a socket that the gateway had read
+    /// and not finished taking in as this was read: one that neither
+    /// `messages` nor `queued` shows yet may still come to be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub arriving: Vec<Uuid>,
+    /// The view that held the conversation's socket as this was read, by the
+    /// name it gave itself. What it has sent may not have been read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub view: Option<Uuid>,
 }
 
 /// A message held behind a running turn: not yet a message of the
@@ -363,6 +393,10 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
+    /// The session queue at the same instant as this thread's messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub queued: Vec<QueuedMessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<ConversationBranchResponse>,
 }
@@ -500,9 +534,33 @@ impl std::str::FromStr for MessageOrigin {
     }
 }
 
+/// The cause to show in the conversation and the route to open in
+/// Settings. The full diagnostic remains in the failure message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderFailure {
+    pub provider_id: Option<String>,
+    pub model: String,
+    pub cause: String,
+}
+
+impl ProviderFailure {
+    /// Apply the same masking as the full diagnostic to each displayed field.
+    pub fn mask(&mut self, mut mask: impl FnMut(&mut String)) {
+        if let Some(id) = &mut self.provider_id {
+            mask(id);
+        }
+        mask(&mut self.model);
+        mask(&mut self.cause);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The run a workflow notice links to, even if its starting call never returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     /// The message's own identity — what a branch is taken from.
     pub id: Uuid,
     /// The recorded message number within its thread.
@@ -538,6 +596,8 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub failure_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<ProviderFailure>,
     /// The reasons of failed steps whose caller asked for them to be
     /// reported. Each site falls back as it does for any failure; where that
     /// fallback is to fail, the turn fails too.

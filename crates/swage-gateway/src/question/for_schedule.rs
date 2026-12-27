@@ -14,7 +14,7 @@ use swage_core::GatewayError;
 use swage_protocol::client::question::{
     QuestionOwner, QuestionPlace, QuestionSubject, RememberedFor,
 };
-use swage_protocol::client::resource::{Resource, Standing};
+use swage_protocol::client::resource::{Resource, ResourceItem, Standing};
 use swage_protocol::client::schedule::SessionPolicy;
 use swage_storage::{ApprovalRequest, MessageOrigin, NewApprovalRequest, Schedule};
 use swage_tool::run_access::RunAccess;
@@ -106,9 +106,17 @@ pub(crate) async fn ask(
         return Ok(Vec::new());
     }
     let remembered = state.storage.remembered_answers(place.clone()).await?;
+    let logins = state.secret_manager.usable_logins().await?;
     let mut waits: Vec<Resource> = Vec::new();
     for named in needs {
-        let needed = crate::turn::access::placed(named);
+        // A login is known by its id: the name is only how the call says it.
+        let needed = match &named.item {
+            ResourceItem::Login { name, .. } => match crate::login::named(&logins, name) {
+                Ok(login) => crate::login::resource(login),
+                Err(_) => continue,
+            },
+            _ => crate::turn::access::placed(named),
+        };
         let subject = QuestionSubject::for_resource(&needed);
         if access.standing(&needed) == Standing::MustAsk
             && !remembered
@@ -120,7 +128,7 @@ pub(crate) async fn ask(
         }
     }
     let asker = Asker {
-        conversation: waiting::conversation_of(state, session_id).await?,
+        conversation: crate::resumption::conversation_of(state, session_id).await?,
         agent_id: agent_id.to_owned(),
         call: (Some(call.0), Some(call.1)),
         place: QuestionPlace {
@@ -342,14 +350,19 @@ async fn runs_as(
         topic_id: (!topic.is_general).then_some(topic.id),
         schedule_id: Some(schedule.id),
         task_id: None,
-        agent_id: Some(agent_id),
+        agent_id: Some(agent_id.clone()),
         turn_id: None,
     };
-    let access = RunAccess {
+    let mut access = RunAccess {
         preset,
         asks: crate::turn::access::waits_for_a_yes(state, &config),
         ..RunAccess::default()
     };
+    crate::login::add_to(
+        &mut access,
+        &state.secret_manager.usable_logins().await?,
+        &agent_id,
+    );
     Ok(RunsAs {
         place,
         access,
@@ -382,7 +395,7 @@ pub(crate) async fn say_kept(
     if allowed.is_empty() {
         return Ok(());
     }
-    let conversation = waiting::conversation_of(state, session_id).await?;
+    let conversation = crate::resumption::conversation_of(state, session_id).await?;
     let Some(session) = state.storage.get_session(conversation).await? else {
         return Ok(());
     };

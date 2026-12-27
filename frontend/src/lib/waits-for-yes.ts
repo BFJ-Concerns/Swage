@@ -1,7 +1,7 @@
 // The list of what waits for the person's yes, in words. Each entry is a name:
-// `private` for the private places together, `administrator`, `unconfined`, or
-// a login by its name, such as `login:Bank` (`swage-protocol`,
-// client/resource.rs).
+// `private` for the private places together, `administrator` or `unconfined`
+// (`swage-protocol`, client/resource.rs). A login's own mark says whether it
+// waits.
 
 import { capitalised, resourceWords } from "./question-words";
 import type { PermissionPreset } from "./protocol/PermissionPreset";
@@ -13,9 +13,7 @@ export const PRIVATE_PLACES = "private";
 export const ALWAYS_WAITS = "Change how freely an agent runs, or this list";
 
 function itemOf(entry: string): ResourceItem | null {
-  if (entry === "administrator" || entry === "unconfined") return { kind: entry };
-  const name = /^login:(.*\S.*)$/su.exec(entry)?.[1];
-  return name ? { kind: "login", name } : null;
+  return entry === "administrator" || entry === "unconfined" ? { kind: entry } : null;
 }
 
 /** What an agent does that waits for the yes `entry` asks for. */
@@ -30,11 +28,6 @@ export function waitsUnder(preset: PermissionPreset, entries: string[]): string[
   const passesTheList = preset === "unrestricted" || preset === "read_only";
   return [ALWAYS_WAITS, ...(passesTheList ? [] : entries.map(waitsWords))];
 }
-
-/** The entries that name one thing the person writes in. */
-export const NAMED_KINDS = [
-  { kind: "login", label: "A login", placeholder: "Its name, such as Bank" },
-] as const;
 
 /** The entries that stand for one thing and need no name. */
 export const FIXED_ENTRIES = ["administrator", "unconfined", PRIVATE_PLACES] as const;

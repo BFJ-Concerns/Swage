@@ -6,8 +6,8 @@ import type { ReplyControlOutcome } from "../protocol/ReplyControlOutcome";
 import * as generated from "../protocol/client";
 
 /** The installed plugins with what each provides and where it is enabled. */
-export async function listPlugins(): Promise<PluginSummary[]> {
-  const response = await generated.listPlugins();
+export async function listPlugins(topicId?: string | null): Promise<PluginSummary[]> {
+  const response = await generated.listPlugins(topicId);
   return response.plugins;
 }
 

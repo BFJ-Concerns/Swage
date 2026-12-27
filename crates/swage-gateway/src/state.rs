@@ -34,6 +34,17 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// The conversation turn that asked the gateway to restart, recorded so
+/// shutdown completes that turn cleanly and startup announces that Swage is
+/// back on its thread.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RestartRequester {
+    pub(crate) session_id: Uuid,
+    pub(crate) thread_id: Uuid,
+    pub(crate) turn_id: Uuid,
+    pub(crate) agent_id: String,
+}
+
 /// Endpoint limits shared by turn-specific adapters until the live provider
 /// is replaced. In-flight adapters retain the old connection's generation.
 #[derive(Default)]
@@ -58,12 +69,14 @@ impl RouteOutputLimits {
 
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
+    pub(crate) login_marks: Arc<std::sync::OnceLock<u32>>,
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
 }
 
 impl From<oneshot::Sender<ApprovalDecision>> for ApprovalWaiter {
     fn from(sender: oneshot::Sender<ApprovalDecision>) -> Self {
         Self {
+            login_marks: Arc::default(),
             sender: Some(sender),
         }
     }
@@ -138,6 +151,9 @@ const REPLAY_TRUNCATED_NOTICE: &str =
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
+    /// When each of `frames` was kept, in step with them: what began is sent
+    /// again saying how long ago it did.
+    kept_at: Vec<std::time::Instant>,
     // Only unfinished calls have previews. Keep a prefix for a view which
     // expands part-way through the call, never the history of its deltas.
     argument_previews: HashMap<u32, String>,
@@ -154,10 +170,20 @@ impl RunningTurn {
         Self {
             turn_id,
             frames: Vec::new(),
+            kept_at: Vec::new(),
             argument_previews: HashMap::new(),
             retained_tool_bytes: 0,
             max_tool_bytes,
         }
+    }
+
+    /// The turn's frames as a view attached now is sent them, in the order
+    /// kept.
+    fn replay(&self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.frames
+            .iter()
+            .zip(&self.kept_at)
+            .map(|(frame, kept_at)| replayed(frame, kept_at.elapsed()))
     }
 
     fn previews(&self) -> impl Iterator<Item = ServerEvent> + '_ {
@@ -229,6 +255,7 @@ impl RunningTurn {
             self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
         self.frames.push(kept_event);
+        self.kept_at.push(std::time::Instant::now());
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -245,6 +272,25 @@ impl RunningTurn {
             _ => false,
         }
     }
+}
+
+/// `frame` as it is sent again, `kept_for` after it was first sent: as it
+/// was, but that a beginning says how long ago it was, since a view reading
+/// the frame now would otherwise count from the moment it attached.
+fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
+    let mut frame = frame.clone();
+    if let ServerEvent::TurnStarted { began_ms_ago, .. }
+    | ServerEvent::QueueDrained { began_ms_ago, .. }
+    | ServerEvent::ToolPreparing { began_ms_ago, .. }
+    | ServerEvent::ToolStart { began_ms_ago, .. }
+    | ServerEvent::ContextCompaction {
+        active: true,
+        began_ms_ago,
+    } = &mut frame
+    {
+        *began_ms_ago = Some(u64::try_from(kept_for.as_millis()).unwrap_or(u64::MAX));
+    }
+    frame
 }
 
 fn estimate_json_bytes(value: &serde_json::Value) -> usize {
@@ -368,6 +414,9 @@ pub struct GatewayState {
     provider_key_changes: Arc<std::sync::atomic::AtomicU64>,
     /// The order in which providers' model listings were asked for.
     pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
+    /// The checks of what each model does on its provider, waiting and
+    /// under way.
+    pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -393,8 +442,10 @@ pub struct GatewayState {
 
     /// The scripts schedules are running, to stop one by its schedule.
     pub(crate) running_scripts: crate::schedule::RunningScripts,
+    /// Runs whose output is being sent again, shared by the page and tools.
+    pub(crate) sending_runs: Arc<Mutex<HashSet<Uuid>>>,
     /// Makes each session's effort changes one at a time.
-    pub(crate) effort_changes: Arc<crate::conversation_effort::EffortChanges>,
+    pub(crate) effort_changes: Arc<crate::one_at_a_time::OneAtATime<Uuid>>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
         Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
@@ -409,6 +460,8 @@ pub struct GatewayState {
     pub active_workflow_workers: Arc<Mutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
     /// The conversations a view's socket holds, one view each.
     pub view_holds: crate::websocket::ViewHolds,
+    /// The messages read off a view's socket that no conversation shows yet.
+    pub arrivals: crate::websocket::Arrivals,
     /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
     /// How often a view's socket is sent a heartbeat and how long it may
@@ -452,11 +505,19 @@ pub struct GatewayState {
     /// wakes their tokens: each turn it cuts off then records itself
     /// interrupted, with this reason, in the same write as its partial reply.
     pub(crate) turn_interruption: Arc<std::sync::OnceLock<String>>,
+    /// The turn that asked for a gateway restart, set before shutdown stops
+    /// turns so that turn completes cleanly rather than ending interrupted.
+    pub(crate) restart_completing_turn: Arc<std::sync::OnceLock<Uuid>>,
 
     /// Record writes a stopped turn leaves running on their own once the
     /// work that started them was dropped; shutdown waits for them, so the
     /// record of what a stopped turn did is not lost at exit.
     pub(crate) record_writes: tokio_util::task::TaskTracker,
+
+    /// Work that ends by sending something out of Swage: a chat's reply, a
+    /// schedule's output. Shutdown waits a while for it, so what a stopped
+    /// turn has to say, and what a destination answered, is not lost at exit.
+    pub(crate) sends: tokio_util::task::TaskTracker,
 
     /// Workspace operations that finish after a dropped HTTP request.
     pub(crate) workspace_changes: tokio_util::task::TaskTracker,
@@ -506,6 +567,8 @@ pub struct GatewayState {
     pub pairing_codes: Arc<AsyncMutex<HashMap<String, PairingCodeRecord>>>,
     /// Canonical secret-management and resolution surface.
     pub secret_manager: Arc<SecretManager>,
+    /// What starts the makers' programs that turns can run in.
+    pub(crate) installed_programs: Arc<crate::installed_program::process::Installed>,
     /// Configured Telegram bot client, if the channel is enabled.
     pub telegram: Option<Arc<TelegramClient>>,
     /// Recently produced recovery exports available for operator download.
@@ -519,6 +582,8 @@ pub struct GatewayState {
     pub(crate) fresh_start: Option<Arc<crate::startup::FreshStart>>,
     /// Whether the stop under way is to be followed by a fresh start.
     restart_asked: Arc<AtomicBool>,
+    /// The agent turn that requested a restart, where one did.
+    restart_requester: Arc<Mutex<Option<RestartRequester>>>,
     /// The token gate on a binding beyond loopback; open until startup reads
     /// the binding and the token (crate::access_gate).
     pub access_gate: crate::access_gate::SharedAccessGate,
@@ -558,12 +623,48 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
+/// How long shutdown waits for messages on their way out of Swage.
+const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
 }
 
+/// How the Codex App Server is started: as the Codex providers of `config`
+/// say, which all have it one way.
+pub(crate) fn codex_app_server(
+    config: &ResolvedConfig,
+    config_root: &std::path::Path,
+) -> AppServerConfig {
+    let provider = config
+        .providers
+        .entries
+        .values()
+        .find(|provider| provider.protocol == swage_config::Protocol::Codex);
+    let state_dir = provider
+        .and_then(|provider| provider.state_dir.clone())
+        .unwrap_or_else(|| config_root.join("codex"));
+    let mut server = AppServerConfig::codex(state_dir);
+    if let Some(command) = provider.and_then(|provider| provider.command.clone()) {
+        server.command = command;
+    }
+    server
+}
+
 impl AppState {
+    /// Wait for what is being sent out of Swage, no longer than one request
+    /// to a destination may take.
+    pub(crate) async fn drain_sends(&self) {
+        self.sends.close();
+        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("something was still being sent out of Swage at shutdown");
+        }
+    }
+
     /// Drain admitted workspace changes after HTTP handlers have exited.
     pub(crate) async fn drain_workspace_changes(&self) {
         self.workspace_changes.close();
@@ -664,20 +765,14 @@ impl AppState {
     ) -> Self {
         let (broadcast, _) = broadcast::channel(16);
         let tool_dispatcher = Arc::new(tool_dispatcher);
-        let codex_endpoint = config
-            .providers
-            .entries
-            .values()
-            .find(|provider| provider.protocol == swage_config::Protocol::Codex);
-        let codex_state_dir = codex_endpoint
-            .and_then(|provider| provider.state_dir.clone())
-            .or_else(|| Some(config_root.join("codex")))
-            .unwrap_or_else(|| std::path::PathBuf::from(".swage/codex"));
-        let mut codex_config = AppServerConfig::codex(codex_state_dir);
-        if let Some(command) = codex_endpoint.and_then(|provider| provider.command.clone()) {
-            codex_config.command = command;
-        }
-        let codex_supervisor = AppServerSupervisor::new(codex_config);
+        let installed_programs = Arc::new(crate::installed_program::process::Installed::new(
+            config_root.clone(),
+            storage.registered_secret_values(),
+        ));
+        let codex_supervisor = AppServerSupervisor::new(
+            codex_app_server(&config, &config_root),
+            storage.registered_secret_values(),
+        );
         let worktree_root = config_root.join(crate::worktree::WORKTREES_DIR);
         let plugins = Arc::new(crate::plugin::PluginService::new(
             storage.clone(),
@@ -717,6 +812,7 @@ impl AppState {
             keys_built: Arc::default(),
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
+            model_checks: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -731,11 +827,13 @@ impl AppState {
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             running_scripts: Default::default(),
+            sending_runs: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             view_holds: crate::websocket::ViewHolds::default(),
+            arrivals: crate::websocket::Arrivals::default(),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
             view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
@@ -746,7 +844,9 @@ impl AppState {
             queue_takes_stopped: CancellationToken::new(),
             turn_endings_sealed: CancellationToken::new(),
             turn_interruption: Default::default(),
+            restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
+            sends: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             questions_being_followed: Default::default(),
@@ -766,10 +866,12 @@ impl AppState {
             channel_drains: Arc::new(AsyncMutex::new(())),
             pairing_codes: Arc::new(AsyncMutex::new(HashMap::new())),
             secret_manager: Arc::new(SecretManager::new(storage.clone())),
+            installed_programs,
             telegram: None,
             recovery_exports: Arc::new(AsyncMutex::new(Vec::new())),
             fresh_start: None,
             restart_asked: Arc::new(AtomicBool::new(false)),
+            restart_requester: Arc::new(Mutex::new(None)),
             access_gate: Arc::new(crate::access_gate::AccessGate::open()),
             host_sandbox_finding: Arc::default(),
             page_token: Arc::new(crate::page_token::PageToken::generate()),
@@ -847,6 +949,36 @@ impl AppState {
         // Failing to send means no page is connected to be told.
         let _ = self.broadcast.send(ServerEvent::Shutdown { reason });
         self.shutdown_signal.cancel();
+    }
+
+    /// Begin a graceful restart. Connected views receive `ServerEvent::Shutdown`
+    /// once `shutdown_active_turns` finishes settling running turns, so a turn
+    /// that asked for the restart can deliver its clean completion first.
+    pub(crate) fn begin_restart(&self) {
+        self.restart_asked.store(true, Ordering::SeqCst);
+        self.shutdown_signal.cancel();
+    }
+
+    /// Record the agent turn that requested a gateway restart.
+    pub(crate) fn set_restart_requester(&self, requester: RestartRequester) {
+        let _ = self.restart_completing_turn.set(requester.turn_id);
+        *self
+            .restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(requester);
+    }
+
+    /// The agent turn that requested a gateway restart, if any.
+    pub(crate) fn restart_requester(&self) -> Option<RestartRequester> {
+        self.restart_requester
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Whether `turn_id` is the turn that requested the restart under way.
+    pub(crate) fn is_restart_completing_turn(&self, turn_id: Uuid) -> bool {
+        self.restart_completing_turn.get() == Some(&turn_id)
     }
 
     /// Whether the stop under way is to be followed by a fresh start.
@@ -938,8 +1070,8 @@ impl AppState {
         if let Some(turn) = running {
             let turn_id = turn.turn_id;
             let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
-            for frame in &turn.frames {
-                let _ = sender.send(frame.clone());
+            for frame in turn.replay() {
+                let _ = sender.send(frame);
             }
             for preview in turn.previews() {
                 let _ = sender.send(preview);
@@ -982,6 +1114,15 @@ impl AppState {
         if session.senders.is_empty() && session.running_turn.is_none() {
             listeners.remove(&session_id);
         }
+    }
+
+    /// Whether a turn is running in any session.
+    pub(crate) async fn runs_a_turn(&self) -> bool {
+        self.session_listeners
+            .lock()
+            .await
+            .values()
+            .any(|session| session.running_turn.is_some())
     }
 
     /// The turn has sent its last event: its frames are kept no longer.
@@ -1101,6 +1242,7 @@ impl AppState {
     ) {
         let previous_communication = self.active_config().runtime.communication;
         let next_communication = config.runtime.communication.clone();
+        crate::old_servers::allow_configured(&config);
         *self
             .runtime_config
             .write()
@@ -1450,6 +1592,7 @@ mod tests {
             turn.keep(&ServerEvent::ToolPreparing {
                 index,
                 tool: "file_read".into(),
+                began_ms_ago: None,
             });
         }
         for (index, piece) in [(0, "a"), (1, "b"), (0, "c")] {
@@ -1464,6 +1607,79 @@ mod tests {
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
         turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
+    }
+
+    #[test]
+    fn what_began_is_sent_again_saying_how_long_ago_it_did() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let began = [
+            ServerEvent::TurnStarted {
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                client_id: None,
+                began_ms_ago: None,
+            },
+            ServerEvent::QueueDrained {
+                session_id: Uuid::new_v4(),
+                turn_id: turn.turn_id,
+                thread_id: Uuid::new_v4(),
+                queued_ids: vec![Uuid::new_v4()],
+                began_ms_ago: None,
+            },
+            ServerEvent::ContextCompaction {
+                active: true,
+                began_ms_ago: None,
+            },
+            ServerEvent::ToolPreparing {
+                index: 0,
+                tool: "file_read".into(),
+                began_ms_ago: None,
+            },
+            ServerEvent::ToolStart {
+                call_id: "read".into(),
+                tool: "file_read".into(),
+                arguments: serde_json::json!({}),
+                parent_call_id: None,
+                summary: None,
+                began_ms_ago: None,
+            },
+        ];
+        let half_a_minute = std::time::Duration::from_secs(30);
+        for frame in &began {
+            turn.keep(frame);
+            let mut again = serde_json::to_value(replayed(frame, half_a_minute)).unwrap();
+            assert_eq!(
+                again.as_object_mut().unwrap().remove("began_ms_ago"),
+                Some(serde_json::json!(30_000))
+            );
+            assert_eq!(again, serde_json::to_value(frame).unwrap());
+        }
+        // The frame that ends the wait has no beginning to count from.
+        let ended = ServerEvent::ContextCompaction {
+            active: false,
+            began_ms_ago: None,
+        };
+        turn.keep(&ended);
+        assert_eq!(
+            serde_json::to_value(replayed(&ended, half_a_minute)).unwrap(),
+            serde_json::json!({ "type": "context_compaction", "active": false })
+        );
+        let replay: Vec<ServerEvent> = turn.replay().collect();
+        assert_eq!(replay.len(), began.len() + 1);
+        assert!(replay.iter().any(|frame| matches!(
+            frame,
+            ServerEvent::ToolStart {
+                began_ms_ago: Some(_),
+                ..
+            }
+        )));
+        assert!(matches!(
+            replay[0],
+            ServerEvent::TurnStarted {
+                began_ms_ago: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1495,6 +1711,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {

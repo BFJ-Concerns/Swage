@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,9 @@ use swage_protocol::client::channel::{
 };
 pub use swage_protocol::client::channel::{ChannelLinkListResponse, ChannelLinkResponse};
 use swage_storage::{
-    ChannelLink, GateConfig, NewChannelLink, NewSchedule, NewSession, NewThread,
-    NewWorkspaceAttachment, ScheduleCreator, ScheduleKind, ScheduleStatus, SessionPolicy,
+    ChannelLink, GateConfig, KeptUntil, LoginDetails, NewChannelLink, NewSchedule, NewSession,
+    NewThread, NewWorkspaceAttachment, ScheduleCreator, ScheduleKind, ScheduleStatus,
+    SessionPolicy,
     model::{Topic, TopicSlug},
 };
 
@@ -120,6 +121,9 @@ pub struct RecoverySecretRecord {
     pub metadata: serde_json::Value,
     pub status: String,
     pub managed_value: Option<String>,
+    /// Absent from a bundle exported before a secret had any.
+    #[serde(default)]
+    pub details: LoginDetails,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +150,10 @@ pub struct RecoveryDeviceRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryScheduleRecord {
+    /// The schedule's id where it was exported from, which a secret kept until
+    /// its last run names. Absent in a bundle exported before one could.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
     pub message: String,
     pub status: String,
     pub kind: String,
@@ -481,8 +489,20 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
             })
             .collect(),
         secrets: {
+            // One that has reached its end would come back into use where it
+            // is imported, with its conversation or schedule there anew.
+            let ended: HashSet<Uuid> = state
+                .storage
+                .ended_secrets(chrono::Utc::now())
+                .await?
+                .into_iter()
+                .map(|secret| secret.id)
+                .collect();
             let mut records = Vec::new();
-            for secret in secrets {
+            for secret in secrets
+                .into_iter()
+                .filter(|secret| !ended.contains(&secret.id))
+            {
                 let managed_value = if secret.backend_kind == "managed" {
                     state.storage.get_managed_secret_value(secret.id).await?
                 } else {
@@ -500,6 +520,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
                     metadata: secret.metadata,
                     status: secret.status,
                     managed_value,
+                    details: secret.details,
                 });
             }
             records
@@ -530,6 +551,7 @@ async fn gateway_recovery_bundle(state: &AppState) -> Result<GatewayRecoveryBund
         schedules: schedules
             .into_iter()
             .map(|schedule| RecoveryScheduleRecord {
+                id: Some(schedule.id),
                 message: schedule.message,
                 status: schedule.status.to_string(),
                 kind: schedule.kind.to_string(),
@@ -696,7 +718,27 @@ pub async fn import_gateway_recovery_bundle(
         session_map.insert(session.id, imported.id);
     }
 
+    let schedule_map: HashMap<Uuid, Uuid> = bundle
+        .schedules
+        .iter()
+        .filter_map(|schedule| Some((schedule.id?, Uuid::new_v4())))
+        .collect();
+
+    // A login whose schedule is not there has reached its end, and is removed
+    // for it. So one kept until a schedule ends is told so once the schedule
+    // is stored. Until then it ends an hour from now, so that an import that
+    // stops part-way leaves none with no end. The secrets are stored first,
+    // for a schedule already due.
+    let mut kept_for_a_schedule = Vec::new();
     for secret in bundle.secrets {
+        let details = with_imported_end(secret.details, &session_map, &schedule_map);
+        let mut stored_details = details.clone();
+        if matches!(details.kept_until, Some(KeptUntil::Schedule { .. })) {
+            stored_details.kept_until = Some(KeptUntil::Date {
+                at: chrono::Utc::now() + chrono::Duration::hours(1),
+            });
+            kept_for_a_schedule.push((secret.id, secret.name.clone(), details));
+        }
         state
             .secret_manager
             .store_secret(swage_storage::NewSecretRecord {
@@ -716,6 +758,7 @@ pub async fn import_gateway_recovery_bundle(
                 external_reference: secret.external_reference,
                 metadata: secret.metadata,
                 value: secret.managed_value,
+                details: stored_details,
             })
             .await?;
         if secret.status == "revoked" {
@@ -785,7 +828,10 @@ pub async fn import_gateway_recovery_bundle(
             },
         };
         let imported = NewSchedule {
-            id: Uuid::new_v4(),
+            id: schedule
+                .id
+                .and_then(|exported| schedule_map.get(&exported).copied())
+                .unwrap_or_else(Uuid::new_v4),
             message: schedule.message,
             status: parse_recovery_value::<ScheduleStatus>(&schedule.status)?,
             kind: parse_recovery_value::<ScheduleKind>(&schedule.kind)?,
@@ -826,8 +872,39 @@ pub async fn import_gateway_recovery_bundle(
         )
         .await?;
     }
+    for (id, name, details) in kept_for_a_schedule {
+        state
+            .storage
+            .set_secret_details(
+                id,
+                name,
+                details,
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await?;
+    }
 
     Ok(())
+}
+
+/// What is kept with an exported secret, its end named by the conversation or
+/// schedule this import makes of the one it named. One the bundle has none of
+/// was already gone, so the secret has reached its end.
+fn with_imported_end(
+    mut details: LoginDetails,
+    sessions: &HashMap<Uuid, Uuid>,
+    schedules: &HashMap<Uuid, Uuid>,
+) -> LoginDetails {
+    match &mut details.kept_until {
+        Some(KeptUntil::Conversation { session_id }) => {
+            *session_id = sessions.get(session_id).copied().unwrap_or(*session_id);
+        }
+        Some(KeptUntil::Schedule { schedule_id }) => {
+            *schedule_id = schedules.get(schedule_id).copied().unwrap_or(*schedule_id);
+        }
+        Some(KeptUntil::Date { .. }) | None => {}
+    }
+    details
 }
 
 async fn ensure_fresh_import_target(state: &AppState) -> Result<(), GatewayError> {
@@ -903,6 +980,127 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use swage_storage::{AuditStore, SqliteStorage};
+
+    /// The clean-up of ended logins can run at any moment of an import. An
+    /// import that stops at a schedule shows the store as it stood then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_kept_for_a_schedule_is_not_ended_before_the_schedule_is_imported() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        for stops_at_the_schedule in [true, false] {
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let state = AppState::for_test(
+                storage.clone(),
+                storage.clone(),
+                Arc::new(crate::test_support::MockProvider::new(vec![])),
+                Default::default(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+            );
+            let (exported, login) = (Uuid::new_v4(), Uuid::new_v4());
+            let bundle = serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "topics": [],
+                "sessions": [],
+                "secrets": [{
+                    "id": login,
+                    "name": "mail",
+                    "material_kind": "password",
+                    "owner_kind": "operator",
+                    "backend_kind": "managed",
+                    "scope_kind": "global",
+                    "scope_id": null,
+                    "external_reference": null,
+                    "metadata": {},
+                    "status": "active",
+                    "managed_value": "the-password",
+                    "details": { "kept_until": { "kind": "schedule", "schedule_id": exported } },
+                }],
+                "channel_links": [],
+                "devices": [],
+                "schedules": [{
+                    "id": exported,
+                    "message": "send the report",
+                    "status": "active",
+                    "kind": "interval",
+                    "expression": "every 5 minutes",
+                    "session_policy": {
+                        "policy": "fresh",
+                        "topic_id": stops_at_the_schedule.then(Uuid::new_v4),
+                        "agent_id": "gateway",
+                    },
+                    "creator": { "kind": "user" },
+                    "delivery_routing": {},
+                    "gate": null,
+                    "next_run_at": null,
+                    "last_run_at": null,
+                }],
+            }))
+            .unwrap();
+
+            let imported = import_gateway_recovery_bundle(&state, bundle).await;
+            assert_eq!(imported.is_err(), stops_at_the_schedule, "{imported:?}");
+            state.secret_manager.remove_ended().await.unwrap();
+            let kept = state.storage.get_secret(login).await.unwrap().unwrap();
+            let schedules = state.storage.list_schedules().await.unwrap();
+            match (kept.details.kept_until, schedules.first()) {
+                (Some(KeptUntil::Schedule { schedule_id }), Some(schedule)) => {
+                    assert_eq!(schedule_id, schedule.id);
+                }
+                // The schedule never came, and the login still ends.
+                (Some(KeptUntil::Date { .. }), None) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The gateway it is brought into has its conversation anew, and open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_that_has_ended_is_not_in_a_recovery_bundle() {
+        let _env = crate::secret::tests::with_secret_env().await;
+        let (state, session_id) = crate::test_support::make_state_with_session(Vec::new()).await;
+        let store = async |name: &str, kept_until| {
+            state
+                .secret_manager
+                .store_secret(swage_storage::NewSecretRecord {
+                    id: Uuid::new_v4(),
+                    name: name.into(),
+                    material_kind: "password".into(),
+                    owner_kind: "operator".into(),
+                    backend_kind: "managed".into(),
+                    scope_kind: "global".into(),
+                    scope_id: None,
+                    external_reference: None,
+                    metadata: serde_json::json!({}),
+                    value: Some("the-password".into()),
+                    details: LoginDetails {
+                        kept_until,
+                        ..LoginDetails::default()
+                    },
+                })
+                .await
+                .unwrap();
+        };
+        store("always", None).await;
+        store("mail", Some(KeptUntil::Conversation { session_id })).await;
+        let exported = async || {
+            let mut names = gateway_recovery_bundle(&state)
+                .await
+                .unwrap()
+                .secrets
+                .into_iter()
+                .map(|secret| secret.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(exported().await, ["always", "mail"]);
+        state
+            .storage
+            .archive_inactive_sessions(chrono::Utc::now() + chrono::Duration::hours(1), &[])
+            .await
+            .unwrap();
+        assert_eq!(exported().await, ["always"]);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn issuing_channel_codes_records_scope_without_the_credential() {

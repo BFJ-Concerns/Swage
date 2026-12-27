@@ -489,7 +489,7 @@ fn property_name(property: &AxProperty) -> &'static str {
     }
 }
 
-fn ax_value_string(value: Option<&AxValue>) -> Option<String> {
+pub(super) fn ax_value_string(value: Option<&AxValue>) -> Option<String> {
     match value?.value.as_ref()? {
         serde_json::Value::String(text) => Some(text.clone()),
         serde_json::Value::Bool(value) => Some(value.to_string()),
@@ -505,7 +505,7 @@ fn short_json(value: &serde_json::Value) -> String {
     }
 }
 
-fn escape_text(text: &str) -> String {
+pub(super) fn escape_text(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 

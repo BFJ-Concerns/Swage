@@ -604,6 +604,26 @@ async fn bubblewrap_sandbox_real_binary_stops_abandoned_shell_command() {
     eprintln!("bubblewrap check completed: {name}");
 }
 
+/// The sandbox process is gone in the middle of a command: the call says so,
+/// and so does one made after it.
+#[tokio::test]
+async fn a_sandbox_that_ended_by_itself_is_said_to_have_ended() {
+    let mut env_guard = ProcessEnvGuard::new();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut sandbox = FallbackSandbox::new(test_config(&temp_dir));
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    sandbox.spawn_agent().await.unwrap();
+
+    // The shell's parent is the sandbox process.
+    for command in ["kill -KILL $PPID; sleep 5", "true"] {
+        let error = sandbox
+            .execute_tool("shell", json!({ "command": command }))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SandboxError::Ended), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn fallback_sandbox_real_binary_stops_abandoned_shell_command() {
     let mut env_guard = ProcessEnvGuard::new();
@@ -951,12 +971,13 @@ async fn stopped_shell_keeps_binary_output_for_a_later_sandboxed_command() {
     let mut sandbox = BubblewrapSandbox::new(config);
     sandbox.spawn_agent().await.unwrap();
     let stop = swage_tool::call_stop::CallStop::default();
-    let call = sandbox.execute_tool_with_stop(
+    let call = sandbox.execute_tool_in_call(
         "shell",
         json!({
             "command": r"printf 'before\0000123456789after'; printf err >&2; touch ready; sleep 60"
         }),
         Some(&stop),
+        &[],
     );
     let raise = async {
         while !workspace.path().join("ready").exists() {
@@ -997,6 +1018,51 @@ async fn stopped_shell_keeps_binary_output_for_a_later_sandboxed_command() {
         .await
         .unwrap();
     assert_eq!(inspect.output["output"], "22\n");
+    sandbox.shutdown().await.unwrap();
+}
+
+/// What a call gives its programs reaches them, and neither a program an
+/// earlier call left running nor those of the next call.
+#[tokio::test]
+async fn a_calls_own_environment_reaches_its_programs_alone() {
+    let mut env_guard = ProcessEnvGuard::new();
+    env_guard.set_var("SWAGE_SANDBOX_AGENT_BINARY", env!("CARGO_BIN_EXE_swage"));
+    let workspace = crate::support::scratch_tempdir();
+    let config = SandboxConfig::builder()
+        .working_directory(workspace.path())
+        .write_path(workspace.path())
+        .build()
+        .unwrap();
+    let mut sandbox = BubblewrapSandbox::new(config);
+    sandbox.spawn_agent().await.unwrap();
+    let run = |command: &'static str, environment: &'static [(&str, &str)]| {
+        let sandbox = &sandbox;
+        async move {
+            let environment: Vec<_> = environment
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            sandbox
+                .execute_tool_in_call("shell", json!({ "command": command }), None, &environment)
+                .await
+                .unwrap()
+                .output
+        }
+    };
+    run(
+        "(until [ -e go ]; do sleep 0.05; done; echo \"${OF_CALL-none}\" > earlier; \
+         touch written) > /dev/null 2>&1 &",
+        &[],
+    )
+    .await;
+    let own = run(
+        "touch go; until [ -e written ]; do sleep 0.05; done; echo \"$OF_CALL\"; cat earlier",
+        &[("OF_CALL", "this one")],
+    )
+    .await;
+    assert_eq!(own["output"], "this one\nnone\n", "{own}");
+    let next = run("echo \"${OF_CALL-none}\"", &[]).await;
+    assert_eq!(next["output"], "none\n", "{next}");
     sandbox.shutdown().await.unwrap();
 }
 

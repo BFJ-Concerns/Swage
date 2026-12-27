@@ -122,8 +122,11 @@ pub async fn connect(args: &ConnectArgs) -> Result<(), ClientError> {
         args.gateway,
         workspace.display()
     );
-    connection
-        .run(shutdown)
-        .await
-        .map_err(|error| failed(error.to_string()))
+    // The list is read before the first dial, and followed for as long as the
+    // device runs: a name taken off it closes a link that needed it.
+    tokio::select! {
+        biased;
+        never = crate::old_servers::follow_configured_on_this_machine(&args.gateway) => match never {},
+        ended = connection.run(shutdown) => ended.map_err(|error| failed(error.to_string())),
+    }
 }

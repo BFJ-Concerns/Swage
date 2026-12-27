@@ -7,12 +7,21 @@ import messageInputSource from "../components/MessageInput.svelte?raw";
 
 import MessageInput from "../components/MessageInput.svelte";
 import { forgetSessionEffort } from "../stores/session-effort";
-import { createStreamingStore } from "../stores/streaming";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { saveInline } from "./fixtures/inline-picture";
+import { openShelf } from "../kept-in-browser";
+import { get } from "svelte/store";
+import {
+  addDraftPictures, appendToDraft, draftOf, drafts, forgetDraftsForTest,
+  keepDrafts, UNSTARTED_SESSION, writeDraftText,
+} from "../stores/drafts";
+import { createStreamingStore, withConversationAutoCreate } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
 import { listSkills } from "../api/skills";
 import * as conversationsApi from "../api/conversations";
 import type { ConversationDetail } from "../types";
-import type { StreamingStore } from "../stores/streaming";
+import type { KeptSend } from "../stores/kept-sends";
+import type { StreamingStore, StreamingStoreOptions } from "../stores/streaming";
 import type { Effort } from "../protocol/Effort";
 import type { EffortChoices } from "../protocol/EffortChoices";
 import type { WorkSurfaceChannel } from "../api/work-surface";
@@ -57,7 +66,9 @@ function makeStreamingStore(isStreaming = false): StreamingStore {
       return false;
     },
     handleServerEvent: vi.fn(),
-    startTurn: vi.fn(),
+    startTurn: vi.fn<StreamingStore["startTurn"]>((_prompt, _model, _agent, _effort, _pictures, source) => {
+      if (typeof source === "function") source()();
+    }),
     cancelTurn: vi.fn(async () => {}),
     clearConnectionError: () => {},
     awaitQuestionReplay: () => {},
@@ -86,6 +97,7 @@ describe("MessageInput", () => {
       unavailableModel?: string | null;
       selectedModelId?: string | null;
       sessionId?: string | null;
+      threadId?: string | null;
       modelCatalogueReady?: boolean;
       canSelectAgent?: boolean;
       onNavigate?: (path: string) => void;
@@ -151,7 +163,7 @@ describe("MessageInput", () => {
   });
 
   it("holds what is written and sends nothing where the composer is closed", () => {
-    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is abandoned and takes no more messages." });
+    const store = mountComponent(undefined, { sessionId: "first", closed: "This branch is closed to new messages." });
     setTextareaValue("written before the branch was set aside");
 
     flushSync(() => {
@@ -195,6 +207,27 @@ describe("MessageInput", () => {
     flushSync(() => options()[0].click());
     expect(textarea().value).toBe("/notes ");
     expect(store.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("reads the skills again as the person types on after a failed reading", async () => {
+    vi.mocked(listSkills).mockRejectedValueOnce(new Error("Failed to fetch")).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
+    }]);
+    const readings = () => vi.mocked(listSkills).mock.calls.length;
+    const before = readings();
+    mountComponent();
+    setTextareaValue("/");
+    await vi.waitFor(() => expect(document.querySelector(".suggestions .notice")?.textContent?.trim())
+      .toBe("Could not load skills. Keep typing to try again, or send as text."));
+    expect(readings() - before).toBe(1);
+    // What the notice asks for keeps the list open and reads it again.
+    setTextareaValue("/n");
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(1));
+    expect(readings() - before).toBe(2);
+    // A list that was read is not read again for each letter.
+    setTextareaValue("/no");
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(1));
+    expect(readings() - before).toBe(2);
   });
 
   it("keeps a partial inline name in the draft while suggestions load", () => {
@@ -348,7 +381,7 @@ describe("MessageInput", () => {
     const store = {
       ...makeStreamingStore(),
       streamFor: () => ({ refusedSends: [refused], isStreaming: false }),
-      takeRefusedSend: vi.fn(),
+      takeRefusedSend: vi.fn((_session, _id, receive) => { receive()(); return true; }),
     } as unknown as StreamingStore;
     mountComponent(store, { sessionId: "session" });
     flushSync();
@@ -425,7 +458,7 @@ describe("MessageInput", () => {
       );
     });
 
-    expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Send via keyboard", null, null, null, undefined, expect.any(Function));
   });
 
   it("sends a message as typed, its indentation and line breaks included", () => {
@@ -434,7 +467,7 @@ describe("MessageInput", () => {
     flushSync(() => {
       textarea().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     });
-    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("    /notes example\n", null, null, null, undefined, expect.any(Function));
   });
 
   it("does not send on Shift+Enter", () => {
@@ -464,9 +497,9 @@ describe("MessageInput", () => {
       onNavigate,
     });
 
-    const settingsLink = button("Check the model catalogue in Settings")!;
+    const settingsLink = button("Configure a provider in Settings")!;
     expect(settingsLink.closest("p")?.textContent?.trim()).toBe(
-      "No chat models are available. Check the model catalogue in Settings.",
+      "No models are enabled. Configure a provider in Settings.",
     );
 
     flushSync(() => settingsLink.click());
@@ -524,6 +557,8 @@ describe("MessageInput", () => {
       "provider/model-b",
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -546,7 +581,7 @@ describe("MessageInput", () => {
       picker.dispatchEvent(new Event("change", { bubbles: true }));
       button("Send")!.click();
     });
-    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null, undefined, expect.any(Function));
   });
 
   it("keeps an explicit choice of the displayed default after the default changes", () => {
@@ -569,7 +604,7 @@ describe("MessageInput", () => {
       input.$set({ selectedModelId: "other" });
       flushSync();
       flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
     }
@@ -608,7 +643,7 @@ describe("MessageInput", () => {
     });
     expect(document.querySelector('[role="alert"]')).toBeNull();
     flushSync(() => send.click());
-    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null);
+    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null, undefined, expect.any(Function));
   });
 
   it("names the effort and model menus beside each, so neither is taken for the other", () => {
@@ -624,7 +659,7 @@ describe("MessageInput", () => {
     expect(effort.closest("label")?.querySelector("span")?.textContent).toBe("Effort");
     expect(effort.closest("label")?.textContent).not.toContain("provider/model-a");
     expect(model.closest("label")?.querySelector("span")?.textContent).toBe("Model");
-    expect(effort.options[0].textContent).toBe("Model's default (not known)");
+    expect(effort.options[0].textContent).toBe("Model default (unknown)");
   });
 
   it("lets the named menus shrink and wrap within the field rather than run under Send", () => {
@@ -669,6 +704,8 @@ describe("MessageInput", () => {
       null,
       null,
       "max",
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -704,6 +741,8 @@ describe("MessageInput", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     input.$destroy();
   });
@@ -755,7 +794,7 @@ describe("MessageInput", () => {
 
     it("offers only the levels the chosen model takes", () => {
       mountEffort(undefined, { modelOptions: ["levels"], modelCatalogueReady: true, canSelectAgent: true, effortChoices: choices });
-      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"], ["off", "Reasoning off"], ["low", "Low"], ["high", "High"]]);
     });
 
     // A session nobody chose an effort for shows "Model's default", which
@@ -766,16 +805,16 @@ describe("MessageInput", () => {
       { served_default: "off" as const, levels: ["off", "low", "high"] as Effort[], words: "Reasoning off" },
       { served_default: "low" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "On" },
       { served_default: "off" as const, levels: ["off"] as Effort[], switch_on: "medium" as const, words: "Reasoning off" },
-      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "not known" },
-      { levels: ["low", "high"] as Effort[], words: "not known" },
+      { levels: ["off"] as Effort[], switch_on: "medium" as const, words: "unknown" },
+      { levels: ["low", "high"] as Effort[], words: "unknown" },
     ])("names what the model's default comes to: $words", ({ words, ...described }) => {
       mountEffort(undefined, {
         modelOptions: ["described"], selectedModelId: "described", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: null, effortChoices: { described },
       });
-      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model's default (${words})`);
-      const says = effortMenu()!.title.includes("Nothing says what this model's default is");
-      expect(says).toBe(words === "not known");
+      expect(effortMenu()!.selectedOptions[0].textContent).toBe(`Model default (${words})`);
+      const says = effortMenu()!.title.includes("This model's default is unknown");
+      expect(says).toBe(words === "unknown");
     });
 
     it("says that no effort is sent only while the menu stands on a default nothing names", () => {
@@ -797,9 +836,9 @@ describe("MessageInput", () => {
           next: { levels: ["low", "high"], served_default: "high" },
         },
       });
-      expect(offered()[0]).toEqual(["", "Model's default (Low)"]);
+      expect(offered()[0]).toEqual(["", "Model default (Low)"]);
       choose(document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!, "next");
-      expect(offered()[0]).toEqual(["", "Model's default (High)"]);
+      expect(offered()[0]).toEqual(["", "Model default (High)"]);
     });
 
     it("says a model that takes no effort setting has none, beside an effort the session still keeps", () => {
@@ -807,7 +846,7 @@ describe("MessageInput", () => {
         modelOptions: ["none"], selectedModelId: "none", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (no effort setting)"]]);
+      expect(offered()).toEqual([["", "Model default (no effort setting)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (not offered by this model)");
     });
 
@@ -816,7 +855,7 @@ describe("MessageInput", () => {
         modelOptions: ["switch"], selectedModelId: "switch", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (not known)"], ["off", "Reasoning off"], ["medium", "On"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"], ["off", "Reasoning off"], ["medium", "On"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("On");
     });
 
@@ -834,7 +873,7 @@ describe("MessageInput", () => {
       expect(effortMenu()!.value).toBe("");
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, null, undefined, expect.any(Function));
     });
 
     it("changes the effort of a session under way at once, from the menu the session shows", async () => {
@@ -885,7 +924,7 @@ describe("MessageInput", () => {
         sessionId: "session", sessionEffort: "low", effortChoices: choices,
       });
       choose(effortMenu()!, "high");
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       expect(effortMenu()!.value).toBe("low");
     });
 
@@ -937,7 +976,7 @@ describe("MessageInput", () => {
         modelOptions: ["unlisted"], selectedModelId: "unlisted", modelCatalogueReady: true,
         sessionId: "session", sessionEffort: "high", effortChoices: choices,
       });
-      expect(offered()).toEqual([["", "Model's default (not known)"]]);
+      expect(offered()).toEqual([["", "Model default (unknown)"]]);
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("High (this model's levels are unknown)");
       choose(effortMenu()!, "");
       expect(conversationsApi.setConversationEffort).not.toHaveBeenCalled();
@@ -992,7 +1031,7 @@ describe("MessageInput", () => {
       expect(effortMenu()!.selectedOptions[0].textContent).toBe("Maximum (not offered by this model)");
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, "max");
+      expect(store.startTurn).toHaveBeenCalledWith("Go", "levels", null, "max", undefined, expect.any(Function));
 
       vi.mocked(conversationsApi.setConversationEffort).mockResolvedValue(null);
       choose(effortMenu()!, "");
@@ -1024,7 +1063,7 @@ describe("MessageInput", () => {
           await vi.waitFor(() => expect(effortMenu()!.value).toBe("high"));
         } else {
           held[0].refuse(new Error("the gateway is away"));
-          await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+          await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
           expect(effortMenu()!.value).toBe("low");
         }
         unmount(component!);
@@ -1042,11 +1081,11 @@ describe("MessageInput", () => {
       choose(effortMenu()!, "high");
       choose(effortMenu()!, "off");
       held[0].refuse(new Error("the gateway is away"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       await vi.waitFor(() => expect(held).toHaveLength(2));
       held[1].land("off");
       await vi.waitFor(() => expect(effortMenu()!.value).toBe("off"));
-      expect(document.body.textContent).not.toContain("The effort was not changed");
+      expect(document.body.textContent).not.toContain("Could not change effort");
     });
 
     it("asks before a change made while another model is chosen, where the session's own model loses its cache", async () => {
@@ -1090,7 +1129,7 @@ describe("MessageInput", () => {
       choose(effortMenu()!, "high");
       setTextareaValue("Go");
       expect(button("Send")!.disabled).toBe(true);
-      expect(document.body.textContent).toContain("Changing the effort…");
+      expect(document.body.textContent).toContain("Updating effort…");
       flushSync(() => button("Send")!.click());
       expect(store.startTurn).not.toHaveBeenCalled();
 
@@ -1099,7 +1138,7 @@ describe("MessageInput", () => {
       expect(store.startTurn).not.toHaveBeenCalled();
       expect(effortMenu()!.value).toBe("high");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high");
+      expect(store.startTurn).toHaveBeenCalledWith("Go", null, null, "high", undefined, expect.any(Function));
     });
 
     it("keeps the draft and sends nothing when the change is refused", async () => {
@@ -1109,7 +1148,7 @@ describe("MessageInput", () => {
       setTextareaValue("Go");
       flushSync(() => button("Send")!.click());
       held[0].refuse(new Error("the gateway is away"));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("The effort was not changed: the gateway is away"));
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Could not change effort: the gateway is away"));
       expect(store.startTurn).not.toHaveBeenCalled();
       expect(textarea().value).toBe("Go");
       expect(effortMenu()!.value).toBe("low");
@@ -1149,10 +1188,10 @@ describe("MessageInput", () => {
       const composer = component as unknown as { prepareSendRequest(): (text: string) => unknown };
       const prepared = composer.prepareSendRequest();
       choose(effortMenu()!, "high");
-      expect(() => prepared("Asked again")).toThrow("The effort is still changing");
+      expect(() => prepared("Asked again")).toThrow("Still updating reasoning effort");
       expect(store.startTurn).not.toHaveBeenCalled();
       held[0].land("high");
-      await vi.waitFor(() => expect(document.body.textContent).not.toContain("Changing the effort…"));
+      await vi.waitFor(() => expect(document.body.textContent).not.toContain("Updating effort…"));
       prepared("Asked again");
       expect(store.startTurn).toHaveBeenCalledTimes(1);
     });
@@ -1170,7 +1209,7 @@ describe("MessageInput", () => {
       held[1].land("off");
       await vi.waitFor(() => expect(button("Send")).toBeDefined());
       await vi.waitFor(() => expect(effortMenu()!.value).toBe("off"));
-      expect(document.body.textContent).not.toContain("Changing the effort…");
+      expect(document.body.textContent).not.toContain("Updating effort…");
     });
   });
 
@@ -1193,7 +1232,7 @@ describe("MessageInput", () => {
       flushSync();
       setTextareaValue("Carry on");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
       expect(picker.value).toBe("b");
     } finally {
       input.$destroy();
@@ -1227,7 +1266,7 @@ describe("MessageInput", () => {
       picker.dispatchEvent(new Event("change", { bubbles: true }));
       flushSync();
       send.click();
-      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
     }
@@ -1256,9 +1295,305 @@ describe("MessageInput", () => {
       expect(picker.value).toBe("global");
       setTextareaValue("New default");
       flushSync(() => button("Send")!.click());
-      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null, undefined, expect.any(Function));
     } finally {
       input.$destroy();
+    }
+  });
+
+  // A saved picture too large for localStorage and a database that
+  // can still delete but refuses puts exercise both sides of a move.
+  function refusePut(this: IDBObjectStore): IDBRequest {
+    this.transaction.abort();
+    return {} as IDBRequest;
+  }
+
+  async function savedComposer(action: string, connected: boolean, creating: boolean, content?: string) {
+    localStorage.clear();
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    // A simulated reload replaces the page and all its listeners.
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const shelf = (await openShelf("this install"))!;
+    await keepDrafts(shelf);
+    const url = "data:image/png;base64," + "B".repeat(5_500_000);
+    const source = creating ? UNSTARTED_SESSION : "conv-1";
+    let active = creating ? null : "conv-1";
+    if (content !== undefined) {
+      appendToDraft(source, content, [{ name: "map.png", url }]);
+      await shelf.entries();
+    }
+    const sendMessage = vi.fn<NonNullable<StreamingStoreOptions["connectionStore"]>["sendMessage"]>(() => connected);
+    const append = vi.fn();
+    const stopTurn = vi.fn(async () => {});
+    const base = createStreamingStore({
+      stopTurn, page: "first-tab",
+      conversationStore: {
+        get activeConversation() { return active ? { id: active, messages: [] } : null; },
+        appendOptimisticUserMessage: append, appendAssistantMessage: vi.fn(),
+      },
+      connectionStore: { sendMessage },
+      keptSends: {
+        put: (send) => shelf.put("sent:" + send.client_id, send),
+        remove: (id) => shelf.remove("sent:" + id),
+      },
+    });
+    const store = withConversationAutoCreate(base, {
+      activeConversationId: () => active,
+      createConversation: async () => {
+        active = "conv-1";
+        input.$set({ sessionId: active });
+        flushSync();
+        return { status: "created", id: active };
+      },
+    });
+    if (action === "Queue") base.handleServerEvent({ type: "turn_started", turn_id: "earlier", thread_id: "root" }, "conv-1");
+    const input = createClassComponent({
+      component: MessageInput, target: document.body,
+      props: { store, sessionId: active, modelOptions: ["model-a"], modelCatalogueReady: true },
+    });
+    flushSync();
+    return { input, base, source, shelf, url, sendMessage, append, stopTurn };
+  }
+
+  it.each(["idle record", "live refusal"])("keeps an inline picture when automatic restore fails (%s)", async (event) => {
+    const { input, base, shelf, sendMessage } = await savedComposer("Send", true, false);
+    const url = "data:image/png;base64," + "B".repeat(8_000);
+    const original: KeptSend = {
+      client_id: "big", conversation_id: "conv-1", thread_id: null, content: "Look at this",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting", attachments: [{ kind: "image_url", url }],
+    };
+    await saveInline("sent:big", original);
+    base.takeUpKeptSends([await shelf.get("sent:big") as KeptSend]);
+    localStorage.setItem("full", "D".repeat(4_995_000));
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      if (event === "idle record") {
+        base.reconcileWaitingSends("conv-1", null, [], [], base.sendsLookedFor("conv-1", null));
+      } else {
+        base.handleServerEvent({
+          type: "message_refused", client_id: "big", code: "request_failed", message: "Refused.",
+        }, "conv-1");
+      }
+      flushSync();
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      const reopened = (await openShelf("this install"))!;
+      expect(await reopened.entries()).toEqual(new Map([["sent:big", original]]));
+      expect(document.body.textContent).toContain("could not save this draft");
+      expect(textarea().value).toBe("");
+
+      put.mockRestore();
+      flushSync(() => button("Add to draft")!.click());
+      await vi.waitFor(() => expect(textarea().value).toBe(original.content));
+      expect(await reopened.get("sent:big")).toBeUndefined();
+      expect(await reopened.get("draft-pictures:conv-1")).toEqual([expect.objectContaining({ url })]);
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it.each(["Send", "Queue"])("Stop takes back %s during a slow browser write", async (action) => {
+    const { input, shelf, url, sendMessage, append, stopTurn } =
+      await savedComposer(action, true, action === "Send", "Wait for me");
+    try {
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      // Wait for the transfer to start, including session creation,
+      // then press Stop before IndexedDB completes the transaction.
+      const together = shelf.together!;
+      await new Promise<void>((started) => {
+        vi.spyOn(shelf, "together").mockImplementationOnce((change) => {
+          const result = together(change);
+          started();
+          return result;
+        });
+        flushSync(() => button(action)!.click());
+      });
+      flushSync();
+      flushSync(() => button("Stop")!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("because you pressed Stop"));
+      expect(textarea().value).toBe("Wait for me");
+      expect(draftOf(get(drafts), "conv-1").pictures[0].url === url).toBe(true);
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(append).not.toHaveBeenCalled();
+      expect(stopTurn).toHaveBeenCalledTimes(action === "Queue" ? 1 : 0);
+      const records = await shelf.entries();
+      expect([...records.keys()].filter((key) => key.startsWith("sent:"))).toEqual([]);
+      expect(records.get("draft-pictures:conv-1")).toHaveLength(1);
+    } finally {
+      input.$destroy();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it.each([
+    ["Send", true, true],
+    ["Queue", true, false],
+    ["Send", false, true],
+  ] as const)("preserves a saved picture when storage refuses %s (open session = %s, connected = %s)", async (action, open, connected) => {
+    const { input, base, source, shelf, url, sendMessage } = await savedComposer(action, connected, !open, "Look at this");
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      const clientId = sendMessage.mock.calls[0][5]!;
+      const key = "sent:" + clientId;
+      const before = await shelf.get(key) as KeptSend;
+      expect(before?.state).toBe(connected ? "written" : "waiting");
+      expect(before?.attachments?.[0]?.url === url).toBe(true);
+      if (!connected) base.messagesWritten("conv-1", [clientId]);
+      base.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
+        id: "queued", client_id: clientId, content: "Look at this", thread_id: "root",
+        origin: "user", queued_at: "2026-12-26T00:00:00Z",
+      } }, "conv-1");
+      // A second page opens while the gateway holds the message. It must
+      // never offer the sent words or picture in its message box.
+      const other = (await openShelf("this install"))!;
+      expect(await other.get("draft-text:" + source)).toBeUndefined();
+      expect(await other.get("draft-pictures:" + source)).toBeUndefined();
+      const next = { name: "second.png", url: "data:image/png;base64,AAAA" };
+      writeDraftText(source, "Another message");
+      addDraftPictures(source, [next]);
+      forgetDraftsForTest();
+      const again = (await openShelf("this install"))!;
+      await keepDrafts(again);
+      const draft = draftOf(get(drafts), source);
+      expect(draft.text).toBe("Another message");
+      expect(draft.pictures).toMatchObject([next]);
+      const held = (await again.entries()).get(key) as KeptSend;
+      expect(held?.state).toBe("held");
+      expect(held?.attachments?.[0]?.url === url).toBe(true);
+      expect(await again.get(key)).not.toHaveProperty("left_out");
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it.each([
+    ["Send", 607, true, false],
+    ["Queue", 307, false, false],
+    ["Send", 307, true, false],
+    ["Send", 307, true, true],
+  ] as const)("keeps the original draft until %s is safe with %i characters left (connected = %s, new session = %s)", async (action, free, connected, creating) => {
+    const { input, base, source, shelf, url, sendMessage, append } = await savedComposer(action, connected, creating, "Hello");
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      // A different draft's pending picture has taken almost all the quota.
+      const owner = { owner: "this install", token: "other", op: "put" };
+      const other = "swage-kept-pending:draft-pictures:elsewhere";
+      const reference = JSON.stringify({ ...owner, value: [{ name: "other.png", id: "other", picture: "picture:elsewhere" }] });
+      localStorage.setItem(other, reference);
+      const key = "swage-kept-pending:picture:elsewhere";
+      const pending = { ...owner, value: "" };
+      const length = 5_000_000 - other.length - reference.length - key.length - JSON.stringify(pending).length - free;
+      localStorage.setItem(key, JSON.stringify({ ...pending, value: "D".repeat(length) }));
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(append).not.toHaveBeenCalled();
+      expect(base.streamFor("conv-1").waitingSends).toHaveLength(0);
+      expect(base.isStreaming).toBe(action === "Queue");
+      expect(document.body.textContent).toContain("Message not sent");
+      expect(textarea().value).toBe("Hello");
+      const reopened = (await openShelf("this install"))!;
+      const before = await reopened.entries();
+      expect([...before.keys()].some((key) => key.startsWith("sent:"))).toBe(false);
+      expect(before.get("draft-pictures:elsewhere")).toHaveLength(1);
+      expect(await shelf.get("draft-text:" + source)).toBe("Hello");
+      expect(await shelf.get("draft-pictures:" + source)).toHaveLength(1);
+      expect(localStorage.getItem(key)?.length).toBe(length + JSON.stringify(pending).length);
+
+      // IndexedDB recovers while localStorage is still full. Only this
+      // explicit retry should dispatch, with the first picture still intact.
+      put.mockRestore();
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
+      expect(document.body.textContent).not.toContain("Message not sent");
+      const clientId = sendMessage.mock.calls[0][5]!;
+      if (!connected) base.messagesWritten("conv-1", [clientId]);
+      base.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
+        id: "queued", client_id: clientId, content: "Hello", thread_id: "root",
+        origin: "user", queued_at: "2026-12-26T00:00:00Z",
+      } }, "conv-1");
+      expect(await shelf.get("draft-text:" + source)).toBeUndefined();
+      expect(await shelf.get("draft-pictures:" + source)).toBeUndefined();
+      appendToDraft("conv-1", "Next", [{ name: "second.png", url: "data:image/png;base64,AAAA" }]);
+      const again = (await openShelf("this install"))!;
+      const records = await again.entries();
+      expect(records.get("draft-text:conv-1")).toBe("Next");
+      const held = records.get("sent:" + clientId) as KeptSend;
+      expect(held.state).toBe("held");
+      expect(held.content).toBe("Hello");
+      expect(held.attachments?.[0].url === url).toBe(true);
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it("retains the previous send until a retry or a refusal reaches its destination", async () => {
+    const { input, base: store, shelf, url, sendMessage } = await savedComposer("Send", true, false, "Hello");
+    flushSync(() => button("Send")!.click());
+    const id = sendMessage.mock.calls[0][5]!;
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true);
+    await shelf.entries();
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const originalPut = IDBObjectStore.prototype.put;
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      const retry = () => store.startTurn("Hello", null, null, null, [{ kind: "image_url", url }], { replaces: id });
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      await retry();
+      expect(sendMessage).toHaveBeenCalledOnce();
+      expect(store.hasKeptSend("conv-1", id)).toBe(true);
+      // Free only the journal. A retry must reuse the original saved
+      // picture without a reload or a fresh read of the old message.
+      localStorage.clear();
+      await retry();
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      const replacement = sendMessage.mock.calls[1][5]!;
+      expect(await shelf.get("sent:" + id)).toBeUndefined();
+      const kept = await shelf.get("sent:" + replacement) as KeptSend;
+      expect(kept.attachments?.[0].url === url).toBe(true);
+      put.mockImplementation(originalPut);
+      const again = (await openShelf("this install"))!;
+      await again.entries();
+
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      put.mockImplementation(refusePut);
+      store.handleServerEvent({
+        type: "message_refused", client_id: replacement, code: "request_failed", message: "Refused.",
+      }, "conv-1");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("could not save this draft"));
+      expect(textarea().value).toBe("");
+      expect(store.hasKeptSend("conv-1", replacement)).toBe(true);
+      expect((await shelf.get("sent:" + replacement) as KeptSend).attachments?.[0].url === url).toBe(true);
+      put.mockRestore();
+      flushSync(() => button("Add to draft")!.click());
+      await vi.waitFor(() => expect(textarea().value).toBe("Hello"));
+      expect(draftOf(get(drafts), "conv-1").pictures[0].url === url).toBe(true);
+      expect(await shelf.get("sent:" + replacement)).toBeUndefined();
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
     }
   });
 
@@ -1293,7 +1628,7 @@ describe("MessageInput", () => {
   it("offers Queue alongside Stop when a running turn has a text draft", () => {
     const store = mountComponent(makeStreamingStore(true));
     flushSync();
-    expect(textarea().placeholder).toBe("Write the next message. It is sent when this turn ends.");
+    expect(textarea().placeholder).toBe("Write the next message (sends when this turn ends).");
     expect(button("Stop")).toBeDefined();
     expect(button("Send")).toBeUndefined();
     expect(button("Queue")).toBeUndefined();
@@ -1301,11 +1636,164 @@ describe("MessageInput", () => {
     setTextareaValue("   Follow up after this turn   ");
     flushSync(() => button("Queue")!.click());
 
-    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null);
+    expect(store.startTurn).toHaveBeenCalledExactlyOnceWith("   Follow up after this turn   ", null, null, null, undefined, expect.any(Function));
     expect(store.cancelTurn).not.toHaveBeenCalled();
     expect(textarea().value).toBe("");
     expect(button("Queue")).toBeUndefined();
     expect(button("Stop")).toBeDefined();
+  });
+
+  it("does not say a turn is running while the first message is still waiting for its connection", () => {
+    const base = makeStreamingStore(true);
+    const store = {
+      ...base,
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: true,
+        stopRequested: false,
+        activeTurnGeneration: 1,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [],
+        awaitingConnection: new Set(["first-msg"]),
+        unansweredRequest: "first-msg",
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+    expect(textarea().placeholder).not.toContain("when this turn ends");
+    expect(textarea().placeholder).toContain("connection returns");
+  });
+
+  it("preserves retry_of when a refused retry is restored into the draft and sent again", () => {
+    const base = makeStreamingStore(false);
+    const takeRefusedSend = vi.fn();
+    const store = {
+      ...base,
+      takeRefusedSend: (session: string, id: string, receive?: () => () => void) => {
+        takeRefusedSend(session, id);
+        receive?.()();
+        return true;
+      },
+      streamFor: () => ({
+        threadId: null,
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: [{
+          client_id: "retry-send-1",
+          content: "Try that again",
+          retry_of: "failed-turn-9",
+          thread_id: null,
+          timestamp: "2026-12-26T00:00:00Z",
+          reason: "The gateway was restarting.",
+        }],
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1" });
+    flushSync();
+
+    expect(textarea().value).toBe("Try that again");
+    expect(takeRefusedSend).toHaveBeenCalledWith("conv-1", "retry-send-1");
+
+    flushSync(() => button("Send")!.click());
+    expect(base.startTurn).toHaveBeenCalledWith(
+      { content: "Try that again", retry_of: "failed-turn-9" },
+      null,
+      null,
+      null,
+      undefined,
+      expect.any(Function),
+    );
+  });
+
+  it("keeps retry_of across remounts and leaving the conversation, and only applies it on its own thread", () => {
+    const base = makeStreamingStore(false);
+    const takeRefusedSend = vi.fn();
+    let refused: import("../stores/streaming").RefusedSend[] = [{
+      client_id: "retry-send-2",
+      content: "Retry after leaving",
+      retry_of: "failed-turn-12",
+      thread_id: "branch-1",
+      timestamp: "2026-12-26T00:00:00Z",
+      reason: "The gateway was restarting.",
+    }];
+    const store = {
+      ...base,
+      takeRefusedSend: (conversationId: string, clientId: string, receive?: () => () => void) => {
+        takeRefusedSend(conversationId, clientId);
+        refused = refused.filter((item) => item.client_id !== clientId);
+        receive?.()();
+        return true;
+      },
+      streamFor: () => ({
+        threadId: "branch-1",
+        isStreaming: false,
+        stopRequested: false,
+        activeTurnGeneration: 0,
+        parts: [],
+        streamedContent: "",
+        turnError: null,
+        turnStartedAt: null,
+        activeToolCalls: [],
+        providerRetry: null,
+        pendingApproval: null,
+        turnAwaitingAnswer: false,
+        waitingSends: [],
+        refusedSends: refused,
+        awaitingConnection: new Set<string>(),
+        unansweredRequest: null,
+      }),
+    };
+    mountComponent(store, { sessionId: "conv-1", threadId: "branch-1" });
+    flushSync();
+    expect(textarea().value).toBe("Retry after leaving");
+
+    // Simulate leaving the conversation / reloading the component, then
+    // visiting another conversation, then returning to another branch, then
+    // returning to branch-1 before pressing Send.
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-2", threadId: null });
+    flushSync();
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-1", threadId: null });
+    flushSync();
+    // On a different branch, sending would omit retry_of; returning to branch-1 keeps it.
+    unmount(component!);
+    component = undefined;
+    mountComponent(store, { sessionId: "conv-1", threadId: "branch-1" });
+    flushSync();
+
+    expect(textarea().value).toBe("Retry after leaving");
+    flushSync(() => button("Send")!.click());
+    expect(base.startTurn).toHaveBeenCalledWith(
+      { content: "Retry after leaving", retry_of: "failed-turn-12" },
+      null,
+      null,
+      null,
+      undefined,
+      expect.any(Function),
+    );
   });
 
   it("says why a refused Stop did not reach the turn and keeps Stop offered", async () => {

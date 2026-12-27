@@ -4,4 +4,4 @@ import type { LocationAccess } from "./LocationAccess";
 /**
  * The kinds of thing an agent could use.
  */
-export type ResourceItem = { "kind": "folder", path: string, access: LocationAccess, } | { "kind": "tool", name: string, } | { "kind": "login", name: string, } | { "kind": "setting", name: string, } | { "kind": "site", host: string, } | { "kind": "local_service", path: string, } | { "kind": "administrator" } | { "kind": "unconfined" };
+export type ResourceItem = { "kind": "folder", path: string, access: LocationAccess, } | { "kind": "tool", name: string, } | { "kind": "login", name: string, id?: string | null, } | { "kind": "setting", name: string, } | { "kind": "site", host: string, } | { "kind": "local_service", path: string, } | { "kind": "administrator" } | { "kind": "unconfined" };

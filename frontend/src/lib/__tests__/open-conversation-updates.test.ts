@@ -33,7 +33,7 @@ describe("watchOpenConversation", () => {
     const refreshBranches = vi.fn(async () => {});
     let holdsSocket = false;
     const stop = watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => holdsSocket, refresh, refreshBranches, deleted },
+      { openConversationId: () => "conv-a", openingConversationId: () => null, opened: async () => {}, holdsSocket: () => holdsSocket, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
 
@@ -65,7 +65,7 @@ describe("watchOpenConversation", () => {
     const refreshBranches = vi.fn(() => new Promise<void>((resolve) => { answer = resolve; }));
     let open: string | null = "conv-a";
     watchOpenConversation(
-      { openConversationId: () => open, openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
+      { openConversationId: () => open, openingConversationId: () => null, opened: async () => {}, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "session_updated", session_id: "conv-b" });
@@ -84,27 +84,70 @@ describe("watchOpenConversation", () => {
     expect(refreshBranches).toHaveBeenCalledTimes(2);
   });
 
-  it("reads the branches, and no transcript, for a signal sent while its conversation was being opened", async () => {
+  it("reads the transcript and the branches once a conversation is open, for a signal sent while it was being opened", async () => {
+    const fake = fakeChannel();
+    const refresh = vi.fn(async () => {});
+    const refreshBranches = vi.fn(async () => {});
+    let open = "conv-a";
+    let opening: string | null = "conv-b";
+    const opened = Promise.withResolvers<void>();
+    watchOpenConversation(
+      { openConversationId: () => open, openingConversationId: () => opening, opened: () => opened.promise, holdsSocket: () => false, refresh, refreshBranches, deleted },
+      () => fake.channel,
+    );
+
+    // A turn of the conversation on its way into view settles in another
+    // tab, after the record this one will show was read.
+    fake.signal({ type: "session_updated", session_id: "conv-b" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The transcript in view is another conversation's, and is left alone.
+    expect(refresh).not.toHaveBeenCalled();
+    expect(refreshBranches).not.toHaveBeenCalled();
+
+    open = "conv-b";
+    opening = null;
+    opened.resolve();
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    expect(refreshBranches).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads no transcript for a conversation that was left unopened", async () => {
     const fake = fakeChannel();
     const refresh = vi.fn(async () => {});
     const refreshBranches = vi.fn(async () => {});
     let opening: string | null = "conv-b";
+    const opened = Promise.withResolvers<void>();
     watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => opening, holdsSocket: () => false, refresh, refreshBranches, deleted },
+      { openConversationId: () => "conv-a", openingConversationId: () => opening, opened: () => opened.promise, holdsSocket: () => false, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
 
-    // A branch of the conversation on its way into view is made elsewhere.
     fake.signal({ type: "session_updated", session_id: "conv-b" });
+    // It could not be read: the conversation that was open stays in view.
+    opening = null;
+    opened.resolve();
     await vi.waitFor(() => expect(refreshBranches).toHaveBeenCalledTimes(1));
-    // The transcript in view is another conversation's, and is left alone.
     expect(refresh).not.toHaveBeenCalled();
 
-    // Once it is open, or left unopened, a signal for it is as any other.
-    opening = null;
+    // A signal for it now is for a conversation this tab does not show.
     fake.signal({ type: "session_updated", session_id: "conv-b" });
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(refreshBranches).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the transcript to the socket where this tab holds it once the conversation is open", async () => {
+    const fake = fakeChannel();
+    const refresh = vi.fn(async () => {});
+    const refreshBranches = vi.fn(async () => {});
+    let open: string | null = null;
+    watchOpenConversation(
+      { openConversationId: () => open, openingConversationId: () => "conv-b", opened: async () => { open = "conv-b"; }, holdsSocket: () => true, refresh, refreshBranches, deleted },
+      () => fake.channel,
+    );
+
+    fake.signal({ type: "session_updated", session_id: "conv-b" });
+    await vi.waitFor(() => expect(refreshBranches).toHaveBeenCalledTimes(1));
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   it("reads the branches of a conversation being opened after dropped signals, with none open yet", async () => {
@@ -112,7 +155,7 @@ describe("watchOpenConversation", () => {
     const refresh = vi.fn(async () => {});
     const refreshBranches = vi.fn(async () => {});
     watchOpenConversation(
-      { openConversationId: () => null, openingConversationId: () => "conv-b", holdsSocket: () => false, refresh, refreshBranches, deleted },
+      { openConversationId: () => null, openingConversationId: () => "conv-b", opened: async () => {}, holdsSocket: () => false, refresh, refreshBranches, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "lagged", dropped: 2 });
@@ -124,7 +167,7 @@ describe("watchOpenConversation", () => {
     const fake = fakeChannel();
     const refresh = vi.fn(async () => {});
     watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => false, refresh, refreshBranches: async () => {}, deleted },
+      { openConversationId: () => "conv-a", openingConversationId: () => null, opened: async () => {}, holdsSocket: () => false, refresh, refreshBranches: async () => {}, deleted },
       () => fake.channel,
     );
     fake.signal({ type: "lagged", dropped: 2 });
@@ -142,7 +185,7 @@ describe("watchOpenConversation", () => {
     const gone = () => Promise.reject(new ApiError(404, "not_found", "conversation conv-a not found"));
     // The tab that holds the socket reads only the branches, and learns of it there.
     watchOpenConversation(
-      { openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches: gone, deleted },
+      { openConversationId: () => "conv-a", openingConversationId: () => null, opened: async () => {}, holdsSocket: () => true, refresh: async () => {}, refreshBranches: gone, deleted },
       () => fake.channel,
     );
 
@@ -155,7 +198,7 @@ describe("watchOpenConversation", () => {
     const fake = fakeChannel();
     watchOpenConversation(
       {
-        openConversationId: () => "conv-a", openingConversationId: () => null, holdsSocket: () => false,
+        openConversationId: () => "conv-a", openingConversationId: () => null, opened: async () => {}, holdsSocket: () => false,
         refresh: () => Promise.reject(new ApiError(404, "not_found", "conversation conv-a not found")),
         refreshBranches: async () => {}, deleted,
       },
@@ -173,7 +216,7 @@ describe("watchOpenConversation", () => {
     let failure: Error = new ApiError(503, null, "HTTP 503 from GET /api/conversations/conv-a/branches");
     const refreshBranches = vi.fn(() => Promise.reject(failure));
     watchOpenConversation(
-      { openConversationId: () => open, openingConversationId: () => null, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
+      { openConversationId: () => open, openingConversationId: () => null, opened: async () => {}, holdsSocket: () => true, refresh: async () => {}, refreshBranches, deleted },
       () => fake.channel,
     );
 

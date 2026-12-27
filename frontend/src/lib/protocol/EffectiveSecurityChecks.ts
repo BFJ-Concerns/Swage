@@ -26,7 +26,7 @@ access_gate: AccessGateMode,
 permission_preset: PermissionPreset,
 /**
  * What waits for the person's yes before an agent has it, each by its
- * name, such as `administrator` or `login:Bank`; `private` is the
+ * name, such as `administrator`; `private` is the
  * private places together. How freely agents run and this list itself
  * always wait, and are not listed.
  */

@@ -4,9 +4,11 @@
 //! Handles graceful shutdown with configurable grace period, forceful
 //! termination, and die-with-parent on Linux.
 
-use std::time::Duration;
-
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::process::ExitStatus;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 use swage_core::SandboxError;
 
@@ -18,27 +20,36 @@ use swage_core::SandboxError;
 ///
 /// On Linux, the child is spawned with `PR_SET_PDEATHSIG` so it receives
 /// SIGTERM if the host process terminates unexpectedly — credentials and state
-/// cannot leak through an orphaned child.
+/// cannot leak through an orphaned child. It is started from a thread that
+/// lasts as long as the host process ([`on_the_starting_thread`]), so nothing
+/// else about the host's threads ends it.
 pub struct ChildProcessManager {
     child: tokio::process::Child,
     pid: u32,
 }
 
 impl ChildProcessManager {
-    /// Spawns a child process from the given command.
+    /// Spawns a child process from the given command. Called within a Tokio
+    /// runtime, which is the one that waits on the child.
     ///
     /// On Linux, sets `PR_SET_PDEATHSIG` via `prctl` in a `pre_exec` closure
     /// so the child receives `SIGTERM` when the host process dies.
     pub fn spawn(mut command: tokio::process::Command) -> Result<Self, SandboxError> {
         #[cfg(target_os = "linux")]
         {
-            // Safety: prctl is async-signal-safe; this runs between fork and exec
-            // in the child process. No allocations, no Rust runtime.
+            let host = std::process::id();
+            // Safety: prctl and getppid are async-signal-safe; this runs
+            // between fork and exec in the child process. No allocations, no
+            // Rust runtime.
             unsafe {
-                command.pre_exec(|| {
+                command.pre_exec(move || {
                     let ret = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
                     if ret != 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                    // A host that died before the call above sends nothing.
+                    if libc::getppid().cast_unsigned() != host {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                     }
                     Ok(())
                 });
@@ -48,7 +59,13 @@ impl ChildProcessManager {
         // A cancelled startup or a dropped sandbox can release the final
         // handle before graceful shutdown is possible.
         command.kill_on_drop(true);
-        let child = command.spawn().map_err(|e| SandboxError::SpawnFailed {
+        let runtime = tokio::runtime::Handle::current();
+        let child = on_the_starting_thread(move || {
+            let _entered = runtime.enter();
+            command.spawn()
+        })
+        .and_then(|spawned| spawned)
+        .map_err(|e| SandboxError::SpawnFailed {
             message: format!("failed to spawn child process: {e}"),
         })?;
 
@@ -156,6 +173,50 @@ impl ChildProcessManager {
             .map_err(|e| SandboxError::SpawnFailed {
                 message: format!("failed to send SIGKILL to child process: {e}"),
             })
+    }
+}
+
+type Start = Box<dyn FnOnce() + Send>;
+
+/// Run `start` on the one thread every child is started from, and wait for it.
+///
+/// Linux takes a child's parent to be the thread that started it, not the
+/// process: `PR_SET_PDEATHSIG`, and `bwrap --die-with-parent`, which asks for
+/// the same, end the child as that thread ends. Tokio's threads come and go:
+/// one whose task blocks in place gives its worker's place away, and ends once
+/// it has been idle for ten seconds. This thread is made on first use and ends
+/// only with the process, a crash included.
+fn on_the_starting_thread<T: Send + 'static>(
+    start: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    static STARTS: Mutex<Option<mpsc::Sender<Start>>> = Mutex::new(None);
+
+    let (answer, answered) = mpsc::sync_channel::<Result<T, Box<dyn Any + Send>>>(1);
+    // A panic is the caller's: here it would end every child started so far.
+    let start: Start = Box::new(move || {
+        let _ = answer.send(catch_unwind(AssertUnwindSafe(start)));
+    });
+    {
+        let mut starts = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let queue = match starts.take() {
+            Some(queue) => queue,
+            None => {
+                let (queue, waiting) = mpsc::channel::<Start>();
+                std::thread::Builder::new()
+                    .name("program-starter".into())
+                    .spawn(move || waiting.into_iter().for_each(|start| start()))?;
+                queue
+            }
+        };
+        let sent = starts.insert(queue).send(start);
+        sent.expect("the starting thread lasts as long as the process");
+    }
+    match answered
+        .recv()
+        .expect("the starting thread answers every start")
+    {
+        Ok(started) => Ok(started),
+        Err(panic) => resume_unwind(panic),
     }
 }
 
@@ -313,22 +374,140 @@ mod tests {
         );
     }
 
-    // -- Die-with-parent (Linux only) ----------------------------------------
+    // -- The thread and the process a program was started from ----------------
 
-    /// Verifies that spawning a child process on Linux succeeds, which means
-    /// the PR_SET_PDEATHSIG pre_exec hook executed without error.
-    ///
-    /// Full die-with-parent verification (killing the host and confirming the
-    /// child terminates) requires an out-of-process integration test, as we
-    /// cannot kill our own test process mid-run.
+    /// A program that says it has started and then runs for a minute.
     #[cfg(target_os = "linux")]
+    fn programs_that_go_on() -> Vec<tokio::process::Command> {
+        use std::process::Stdio;
+        let mut programs = vec![sleep_command(60)];
+        // Bubblewrap asks Linux to end it with its parent too.
+        if crate::probe_host().is_ok() {
+            let mut sandboxed = tokio::process::Command::new(crate::find_bwrap().unwrap());
+            sandboxed
+                .args(["--unshare-all", "--die-with-parent", "--ro-bind", "/", "/"])
+                .args(["--proc", "/proc", "sleep", "60"]);
+            programs.push(sandboxed);
+        }
+        for program in &mut programs {
+            program.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        programs
+    }
+
+    /// Whether `pid` is a process that has not exited.
+    #[cfg(target_os = "linux")]
+    fn is_live(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| Some(stat.rsplit_once(") ")?.1.starts_with(['Z', 'X'])))
+            == Some(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_goes_on_after_the_thread_that_asked_for_it_ends() {
+        /// Says so as the thread it belongs to ends.
+        struct Ending(std::sync::mpsc::Sender<()>);
+        impl Drop for Ending {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        thread_local! {
+            static ENDING: std::cell::RefCell<Option<Ending>> = const { std::cell::RefCell::new(None) };
+        }
+
+        // Tokio ends an idle thread after ten seconds unless told otherwise.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_millis(50))
+            .enable_all()
+            .build()
+            .unwrap();
+        for program in programs_that_go_on() {
+            let shown = format!("{:?}", program.as_std());
+            let (ending, ended) = std::sync::mpsc::channel();
+            let started = runtime.spawn(async move {
+                // As storage does: the thread gives its place away for the
+                // read, and is left without one once this task waits.
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(50)));
+                ENDING.set(Some(Ending(ending)));
+                ChildProcessManager::spawn(program).unwrap()
+            });
+            let mut program = runtime.block_on(started).unwrap();
+            ended
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the thread that asked for the program ends");
+            // The signal is sent as the thread ends, so it needs no more
+            // than a moment to show.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(program.is_running(), "ended with its thread: {shown}");
+            runtime
+                .block_on(program.graceful_shutdown(Duration::from_secs(5)))
+                .unwrap();
+        }
+    }
+
+    /// Runs itself again as the process that starts the programs, and kills
+    /// that process as a crash would, with nothing of it left to clean up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_ends_with_the_process_that_started_it() {
+        use std::io::{BufRead, BufReader};
+
+        const STARTS_PROGRAMS: &str = "SWAGE_TEST_STARTS_PROGRAMS";
+        if std::env::var_os(STARTS_PROGRAMS).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let programs: Vec<_> = programs_that_go_on()
+                .into_iter()
+                .map(|program| ChildProcessManager::spawn(program).unwrap())
+                .collect();
+            for program in &programs {
+                println!("started {}", program.pid());
+            }
+            println!("all started");
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let mut starter = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("process::tests::a_program_ends_with_the_process_that_started_it")
+            .env(STARTS_PROGRAMS, "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started: Vec<u32> = BufReader::new(starter.stdout.take().unwrap())
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| line != "all started")
+            .filter_map(|line| line.split_once("started ")?.1.parse().ok())
+            .collect();
+        assert!(!started.is_empty());
+        assert!(started.iter().all(|pid| is_live(*pid)));
+
+        starter.kill().unwrap();
+        starter.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while started.iter().any(|pid| is_live(*pid)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "programs went on after the process that started them: {started:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[tokio::test]
-    async fn linux_pdeathsig_spawn_succeeds() {
-        let mut mgr = ChildProcessManager::spawn(sleep_command(60))
-            .expect("spawn with PR_SET_PDEATHSIG pre_exec should succeed on Linux");
+    async fn a_program_that_cannot_be_started_stops_no_other_from_starting() {
+        let missing = tokio::process::Command::new("/nonexistent/program");
+        let error = ChildProcessManager::spawn(missing).err().unwrap();
+        assert!(error.to_string().contains("failed to spawn"), "{error}");
 
-        assert!(mgr.is_running());
-
-        mgr.graceful_shutdown(Duration::from_secs(5)).await.ok();
+        let mut program = ChildProcessManager::spawn(true_command()).unwrap();
+        assert!(program.wait_for_exit().await.unwrap().success());
     }
 }

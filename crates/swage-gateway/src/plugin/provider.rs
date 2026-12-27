@@ -168,6 +168,7 @@ impl AdapterRef {
             )
             .await
             .map_err(|_| unavailable())?
+            .into_plugin()
             .ok_or_else(unavailable)?;
         let (runtime, declaration, declares_secrets) = binding
             .resolve(plugins, |function, manifest, execution| {

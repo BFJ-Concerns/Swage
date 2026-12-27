@@ -6,7 +6,9 @@
 
 mod devtools_pipe;
 pub(crate) mod lifecycle;
+mod message_box;
 mod own_address;
+pub(crate) mod person;
 mod render;
 mod session_pages;
 
@@ -33,6 +35,7 @@ use chromiumoxide::cdp::browser_protocol::page::{
     EventNavigatedWithinDocument, FrameDetachedReason, FrameId, FrameTree, GetFrameTreeParams,
     NavigateParams, SetLifecycleEventsEnabledParams,
 };
+use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, TargetId};
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
 use chromiumoxide::error::CdpError;
 use chromiumoxide::listeners::EventStream;
@@ -47,19 +50,24 @@ use swage_core::secret_masking::{
     mask_record_text_with_reason,
 };
 use swage_plugin::{Held, ProcessKeeper};
+use swage_protocol::client::browser_page::{BrowserPageDialog, BrowserPageDialogKind};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
 use swage_tool::session_policy::TurnCallPolicy;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 pub use lifecycle::{BrowserConfig, BrowserTurn};
+use message_box::{BoxPart, ListenedPages, MessageBox, MessageBoxes, ToldBox};
 pub(crate) use own_address::OwnPort;
 pub use render::{RefEntry, RefTable, RenderedSnapshot, render_snapshot};
 use render::{element_reference, parse_reference_snapshot, prepare_snapshot, tail_truncate};
 use session_pages::SessionPages;
+
+use crate::tool::browser::message_box_definition;
 
 const DEFAULT_PROFILE: &str = "default";
 const LOAD_SETTLE: Duration = Duration::from_secs(1);
@@ -83,6 +91,8 @@ pub struct BrowserObservation {
     pub full_snapshot: Option<String>,
     pub refs: RefTable,
     pub(crate) registered_values: Arc<Vec<String>>,
+    /// The message box shown in place of the page, without its secrets.
+    pub(crate) message_box: Option<BrowserPageDialog>,
 }
 
 impl std::fmt::Debug for BrowserObservation {
@@ -277,6 +287,9 @@ struct SiteGate {
     /// still waits on that navigation and holds the page's next one behind
     /// it until the next call releases it.
     unfinished_navigation: bool,
+    /// The person has the page: they open what they choose, and only the
+    /// gateway's own address stays shut to it.
+    with_person: bool,
     /// The document a running action acts on. While one runs, child-frame
     /// document requests meet the same site checks as top-level ones, so a
     /// form posting into a frame cannot reach a site the session has not
@@ -284,8 +297,12 @@ struct SiteGate {
     acting: Option<LoaderId>,
     held: usize,
     released: u64,
-    // Keep values for the page's lifetime, including after rotation.
+    /// What was typed on the page that no agent may see: registered secrets,
+    /// and passwords and codes the person typed. Kept for the page's
+    /// lifetime, including after rotation.
     typed_secrets: Vec<String>,
+    /// Whether one of those is a registered secret the agent had entered.
+    entered_secret: bool,
     /// Woken when a refusal is recorded in `stopped`. A request failed as
     /// aborted keeps the page's document, so a navigation command waiting
     /// for a new one would wait out its deadline; this ends the wait.
@@ -617,6 +634,8 @@ pub(crate) struct BrowserActionReceipt {
     pub url_after: Option<String>,
     pub title_after: Option<String>,
     pub navigated: Option<bool>,
+    /// The message box the call left the page showing.
+    pub message_box: Option<BrowserPageDialog>,
 }
 
 impl BrowserActionReceipt {
@@ -651,6 +670,7 @@ impl BrowserActionReceipt {
     fn observe(&mut self, observation: &BrowserObservation) {
         self.url_after = Some(observation.url.clone());
         self.title_after = Some(observation.title.clone());
+        self.message_box.clone_from(&observation.message_box);
     }
 }
 
@@ -705,6 +725,11 @@ pub struct BrowserHost {
     registered_secrets: RegisteredSecretValues,
     /// The gateway's port, which every page is refused on this machine.
     own_port: OwnPort,
+    /// The pages the person is using themselves.
+    with_person: Mutex<person::PersonPages>,
+    /// The hosts whose pages the person handed to each session's agent. No
+    /// preset decided them, so a change of preset leaves them.
+    given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Process selection and page reservation change together under this lock.
@@ -722,8 +747,10 @@ struct BrowserProcess {
     browser: Arc<RwLock<Browser>>,
     handler: std::sync::Mutex<Option<JoinHandle<()>>>,
     watched_pages: WatchedPages,
+    listened_pages: ListenedPages,
     /// Held only so that the watch ends with the process.
     _frame_watch: SiteWatch,
+    _windows: AbortOnDropHandle<()>,
 }
 
 #[async_trait]
@@ -739,6 +766,17 @@ impl Held for BrowserProcess {
 }
 
 impl BrowserProcess {
+    /// Close a page whatever it would say to being left, which would
+    /// otherwise wait for an answer nobody gives.
+    async fn close_page(&self, page: TargetId) -> Result<(), CdpError> {
+        self.browser
+            .read()
+            .await
+            .execute(CloseTargetParams::new(page))
+            .await
+            .map(drop)
+    }
+
     async fn reap(&self) {
         if let Some(handler) = self
             .handler
@@ -772,7 +810,19 @@ struct PageSession {
     refs: RefTable,
     masked_backend_nodes: HashSet<BackendNodeId>,
     masked_selectors: HashSet<String>,
+    /// Fields that hold a password or a code the person typed. No picture is
+    /// taken of the page while one is on it.
+    kept_fields: HashSet<BackendNodeId>,
+    /// What the person hid, including in fields the site restores later.
+    hidden: Option<person::HiddenOnDocument>,
+    /// No picture is taken for as long as the page is open: something the
+    /// person hid could be in one unnoticed.
+    no_pictures: bool,
     snapshot_seq: u64,
+    /// The message boxes the page opens, whoever is using it.
+    boxes: Arc<MessageBoxes>,
+    /// The one the agent was last shown.
+    told_box: Option<ToldBox>,
 }
 
 impl BrowserHost {
@@ -799,6 +849,8 @@ impl BrowserHost {
             sites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registered_secrets,
             own_port,
+            with_person: Mutex::default(),
+            given_sites: std::sync::Mutex::default(),
         })
     }
 
@@ -826,16 +878,21 @@ impl BrowserHost {
     /// Chromium unused for `process_idle` stops.
     pub async fn sweep_idle(&self) {
         let now = Instant::now();
-        let expired = {
+        let (expired, process) = {
             let mut state = self.lifecycle.lock().await;
+            let process = state.processes.current(INSTALL_SCOPE).await;
             let expired = state.sessions.take_idle(now);
             if state.sessions.is_empty() {
                 state.processes.sweep_idle(now).await;
             }
-            expired
+            (expired, process)
+        };
+        let Some(process) = process else {
+            return;
         };
         for session in expired {
-            if let Err(error) = session.page.close().await {
+            let page = session.page.target_id().clone();
+            if let Err(error) = process.close_page(page).await {
                 debug!(%error, "failed to close an expired browser page");
             }
         }
@@ -843,15 +900,31 @@ impl BrowserHost {
 }
 
 impl BrowserState {
-    /// The install's Chromium, started on first use. A Chromium that died
-    /// since takes every page with it: the pages are dropped, the next
-    /// navigation starts afresh, and this call says so.
+    /// Forget a Chromium that ended by itself, so the next use starts one.
+    /// The pages that went with it stay on record until their sessions have
+    /// been told ([`SessionPages::existing`]).
+    async fn forget_ended(&mut self) {
+        let Some(process) = self.processes.current(INSTALL_SCOPE).await else {
+            return;
+        };
+        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
+            warn!(
+                pid = process.pid,
+                "the agents' browser had stopped by itself"
+            );
+            process.closed.cancel();
+            process.reap().await;
+            self.processes.forget(INSTALL_SCOPE, &process).await;
+        }
+    }
+
+    /// The install's Chromium, started on first use.
     async fn ensure_process(
         &mut self,
         config: &BrowserConfig,
         own_port: &OwnPort,
     ) -> Result<Arc<BrowserProcess>, ToolError> {
-        let process = self
+        self
             .processes
             .get_or_start(INSTALL_SCOPE, || async {
                 match spawn_browser(config, own_port, false).await {
@@ -871,19 +944,7 @@ impl BrowserState {
                 name: "browser".to_string(),
                 message: "the gateway is stopping; no browser starts now".to_string(),
             })
-            .await?;
-        if process.closed.is_cancelled() || !process.child.lock().await.is_running() {
-            process.closed.cancel();
-            process.reap().await;
-            self.sessions = SessionPages::default();
-            self.processes.forget(INSTALL_SCOPE, &process).await;
-            return Err(ToolError::ExecutionFailed {
-                name: "browser".to_string(),
-                message: "the browser restarted and page state was lost — navigate again"
-                    .to_string(),
-            });
-        }
-        Ok(process)
+            .await
     }
 }
 
@@ -893,7 +954,8 @@ impl BrowserHost {
     /// neither configured nor decided waits, unsent, for the answer. Hosts
     /// decided before are kept only for a hold that is not `fresh` and runs
     /// under the same call `policy` that decided them, so a changed preset
-    /// or attendance decides every site again.
+    /// or attendance decides every site again. A host the person handed a page
+    /// back on ([`Self::give_site`]) is decided under every hold.
     pub fn hold_sites(
         &self,
         session_id: &str,
@@ -902,7 +964,7 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let (hosts, set_aside) = match authorities.remove(session_id) {
+        let (mut hosts, mut set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
@@ -916,6 +978,15 @@ impl BrowserHost {
             }
             _ => (HashSet::new(), HashSet::new()),
         };
+        if let Some(given) = self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+        {
+            set_aside.retain(|host| !given.contains(host));
+            hosts.extend(given.iter().cloned());
+        }
         authorities.insert(
             session_id.to_string(),
             SiteAuthority::Decided {
@@ -951,8 +1022,30 @@ impl BrowserHost {
         }
     }
 
+    /// The person handed `session_id`'s agent a page on `host`, so it may open
+    /// that host, whatever its preset would decide, until the person forgets
+    /// their answer about it. The address checks still apply.
+    fn give_site(&self, session_id: &str, host: String) {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(host);
+    }
+
     /// Reconsider a forgotten host in the affected sessions on their next hop.
     pub(crate) fn forget_site(&self, host: &str, session_id: Option<&str>) {
+        for (session, given) in self
+            .given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+        {
+            if session_id.is_none_or(|id| session == id) {
+                given.remove(host);
+            }
+        }
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
         for (session, authority) in authorities.iter_mut() {
             if session_id.is_none_or(|id| session == id)
@@ -1009,7 +1102,7 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Ok(None);
         };
@@ -1028,16 +1121,28 @@ impl BrowserTurn {
                     }
                     let _call = match kind {
                         BrowserActionKind::Action => {
-                            let document = page
-                                .page
-                                .execute(GetFrameTreeParams::default())
-                                .await
-                                .map_err(browser_error(tool, "failed to read the page's frames"))
-                                .map_err(ToolError::before_execution)?
-                                .result
-                                .frame_tree
-                                .frame
-                                .loader_id;
+                            let document = match page.boxes.now() {
+                                // The page can tell nothing until its box is
+                                // answered.
+                                Some(open) => open.document.clone().unwrap_or_default(),
+                                None => {
+                                    page.boxes
+                                        .unless_open(
+                                            page.page.execute(GetFrameTreeParams::default()),
+                                        )
+                                        .await
+                                        .ok_or_else(|| answer_first(tool, &page.boxes))?
+                                        .map_err(browser_error(
+                                            tool,
+                                            "failed to read the page's frames",
+                                        ))
+                                        .map_err(ToolError::before_execution)?
+                                        .result
+                                        .frame_tree
+                                        .frame
+                                        .loader_id
+                                }
+                            };
                             Some(CallOnPage::begin(&page.sites, Some(document)))
                         }
                         BrowserActionKind::Read => None,
@@ -1076,6 +1181,8 @@ impl BrowserTurn {
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
+            state.forget_ended().await;
+            state.sessions.existing(&self.session_id)?;
             let process = state
                 .ensure_process(&self.host.config, &self.host.own_port)
                 .await?;
@@ -1090,6 +1197,9 @@ impl BrowserTurn {
                         PageSession::open(&process, &self.session_id, &self.host).await?,
                     ),
                 };
+                if page.boxes.now().is_some() {
+                    return Err(answer_first("browser_navigate", &page.boxes));
+                }
                 page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
                 let url_before = current_url(&page.page).await.ok();
@@ -1099,9 +1209,10 @@ impl BrowserTurn {
                     hold.keep(host);
                 }
                 let previous_frame = page
-                    .page
-                    .execute(GetFrameTreeParams::default())
+                    .boxes
+                    .unless_open(page.page.execute(GetFrameTreeParams::default()))
                     .await
+                    .ok_or_else(|| answer_first("browser_navigate", &page.boxes))?
                     .ok()
                     .map(|tree| tree.result.frame_tree.frame);
                 let is_fragment_move = parsed.fragment().is_some()
@@ -1129,11 +1240,37 @@ impl BrowserTurn {
                 // A refused hop fails as aborted, which keeps the page's
                 // document but brings no new one for the navigation to
                 // finish on, so the refusal, taken below, ends the wait.
+                let boxes = Arc::clone(&page.boxes);
                 let went = tokio::select! {
                     went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => Some(went),
                     () = refused_during(&page.sites, call.call) => {
-                        page.release_abandoned_navigation().await;
+                        boxes.unless_open(page.release_abandoned_navigation()).await;
                         None
+                    }
+                    // The new page stops loading at its box, or the old one
+                    // asks whether to be left. The navigation stays
+                    // unfinished, for a call after the answer to release.
+                    open = boxes.opens(None) => {
+                        let now = current_url(&page.page).await.ok();
+                        let landed = now != url_before
+                            || previous_frame.as_ref().is_some_and(|before| {
+                                open.document
+                                    .as_ref()
+                                    .is_some_and(|document| *document != before.loader_id)
+                            });
+                        if landed {
+                            receipt.acknowledged = true;
+                            if let Some(hold) = hold.as_mut() {
+                                hold.left_kept(now.as_deref().and_then(host_of).as_deref());
+                            }
+                        }
+                        let (observation, _) = self
+                            .observe_locked(page, BrowserActionKind::Read)
+                            .await
+                            .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
+                        receipt.navigated = Some(landed);
+                        receipt.observe(&observation);
+                        return Ok(observation);
                     }
                 };
                 page.sites
@@ -1186,17 +1323,20 @@ impl BrowserTurn {
                     receipt.observe_url(landed, Some(true), &self.page_secrets(page));
                 }
                 page.refs.clear();
+                // Where a message box leaves this untold, what is masked on the
+                // page stays masked.
                 let same_document = match fragment_frame {
                     Some(frame) => page
-                        .page
-                        .execute(GetFrameTreeParams::default())
+                        .boxes
+                        .unless_open(page.page.execute(GetFrameTreeParams::default()))
                         .await
-                        .is_ok_and(|tree| tree.result.frame_tree.frame.loader_id == frame.loader_id),
+                        .is_none_or(|tree| tree.is_ok_and(|tree| tree.result.frame_tree.frame.loader_id == frame.loader_id)),
                     None => false,
                 };
                 if !same_document {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
+                    page.kept_fields.clear();
                 }
                 let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
                     .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
@@ -1255,6 +1395,11 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
+            if let Some(open) = page.boxes.now() {
+                return self
+                    .act_on_box(page, &open, Some(reference), BoxInput::Click, receipt)
+                    .await;
+            }
             if let Some(result) = self
                 .act_on_selector_ref(
                     page,
@@ -1340,14 +1485,13 @@ impl BrowserTurn {
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let text = typed.text();
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
-            if let TypedText::Secret { value, .. } = typed
-                && !value.is_empty()
-            {
-                let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
-                if !gate.typed_secrets.iter().any(|kept| kept == value) {
-                    gate.typed_secrets.push(value.to_owned());
-                }
+            if let Some(open) = page.boxes.now() {
+                let input = BoxInput::Type { typed, replace, submit };
+                return self
+                    .act_on_box(page, &open, Some(reference), input, receipt)
+                    .await;
             }
+            page.keep_from_view(typed);
             let quoted_text = serde_json::to_string(text).expect("text serialises");
             // `location` is the document's own and no script can replace it,
             // so it is read first: a page of another site gets no chance to
@@ -1438,6 +1582,11 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
+            if let Some(open) = page.boxes.now() {
+                return self
+                    .act_on_box(page, &open, Some(reference), BoxInput::Other, receipt)
+                    .await;
+            }
             let quoted_value = serde_json::to_string(value).expect("value serialises");
             if let Some(result) = self
                 .act_on_selector_ref(
@@ -1508,6 +1657,11 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
+            if let Some(open) = page.boxes.now() {
+                return self
+                    .act_on_box(page, &open, reference, BoxInput::Other, receipt)
+                    .await;
+            }
             if let Some(reference) = reference {
                 if let Some(result) = self.act_on_selector_ref(
                     page,
@@ -1538,7 +1692,7 @@ impl BrowserTurn {
                     message: "direction must be \"up\" or \"down\"".to_string(),
                 }),
             };
-            self.dispatch_action(page, None, receipt, false, async |page| {
+            self.dispatch_action(page, None, receipt, false, None, async |page| {
                 page.evaluate_function(format!(
                     "() => window.scrollBy({{top: {} * window.innerHeight * 0.9, behavior: 'instant'}})",
                     delta
@@ -1561,7 +1715,14 @@ impl BrowserTurn {
                 SiteDecisions::Keep,
                 "browser_act",
                 BrowserActionKind::Read,
-                async |page| self.capture_locked(page).await,
+                async |page| {
+                    Ok(page
+                        .boxes
+                        .unless_open(self.capture_locked(page))
+                        .await
+                        .transpose()?
+                        .flatten())
+                },
             )
             .await?
             .flatten()
@@ -1587,14 +1748,28 @@ impl BrowserTurn {
             .lock()
             .await
             .sessions
-            .existing(&self.session_id);
+            .existing(&self.session_id)?;
         let Some(reservation) = reservation else {
             return Err(refused(NO_PAGE).before_execution());
         };
         reservation
             .run(self.page_idle, async |slot| {
                 let page = slot.as_ref().ok_or_else(|| refused(NO_PAGE))?;
-                let url = field_address(page, tool_name, reference).await?;
+                let url = match page.boxes.now() {
+                    Some(open) => page
+                        .told_box
+                        .as_ref()
+                        .filter(|told| told.number == open.number)
+                        .and_then(|told| told.part(reference))
+                        .filter(|(part, _)| *part == BoxPart::Reply)
+                        .map(|_| open.document_url.clone())
+                        .ok_or_else(|| answer_first(tool_name, &page.boxes))?,
+                    None => page
+                        .boxes
+                        .unless_open(field_address(page, tool_name, reference))
+                        .await
+                        .ok_or_else(|| answer_first(tool_name, &page.boxes))??,
+                };
                 let mut destination = destination_of(&url).ok_or_else(|| {
                     refused("a secret is entered only in a document that has a web address")
                 })?;
@@ -1663,8 +1838,16 @@ impl BrowserTurn {
             .get(reference)
             .cloned()
             .ok_or_else(|| stale_ref_error(tool_name, reference, page.snapshot_seq))?;
-        let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
-        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, async |page| {
+        let object_id = page
+            .boxes
+            .unless_open(resolve_object(
+                &page.page,
+                target.backend_node_id,
+                tool_name,
+            ))
+            .await
+            .ok_or_else(|| answer_first(tool_name, &page.boxes))??;
+        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, None, async |page| {
             let called = page
                 .execute(build_call(object_id))
                 .await
@@ -1693,7 +1876,7 @@ impl BrowserTurn {
         let Some(selector) = target.selector.clone() else {
             return Ok(None);
         };
-        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, async |page| {
+        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, None, async |page| {
             page.evaluate_function(format!(
                 "() => {{ {} const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); ({function})(el); }}",
                 guard.unwrap_or_default(),
@@ -1710,18 +1893,112 @@ impl BrowserTurn {
         .map(Some)
     }
 
+    /// Use the message box `open` that the page is showing, by a reference
+    /// the agent was given with it. Anything else asked of the page waits
+    /// until the box is answered.
+    async fn act_on_box(
+        &self,
+        page: &mut PageSession,
+        open: &MessageBox,
+        reference: Option<&str>,
+        input: BoxInput<'_>,
+        receipt: &mut BrowserActionReceipt,
+    ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        let tool_name = "browser_act";
+        let (part, target) = page
+            .told_box
+            .as_ref()
+            .filter(|told| told.number == open.number)
+            .zip(reference)
+            .and_then(|(told, reference)| told.part(reference))
+            .ok_or_else(|| answer_first(tool_name, &page.boxes))?;
+        self.check_box_site(page, open, tool_name)
+            .await
+            .map_err(ToolError::before_execution)?;
+        let accept = match (part, input) {
+            (BoxPart::Accept, BoxInput::Click) => Some(true),
+            (BoxPart::Dismiss, BoxInput::Click) => Some(false),
+            (
+                BoxPart::Reply,
+                BoxInput::Type {
+                    typed,
+                    replace,
+                    submit,
+                },
+            ) => {
+                if typed.site().is_some_and(|site| {
+                    destination_of(&open.document_url)
+                        .is_none_or(|destination| destination.site != site)
+                }) {
+                    return Err(not_on_site());
+                }
+                page.keep_from_view(typed);
+                if let Some(told) = &mut page.told_box {
+                    if replace {
+                        told.reply.clear();
+                    }
+                    told.reply.push_str(typed.text());
+                }
+                submit.then_some(true)
+            }
+            _ => return Err(answer_first(tool_name, &page.boxes)),
+        };
+        let Some(accept) = accept else {
+            // The text stands in the box until a button is clicked.
+            let url_before = current_url(&page.page).await.ok();
+            receipt.start(open.url.as_deref(), Some(&target), &self.page_secrets(page));
+            receipt.acknowledged = true;
+            return self.observe_action(page, url_before, receipt, false).await;
+        };
+        let text = page
+            .told_box
+            .as_ref()
+            .filter(|_| accept && open.shown.kind == BrowserPageDialogKind::Prompt)
+            .map(|told| told.reply.clone());
+        let boxes = Arc::clone(&page.boxes);
+        let number = open.number;
+        self.dispatch_action(
+            page,
+            Some(target),
+            receipt,
+            part == BoxPart::Reply,
+            Some(open),
+            async |_| {
+                let answered = boxes
+                    .answer(number, accept, text)
+                    .await
+                    .map_err(browser_error(
+                        tool_name,
+                        "failed to answer the website's message box",
+                    ))?;
+                if answered {
+                    return Ok(());
+                }
+                Err(ToolError::ExecutionFailed {
+                    name: tool_name.to_owned(),
+                    message: message_box_definition::ALREADY_CLOSED.to_owned(),
+                }
+                .before_execution())
+            },
+        )
+        .await
+    }
+
+    /// `answering` is the message box `command` answers, where
+    /// it answers one.
     async fn dispatch_action(
         &self,
         page: &mut PageSession,
         target: Option<RefEntry>,
         receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
+        answering: Option<&MessageBox>,
         command: impl AsyncFnOnce(&Page) -> Result<(), ToolError>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let events = page.page.event_listener().await.ok();
         let url_before = current_url(&page.page).await.ok();
         receipt.start(
-            url_before.as_deref(),
+            answering.map_or(url_before.as_deref(), |open| open.url.as_deref()),
             target.as_ref(),
             &self.page_secrets(page),
         );
@@ -1731,7 +2008,13 @@ impl BrowserTurn {
             sites: Arc::clone(&page.sites),
             registered: self.registered_secrets(),
         };
-        command(&page.page).await?;
+        let boxes = Arc::clone(&page.boxes);
+        tokio::select! {
+            biased;
+            done = command(&page.page) => done?,
+            // The page took it, and answered with a message box.
+            _ = boxes.opens(answering.map(|open| open.number)) => {}
+        }
         navigation.receipt.acknowledged = true;
         if mask_target_after_action && let Some(target) = &target {
             page.mask_ref_target(target).await;
@@ -1778,9 +2061,12 @@ impl BrowserTurn {
         receipt.note_navigation(navigated);
         receipt.observe(&observation);
         let screenshot = if screenshot && self.screenshots_enabled() {
-            self.capture_locked(page)
+            page.boxes
+                .unless_open(self.capture_locked(page))
                 .await
+                .transpose()
                 .map_err(ToolError::after_execution)?
+                .flatten()
         } else {
             None
         };
@@ -1801,7 +2087,12 @@ impl BrowserTurn {
         kind: BrowserActionKind,
     ) -> Result<(BrowserObservation, String), ToolError> {
         page.snapshot_seq += 1;
-        let (mut observation, actual_url) = self.observe_page(page, kind).await?;
+        let boxes = Arc::clone(&page.boxes);
+        let (mut observation, actual_url) = tokio::select! {
+            biased;
+            open = boxes.opens(None) => self.observe_box(page, &open).await?,
+            observed = self.observe_page(page, kind) => observed?,
+        };
         let stopped =
             std::mem::take(&mut page.sites.lock().unwrap_or_else(|e| e.into_inner()).stopped);
         if !stopped.is_empty() {
@@ -1810,6 +2101,72 @@ impl BrowserTurn {
             observation.output.insert_str(0, &held_back);
         }
         Ok((observation, actual_url))
+    }
+
+    // A box may have opened between calls, in a frame, or while the
+    // person had the page. Decide its own address at the point of use.
+    async fn check_box_site<'a>(
+        &self,
+        page: &PageSession,
+        open: &'a MessageBox,
+        tool: &str,
+    ) -> Result<&'a str, ToolError> {
+        // Site decisions only apply to web addresses. A box whose site
+        // Chromium could not identify must never pass unchecked.
+        let url = open.url.as_deref().ok_or_else(|| unknown_box_site(tool))?;
+        if let Some(stopped) = self.site_hop(page).decide(url).await {
+            return Err(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)));
+        }
+        Ok(url)
+    }
+
+    /// The message box `open` in place of the page, which can be neither read
+    /// nor used until it is answered.
+    async fn observe_box(
+        &self,
+        page: &mut PageSession,
+        open: &MessageBox,
+    ) -> Result<(BrowserObservation, String), ToolError> {
+        let mut url = self
+            .check_box_site(page, open, "browser_snapshot")
+            .await?
+            .to_owned();
+        let actual_url = current_url(&page.page).await?;
+        let registered_values = self.registered_values();
+        let secrets = combined_secrets(&page.sites, &registered_values);
+        mask_record_text(&mut url, &secrets);
+        let mut shown = open.shown.clone();
+        mask_record_text(&mut shown.message, &secrets);
+        if let Some(suggestion) = &mut shown.suggestion {
+            mask_record_text(suggestion, &secrets);
+        }
+        let reply = match page.told_box.take() {
+            Some(told) if told.number == open.number => told.reply,
+            _ => open.shown.suggestion.clone().unwrap_or_default(),
+        };
+        let (rendered, told) = message_box::outline(
+            open,
+            reply,
+            &url,
+            page.snapshot_seq,
+            self.max_snapshot_bytes,
+            &secrets,
+        );
+        page.refs.clear();
+        page.told_box = Some(told);
+        Ok((
+            BrowserObservation {
+                output: rendered.output,
+                url,
+                title: String::new(),
+                snapshot_seq: page.snapshot_seq,
+                full_snapshot: rendered.full_output,
+                refs: rendered.refs,
+                registered_values,
+                message_box: Some(shown),
+            },
+            actual_url,
+        ))
     }
 
     async fn observe_page(
@@ -1837,6 +2194,12 @@ impl BrowserTurn {
         if nodes.len() <= 1 {
             nodes = query_accessibility_tree(&page.page).await?;
         }
+        person::keep_fields_drawn_again(page, &nodes)
+            .await
+            .map_err(browser_error(
+                "browser_snapshot",
+                "failed to read the page's fields",
+            ))?;
         let actual_url = current_url(&page.page).await?;
         let mut url = actual_url.clone();
         let mut title = current_title(&page.page).await?;
@@ -1876,6 +2239,7 @@ impl BrowserTurn {
                     full_snapshot: rendered.full_output,
                     refs: rendered.refs,
                     registered_values,
+                    message_box: None,
                 },
                 actual_url,
             ));
@@ -1901,6 +2265,7 @@ impl BrowserTurn {
                 full_snapshot: rendered.full_output,
                 refs: rendered.refs,
                 registered_values,
+                message_box: None,
             },
             actual_url,
         ))
@@ -2016,12 +2381,18 @@ impl WatchedPage {
     /// refusal where it has one. The page's own is always decided; a
     /// frame's only while an action runs, and otherwise goes on undecided
     /// unless it is to the gateway itself.
-    async fn refuses(&self, event: &EventRequestPaused, running: RunningCall) -> Option<Refusal> {
+    async fn refuses(
+        &self,
+        event: &EventRequestPaused,
+        running: RunningCall,
+        window: bool,
+    ) -> Option<Refusal> {
         let call = running.call;
-        let top_level = self
-            .main_frame
-            .as_ref()
-            .is_none_or(|frame| *frame == event.frame_id);
+        let top_level = window
+            || self
+                .main_frame
+                .as_ref()
+                .is_none_or(|frame| *frame == event.frame_id);
         let mut refusal = Refusal::KeepingDocument;
         let stopped = if top_level {
             self.hop
@@ -2180,7 +2551,8 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
             // Each request is decided on its own, so one waiting on a person
             // holds back no other.
             tokio::spawn(async move {
-                let answered = if let Some(refusal) = watched.refuses(&event, running).await {
+                let answered = if let Some(refusal) = watched.refuses(&event, running, false).await
+                {
                     let refuse = refuse_request(&event, refusal);
                     watched.page.execute(refuse).await.map(drop)
                 } else {
@@ -2195,6 +2567,7 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
     })))
 }
 
+/// Hold a window's document requests for the same decision as its opener's.
 /// Hold the requests of frames Chromium has moved to a process of their own,
 /// which only the browser itself hears, as `watch_sites` holds those of the
 /// other frames in their page. A frame nested inside a moved one is known to
@@ -2208,6 +2581,7 @@ async fn watch_sites(page: &Page, hop: Hop, pages: &WatchedPages) -> Result<Site
 async fn watch_browser(
     browser: Arc<RwLock<Browser>>,
     pages: WatchedPages,
+    windows: ListenedPages,
     own_port: OwnPort,
 ) -> Result<SiteWatch, ToolError> {
     let failed = || browser_error("browser", "failed to watch the browser's frames");
@@ -2229,6 +2603,7 @@ async fn watch_browser(
     };
     Ok(SiteWatch(tokio::spawn(async move {
         while let Some(event) = paused.next().await {
+            let owner = windows.page_of_window(event.frame_id.as_ref());
             let held = pages
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2236,14 +2611,15 @@ async fn watch_browser(
                 .filter_map(Weak::upgrade)
                 .find(|page| {
                     event.resource_type == ResourceType::Document
-                        && page.moved_frames().contains_key(&event.frame_id)
+                        && (owner.as_ref() == Some(page.page.target_id())
+                            || page.moved_frames().contains_key(&event.frame_id))
                 })
                 .map(|page| (page.running(), page));
             let browser = Arc::clone(&browser);
             let own_port = own_port.clone();
             tokio::spawn(async move {
                 let refused = match held {
-                    Some((running, page)) => page.refuses(&event, running).await,
+                    Some((running, page)) => page.refuses(&event, running, owner.is_some()).await,
                     None => refuses_own_address(&own_port, &event.request.url)
                         .await
                         .then_some(Refusal::EndingLoad),
@@ -2374,6 +2750,20 @@ fn snapshot_may_hold(
         })
 }
 
+fn snapshot_holds_field(
+    snapshot: &chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotReturns,
+    fields: &HashSet<BackendNodeId>,
+) -> bool {
+    snapshot.documents.iter().any(|document| {
+        document
+            .nodes
+            .backend_node_id
+            .iter()
+            .flatten()
+            .any(|node| fields.contains(node))
+    })
+}
+
 const NO_PAGE: &str = "navigate first with browser_navigate before acting on the page";
 
 /// What the browser enters when typing: text the call gave, or a registered
@@ -2411,13 +2801,48 @@ const ANOTHER_SITE: &str = "another-site";
 
 fn check_typed_on_site(answer: Option<&serde_json::Value>) -> Result<(), ToolError> {
     if answer.and_then(serde_json::Value::as_str) == Some(ANOTHER_SITE) {
-        return Err(ToolError::ExecutionFailed {
-            name: "browser_act".to_owned(),
-            message: "the field is not on the site the secret was to be entered on, so it was not entered — call browser_snapshot for the current state".into(),
-        }
-        .before_execution());
+        return Err(not_on_site());
     }
     Ok(())
+}
+
+fn not_on_site() -> ToolError {
+    ToolError::ExecutionFailed {
+        name: "browser_act".to_owned(),
+        message: "the field is not on the site the secret was to be entered on, so it was not entered — call browser_snapshot for the current state".into(),
+    }
+    .before_execution()
+}
+
+/// What an action does to its element, as a message box can take it.
+enum BoxInput<'a> {
+    Click,
+    Type {
+        typed: TypedText<'a>,
+        replace: bool,
+        submit: bool,
+    },
+    /// Nothing a box has a part for.
+    Other,
+}
+
+fn unknown_box_site(tool_name: &str) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message: "the site that opened the message box could not be identified".into(),
+    }
+}
+
+/// The error of a call the page cannot take while it shows a message box.
+fn answer_first(tool_name: &str, boxes: &MessageBoxes) -> ToolError {
+    if boxes.now().is_some_and(|open| open.url.is_none()) {
+        return unknown_box_site(tool_name).before_execution();
+    }
+    ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message: message_box_definition::ANSWER_FIRST.to_owned(),
+    }
+    .before_execution()
 }
 
 /// Resolves once a request `call` started has been refused. A refusal that
@@ -2554,15 +2979,16 @@ impl Hop {
             return Some(stopped);
         }
         let host = parsed.host_str()?.to_ascii_lowercase();
-        if self
-            .gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .configured
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
         {
-            return None;
+            let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+            if gate.with_person
+                || gate
+                    .configured
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+            {
+                return None;
+            }
         }
         let stopped = |refusal| {
             Some(StoppedNavigation {
@@ -2663,6 +3089,14 @@ impl PageSession {
             .new_page("about:blank")
             .await
             .map_err(browser_error("browser", "failed to create browser page"))?;
+        let boxes = process
+            .listened_pages
+            .listen(&page)
+            .await
+            .map_err(browser_error(
+                "browser",
+                "failed to listen for the page's message boxes",
+            ))?;
         let sites = Arc::new(std::sync::Mutex::new(SiteGate::default()));
         let site_watch = watch_sites(
             &page,
@@ -2684,8 +3118,27 @@ impl PageSession {
             refs: HashMap::new(),
             masked_backend_nodes: HashSet::new(),
             masked_selectors: HashSet::new(),
+            kept_fields: HashSet::new(),
+            hidden: None,
+            no_pictures: false,
             snapshot_seq: 0,
+            boxes,
+            told_box: None,
         })
+    }
+
+    /// Keep a secret about to be typed out of what the agent is shown of the
+    /// page from here on.
+    fn keep_from_view(&self, typed: TypedText<'_>) {
+        if let TypedText::Secret { value, .. } = typed
+            && !value.is_empty()
+        {
+            let mut gate = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+            gate.entered_secret = true;
+            if !gate.typed_secrets.iter().any(|kept| kept == value) {
+                gate.typed_secrets.push(value.to_owned());
+            }
+        }
     }
 
     /// The refusal that fails `call`, with where the page is now. The
@@ -2752,17 +3205,19 @@ impl PageSession {
     }
 
     /// Release a navigation an earlier `browser_navigate` gave up on, so this
-    /// call's own does not wait behind it.
+    /// call's own does not wait behind it. A page showing a message box keeps
+    /// it for a call after the answer.
     async fn release_unfinished_navigation(&self) {
-        let unfinished = std::mem::take(
-            &mut self
-                .sites
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unfinished_navigation,
-        );
-        if unfinished {
-            self.release_abandoned_navigation().await;
+        let gate = || self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        let unfinished = gate().unfinished_navigation;
+        if unfinished
+            && self
+                .boxes
+                .unless_open(self.release_abandoned_navigation())
+                .await
+                .is_some()
+        {
+            gate().unfinished_navigation = false;
         }
     }
 
@@ -2870,11 +3325,16 @@ impl PageSession {
 
     /// Check the browser's DOM snapshot for visible secret values. After
     /// the browser has entered a secret, unreadable frames also prevent a
-    /// capture. If the whole snapshot fails, there is no evidence that
-    /// its readable content is clear.
+    /// capture, and so they do on the document the person handed back having
+    /// typed a password or a code: one the website goes on to was never given
+    /// it. If the whole snapshot fails, there is no evidence that its readable
+    /// content is clear.
     async fn may_show_secret(&self, secrets: &[String]) -> bool {
         use chromiumoxide::cdp::browser_protocol::dom_snapshot::CaptureSnapshotParams;
-        if secrets.is_empty() {
+        if self.no_pictures {
+            return true;
+        }
+        if secrets.is_empty() && self.kept_fields.is_empty() {
             return false;
         }
         // Chromium requires the style list, and the client leaves an empty
@@ -2882,13 +3342,18 @@ impl PageSession {
         let snapshot = CaptureSnapshotParams::new(vec!["visibility".into()]);
         match self.page.execute(snapshot).await {
             Ok(snapshot) => {
-                let typed_secret = !self
+                let entered_secret = self
                     .sites
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .typed_secrets
-                    .is_empty();
-                snapshot_may_hold(&snapshot.result, secrets, typed_secret)
+                    .entered_secret;
+                let typed_secret = entered_secret
+                    || self
+                        .hidden
+                        .as_ref()
+                        .is_some_and(|hidden| hidden.on_original);
+                snapshot_holds_field(&snapshot.result, &self.kept_fields)
+                    || snapshot_may_hold(&snapshot.result, secrets, typed_secret)
             }
             Err(error) => {
                 debug!(%error, "the page could not be read for secrets");
@@ -2904,8 +3369,13 @@ impl PageSession {
         if target.backend_node_id != BackendNodeId::new(0) {
             self.masked_backend_nodes.insert(target.backend_node_id);
             if target.selector.is_none()
-                && let Ok(Some(selector)) =
-                    selector_for_backend_node(&self.page, target.backend_node_id).await
+                && let Some(Ok(Some(selector))) = self
+                    .boxes
+                    .unless_open(selector_for_backend_node(
+                        &self.page,
+                        target.backend_node_id,
+                    ))
+                    .await
             {
                 self.masked_selectors.insert(selector);
             }
@@ -2913,8 +3383,10 @@ impl PageSession {
         if let Some(selector) = &target.selector {
             self.masked_selectors.insert(selector.clone());
             if target.backend_node_id == BackendNodeId::new(0)
-                && let Ok(Some(backend_node_id)) =
-                    backend_node_for_selector(&self.page, selector).await
+                && let Some(Ok(Some(backend_node_id))) = self
+                    .boxes
+                    .unless_open(backend_node_for_selector(&self.page, selector))
+                    .await
             {
                 self.masked_backend_nodes.insert(backend_node_id);
             }
@@ -2940,6 +3412,7 @@ async fn spawn_browser(
         })?;
     tighten_profile_permissions(&profile).await?;
     fetch_nothing_ahead(&profile).await?;
+    forget_open_tabs(&profile).await?;
 
     let mut command = chromium_command(&binary, &profile, no_sandbox);
     command.stderr(Stdio::piped());
@@ -2954,12 +3427,19 @@ async fn spawn_browser(
             message: format!("failed to start Chromium: {error}"),
         })?;
     let mut error_output = BrowserErrorOutput::drain(child.take_stderr());
-    let endpoint = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
-        Ok(()) => devtools.into_address().await.map_err(pipe_failed),
+    let closed = CancellationToken::new();
+    let listened_pages = devtools.listened_pages();
+    let connected = match wait_for_devtools(&mut devtools, &mut child, &mut error_output).await {
+        Ok(()) => async {
+            let windows = devtools.hold_windows().await?;
+            Ok((devtools.into_address(closed.clone()).await?, windows))
+        }
+        .await
+        .map_err(pipe_failed),
         Err(error) => Err(error),
     };
-    let endpoint = match endpoint {
-        Ok(endpoint) => endpoint,
+    let (endpoint, windows) = match connected {
+        Ok(connected) => connected,
         Err(error) => {
             cleanup_failed_startup_process(
                 child,
@@ -2985,7 +3465,6 @@ async fn spawn_browser(
             return Err(error);
         }
     };
-    let closed = CancellationToken::new();
     let connection = closed.clone().drop_guard();
     let handler = tokio::spawn(async move {
         let _connection = connection;
@@ -3000,6 +3479,7 @@ async fn spawn_browser(
     let frame_watch = match watch_browser(
         Arc::clone(&browser),
         Arc::clone(&watched_pages),
+        listened_pages.clone(),
         own_port.clone(),
     )
     .await
@@ -3016,6 +3496,11 @@ async fn spawn_browser(
             return Err(error);
         }
     };
+    let windows = tokio::spawn(
+        listened_pages
+            .clone()
+            .listen_to_windows(Arc::clone(&browser), windows),
+    );
     Ok(Arc::new(BrowserProcess {
         closed,
         pid: child.pid(),
@@ -3023,7 +3508,9 @@ async fn spawn_browser(
         browser,
         handler: std::sync::Mutex::new(Some(handler)),
         watched_pages,
+        listened_pages,
         _frame_watch: frame_watch,
+        _windows: AbortOnDropHandle::new(windows),
     }))
 }
 
@@ -3044,6 +3531,10 @@ pub fn chromium_command(
         .arg("--force-renderer-accessibility")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
+        // Many sites keep a sign-in in a cookie that lasts for the browser's
+        // session, which Chromium drops as it starts unless it is carrying on
+        // from where it left off.
+        .arg("--restore-last-session")
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3253,6 +3744,26 @@ async fn fetch_nothing_ahead(profile: &std::path::Path) -> Result<(), ToolError>
             path.display()
         ),
     })
+}
+
+/// Delete the record of the tabs that were open when the browser last ran.
+/// It starts as one carrying on from where it left off
+/// (`chromium_command`), for the sake of its cookies, and would otherwise
+/// open those tabs again: pages of nobody's, loaded with no hold on them.
+async fn forget_open_tabs(profile: &std::path::Path) -> Result<(), ToolError> {
+    let tabs = profile.join("Default").join("Sessions");
+    match tokio::fs::remove_dir_all(&tabs).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(ToolError::ExecutionFailed {
+                name: "browser".to_string(),
+                message: format!(
+                    "failed to clear the browser's last open tabs at '{}': {error}",
+                    tabs.display()
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn resolve_object(
@@ -3713,6 +4224,33 @@ pub(crate) mod tests {
             assert!(hop.await.is_none());
         }
 
+        /// The person opens what they choose, with nobody asked, and never
+        /// the gateway.
+        #[tokio::test]
+        async fn the_person_opens_any_site_but_the_gateways_own_address() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            browser.own_port.serve(4917);
+            let decider = Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate {
+                    with_person: true,
+                    ..Default::default()
+                })),
+                session_id: "session".into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider.decide(PAGE).await.is_none());
+            assert!(decider.decide("http://192.168.1.1/").await.is_none());
+            assert!(
+                decider
+                    .decide("http://127.0.0.1:4917/settings")
+                    .await
+                    .is_some()
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn forgetting_a_site_answer_removes_its_cached_decisions() {
             use swage_protocol::client::question::{
@@ -3948,6 +4486,75 @@ pub(crate) mod tests {
             assert!(
                 idle.decide(PAGE).await.is_some(),
                 "a site decided under another policy is not kept"
+            );
+        }
+
+        /// The person handed the agent a page on the site, which no preset
+        /// decided and none takes away. Other sites are decided as before.
+        #[tokio::test]
+        async fn a_site_handed_back_opens_unasked_whatever_the_preset() {
+            let root = tempfile::tempdir().unwrap();
+            let browser = host(root.path());
+            let host = host_of(PAGE).unwrap();
+            let refuses = || Err("refused".to_owned());
+            let read_only = policy(PermissionPreset::ReadOnly, TurnAttendance::Unattended);
+            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
+
+            assert_eq!(
+                hop(&browser, "page", read_only, refuses()).await,
+                (false, 1)
+            );
+            browser.give_site("page", host.clone());
+            for policy in [read_only, workspace, read_only] {
+                assert_eq!(hop(&browser, "page", policy, refuses()).await, (true, 0));
+                browser.forget_sites("page");
+            }
+            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let mut hold = browser.hold_sites("page", asker, true, workspace);
+            hold.keep(&host);
+            hold.left_kept(Some("elsewhere.example"));
+            let decider = |session: &str| Hop {
+                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
+                session_id: session.into(),
+                authorities: Arc::clone(&browser.sites),
+                registered_secrets: browser.registered_secrets.clone(),
+                own_port: browser.own_port.clone(),
+            };
+            assert!(decider("page").decide(PAGE).await.is_none());
+            assert!(requests.try_recv().is_err(), "nobody is asked");
+            drop(hold);
+
+            assert_eq!(
+                hop(&browser, "another", workspace, refuses()).await,
+                (false, 1),
+                "another session's agent was given nothing"
+            );
+            browser.give_site("elsewhere", "example.org".into());
+            assert_eq!(
+                hop(&browser, "elsewhere", workspace, refuses()).await,
+                (false, 1),
+                "one website was given, and no other"
+            );
+            browser.give_site("page", "192.168.1.1".into());
+            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
+            let _hold = browser.hold_sites("page", asker, false, workspace);
+            let refused = decider("page").decide("http://192.168.1.1/").await;
+            assert!(
+                matches!(
+                    refused,
+                    Some(StoppedNavigation {
+                        refusal: SiteRefusal::Rejected(_),
+                        ..
+                    })
+                ),
+                "an address on the gateway's own network needs allow_hosts"
+            );
+            drop(_hold);
+
+            browser.forget_site(&host, Some("page"));
+            assert_eq!(
+                hop(&browser, "page", workspace, refuses()).await,
+                (false, 1)
             );
         }
 
@@ -4290,6 +4897,21 @@ pub(crate) mod tests {
             kept(),
             serde_json::json!({"net": {"a": 1, "network_prediction_options": 2}, "b": [2]})
         );
+    }
+
+    #[tokio::test]
+    async fn the_tabs_last_open_are_forgotten_and_the_cookies_kept() {
+        let profile = tempfile::tempdir().unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+
+        let tabs = profile.path().join("Default/Sessions");
+        let cookies = profile.path().join("Default/Cookies");
+        std::fs::create_dir_all(&tabs).unwrap();
+        std::fs::write(tabs.join("Session_1"), "tabs").unwrap();
+        std::fs::write(&cookies, "cookies").unwrap();
+        super::forget_open_tabs(profile.path()).await.unwrap();
+        assert!(!tabs.exists());
+        assert!(cookies.exists());
     }
 
     #[tokio::test]

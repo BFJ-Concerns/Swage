@@ -68,6 +68,7 @@ fn typescript_bindings_are_regenerated() {
     }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
+    write_provider_addresses();
     write_settings_labels();
 
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
@@ -77,6 +78,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::sandbox::SandboxPolicy::export_all(&cfg).expect("export sandbox policy");
     hosting::GitCredentialRequest::export_all(&cfg).expect("export git credential request");
     hosting::GitCredentialResponse::export_all(&cfg).expect("export git credential response");
+    hosting::LoginFetchRequest::export_all(&cfg).expect("export login fetch request");
+    hosting::LoginFetchResponse::export_all(&cfg).expect("export login fetch response");
     hosting::GitSignRequest::export_all(&cfg).expect("export git sign request");
     hosting::GitSignResponse::export_all(&cfg).expect("export git sign response");
     // Exporting the top-level types pulls in every dependency they
@@ -101,6 +104,18 @@ fn typescript_bindings_are_regenerated() {
     client::host::HostSandboxResponse::export_all(&cfg).expect("export host sandbox");
     client::question::RememberedAnswerListResponse::export_all(&cfg)
         .expect("export remembered answers");
+    client::browser_page::BrowserPageListResponse::export_all(&cfg).expect("export browser pages");
+    client::browser_page::OpenBrowserPageRequest::export_all(&cfg)
+        .expect("export opening a browser page");
+    client::browser_page::BrowserPageViewQuery::export_all(&cfg)
+        .expect("export browser page view query");
+    client::browser_page::BrowserPageView::export_all(&cfg).expect("export browser page view");
+    client::browser_page::BrowserPageInputRequest::export_all(&cfg)
+        .expect("export browser page input");
+    client::browser_page::BrowserPageInputResponse::export_all(&cfg)
+        .expect("export how far browser page input got");
+    client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
+        .expect("export closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
         .expect("export preset switch");
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
@@ -151,6 +166,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export delete surface annotation");
     client::surface::SaveSurfaceToLibraryRequest::export_all(&cfg)
         .expect("export save surface to library");
+    client::surface::UpdateLibraryEntryRequest::export_all(&cfg)
+        .expect("export update library entry");
     client::surface::LibraryEntryResponse::export_all(&cfg).expect("export library entry");
     client::surface::LibraryListResponse::export_all(&cfg).expect("export library list");
     client::surface::TopicDefaultSurfaceRequest::export_all(&cfg)
@@ -162,14 +179,17 @@ fn typescript_bindings_are_regenerated() {
         .expect("export provider wrapper settings");
     client::plugin::SaveProviderWrappersRequest::export_all(&cfg)
         .expect("export save provider wrappers");
+    client::plugin::PluginControlPreview::export_all(&cfg).expect("export plugin control preview");
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
+    client::plugin::PluginListQuery::export_all(&cfg).expect("export PluginListQuery");
     client::plugin::PluginSettingsQuery::export_all(&cfg).expect("export PluginSettingsQuery");
     client::plugin::SavePluginSettingsSection::export_all(&cfg)
         .expect("export SavePluginSettingsSection");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::WebActionModules::export_all(&cfg).expect("export web action modules");
     client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
     client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
         .expect("export offered reply control request");
@@ -205,6 +225,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
+    client::settings_choices::SettingsChoicesResponse::export_all(&cfg)
+        .expect("export settings choices");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
     client::settings::SettingsChangeRequest::export_all(&cfg).expect("export settings change");
@@ -212,6 +234,8 @@ fn typescript_bindings_are_regenerated() {
     client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
         .expect("export workflow capabilities");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
+    client::settings::CheckModelRequest::export_all(&cfg).expect("export model check request");
+    client::settings::ModelCheckResponse::export_all(&cfg).expect("export model check");
     client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
         .expect("export provider capabilities request");
     client::settings::ProviderCapabilitiesResponse::export_all(&cfg)
@@ -267,6 +291,7 @@ fn typescript_bindings_are_regenerated() {
     client::provider_signin::ProviderSignInState::export_all(&cfg).expect("export sign-in state");
     client::schedule::CreateScheduleRequest::export_all(&cfg).expect("export create");
     client::schedule::UpdateScheduleRequest::export_all(&cfg).expect("export update");
+    client::schedule::SendRunAgainRequest::export_all(&cfg).expect("export send again");
     client::schedule::Schedule::export_all(&cfg).expect("export schedule");
     client::schedule::ScheduleListResponse::export_all(&cfg).expect("export list");
     client::schedule::ScheduleRunListResponse::export_all(&cfg).expect("export runs");
@@ -291,6 +316,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow event post response");
     client::workflow::WorkflowDecisionEventPayload::export_all(&cfg)
         .expect("export workflow decision event payload");
+    client::workflow::WorkflowRunStanding::export_all(&cfg).expect("export workflow standing");
     client::workflow::WorkflowRunDetailResponse::export_all(&cfg).expect("export workflow detail");
     client::workflow::WorkflowRunListQuery::export_all(&cfg).expect("export workflow runs query");
     client::workflow::WorkflowRunListResponse::export_all(&cfg).expect("export workflow runs");
@@ -307,6 +333,12 @@ fn typescript_bindings_are_regenerated() {
     hosting::CreateSecretRequest::export_all(&cfg).expect("export secret creation request");
     hosting::RotateSecretRequest::export_all(&cfg).expect("export secret rotation request");
     hosting::GenerateSecretRequest::export_all(&cfg).expect("export secret generation request");
+    hosting::ChangeSecretRequest::export_all(&cfg).expect("export secret change request");
+    hosting::SecretRemovalResponse::export_all(&cfg).expect("export secret removal response");
+    hosting::LoginRequestQuery::export_all(&cfg).expect("export login request query");
+    hosting::LoginRequestListResponse::export_all(&cfg).expect("export login requests");
+    hosting::StoreRequestedLoginRequest::export_all(&cfg).expect("export requested login");
+    hosting::AllowStoredLoginRequest::export_all(&cfg).expect("export allowed login");
     hosting::SecretValidationResponse::export_all(&cfg).expect("export secret validation response");
     hosting::SecretListResponse::export_all(&cfg).expect("export governed secret choices");
     hosting::PresenceSnapshotResponse::export_all(&cfg).expect("export hosting presence");
@@ -562,6 +594,36 @@ fn write_settings_controls() {
     std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
         format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
         .expect("write settings controls");
+}
+
+/// The address Settings shows before a key is sent must be the one a
+/// provider uses. Use the wire spelling of each protocol as the index.
+fn write_provider_addresses() {
+    use client::settings::ProviderProtocol as Protocol;
+    let protocols = [
+        Protocol::OpenAi,
+        Protocol::OpenAiResponses,
+        Protocol::Anthropic,
+        Protocol::Google,
+        Protocol::OpenRouter,
+        Protocol::Codex,
+        Protocol::Antigravity,
+        Protocol::ClaudeSubscription,
+        Protocol::Plugin,
+    ];
+    let mut addresses = serde_json::Map::new();
+    for protocol in protocols {
+        let name = serde_json::to_value(&protocol).expect("protocol serialises");
+        addresses.insert(
+            name.as_str().expect("protocol name").to_owned(),
+            protocol.default_base_url().into(),
+        );
+    }
+    let body = serde_json::to_string_pretty(&addresses).expect("addresses serialise");
+    std::fs::write(
+        repo_root().join("frontend/src/lib/protocol/provider-addresses.ts"),
+        format!("// Generated from ProviderProtocol in swage-protocol.\nimport type {{ ProviderProtocol }} from \"./ProviderProtocol\";\nexport const providerAddresses = {body} as const satisfies Record<ProviderProtocol, string>;\n"),
+    ).expect("write provider addresses");
 }
 
 /// Project the Settings document's labels into the browser bundle, so a

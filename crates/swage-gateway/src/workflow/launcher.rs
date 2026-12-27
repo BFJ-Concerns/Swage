@@ -37,6 +37,8 @@ pub trait WorkflowLauncher: Send + Sync {
 }
 
 pub struct GatewayWorkflowLauncher {
+    starting_turn: Option<Uuid>,
+    asker: Option<crate::work_behind::Asker>,
     state: AppState,
     /// How long a call that waits holds for its run to settle.
     wait_limit: std::time::Duration,
@@ -46,8 +48,17 @@ impl GatewayWorkflowLauncher {
     pub fn new(state: AppState) -> Self {
         Self {
             state,
+            starting_turn: None,
+            asker: None,
             wait_limit: std::time::Duration::from_secs(600),
         }
+    }
+
+    /// Start runs for the tool call `ctx` serves.
+    pub(crate) fn called_by(mut self, ctx: &dyn swage_tool::context::ToolContext) -> Self {
+        self.starting_turn = ctx.turn_id();
+        self.asker = crate::work_behind::Asker::of_tool(ctx);
+        self
     }
 
     #[cfg(test)]
@@ -183,6 +194,8 @@ impl GatewayWorkflowLauncher {
             self.state.clone(),
             session.topic_id,
             Some(session.id),
+            self.starting_turn,
+            self.asker,
             script_version_id,
             inline_identity,
             source,

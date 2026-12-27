@@ -424,15 +424,18 @@
           "type": "string"
         },
         "exporter": {
-          "description": "Keying material exported from the session, known to both ends of\nthis connection and to no other: the 32 bytes RFC 9266 defines as\nthe `tls-exporter` channel binding (label\n`EXPORTER-Channel-Binding`, empty context), in lower-case\nhexadecimal. Absent on TLS 1.2, where the binding is not sound\nwithout an extension the gateway cannot confirm was negotiated.",
+          "description": "Keying material exported from the session, known to both ends of\nthis connection and to no other: the 32 bytes RFC 9266 defines as\nthe `tls-exporter` channel binding (label\n`EXPORTER-Channel-Binding`, empty context), in lower-case\nhexadecimal. Absent before TLS 1.3, where the binding is not sound\nwithout an extension the gateway cannot confirm was negotiated.",
           "type": [
             "string",
             "null"
           ]
         },
         "group": {
-          "description": "The key exchange group, by its name in IANA's TLS Supported Groups\nregistry, such as `X25519MLKEM768` or `secp384r1`.",
-          "type": "string"
+          "description": "The key exchange group, by its name in IANA's TLS Supported Groups\nregistry, such as `X25519MLKEM768` or `secp384r1`. Absent where an\nolder server exchanged keys with RSA or in a finite field of its own,\nneither of which the registry names.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "public_key_sha384": {
           "description": "The SHA-384 digest of the SubjectPublicKeyInfo of the peer's own\ncertificate, DER encoded, in lower-case hexadecimal: the peer's\npublic key, whichever certificate carries it.",
@@ -445,7 +448,6 @@
       },
       "required": [
         "version",
-        "group",
         "cipher_suite",
         "certificates",
         "public_key_sha384"
@@ -455,6 +457,8 @@
     "TlsVersion": {
       "description": "A TLS protocol version.",
       "enum": [
+        "1.0",
+        "1.1",
         "1.2",
         "1.3"
       ],

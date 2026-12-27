@@ -25,9 +25,36 @@ async fn made(gateway: &Fixture, needs: &[&str]) -> Value {
     call(gateway, params).await
 }
 
+/// Store a login called `name`, and give its id.
+async fn store_login(gateway: &Fixture, name: &str, waits_for_yes: bool) -> Uuid {
+    gateway
+        .state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: name.into(),
+            material_kind: "password".into(),
+            owner_kind: "operator".into(),
+            backend_kind: "managed".into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: Some(format!("the value of {name}")),
+            external_reference: None,
+            details: swage_protocol::hosting::LoginDetails {
+                waits_for_yes,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap()
+        .id
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_asks_once_for_all_its_runs_need_and_keeps_it_when_reworded() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    store_login(&gateway, "Bank", true).await;
     let made = made(&gateway, &["administrator", "login:Bank", "administrator"]).await;
     assert_eq!(made["asked_for"], json!(["administrator", "login:Bank"]));
     let [question] = gateway.waiting().await.try_into().unwrap();
@@ -78,7 +105,9 @@ async fn a_schedule_asks_once_for_all_its_runs_need_and_keeps_it_when_reworded()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_asks_for_nothing_that_waits_for_no_yes() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    store_login(&gateway, "Library", false).await;
     let mut config = gateway.state.runtime_config.write().unwrap().clone();
     config.permission_preset =
         swage_protocol::client::permission::PermissionPreset::TakesWhatItNeeds;
@@ -96,7 +125,9 @@ fn id_of(made: &Value) -> Uuid {
 /// open has one question still, which asks for what it needs now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_schedule_changed_before_the_answer_is_asked_about_once_as_it_now_is() {
+    let _key = crate::secret::tests::with_secret_env().await;
     let gateway = started().await;
+    store_login(&gateway, "Bank", true).await;
     let made = made(&gateway, &["administrator"]).await;
     let change = json!({
         "action": "update",

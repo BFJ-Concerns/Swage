@@ -18,6 +18,8 @@
   import HostSandboxNotice from "./HostSandboxNotice.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
   import ActivityPage from "./ActivityPage.svelte";
+  import BrowserPages from "./BrowserPages.svelte";
+  import PersonBrowserPage from "./PersonBrowserPage.svelte";
   import SessionIndex from "./SessionIndex.svelte";
   import SettingsIndex from "./SettingsIndex.svelte";
   import SurfacesPane from "./SurfacesPane.svelte";
@@ -30,7 +32,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { conversationThreadPath } from "../router";
+  import { conversationPath, libraryPath, shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
@@ -62,6 +64,9 @@
     // Whether the session's surfaces are open beside its conversation.
     surfacesOpen?: boolean;
     onSetSurfacesOpen?: (open: boolean) => void;
+    // The gateway has no such session: the library was asked to add a
+    // surface to one this page had not yet heard was deleted.
+    onSessionGone?: (sessionId: string) => void;
     surfacesStore?: SurfacesStore;
     desktopRuntime?: DesktopRuntimeInfo | null;
     displayPreferences?: DisplayPreferences;
@@ -78,7 +83,7 @@
     onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     route?: Route;
-    onNavigate?: (path: string) => void;
+    onNavigate?: (path: string, options?: { replace?: boolean }) => void;
     settingsRevision?: number;
     onSettingsSaved?: () => void | Promise<void>;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
@@ -97,6 +102,7 @@
     onRetry,
     surfacesOpen = false,
     onSetSurfacesOpen,
+    onSessionGone,
     surfacesStore,
     desktopRuntime,
     displayPreferences,
@@ -222,6 +228,7 @@
     };
   });
 
+  const browser = $derived(route?.browser ?? null);
   const settingsTab = $derived(route?.settingsTab ?? null);
   const settingsTopicSlug = $derived(route?.settingsTopicSlug ?? null);
   const settingsTopicTab = $derived(route?.settingsTopicTab ?? null);
@@ -242,14 +249,14 @@
     Boolean(route?.conversationId && route.conversationId !== activeConversation?.id),
   );
   // Cards name surfaces even before the pane and its library are opened.
-  const sessionInView = $derived(place === "sessions" && !workflowRunId && !libraryMode && !openingConversation
+  const sessionInView = $derived(place === "sessions" && !workflowRunId && !browser && !libraryMode && !openingConversation
     ? activeConversation?.id : undefined);
   const showSurfaces = $derived(Boolean(sessionInView) && surfacesOpen);
   $effect(() => {
     if (sessionInView && surfacesStore && !showSurfaces) {
-      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true }).catch(() => {
-        // Cards retain their tool headline until a signal or opening the pane retries the list.
-      });
+      // Cards keep their tool headline until the list is read. The store
+      // reads it again after a failed read and when its signals come back.
+      void surfacesStore.loadSurfaces(sessionInView, { titlesOnly: true });
     }
   });
 
@@ -264,18 +271,44 @@
   /** The address of the session in view, or of a new one. */
   function sessionPath(surfaceId: string | null = null): string {
     return activeConversation
-      ? conversationThreadPath(activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
+      ? shownThreadPath(route, activeConversation.id, conversationStore.activeThreadId ?? null, surfaceId)
       : "/";
   }
 
   function goToPlace(next: PlaceId): void {
     if (next === "settings") onNavigate?.("/settings/providers");
-    else if (next === "sessions") onNavigate?.(sessionPath());
+    // From the library the way to the sessions is the way back from it: to
+    // the session it was opened from, which on a page reloaded there is
+    // open nowhere and named by the address alone.
+    else if (next === "sessions") onNavigate?.(libraryMode ? libraryReturnPath() : sessionPath());
     else onNavigate?.(`/${next}`);
   }
 
   function openSurfaceRoute(surfaceId: string | null): void {
     if (activeConversation) onNavigate?.(sessionPath(surfaceId));
+  }
+
+  // The session the library was opened from: the one open on this page, or,
+  // on a page reloaded at the library with none open, the one its address
+  // names.
+  const librarySessionId = $derived(activeConversation?.id ?? route?.librarySessionId ?? null);
+
+  // The library acts on the session that is open, and its address says
+  // which, so that a reload acts on the same one. An address that names
+  // another session, as after the browser's Back from a second one, or
+  // names none, is put right where it stands. The id is read apart from the
+  // conversation, which is replaced at every message.
+  const openSessionId = $derived(activeConversation?.id ?? null);
+  $effect(() => {
+    if (route?.library && openSessionId && route.librarySessionId !== openSessionId) {
+      onNavigate?.(libraryPath(openSessionId), { replace: true });
+    }
+  });
+
+  /** The way back from the library, optionally to one of the session's surfaces. */
+  function libraryReturnPath(surfaceId: string | null = null): string {
+    if (activeConversation) return sessionPath(surfaceId);
+    return librarySessionId ? conversationPath(librarySessionId, surfaceId) : "/";
   }
 
   function openTopicSettings(): void {
@@ -302,7 +335,7 @@
 </script>
 
 <div class="shell" class:has-index={place === "sessions" || place === "settings"} class:has-surfaces={showSurfaces} class:index-open={indexOpen}>
-  <a class="skip-link" href="#main">Skip to the main content</a>
+  <a class="skip-link" href="#main">Skip to main content</a>
 
   <nav class="spine" aria-label="Places">
     <svg class="brand" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -366,7 +399,7 @@
     </aside>
   {/if}
   {#if indexOpen}
-    <button type="button" class="index-scrim" aria-label="Close the list" onclick={() => (indexOpen = false)}></button>
+    <button type="button" class="index-scrim" aria-label="Close list" onclick={() => (indexOpen = false)}></button>
   {/if}
 
   <div class="page" id="main" tabindex="-1">
@@ -398,8 +431,9 @@
           />
         {/if}
         {#if settingsTopicSlug}
-          {#key settingsTopic?.id}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
+          <!-- The address stays put while deletion removes the topic from the list. -->
+          {#key settingsTopicSlug}
+            <TopicSettingsPage {settingsRevision} topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {generalName} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>
@@ -427,6 +461,16 @@
             errorMessage={workflowRunError}
           />
         </main>
+      {:else if browser}
+        <main class="scroll-page reading-band" use:fieldClearing>
+          {#if browser.pageId}
+            {#key browser.pageId}<PersonBrowserPage pageId={browser.pageId} {onNavigate} />{/key}
+          {:else}
+            {#key route}
+              <BrowserPages sessionId={browser.sessionId} website={browser.website} {onNavigate} />
+            {/key}
+          {/if}
+        </main>
       {:else if libraryMode}
         <!-- The shared library's catalogue: what is saved, described and
              tagged, reached from a session's surfaces. -->
@@ -434,19 +478,20 @@
           {#if surfacesStore}
             <SurfaceLibrary
               store={surfacesStore}
-              sessionId={activeConversation?.id ?? null}
+              sessionId={librarySessionId}
               {topics}
               {generalName}
-              onClose={() => onNavigate?.(sessionPath())}
+              onClose={() => onNavigate?.(libraryReturnPath())}
+              {onSessionGone}
               onSurfaceAdded={(surfaceId) => {
                 onSetSurfacesOpen?.(true);
-                openSurfaceRoute(surfaceId);
+                onNavigate?.(libraryReturnPath(surfaceId));
               }}
             />
           {/if}
         </main>
       {:else if openingConversation}
-        <main class="opening"><p role="status">Opening the conversation…</p></main>
+        <main class="opening"><p role="status">Opening session…</p></main>
       {:else}
         <main class="conversation reading-band" use:fieldClearing>
           <ConversationChannel
@@ -467,6 +512,7 @@
             {agentDefinitions}
             bind:selectedAgentId
             {onNavigate}
+            {route}
             {topics}
             {currentTopic}
             {general}
@@ -491,7 +537,7 @@
         sessionId={activeConversation.id}
         {routedSurfaceId}
         onOpenSurface={openSurfaceRoute}
-        onOpenLibrary={() => onNavigate?.("/library")}
+        onOpenLibrary={() => onNavigate?.(libraryPath(activeConversation?.id))}
         onClose={() => onSetSurfacesOpen?.(false)}
       />
     </aside>
@@ -653,6 +699,7 @@
   }
 
   .opening {
+    background: var(--ground);
     padding: var(--space-6);
     color: var(--ink-mute);
   }

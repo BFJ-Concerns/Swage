@@ -23,6 +23,14 @@
 //! wrote stays in `config.toml` throughout. An owner row whose model the
 //! last listing read from its provider does not name is marked missing
 //! from it, whether or not an earlier listing named the model.
+//!
+//! The same file holds what Swage found by asking a model itself
+//! ([`ProviderChecks`]), so everything Swage found about a model on a
+//! provider, with where each answer came from, is in one place: a listing
+//! states an answer, a check finds one the listing does not state, and
+//! `serve` hands a row both. A check is kept for the endpoint it was made
+//! on, whether or not a listing names its model, and what it found is
+//! written only through [`ModelListings::record_check`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,12 +39,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigProblem, ConfigProblemKind};
 use crate::model::{
-    ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig, Protocol, ProviderCatalogConfig,
-    ProviderEndpointConfig,
+    Checked, CheckedCapabilities, ListedCapabilities, ModelCatalogConfig, ModelEndpointConfig,
+    OpenAiApi, Protocol, ProviderCatalogConfig, ProviderEndpointConfig, Sourced,
 };
 
 /// The file, beside the global `config.toml`, that holds every provider's
-/// last-read model listing.
+/// last-read model listing and what checks of its models found.
 pub const MODEL_LISTINGS_FILE: &str = "model-listings.json";
 
 /// The catalogue key a model offered by its provider's listing alone takes.
@@ -45,11 +53,15 @@ pub fn listing_key(provider_id: &str, model_id: &str) -> String {
 }
 
 /// What every provider's endpoint offered when its listing was last read,
-/// keyed by provider id, and the default model Swage chose from it.
+/// keyed by provider id, what checks of its models found, and the default
+/// model Swage chose from what was offered.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelListings {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderListing>,
+    /// What checks of each provider's models found, keyed by provider id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub checks: BTreeMap<String, ProviderChecks>,
     /// The catalogue key of the default model Swage chose from what was
     /// offered, while the owner has chosen none. It is kept here and not in
     /// `config.toml`, which holds only the owner's choice, and is chosen
@@ -79,9 +91,109 @@ pub struct ListedModel {
     pub missing: bool,
 }
 
-/// What makes two provider entries reach the same listing: the same
-/// protocol, address, adapter and credential.
+/// What checks of one provider's models found, and the endpoint they were
+/// made on. A check describes the model as that endpoint serves it, and
+/// serves nothing once its provider reaches another.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderChecks {
+    pub endpoint: ListingEndpoint,
+    /// Every model checked on this endpoint, keyed by the provider's model
+    /// id, whether or not the provider's listing names it.
+    #[serde(default)]
+    pub models: BTreeMap<String, CheckedModel>,
+}
+
+/// API discovery belongs to the endpoint. Every other answer belongs to
+/// the API the model was asked over, even when the same relay answers both.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CheckedModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Checked<OpenAiApi>>,
+    #[serde(default)]
+    pub findings: BTreeMap<CheckApi, ApiFindings>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckApi {
+    ChatCompletions,
+    Responses,
+    /// The protocol itself specifies the only API.
+    Native,
+}
+
+impl From<Option<OpenAiApi>> for CheckApi {
+    fn from(api: Option<OpenAiApi>) -> Self {
+        match api {
+            Some(OpenAiApi::ChatCompletions) => Self::ChatCompletions,
+            Some(OpenAiApi::Responses) => Self::Responses,
+            None => Self::Native,
+        }
+    }
+}
+
+/// A relay can hand one model to several upstream providers. Each keeps
+/// its own findings, separate from those the endpoint answered directly.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ApiFindings {
+    /// What was found where the endpoint named no upstream provider.
+    #[serde(default, skip_serializing_if = "CheckedCapabilities::is_empty")]
+    pub found: CheckedCapabilities,
+    /// What was found where the endpoint relayed the model to an upstream
+    /// provider it named, keyed by that name as the endpoint gave it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub upstreams: BTreeMap<String, CheckedCapabilities>,
+}
+
+impl ApiFindings {
+    /// A relay may stop naming its upstream and start again. Compare the
+    /// named providers' agreement with the unnamed result question by
+    /// question, since a check may have asked only some of them.
+    fn current(&self) -> CheckedCapabilities {
+        if self.upstreams.is_empty() {
+            return self.found.clone();
+        }
+        let named = CheckedCapabilities::agreed(&self.upstreams);
+        let unnamed = &self.found;
+        fn latest(
+            named: Option<Checked<bool>>,
+            unnamed: Option<Checked<bool>>,
+        ) -> Option<Checked<bool>> {
+            if named.map(|n| n.checked_at) > unnamed.map(|u| u.checked_at) {
+                Checked::newest(unnamed, named)
+            } else {
+                Checked::newest(named, unnamed)
+            }
+        }
+
+        let mut current = CheckedCapabilities {
+            asked_over: named.asked_over,
+            accepts_supplied_reasoning: latest(
+                named.accepts_supplied_reasoning,
+                unnamed.accepts_supplied_reasoning,
+            ),
+            drops_earlier_reasoning: latest(
+                named.drops_earlier_reasoning,
+                unnamed.drops_earlier_reasoning,
+            ),
+            reads_images: latest(named.reads_images, unnamed.reads_images),
+            supports_tools: latest(named.supports_tools, unnamed.supports_tools),
+            several_tool_calls: latest(named.several_tool_calls, unnamed.several_tool_calls),
+            api: None,
+            through: Vec::new(),
+        };
+        // Only name upstreams if they contributed to the current findings.
+        if current != *unnamed {
+            current.through = named.through;
+        }
+        current
+    }
+}
+
+/// What makes two provider entries reach the same listing: the same
+/// protocol, address, adapter and credential, or the same installed program
+/// working on the same account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListingEndpoint {
     pub protocol: Protocol,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +204,46 @@ pub struct ListingEndpoint {
     pub api_key_secret_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// The installed program that gave the listing, where one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ListingProgram>,
+}
+
+/// What an installed program is started as, which decides the account whose
+/// models it lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingProgram {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub program_setup: bool,
+}
+
+impl PartialEq for ListingEndpoint {
+    /// Release 0.3.0 kept a program's listing without saying how the program
+    /// was started, and let none work on its own setup. Such a listing is
+    /// the provider's until it is next read, unless the provider's program
+    /// now works on that: a program is asked for its models only when a
+    /// person asks for them.
+    fn eq(&self, other: &Self) -> bool {
+        let reached = |endpoint: &Self| {
+            (
+                endpoint.protocol.clone(),
+                endpoint.base_url.clone(),
+                endpoint.adapter.clone(),
+                endpoint.api_key_secret_ref.clone(),
+                endpoint.api_key_env.clone(),
+            )
+        };
+        let same_program = match (&self.program, &other.program) {
+            (Some(one), Some(other)) => one == other,
+            (Some(program), None) | (None, Some(program)) => !program.program_setup,
+            (None, None) => true,
+        };
+        reached(self) == reached(other) && same_program
+    }
 }
 
 impl ListingEndpoint {
@@ -102,6 +254,14 @@ impl ListingEndpoint {
             adapter: provider.adapter.clone(),
             api_key_secret_ref: provider.api_key_secret_ref.clone(),
             api_key_env: provider.api_key_env.clone(),
+            program: provider
+                .protocol
+                .runs_installed_program()
+                .then(|| ListingProgram {
+                    command: provider.command.clone(),
+                    state_dir: provider.state_dir.clone(),
+                    program_setup: provider.program_setup,
+                }),
         }
     }
 }
@@ -189,6 +349,8 @@ impl ModelListings {
                 endpoint,
                 models: BTreeMap::new(),
             };
+        } else {
+            entry.endpoint = endpoint;
         }
         let listing: BTreeMap<String, ListedCapabilities> = listing.into_iter().collect();
         for (model_id, model) in &mut entry.models {
@@ -220,15 +382,93 @@ impl ModelListings {
         changes
     }
 
-    /// Keep only the listings still read from the endpoint their provider
-    /// reaches; a provider removed, or pointed elsewhere, has its listing
-    /// read afresh.
+    /// Keep only the listings still read from, and the checks still made
+    /// on, the endpoint their provider reaches; a provider removed, or
+    /// pointed elsewhere, has its listing read and its models checked
+    /// afresh.
     pub fn retain_current(&mut self, providers: &HashMap<String, ProviderEndpointConfig>) {
-        self.providers.retain(|provider_id, listing| {
+        let reaches = |provider_id: &String, endpoint: &ListingEndpoint| {
             providers
                 .get(provider_id)
-                .is_some_and(|provider| listing.endpoint == ListingEndpoint::of(provider))
-        });
+                .is_some_and(|provider| *endpoint == ListingEndpoint::of(provider))
+        };
+        self.providers
+            .retain(|provider_id, listing| reaches(provider_id, &listing.endpoint));
+        self.checks
+            .retain(|provider_id, checks| reaches(provider_id, &checks.endpoint));
+    }
+
+    /// What is known of `model_id` from checks while `provider_id` reaches
+    /// `provider`, and which of OpenAI's APIs it is spoken to in for that:
+    /// the latest finding for each question, requiring agreement among
+    /// named upstreams since the relay chooses which serves the next
+    /// request. Answers from another API are left out.
+    pub fn found_of(
+        &self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+        model_id: &str,
+    ) -> (CheckedCapabilities, Option<Sourced<OpenAiApi>>) {
+        let model = self
+            .checks
+            .get(provider_id)
+            .filter(|checks| checks.endpoint == ListingEndpoint::of(provider))
+            .and_then(|checks| checks.models.get(model_id));
+        let answered = model.and_then(|model| model.api);
+        let api = provider.settled_api(answered);
+        let spoken = match provider.protocol {
+            Protocol::OpenAi => Some(api.map_or(OpenAiApi::ChatCompletions, |api| api.value)),
+            Protocol::OpenAiResponses => Some(OpenAiApi::Responses),
+            _ => None,
+        };
+        let mut found = model
+            .and_then(|model| model.findings.get(&spoken.into()))
+            .map(ApiFindings::current)
+            .unwrap_or_default();
+        found.api = answered;
+        (found, api)
+    }
+
+    /// Keep what a check of `model_id`, made just now on `provider`, found:
+    /// each answer the check asked for replaces the one held, found or not,
+    /// and an answer it did not ask for stays ([`CheckedCapabilities::take_from`]).
+    /// `upstream` is the upstream provider the endpoint named for the
+    /// requests, if it named one. Checks earlier made on another endpoint
+    /// are dropped. Returns whether anything held changed.
+    pub fn record_check(
+        &mut self,
+        provider_id: &str,
+        provider: &ProviderEndpointConfig,
+        model_id: &str,
+        upstream: Option<&str>,
+        mut found: CheckedCapabilities,
+    ) -> bool {
+        let endpoint = ListingEndpoint::of(provider);
+        let before = self.checks.get(provider_id).cloned();
+        let checks = self
+            .checks
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| ProviderChecks {
+                endpoint: endpoint.clone(),
+                models: BTreeMap::new(),
+            });
+        if checks.endpoint != endpoint {
+            *checks = ProviderChecks {
+                endpoint,
+                models: BTreeMap::new(),
+            };
+        }
+        let model = checks.models.entry(model_id.to_owned()).or_default();
+        model.api = Checked::newest(model.api, found.api.take());
+        if !found.is_empty() {
+            let on_api = model.findings.entry(found.asked_over.into()).or_default();
+            match upstream {
+                Some(upstream) => on_api.upstreams.entry(upstream.to_owned()).or_default(),
+                None => &mut on_api.found,
+            }
+            .take_from(found);
+        }
+        before.as_ref() != self.checks.get(provider_id)
     }
 }
 
@@ -293,6 +533,13 @@ impl ModelCatalogConfig {
                 .get(provider_id)
                 .and_then(|provider| self.listings.for_provider(provider_id, provider))
         };
+        let checked_of = |provider_id: &str, model_id: &str| {
+            providers
+                .entries
+                .get(provider_id)
+                .map(|provider| self.listings.found_of(provider_id, provider, model_id))
+                .unwrap_or_default()
+        };
         let named: HashSet<(String, String)> = rows
             .iter()
             .map(|(_, row)| (row.provider_id.clone(), row.model_id.clone()))
@@ -305,6 +552,7 @@ impl ModelCatalogConfig {
             let listing = listing_of(&row.provider_id);
             let listed = listing.and_then(|listing| listing.models.get(&row.model_id));
             row.listed = listed.map(|model| model.listed.clone()).unwrap_or_default();
+            (row.checked, row.served_api) = checked_of(&row.provider_id, &row.model_id);
             row.missing_from_listing = listing.is_some()
                 && listed.is_none_or(|model| {
                     model.missing
@@ -340,12 +588,15 @@ impl ModelCatalogConfig {
                 {
                     continue;
                 }
+                let (checked, served_api) = checked_of(provider_id, model_id);
                 entries.insert(
                     key,
                     ModelEndpointConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
+                        checked,
+                        served_api,
                         missing_from_listing: model.missing
                             || model.listed.answers_chat == Some(false),
                         from_listing: true,
@@ -365,11 +616,14 @@ impl ModelCatalogConfig {
             && let [(provider_id, model_id)] =
                 listing_key_readings(&self.default, providers).as_slice()
         {
+            let (checked, served_api) = checked_of(provider_id, model_id);
             entries.insert(
                 self.default.clone(),
                 ModelEndpointConfig {
                     provider_id: (*provider_id).to_owned(),
                     model_id: (*model_id).to_owned(),
+                    checked,
+                    served_api,
                     missing_from_listing: true,
                     from_listing: true,
                     ..ModelEndpointConfig::default()
@@ -491,6 +745,48 @@ mod tests {
         }
     }
 
+    /// Another account may be offered other models, so what the last one was
+    /// offered goes with it.
+    #[test]
+    fn a_program_s_listing_is_of_the_account_it_works_on() {
+        let on_plan = ProviderEndpointConfig {
+            protocol: Protocol::ClaudeSubscription,
+            ..ProviderEndpointConfig::default()
+        };
+        let asked = ListingEndpoint::of(&on_plan);
+        for (changed, same) in [
+            (on_plan.clone(), true),
+            (
+                ProviderEndpointConfig {
+                    program_setup: true,
+                    ..on_plan.clone()
+                },
+                false,
+            ),
+            (
+                ProviderEndpointConfig {
+                    command: Some("another-claude".to_owned()),
+                    ..on_plan.clone()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(asked == ListingEndpoint::of(&changed), same, "{changed:?}");
+        }
+
+        // A release that let no program work on its own setup kept nothing of
+        // how it was started.
+        let mut kept = serde_json::to_value(&asked).unwrap();
+        kept.as_object_mut().unwrap().remove("program");
+        let kept: ListingEndpoint = serde_json::from_value(kept).unwrap();
+        assert_eq!(kept, asked);
+        let on_own_setup = ProviderEndpointConfig {
+            program_setup: true,
+            ..on_plan
+        };
+        assert_ne!(kept, ListingEndpoint::of(&on_own_setup));
+    }
+
     fn listed(models: &[&str]) -> ModelListings {
         let mut listings = ModelListings::default();
         listings.follow(
@@ -501,6 +797,346 @@ mod tests {
                 .map(|id| ((*id).to_owned(), named(&id.to_uppercase()))),
         );
         listings
+    }
+
+    fn dropped(answer: Option<bool>) -> CheckedCapabilities {
+        CheckedCapabilities {
+            drops_earlier_reasoning: Some(crate::Checked {
+                answer,
+                failed: false,
+                checked_at: chrono::DateTime::UNIX_EPOCH,
+            }),
+            asked_over: Some(OpenAiApi::ChatCompletions),
+            ..CheckedCapabilities::default()
+        }
+    }
+
+    /// A check is kept for the endpoint it was made on, for a model no
+    /// listing names as for one it does, and reaches the model's row with
+    /// the listing.
+    #[test]
+    fn a_check_s_findings_reach_the_row_while_its_provider_reaches_the_endpoint_checked() {
+        let mut listings = listed(&["alpha"]);
+        let endpoint = provider("http://a/v1");
+        assert!(listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))));
+        assert!(listings.record_check("local", &endpoint, "unlisted", None, dropped(None)));
+        assert!(
+            !listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false))),
+            "the same finding again changes nothing"
+        );
+
+        let mut served = catalogue(&[("mine", row("unlisted"))], listings.clone());
+        served.serve(&providers("http://a/v1"));
+        assert_eq!(served.entries["local/alpha"].checked, dropped(Some(false)));
+        assert_eq!(served.entries["mine"].checked, dropped(None));
+        assert_eq!(
+            served.entries["local/alpha"].listed,
+            named("ALPHA"),
+            "a check leaves what the listing declares as it was"
+        );
+
+        let mut elsewhere = catalogue(&[("mine", row("unlisted"))], listings.clone());
+        elsewhere.serve(&providers("http://b/v1"));
+        assert!(
+            elsewhere.entries["mine"].checked.is_empty(),
+            "a check of one endpoint says nothing of another"
+        );
+
+        listings.retain_current(&providers("http://b/v1").entries);
+        assert!(listings.checks.is_empty());
+    }
+
+    /// What is found through one upstream provider is kept apart from what
+    /// is found through another, and from the endpoint's own answer.
+    #[test]
+    fn a_relay_s_upstreams_each_keep_what_was_found_through_them() {
+        let mut listings = ModelListings::default();
+        let endpoint = provider("http://a/v1");
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("one"),
+            dropped(Some(true)),
+        );
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("two"),
+            dropped(Some(false)),
+        );
+
+        let kept = &listings.checks["local"].models["alpha"].findings[&CheckApi::ChatCompletions];
+        assert_eq!(kept.upstreams["one"], dropped(Some(true)));
+        assert_eq!(kept.upstreams["two"], dropped(Some(false)));
+        assert!(
+            kept.found.is_empty(),
+            "nothing was found with no upstream named"
+        );
+
+        // Which of them answers next is the relay's choice, so the row
+        // reads only what they agree on.
+        let read = |listings: &ModelListings| listings.found_of("local", &endpoint, "alpha").0;
+        let answer = read(&listings).drops_earlier_reasoning.unwrap().answer;
+        assert_eq!(answer, None);
+        assert_eq!(read(&listings).through, ["one", "two"]);
+        listings.record_check(
+            "local",
+            &endpoint,
+            "alpha",
+            Some("two"),
+            dropped(Some(true)),
+        );
+        let answer = read(&listings).drops_earlier_reasoning.unwrap().answer;
+        assert_eq!(answer, Some(true));
+
+        let saved: ModelListings = serde_json::from_str(&listings.to_json()).unwrap();
+        assert_eq!(saved, listings, "the findings are saved as they are held");
+    }
+
+    /// An answer one upstream gave does not stand for another that was not
+    /// asked, and an upstream asked over the other API is not counted.
+    #[test]
+    fn an_upstream_not_asked_leaves_an_answer_not_known() {
+        let mut listings = ModelListings::default();
+        let endpoint = provider("http://a/v1");
+        let tools = crate::Checked {
+            answer: Some(false),
+            failed: false,
+            checked_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let with_tools = CheckedCapabilities {
+            supports_tools: Some(tools),
+            ..dropped(Some(true))
+        };
+        let record = |listings: &mut ModelListings, upstream, found| {
+            listings.record_check("local", &endpoint, "alpha", Some(upstream), found);
+        };
+        record(&mut listings, "one", dropped(Some(true)));
+        record(&mut listings, "two", with_tools.clone());
+        let (found, _) = listings.found_of("local", &endpoint, "alpha");
+        assert_eq!(found.supports_tools.unwrap().answer, None);
+        assert_eq!(found.drops_earlier_reasoning.unwrap().answer, Some(true));
+
+        let over_responses = CheckedCapabilities {
+            asked_over: Some(OpenAiApi::Responses),
+            ..dropped(Some(false))
+        };
+        record(&mut listings, "one", over_responses);
+        let (found, _) = listings.found_of("local", &endpoint, "alpha");
+        // Both upstreams still serve Chat. Only one was asked about tools there.
+        assert_eq!(found.supports_tools.unwrap().answer, None);
+        assert_eq!(found.through, ["one", "two"]);
+        let mut responses = endpoint.clone();
+        responses.api = Some(OpenAiApi::Responses);
+        let (found, _) = listings.found_of("local", &responses, "alpha");
+        assert_eq!(found.through, ["one"]);
+        assert_eq!(found.drops_earlier_reasoning.unwrap().answer, Some(false));
+    }
+
+    fn relay_routes() -> [ProviderEndpointConfig; 3] {
+        [
+            ProviderEndpointConfig {
+                api: Some(OpenAiApi::ChatCompletions),
+                ..provider("http://a/v1")
+            },
+            ProviderEndpointConfig {
+                api: Some(OpenAiApi::Responses),
+                ..provider("http://a/v1")
+            },
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenRouter,
+                ..provider("http://a/v1")
+            },
+        ]
+    }
+
+    fn answer(second: i64, value: bool) -> Option<Checked<bool>> {
+        Some(Checked {
+            checked_at: chrono::DateTime::from_timestamp(second, 0).unwrap(),
+            answer: Some(value),
+            failed: false,
+        })
+    }
+
+    #[test]
+    fn named_tools_leave_an_unnamed_image_answer_settled_on_every_use() {
+        for endpoint in relay_routes() {
+            let mut listings = ModelListings::default();
+            let tools = CheckedCapabilities {
+                asked_over: endpoint.api,
+                supports_tools: answer(1, true),
+                ..Default::default()
+            };
+            listings.record_check("local", &endpoint, "alpha", Some("one"), tools);
+            let images = CheckedCapabilities {
+                asked_over: endpoint.api,
+                reads_images: answer(2, true),
+                ..Default::default()
+            };
+            listings.record_check("local", &endpoint, "alpha", None, images);
+            let mut models = catalogue(
+                &[("mine", row("alpha"))],
+                serde_json::from_str(&listings.to_json()).unwrap(),
+            );
+            let providers = ProviderCatalogConfig {
+                default: "local".into(),
+                entries: HashMap::from([("local".into(), endpoint)]),
+            };
+            // A present, successful check closes the question at each use.
+            for _ in 0..2 {
+                models.serve(&providers);
+                let checked = &models.entries["mine"].checked;
+                assert_eq!(checked.reads_images, answer(2, true));
+                assert_eq!(checked.supports_tools, answer(1, true));
+                assert_eq!(checked.through, ["one"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_unnamed_image_answer_wins_in_either_direction() {
+        for endpoint in relay_routes() {
+            for earlier in [false, true] {
+                let mut listings = ModelListings::default();
+                for (name, reads_images) in [
+                    (Some("one"), answer(1, earlier)),
+                    (None, answer(2, !earlier)),
+                ] {
+                    let finding = CheckedCapabilities {
+                        asked_over: endpoint.api,
+                        reads_images,
+                        ..Default::default()
+                    };
+                    listings.record_check("local", &endpoint, "alpha", name, finding);
+                }
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(found.reads_images, answer(2, !earlier));
+                assert!(found.through.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn when_names_return_the_named_answers_must_still_agree() {
+        for endpoint in relay_routes() {
+            let mut listings = ModelListings::default();
+            for (second, name, value, expected) in [
+                (1, Some("one"), false, Some(false)),
+                (2, None, true, Some(true)),
+                (3, Some("one"), false, Some(false)),
+                (4, Some("two"), true, None),
+                (5, Some("one"), true, Some(true)),
+            ] {
+                let finding = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    reads_images: answer(second, value),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", name, finding);
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(
+                    found.reads_images.unwrap().answer,
+                    expected,
+                    "check {second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_request_keeps_the_answer_even_if_the_relay_changes_what_it_names() {
+        for endpoint in relay_routes() {
+            for (first, next) in [(None, Some("one")), (Some("one"), None)] {
+                let mut listings = ModelListings::default();
+                let earlier = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    accepts_supplied_reasoning: answer(1, true),
+                    drops_earlier_reasoning: answer(1, false),
+                    several_tool_calls: answer(1, false),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", first, earlier);
+                let later = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    accepts_supplied_reasoning: Some(Checked {
+                        checked_at: chrono::DateTime::from_timestamp(2, 0).unwrap(),
+                        failed: true,
+                        answer: None,
+                    }),
+                    drops_earlier_reasoning: answer(2, true),
+                    several_tool_calls: answer(2, true),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", next, later);
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(found.accepts_supplied_reasoning, answer(1, true));
+                assert_eq!(found.drops_earlier_reasoning, answer(2, true));
+                assert_eq!(found.several_tool_calls, answer(2, true));
+            }
+        }
+    }
+
+    #[test]
+    fn both_apis_keep_their_own_answers_across_reload_and_rechecks() {
+        for upstream in [None, Some("same relay")] {
+            let mut listings = ModelListings::default();
+            let mut endpoint = provider("http://a/v1");
+            for (round, (api, answer)) in [
+                (OpenAiApi::ChatCompletions, true),
+                (OpenAiApi::Responses, false),
+                (OpenAiApi::ChatCompletions, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                endpoint.api = Some(api);
+                let finding = CheckedCapabilities {
+                    asked_over: Some(api),
+                    reads_images: Some(Checked {
+                        answer: Some(answer),
+                        failed: false,
+                        checked_at: chrono::DateTime::UNIX_EPOCH,
+                    }),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", upstream, finding);
+                listings = serde_json::from_str(&listings.to_json()).unwrap();
+                for (known, expected) in [
+                    (OpenAiApi::ChatCompletions, true),
+                    (OpenAiApi::Responses, false),
+                ] {
+                    let mut selected = endpoint.clone();
+                    selected.api = Some(known);
+                    if round == 0 && known != api {
+                        continue;
+                    }
+                    let (found, _) = listings.found_of("local", &selected, "alpha");
+                    assert_eq!(found.reads_images.unwrap().answer, Some(expected));
+                }
+            }
+        }
+    }
+
+    /// What was asked over one of OpenAI's APIs says nothing of the model
+    /// over the other, which a person can set the provider to.
+    #[test]
+    fn findings_reach_the_row_only_over_the_api_they_were_asked_over() {
+        let mut listings = ModelListings::default();
+        let mut endpoint = provider("http://a/v1");
+        listings.record_check("local", &endpoint, "alpha", None, dropped(Some(false)));
+        let read = |endpoint: &ProviderEndpointConfig| {
+            listings
+                .found_of("local", endpoint, "alpha")
+                .0
+                .drops_earlier_reasoning
+        };
+        assert!(read(&endpoint).is_some());
+        endpoint.api = Some(OpenAiApi::Responses);
+        assert!(read(&endpoint).is_none());
+        endpoint.api = Some(OpenAiApi::ChatCompletions);
+        assert!(read(&endpoint).is_some());
     }
 
     /// The owner's default stays offered when its listing re-types it as a

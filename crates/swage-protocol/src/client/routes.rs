@@ -18,13 +18,20 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 
 use crate::hosting::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery, ApprovalListResponse,
-    CreateSecretRequest, EffectiveAgentDefinitionListResponse, GenerateSecretRequest,
-    RotateSecretRequest, SecretListResponse, SecretResponse, SecretValidationResponse,
+    AllowStoredLoginRequest, ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalListQuery,
+    ApprovalListResponse, ChangeSecretRequest, CreateSecretRequest,
+    EffectiveAgentDefinitionListResponse, GenerateSecretRequest, LoginRequest,
+    LoginRequestListResponse, LoginRequestQuery, RotateSecretRequest, SecretListResponse,
+    SecretRemovalResponse, SecretResponse, SecretValidationResponse, StoreRequestedLoginRequest,
 };
 
 use super::{
     access::{AccessStatusResponse, PairClientRequest, PairClientResponse, PairingCodeResponse},
+    browser_page::{
+        BrowserPageInputRequest, BrowserPageInputResponse, BrowserPageListResponse,
+        BrowserPageSummary, BrowserPageView, BrowserPageViewQuery, CloseBrowserPageRequest,
+        OpenBrowserPageRequest,
+    },
     channel::{
         ChannelLinkCodeListResponse, ChannelLinkCodeResponse, ChannelLinkListResponse,
         CreateChannelLinkCodeRequest,
@@ -50,10 +57,10 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
-        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding,
+        PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+        PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+        ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+        SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -62,17 +69,19 @@ use super::{
     recovery::{RecoveryExportListResponse, RecoveryExportSummary},
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
-        ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
-        SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
+        CheckModelRequest, ModelCheckResponse, ModelDiscoveryQuery, ModelDiscoveryResponse,
+        ProviderCapabilitiesRequest, ProviderCapabilitiesResponse, RestartStatusResponse,
+        SaveProviderSettings, SaveSettingsRequest, SettingsChangeRequest, SettingsResponse,
     },
+    settings_choices::SettingsChoicesResponse,
     skill::{SkillListQuery, SkillListResponse, SkillSwitchRequest, SkillSwitchResponse},
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
         DeleteSurfaceModuleResponse, LibraryEntryResponse, LibraryListResponse,
         MoveSurfaceModuleRequest, RenameSurfaceRequest, SaveSurfaceToLibraryRequest,
         SurfaceAnnotationView, SurfaceListResponse, SurfaceResponse, TopicDefaultSurfaceRequest,
-        UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+        UpdateLibraryEntryRequest, UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest,
+        WriteSurfaceModuleResponse,
     },
     topic::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
@@ -87,7 +96,8 @@ use super::{
     workflow::{
         AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
         PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
-        WorkflowRunListResponse, WorkflowScriptDetail, WorkflowScriptListResponse,
+        WorkflowRunListResponse, WorkflowRunStanding, WorkflowScriptDetail,
+        WorkflowScriptListResponse,
     },
 };
 
@@ -95,6 +105,7 @@ use super::{
 pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
+pub const WORKFLOW_RUN_STANDING_PATH: &str = "/api/workflow-runs/{id}/standing";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_HOLDS_PATH: &str = "/api/workflow-runs/{id}/holds";
@@ -1066,6 +1077,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_workflow_run_standing",
+            method: Method::Get,
+            path: WORKFLOW_RUN_STANDING_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the state and number of open decisions on a workflow run.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowRunStanding>(),
+            },
+        },
+        Route {
             operation_id: "post_workflow_run_event",
             method: Method::Post,
             path: WORKFLOW_RUN_EVENTS_PATH,
@@ -1301,7 +1329,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/plugins",
             path_parameters: vec![],
-            query_parameters: vec![],
+            query_parameters: query_parameters::<PluginListQuery>(),
             summary: "List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled.",
             request_optional: false,
 
@@ -1309,6 +1337,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "preview_plugin_controls",
+            method: Method::Post,
+            path: "/api/plugins/package/controls",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the browser controls a plugin package offers without installing it.",
+            request_optional: false,
+
+            request: schema::<InstallPluginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginControlPreview>(),
             },
         },
         Route {
@@ -1518,6 +1561,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "select_web_actions",
+            method: Method::Post,
+            path: "/api/conversations/{id}/web-actions",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Select and record web action replacements for this conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WebActionModules>(),
+            },
+        },
+        Route {
             operation_id: "list_reply_controls",
             method: Method::Get,
             path: "/api/conversations/{id}/reply-controls",
@@ -1640,7 +1700,7 @@ pub fn routes() -> Vec<Route> {
                 required: false,
                 nullable: false,
             }],
-            summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
+            summary: "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`.",
             request_optional: false,
 
             request: None,
@@ -1662,6 +1722,24 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LibraryEntryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_library_entry",
+            method: Method::Put,
+            path: "/api/surface-library/{entry_id}",
+            path_parameters: vec![Parameter {
+                name: "entry_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched.",
+            request_optional: false,
+
+            request: schema::<UpdateLibraryEntryRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<LibraryEntryResponse>(),
@@ -2001,6 +2079,40 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "change_secret",
+            method: Method::Put,
+            path: "/api/secrets/{id}/details",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change what a stored secret is listed as and what is kept with it: what it is for, its user name, which agents may use it, whether it waits for a yes and how long it is kept. `details` replaces all of these.",
+            request_optional: false,
+            request: schema::<ChangeSecretRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<SecretResponse>(),
+            },
+        },
+        Route {
+            operation_id: "remove_secret",
+            method: Method::Delete,
+            path: "/api/secrets/{id}",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Remove a stored secret and its value for good.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SecretRemovalResponse>(),
+            },
+        },
+        Route {
             operation_id: "rotate_secret",
             method: Method::Post,
             path: "/api/secrets/{id}/rotate",
@@ -2066,6 +2178,71 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SecretValidationResponse>(),
+            },
+        },
+        Route {
+            operation_id: "list_login_requests",
+            method: Method::Get,
+            path: "/api/login-requests",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<LoginRequestQuery>(),
+            summary: "List the logins agents are waiting for the person to store, in one conversation or in all.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequestListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "store_requested_login",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/store",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Store the login the person entered for an agent's request, among the logins that agent may use.",
+            request_optional: false,
+            request: schema::<StoreRequestedLoginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
+            },
+        },
+        Route {
+            operation_id: "allow_stored_login",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/allow",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Let the agent that asked for a login use the one of that name the person already has.",
+            request_optional: false,
+            request: schema::<AllowStoredLoginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
+            },
+        },
+        Route {
+            operation_id: "decline_login_request",
+            method: Method::Post,
+            path: "/api/login-requests/{id}/decline",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Decline to give an agent the login it asked for.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LoginRequest>(),
             },
         },
         Route {
@@ -2169,6 +2346,20 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<SettingsResponse>(),
+            },
+        },
+        Route {
+            operation_id: "get_settings_choices",
+            method: Method::Get,
+            path: "/api/settings/choices",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read what the installation offers for each setting that names one of its own things: its tools, models, context assemblies, voice providers and their models, and image reference schemes, each with what it is or does.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<SettingsChoicesResponse>(),
             },
         },
         Route {
@@ -2364,6 +2555,91 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "list_browser_pages",
+            method: Method::Get,
+            path: "/api/browser-pages",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "List the pages of the browser the person has open.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "open_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Show the person a page of the browser to use themselves: the one a conversation's \
+                agent has open, or one at an address. The agent is kept from it until it is closed.",
+            request_optional: false,
+
+            request: schema::<OpenBrowserPageRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageSummary>(),
+            },
+        },
+        Route {
+            operation_id: "view_browser_page",
+            method: Method::Get,
+            path: "/api/browser-pages/{id}/view",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: ordered_query_parameters::<BrowserPageViewQuery>(&["seen"]),
+            summary: "Read what a page the person has open shows. With `seen`, wait for it to change.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageView>(),
+            },
+        },
+        Route {
+            operation_id: "use_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages/{id}/input",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Click, type and move about on a page the person has open.",
+            request_optional: false,
+
+            request: schema::<BrowserPageInputRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<BrowserPageInputResponse>(),
+            },
+        },
+        Route {
+            operation_id: "close_browser_page",
+            method: Method::Post,
+            path: "/api/browser-pages/{id}/close",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Finish with a page: hand it back to the conversation's agent, or close it undone.",
+            request_optional: false,
+
+            request: schema::<CloseBrowserPageRequest>(),
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "list_pending_questions",
             method: Method::Get,
             path: "/api/approvals",
@@ -2477,6 +2753,25 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "check_provider_model",
+            method: Method::Post,
+            path: "/api/settings/providers/{id}/models/check",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Ask a configured provider's model what it does, with a few small requests, \
+                      and keep what is found.",
+            request_optional: false,
+
+            request: schema::<CheckModelRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ModelCheckResponse>(),
             },
         },
         Route {
