@@ -70,7 +70,7 @@ const button = (label: string) => Array.from(document.querySelectorAll("button")
 const labelled = (label: string) => Array.from(document.querySelectorAll("label"))
   .find((entry) => entry.textContent!.trim() === label)!;
 const sent = () => vi.mocked(generated.useBrowserPage).mock.calls.flatMap(([, body]) => body.inputs);
-function type(input: HTMLInputElement, value: string): void {
+function type(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   flushSync(() => {
     input.value = value;
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -158,6 +158,20 @@ describe("a page as controls", () => {
     await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toBe("That code is wrong."));
     expect(document.activeElement).toBe(input);
     expect(input.value).toBe("4938");
+  });
+
+  it("hides what is typed in a field of several lines that the page hides", async () => {
+    const notes = { label: "Recovery words", reference: "f3", multiline: true, input_type: "text" };
+    await open(showing({ parts: [field(notes)] }));
+    const input = document.getElementById(labelled("Recovery words").getAttribute("for")!) as HTMLTextAreaElement;
+    expect(input.classList).toContain("secret");
+    expect(input.getAttribute("spellcheck")).toBe("false");
+    // The page shows it for a while, and what is being typed stays hidden.
+    type(input, "correct horse");
+    give(showing({ stamp: "s2", title: "Shown", parts: [field({ ...notes, secret: false, value: "" })] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Shown"));
+    expect(input.value).toBe("correct horse");
+    expect(input.classList).toContain("secret");
   });
 
   it("uses links, buttons, checkboxes and lists where they stand", async () => {

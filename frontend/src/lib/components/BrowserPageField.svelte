@@ -23,13 +23,20 @@
   const id = $props.id();
   // What the person has typed here that the page has not taken yet.
   let draft = $state<string | null>(null);
+  // Whether the page has hidden the field at any time since that was begun.
+  let hidden = $state(false);
+  $effect.pre(() => {
+    if (field.secret) hidden = true;
+    else if (draft === null) hidden = false;
+  });
 
-  const type = $derived(field.secret ? "password" : KNOWN_TYPES.has(field.input_type) ? field.input_type : "text");
+  const secret = $derived(field.secret || hidden);
+  const type = $derived(secret ? "password" : KNOWN_TYPES.has(field.input_type) ? field.input_type : "text");
   const shown = $derived(draft ?? field.value ?? "");
   const name = $derived(field.label || "Unnamed field");
   // A code sent to a phone is offered by the phone's own keyboard. A password
   // is for another website, so Swage's browser has none to offer or to keep.
-  const autocomplete = $derived((field.secret ? "off" : field.autocomplete ?? "off") as "off");
+  const autocomplete = $derived((secret ? "off" : field.autocomplete ?? "off") as "off");
   const notes = $derived([
     field.hint,
     field.secret && field.filled && draft === null ? "Something is typed here. Typing again replaces it." : null,
@@ -61,7 +68,8 @@
   <label for={id}>{name}{#if field.required}<span class="required"> (required)</span>{/if}</label>
   {#if field.multiline}
     <textarea
-      {id} class="input" value={shown} disabled={field.disabled} {autocomplete}
+      {id} class="input" class:secret value={shown} disabled={field.disabled} {autocomplete}
+      autocapitalize="none" spellcheck="false"
       aria-invalid={field.invalid} aria-describedby={notes.length > 0 ? `${id}-notes` : undefined}
       oninput={typed} onchange={() => void send()}
     ></textarea>
@@ -87,6 +95,11 @@
   label {
     font-size: var(--font-body-sm);
     font-weight: 500;
+  }
+
+  /* A field of several lines has no kind that hides what is typed in it. */
+  textarea.secret {
+    -webkit-text-security: disc;
   }
 
   .required {
