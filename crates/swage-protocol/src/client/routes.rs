@@ -54,7 +54,7 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
+        PluginControlPreview, PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
         PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
         ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
         SetPluginSecretBinding, WebActionModules,
@@ -1334,6 +1334,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<PluginListResponse>(),
+            },
+        },
+        Route {
+            operation_id: "preview_plugin_controls",
+            method: Method::Post,
+            path: "/api/plugins/package/controls",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the browser controls a plugin package offers without installing it.",
+            request_optional: false,
+
+            request: schema::<InstallPluginRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<PluginControlPreview>(),
             },
         },
         Route {

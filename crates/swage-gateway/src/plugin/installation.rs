@@ -31,7 +31,12 @@ pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceE
         response
     };
     let composed = state.turn_graph.placements_as_read().await;
+    let config = state.active_config();
     for summary in &mut response.plugins {
+        super::web_action::describe_choices(
+            &config.experimentation,
+            &mut summary.provides.web_actions,
+        );
         attach_outcomes(summary, &composed);
     }
     Ok(response)
@@ -159,6 +164,10 @@ pub(crate) async fn delete_topic(
 /// `summary` with what became of each placement its package declares,
 /// against the composition the turn graph serves now.
 pub async fn with_placements(state: &AppState, mut summary: PluginSummary) -> PluginSummary {
+    super::web_action::describe_choices(
+        &state.active_config().experimentation,
+        &mut summary.provides.web_actions,
+    );
     attach_outcomes(&mut summary, &state.turn_graph.placements().await);
     summary
 }

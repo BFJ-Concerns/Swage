@@ -241,6 +241,7 @@ impl InstalledPlugin {
             revision: record.revision,
             provides: manifest
                 .map(|manifest| PluginProvides {
+                    web_actions: web_action::offers(manifest),
                     reply_controls: manifest.provides.reply_controls.clone(),
                     settings_sections: manifest.provides.settings_sections.clone(),
                     tools: manifest

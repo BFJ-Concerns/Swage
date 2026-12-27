@@ -944,3 +944,48 @@ async fn a_shipped_install_rolls_back_if_its_default_enablement_cannot_be_audite
         events["plugin_enabled"].1["enablement_changes"],
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_reports_controls_without_installing_or_sending_code() {
+    let fixture = fixture().await;
+    let dir = fixture.package();
+    let manifest = format!(
+        r#"variant_of = ["web_actions.copy_message"]
+{MANIFEST}
+[provides.web_actions]
+copy_message = "AGFzbQEAAAA="
+"#
+    );
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    let body = json!({"source_path": dir});
+    let (status, preview) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview,
+        json!({
+            "name": "greeter",
+            "web_actions": [{
+                "name": "copy_message",
+                "label": "Copy message",
+                "installation_choice": "Swage’s built-in control"
+            }]
+        })
+    );
+    assert!(fixture.plugin_events().await.is_empty());
+    assert!(
+        fixture
+            .state
+            .plugins
+            .list()
+            .await
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+
+    let (status, installed) = fixture.request("POST", "/api/plugins", body).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["provides"]["web_actions"], preview["web_actions"]);
+}

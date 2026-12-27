@@ -6,13 +6,48 @@ use std::collections::BTreeSet;
 use swage_config::model::ExperimentationConfig;
 use swage_core::GatewayError;
 use swage_plugin::manifest::WEB_ACTION_NAMESPACE;
-use swage_protocol::client::plugin::WebActionModules;
+use swage_protocol::client::plugin::{ProvidedWebAction, WebActionModules};
 use swage_storage::AuditEventFilter;
 use uuid::Uuid;
 
 use super::PluginService;
 use super::function::{Function, FunctionKind, FunctionSelection, ScopedFunctions};
 use crate::state::AppState;
+
+pub(crate) fn offers(manifest: &swage_plugin::PluginManifest) -> Vec<ProvidedWebAction> {
+    manifest
+        .provides
+        .web_actions
+        .keys()
+        .map(|name| ProvidedWebAction {
+            name: name.clone(),
+            label: match name.as_str() {
+                "copy_message" => "Copy message".into(),
+                "download_transcript" => "Download transcript".into(),
+                other => other.replace('_', " "),
+            },
+            installation_choice: None,
+        })
+        .collect()
+}
+
+/// Describe the installation policy without drawing or recording a session choice.
+pub(crate) fn describe_choices(config: &ExperimentationConfig, actions: &mut [ProvidedWebAction]) {
+    for action in actions {
+        let location = FunctionKind::WebAction.location(&action.name);
+        let choice = if config.locations.contains_key(&location) && config.is_enabled_for(&location)
+        {
+            config.forced_variant_for(&location)
+        } else {
+            Some(super::function::BUILT_IN)
+        };
+        action.installation_choice = Some(match choice {
+            Some(super::function::BUILT_IN) => "Swage’s built-in control".into(),
+            Some(plugin) => format!("plugin {plugin}"),
+            None => "a draw between Swage and enabled plugins for each conversation".into(),
+        });
+    }
+}
 
 pub(crate) async fn for_session(
     state: &AppState,

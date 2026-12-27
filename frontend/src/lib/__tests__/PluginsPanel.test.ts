@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import type { SettingsChoicesResponse } from "../settings-choices";
 import PluginsPanel from "../components/PluginsPanel.svelte";
 import type { GraphPlacement } from "../protocol/GraphPlacement";
 import type { PluginSummary } from "../protocol/PluginSummary";
+import * as client from "../protocol/client";
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -40,6 +41,10 @@ function installForm() {
   return document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
 }
 
+async function waitForPreview() {
+  await vi.waitFor(() => expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(false));
+}
+
 function packageDirectory() {
   const control = Array.from(installForm().querySelectorAll("label"))
     .find((label) => label.textContent?.trim() === "Package directory")?.control;
@@ -50,11 +55,62 @@ function packageDirectory() {
 describe("PluginsPanel", () => {
   let component: MountedComponent | undefined;
 
+  beforeEach(() => {
+    vi.spyOn(client, "previewPluginControls").mockResolvedValue({ name: "package", web_actions: [] });
+  });
+
   afterEach(() => {
     if (component) unmount(component);
     component = undefined;
     document.body.replaceChildren();
     vi.restoreAllMocks();
+  });
+
+  it("shows the controls before installing or enabling and discards a late package preview", async () => {
+    const actions = [
+      { name: "copy_message", label: "Copy message", installation_choice: "plugin writer" },
+      { name: "download_transcript", label: "Download transcript", installation_choice: "Swage’s built-in control" },
+    ];
+    const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [installed] }));
+    let finish!: () => void;
+    vi.mocked(client.previewPluginControls)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ name: "earlier", web_actions: [] });
+      }))
+      .mockResolvedValueOnce({ name: "writer", web_actions: actions });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("Copy message"));
+    const input = packageDirectory();
+    input.value = "/earlier";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier" }));
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    finish();
+    await tick();
+    for (const area of [document.querySelector("article"), installForm()]) {
+      expect(area?.textContent).toContain("Copy message — installation setting: plugin writer");
+      expect(area?.textContent).toContain("Download transcript — installation setting: Swage’s built-in control");
+    }
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("lets the person retry a failed preview without choosing the directory again", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResponse({ plugins: [] }));
+    vi.mocked(client.previewPluginControls).mockRejectedValueOnce(new Error("Missing plugin.toml"));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(installForm().textContent).toContain("Missing plugin.toml"));
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    installForm().querySelector<HTMLButtonElement>('[role="status"] button')!.click();
+    await waitForPreview();
+    expect(input.value).toBe("/writer");
+    expect(installForm().textContent).not.toContain("Missing plugin.toml");
   });
 
   it("shows loading and listing errors", async () => {
@@ -110,7 +166,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/src/updated-plugin";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
     await vi.waitFor(() => expect(detail()?.textContent).toContain("v2.0.0 · revision 2"));
     expect(activeRevisions()).toEqual([expect.stringContaining("revision 2 · v2.0.0")]);
@@ -357,7 +413,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/home/ben/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     expect(submit.disabled).toBe(false);
     flushSync(() => submit.click());
@@ -391,7 +447,7 @@ describe("PluginsPanel", () => {
       input.dispatchEvent(new Event("input", { bubbles: true }));
       scope.value = choice;
       scope.dispatchEvent(new Event("change", { bubbles: true }));
-      await tick();
+      await waitForPreview();
       const before = fetchSpy.mock.calls.length;
       flushSync(() => submit.click());
       await vi.waitFor(() => expect(fetchSpy.mock.calls.length).toBeGreaterThan(before));
@@ -508,7 +564,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/plugins/rival";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("revision 2"));
     flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("holder"))!.click());
@@ -534,7 +590,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("enabling it failed");
@@ -579,7 +635,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await tick();
+    await waitForPreview();
     flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));

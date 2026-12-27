@@ -7651,6 +7651,25 @@
         ],
         "type": "string"
       },
+      "PluginControlPreview": {
+        "description": "Browser controls offered by a package on disk, before installation.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "web_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "web_actions"
+        ],
+        "type": "object"
+      },
       "PluginEnablementRequest": {
         "description": "Enable or disable a plugin for the install, or for one topic.",
         "properties": {
@@ -7822,6 +7841,13 @@
           "tools": {
             "items": {
               "$ref": "#/components/schemas/ProvidedTool"
+            },
+            "type": "array"
+          },
+          "web_actions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ProvidedWebAction"
             },
             "type": "array"
           }
@@ -8377,6 +8403,29 @@
         "required": [
           "name",
           "description"
+        ],
+        "type": "object"
+      },
+      "ProvidedWebAction": {
+        "description": "A browser control the package offers to replace. No executable code is included.",
+        "properties": {
+          "installation_choice": {
+            "description": "Installation settings for new choices, before topic and agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label"
         ],
         "type": "object"
       },
@@ -21911,6 +21960,38 @@
           }
         },
         "summary": "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision."
+      }
+    },
+    "/api/plugins/package/controls": {
+      "post": {
+        "operationId": "preview_plugin_controls",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallPluginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PluginControlPreview"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the browser controls a plugin package offers without installing it."
       }
     },
     "/api/plugins/{name}": {

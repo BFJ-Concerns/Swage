@@ -312,9 +312,10 @@ plugin it grants to. A plugin runs code outside the sandbox in every turn
 where it is enabled, so in a session that reviews actions the person is asked
 before each install, enablement or secret grant, even in a sandboxed turn. The
 question for an install or enablement says how the plugin runs, its grants,
-tools, hooks, placements and secrets. A disablement, a removal or taking a
-grant away is reviewed like any other action. See [Installing from a
-conversation](interfaces-and-tooling.md#installing-from-a-conversation).
+tools, hooks, placements and secrets. It names the browser controls the
+plugin can replace and the installation setting for each. A disablement,
+a removal or taking a grant away is reviewed like any other action. See
+[Installing from a conversation](interfaces-and-tooling.md#installing-from-a-conversation).
 
 `secret` lists the secrets the gateway keeps, never with their values, and
 stores, rotates, revokes, restores and checks them. The secrets an agent

@@ -9,10 +9,10 @@ use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-    PluginEnablementRequest, PluginListResponse, PluginSettingsQuery, PluginSettingsSectionValues,
-    PluginSummary, ProviderWrapperSettings, ReplyControlOffers, ReplyControlOutcome,
-    SavePluginSettingsSection, SaveProviderWrappersRequest, SetPluginSecretBinding,
-    WebActionModules,
+    PluginControlPreview, PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
+    PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
+    ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
+    SetPluginSecretBinding, WebActionModules,
 };
 use uuid::Uuid;
 
@@ -58,6 +58,41 @@ pub async fn save_provider_wrappers(
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map(Json)
+}
+
+/// Read only the package on disk. No code runs and no selection is made.
+pub async fn preview_plugin_controls(
+    State(state): State<AppState>,
+    Json(request): Json<InstallPluginRequest>,
+) -> Result<Json<PluginControlPreview>, ApiError> {
+    let path = request.source_path.trim();
+    if path.is_empty() {
+        return Err(ApiError::validation(
+            "Choose a package directory.".to_owned(),
+        ));
+    }
+    let path = std::path::PathBuf::from(path);
+    let package = tokio::task::spawn_blocking(move || swage_plugin::read_package(&path))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?
+        .map_err(|error| match error {
+            // TOML parse errors can quote whole lines from the package.
+            swage_plugin::PackageError::Manifest(swage_plugin::ManifestError::Parse(_)) => {
+                ApiError::validation(
+                    "Could not read plugin.toml. Check its syntax and required fields.".into(),
+                )
+            }
+            other => ApiError::validation(other.to_string()),
+        })?;
+    let mut web_actions = crate::plugin::web_action::offers(&package.manifest);
+    crate::plugin::web_action::describe_choices(
+        &state.active_config().experimentation,
+        &mut web_actions,
+    );
+    Ok(Json(PluginControlPreview {
+        name: package.manifest.name,
+        web_actions,
+    }))
 }
 
 /// `POST /api/plugins` — install a package from a directory on this host as

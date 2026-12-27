@@ -7638,6 +7638,25 @@
       ],
       "type": "string"
     },
+    "PluginControlPreview": {
+      "description": "Browser controls offered by a package on disk, before installation.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "web_actions": {
+          "items": {
+            "$ref": "#/$defs/ProvidedWebAction"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "web_actions"
+      ],
+      "type": "object"
+    },
     "PluginEnablementRequest": {
       "description": "Enable or disable a plugin for the install, or for one topic.",
       "properties": {
@@ -7809,6 +7828,13 @@
         "tools": {
           "items": {
             "$ref": "#/$defs/ProvidedTool"
+          },
+          "type": "array"
+        },
+        "web_actions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProvidedWebAction"
           },
           "type": "array"
         }
@@ -8364,6 +8390,29 @@
       "required": [
         "name",
         "description"
+      ],
+      "type": "object"
+    },
+    "ProvidedWebAction": {
+      "description": "A browser control the package offers to replace. No executable code is included.",
+      "properties": {
+        "installation_choice": {
+          "description": "Installation settings for new choices, before topic and agent overrides.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "label"
       ],
       "type": "object"
     },
@@ -20663,6 +20712,9 @@
     "permission_preset": {
       "$ref": "#/$defs/PermissionPresetResponse"
     },
+    "plugin_control_preview": {
+      "$ref": "#/$defs/PluginControlPreview"
+    },
     "plugin_enablement_request": {
       "$ref": "#/$defs/PluginEnablementRequest"
     },
@@ -21064,6 +21116,7 @@
     "plugin_list",
     "provider_wrapper_settings",
     "save_provider_wrappers",
+    "plugin_control_preview",
     "install_plugin_request",
     "plugin_enablement_request",
     "set_plugin_secret_binding",

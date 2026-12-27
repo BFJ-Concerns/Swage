@@ -6,6 +6,9 @@
   declares.
 -->
 <script lang="ts">
+  import { previewPluginControls } from "../protocol/client";
+  import type { PluginControlPreview } from "../protocol/PluginControlPreview";
+  import type { ProvidedWebAction } from "../protocol/ProvidedWebAction";
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
   import { offeredModelKeys } from "./settings/offered-models";
@@ -37,6 +40,32 @@
   /** Set while the list could not be re-read after a change, so other plugins' outcomes may be out of date. */
   let refreshError = $state<string | null>(null);
   let sourcePath = $state("");
+  let preview = $state<PluginControlPreview | null>(null);
+  let previewError = $state<string | null>(null);
+  let retryPreview = $state(0);
+
+  // Read after typing pauses. A late answer belongs to the previous directory.
+  $effect(() => {
+    const path = sourcePath.trim();
+    void retryPreview;
+    preview = null;
+    previewError = null;
+    if (!path) return;
+    let current = true;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await previewPluginControls({ source_path: path });
+        if (current) preview = result;
+      } catch (err) {
+        if (current) previewError = err instanceof Error ? err.message : "Could not read the package.";
+      }
+    }, 200);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  });
+
   /** Where the install enables the package: the whole install unless the person picks otherwise. */
   let enableIn = $state<"install" | "topic" | "unchanged">("install");
   let installing = $state(false);
@@ -119,7 +148,7 @@
 
   async function install() {
     const path = sourcePath.trim();
-    if (!path || installing || changing) return;
+    if (!path || !preview || installing || changing) return;
     installing = true;
     error = null;
     try {
@@ -237,15 +266,16 @@
   function serviceLabel(plugin: PluginSummary, topic: string | null): string {
     const service = runtimeLabel(plugin);
     if (plugin.provides.provider_wrappers?.length) return service;
+    const subject = plugin.provides.web_actions?.length ? "Plugin" : "Turn functions";
     if (topic) {
-      return `Turn functions ${enabledInTopic(plugin, topic) ? "on" : "off"} in this topic · ${service}`;
+      return `${subject} ${enabledInTopic(plugin, topic) ? "on" : "off"} in this topic · ${service}`;
     }
     const state = plugin.enabled_for_install ? "on" : "off";
     const exceptions = plugin.enabled_for_install ? plugin.disabled_topics : plugin.enabled_topics;
     const overrides = exceptions.length
       ? `, ${plugin.enabled_for_install ? "off" : "on"} in ${exceptions.length} ${exceptions.length === 1 ? "topic" : "topics"}`
       : "";
-    return `Turn functions ${state} for the install${overrides} · ${service}`;
+    return `${subject} ${state} for the install${overrides} · ${service}`;
   }
 
   function runtimeLabel(plugin: PluginSummary): string {
@@ -261,6 +291,18 @@
     }
   }
 </script>
+
+{#snippet controls(name: string, actions: ProvidedWebAction[])}
+  <div class="controls">
+    <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
+    <ul class="plain">
+      {#each actions as action (action.name)}
+        <li><strong>{action.label}</strong> — installation setting: {action.installation_choice ?? "unknown"}</li>
+      {/each}
+    </ul>
+    <p class="catalogue-meta">Topic and agent settings can differ. Conversations keep their previous choices.</p>
+  </div>
+{/snippet}
 
 <section class="plugins" aria-label="Installed plugins">
   {#if error}
@@ -300,6 +342,9 @@
             </div>
           </header>
 
+          {#if selected.provides.web_actions?.length}
+            {@render controls(selected.name, selected.provides.web_actions)}
+          {/if}
           {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
             <label class="check">
@@ -487,7 +532,7 @@
       </div>
     </div>
     <div class="setting">
-      <label class="setting-text" for="plugin-enable">Enable turn functions for</label>
+      <label class="setting-text" for="plugin-enable">Enable plugin for</label>
       <div class="setting-control">
         <select id="plugin-enable" class="input" bind:value={enableIn}>
           <option value="install">This installation</option>
@@ -496,7 +541,16 @@
         </select>
       </div>
     </div>
-    <button type="submit" class="btn primary reactive" disabled={installing || changing !== null || !sourcePath.trim()}>
+    <div role="status">
+      {#if previewError}
+        <p class="notice warning">{previewError} <button type="button" class="btn small" onclick={() => retryPreview++}>Retry</button></p>
+      {:else if preview?.web_actions.length}
+        {@render controls(preview.name, preview.web_actions)}
+      {:else if sourcePath.trim() && !preview}
+        Reading package…
+      {/if}
+    </div>
+    <button type="submit" class="btn primary reactive" disabled={installing || changing !== null || !preview}>
       {installing ? "Installing…" : "Install"}
     </button>
   </form>
@@ -507,6 +561,13 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-4);
+  }
+
+  .controls {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) 0;
+    overflow-wrap: anywhere;
   }
 
   .enablement {

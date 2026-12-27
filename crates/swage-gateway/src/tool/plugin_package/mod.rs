@@ -511,6 +511,28 @@ async fn through_remembered_read(
         .map(|resolved| resolved.path)
 }
 
+fn describe_controls(
+    state: &AppState,
+    lines: &mut Vec<String>,
+    actions: &mut [swage_protocol::client::plugin::ProvidedWebAction],
+) {
+    if actions.is_empty() {
+        return;
+    }
+    crate::plugin::web_action::describe_choices(&state.active_config().experimentation, actions);
+    lines.push("Browser controls this plugin can replace when enabled and selected:".into());
+    for action in actions {
+        lines.push(format!(
+            "• {} — installation setting: {}",
+            action.label,
+            action.installation_choice.as_deref().unwrap_or("unknown")
+        ));
+    }
+    lines.push(
+        "Topic and agent settings can differ. Conversations keep their previous choices.".into(),
+    );
+}
+
 /// What installing the package at `path` would bring in, read from the
 /// package as it is now.
 async fn install_note(
@@ -589,6 +611,11 @@ async fn install_note(
                 .collect()
         )
     ));
+    describe_controls(
+        state,
+        &mut lines,
+        &mut crate::plugin::web_action::offers(manifest),
+    );
     if !manifest.secrets.is_empty() {
         lines.push(format!(
             "Secrets it asks for: {}",
@@ -633,7 +660,7 @@ async fn enablement_note(
     enabled: bool,
 ) -> String {
     let scope = scope_line(state, target).await;
-    let plugin = match installed_plugin(state, name).await {
+    let mut plugin = match installed_plugin(state, name).await {
         Ok(Some(plugin)) => plugin,
         Ok(None) => {
             return format!("No plugin named {name} is installed; the call will be refused.");
@@ -705,6 +732,7 @@ async fn enablement_note(
             )
         ),
     ];
+    describe_controls(state, &mut lines, &mut plugin.provides.web_actions);
     if !plugin.secrets.is_empty() {
         lines.push(format!(
             "Secrets it asks for: {}",

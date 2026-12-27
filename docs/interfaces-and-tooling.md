@@ -3356,7 +3356,17 @@ label with the prior and new saved decisions. A null decision means the
 scope has no saved answer. Deleting a topic records a
 `plugin_enablement_cleared` event for each saved plugin decision it clears.
 
-Settings → Plugins labels its switches **Enabled for the install** and
+When you choose a package directory, Settings → Plugins shows which browser
+controls the package offers to replace. It reads the package with
+`POST /api/plugins/package/controls` and a body of `{"source_path": "…"}`.
+The response gives the plugin's `name` and its `web_actions`. Installed
+plugins show the same information in `provides.web_actions`. Each entry
+gives the action's name, its label and the installation's choice for new
+conversations. Enabling a plugin makes it eligible. Topic and agent settings
+can override the installation's choice, and a conversation keeps a choice
+it has already made.
+
+Settings → Plugins labels its switches **Enable for this installation** and
 **Enabled in this topic**. Choose **The topic General** under **Showing**
 to override the installation’s choice for General sessions. The audit
 record labels that decision **Enabled in the general scope**.
@@ -3426,8 +3436,9 @@ a session that skips questions, asks nothing. The question for an install or
 enablement names what the call would bring in, read from the package or the
 installed plugin at that moment: the plugin's name, version and description,
 whether it is new or replaces a serving revision, how it runs, its grants,
-tools and hooks, the steps and hooks it places in the turn, the secrets it
-asks for, and the scope it would be enabled for. A disable question names the
+tools and hooks, the steps and hooks it places in the turn, the browser
+controls it can replace and the installation setting for each, the secrets
+it asks for, and the scope it would be enabled for. A disable question names the
 scope, and says so where topics that enable the plugin themselves keep it. A
 question about a grant names the plugin and the secret. A person who rejects
 the call leaves nothing changed. The tool is outside the `configuration`

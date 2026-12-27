@@ -65,6 +65,7 @@ import type { PairClientRequest } from "./PairClientRequest";
 import type { PairClientResponse } from "./PairClientResponse";
 import type { PairingCodeResponse } from "./PairingCodeResponse";
 import type { PermissionPresetResponse } from "./PermissionPresetResponse";
+import type { PluginControlPreview } from "./PluginControlPreview";
 import type { PluginEnablementRequest } from "./PluginEnablementRequest";
 import type { PluginListResponse } from "./PluginListResponse";
 import type { PluginSettingsSectionValues } from "./PluginSettingsSectionValues";
@@ -490,6 +491,11 @@ export async function applyMemoryInstruction(body: MemoryInstructionRequest): Pr
 /** List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled. */
 export async function listPlugins(): Promise<PluginListResponse> {
   return request<PluginListResponse>("GET", `/api/plugins`);
+}
+
+/** Read the browser controls a plugin package offers without installing it. */
+export async function previewPluginControls(body: InstallPluginRequest): Promise<PluginControlPreview> {
+  return request<PluginControlPreview>("POST", `/api/plugins/package/controls`, body);
 }
 
 /** Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision. */
