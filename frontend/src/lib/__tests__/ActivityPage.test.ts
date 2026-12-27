@@ -726,7 +726,11 @@ describe("ActivityPage", () => {
         makeSchedule({ id: "gone", message: "Read the news.", agent_missing: true, status: "completed", spec: { kind: "one_shot", at: "2026-01-01T00:00:00Z" } }),
         makeSchedule({
           id: "unsent", message: "Report the disk.",
-          undelivered: { run_id: "run-1", deliveries: [{ target, status: "failed", at: "2026-01-01T00:00:00Z" }] },
+          undelivered: { run_id: "run-1", deliveries: [{ position: 0, target, status: "failed", at: "2026-01-01T00:00:00Z" }] },
+        }),
+        makeSchedule({
+          id: "unknown", message: "Report the load.",
+          undelivered: { run_id: "run-2", deliveries: [{ position: 0, target, status: "uncertain", at: "2026-01-01T00:00:00Z" }] },
         }),
       ] } }),
     );
@@ -738,6 +742,7 @@ describe("ActivityPage", () => {
       "The script for the schedule “Move the files.” is failing.",
       "The schedule “Read the news.” does not run, because its agent has been deleted.",
       "What the schedule “Report the disk.” last sent did not arrive.",
+      "What the schedule “Report the load.” last sent may not have arrived.",
     ]) {
       expect(notices.some((notice) => notice?.includes(words))).toBe(true);
     }

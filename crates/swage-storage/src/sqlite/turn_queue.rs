@@ -621,6 +621,7 @@ impl TurnQueueStore for SqliteStorage {
                     input_tokens: None,
                     output_tokens: None,
                     cost_microcents: None,
+                    known_cost_microcents: None,
                     structured_output: None,
                     parent_turn_id: None,
                     created_at: now,

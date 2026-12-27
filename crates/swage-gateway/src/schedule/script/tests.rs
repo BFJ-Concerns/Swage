@@ -135,16 +135,16 @@ fn a_script_that_could_never_run_is_refused_when_it_is_given() {
     }
 }
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    state: AppState,
-    storage: Arc<SqliteStorage>,
+pub(in crate::schedule) struct Fixture {
+    pub(in crate::schedule) _dir: tempfile::TempDir,
+    pub(in crate::schedule) state: AppState,
+    pub(in crate::schedule) storage: Arc<SqliteStorage>,
     asked: Arc<Mutex<Vec<CompletionRequest>>>,
 }
 
 /// A gateway with its real tools, the sandbox off and nothing to ask about,
 /// whose model answers `replies` times.
-async fn fixture(
+pub(in crate::schedule) async fn fixture(
     replies: usize,
     change: impl FnOnce(&mut swage_config::ResolvedConfig),
 ) -> Fixture {
@@ -193,7 +193,7 @@ impl Fixture {
             .id
     }
 
-    async fn run(&self, schedule_id: Uuid) -> wire::ScheduleRun {
+    pub(in crate::schedule) async fn run(&self, schedule_id: Uuid) -> wire::ScheduleRun {
         crate::schedule::trigger_schedule(&self.state, schedule_id)
             .await
             .unwrap()
@@ -212,7 +212,10 @@ impl Fixture {
     }
 }
 
-fn request(command: &str, then: ScriptFollowUp) -> wire::CreateScheduleRequest {
+pub(in crate::schedule) fn request(
+    command: &str,
+    then: ScriptFollowUp,
+) -> wire::CreateScheduleRequest {
     wire::CreateScheduleRequest {
         message: "Look after the queue.".into(),
         spec: wire::ScheduleSpec::Interval {
@@ -497,6 +500,7 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         }
         .into()
     };
@@ -540,7 +544,7 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             },
             creator,
             "schedule",
-            made_in,
+            made_in.map(crate::work_behind::AskedIn::session),
         )
         .await
         .map_err(GatewayError::from)
@@ -550,7 +554,7 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
         let run = crate::schedule::fire_now(&fixture.state, schedule, fired_by.unwrap_or_default())
             .await
             .unwrap()
-            .begun()
+            .begun(&fixture.state)
             .await
             .unwrap();
 
@@ -1103,7 +1107,9 @@ async fn word_of_a_failure_is_sent_until_it_arrives_and_then_no_more() {
     }
 }
 
-fn to_address(url: String) -> crate::channel_gateway::DeliveryRoutingRequest {
+pub(in crate::schedule) fn to_address(
+    url: String,
+) -> crate::channel_gateway::DeliveryRoutingRequest {
     crate::channel_gateway::DeliveryRoutingRequest {
         explicit_targets: vec![crate::channel_gateway::DeliveryTarget::Webhook { url }],
         store_local_output: false,
@@ -1155,7 +1161,7 @@ async fn retrying_a_notice_counts_only_while_the_same_trouble_lasts() {
     let app = axum::Router::new().route("/", axum::routing::post(|| async { "received" }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for (id, run_id) in pending {
-        let sent = crate::schedule::send_run_again(state, id, run_id, RouteCaller::PERSON)
+        let sent = crate::schedule::send_run_again(state, id, run_id, None, RouteCaller::PERSON)
             .await
             .unwrap();
         assert_eq!(sent.state, ScheduleRunState::Failed);
@@ -1199,7 +1205,8 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
             .unwrap()
     };
     let send_again = async |run| {
-        crate::schedule::send_run_again(&fixture.state, schedule, run, RouteCaller::PERSON).await
+        crate::schedule::send_run_again(&fixture.state, schedule, run, None, RouteCaller::PERSON)
+            .await
     };
 
     let run = fixture.run(schedule).await;
@@ -1260,7 +1267,7 @@ async fn output_that_did_not_arrive_is_sent_again_from_the_record() {
     server.abort();
 }
 
-fn reader() -> swage_storage::NewAgentDefinition {
+pub(in crate::schedule) fn reader() -> swage_storage::NewAgentDefinition {
     swage_storage::NewAgentDefinition {
         light_work: false,
         id: "reader".into(),
@@ -1858,16 +1865,12 @@ async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() 
         );
         let listed = crate::schedule::get_schedule_wire(state, id).await.unwrap();
         assert_eq!(listed.undelivered, None);
-        let records = fixture
-            .storage
-            .list_delivery_records_by_run(run.id)
-            .await
-            .unwrap();
+        let records = fixture.storage.list_run_deliveries(run.id).await.unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_id, None);
         assert_eq!(records[0].turn_id, None);
     }
-    let resent = crate::schedule::send_run_again(state, id, first.id, RouteCaller::PERSON)
+    let resent = crate::schedule::send_run_again(state, id, first.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(resent.state, ScheduleRunState::Completed);
@@ -1875,26 +1878,13 @@ async fn deleting_fresh_conversations_keeps_latest_delivery_and_earlier_retry() 
     server.abort();
 }
 
+/// The run's own account of what arrived stands where the log cannot be
+/// written. For the log itself, that is the delivery failing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_missing_receipt_does_not_mean_the_destination_refused_the_output() {
-    let fixture = fixture(2, |_| {}).await;
+async fn output_that_arrived_and_could_not_be_logged_is_not_sent_again() {
+    let fixture = fixture(1, |_| {}).await;
     let state = &fixture.state;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let routing = to_address(format!("http://{}/", listener.local_addr().unwrap()));
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = axum::Router::new().route(
-        "/",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let tx = tx.clone();
-            async move {
-                tx.send(body["content"].as_str().unwrap().to_owned())
-                    .unwrap()
-            }
-        }),
-    );
-
+    let (url, server, calls) = responding_webhook(vec![200; 9]).await;
     fixture
         .storage
         .with_conn(|conn| {
@@ -1905,105 +1895,29 @@ async fn a_missing_receipt_does_not_mean_the_destination_refused_the_output() {
         })
         .await
         .unwrap();
-    let create = async |mut req: wire::CreateScheduleRequest| {
-        req.routing = Some(routing.clone());
-        crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+    let mut scripted = request("echo report", ScriptFollowUp::DeliverOutput);
+    scripted.routing = Some(to_address(url));
+    let mut direct = scripted.clone();
+    direct.script = None;
+    for (req, said) in [(scripted, "report"), (direct, "Seen to.")] {
+        let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
             .await
             .unwrap()
-            .id
-    };
-    let check = |message: &str| {
-        assert!(message.contains("accepted the message"), "{message}");
-        assert!(message.contains("record is incomplete"), "{message}");
-        assert!(
-            !message.contains("could not send") && !message.contains("can be sent again"),
-            "{message}"
-        );
-    };
-    let id = create(request("echo report", ScriptFollowUp::DeliverOutput)).await;
-    let failed = fixture.run(id).await;
-    assert_eq!(failed.deliveries[0].status, wire::RunDeliveryStatus::Failed);
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let scripted = fixture.run(id).await;
-    check(scripted.error_message.as_deref().unwrap());
-    assert_eq!(received.try_recv().unwrap().trim(), "report");
-    assert_eq!(
-        scripted.deliveries[0].status,
-        wire::RunDeliveryStatus::MissingReceipt
-    );
-    assert_eq!(scripted.output_text.unwrap().trim(), "report");
-
-    assert!(
-        crate::schedule::get_schedule_wire(state, id)
+            .id;
+        let run = fixture.run(id).await;
+        assert_eq!(run.state, ScheduleRunState::Completed, "{run:?}");
+        assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Sent);
+        assert_eq!(calls.lock().unwrap().last().unwrap(), said);
+        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON)
             .await
-            .unwrap()
-            .undelivered
-            .is_none()
-    );
-    let again =
-        async || crate::schedule::send_run_again(state, id, failed.id, RouteCaller::PERSON).await;
-    check(&again().await.unwrap_err().to_string());
-    assert_eq!(received.try_recv().unwrap().trim(), "report");
-    check(
-        fixture
-            .storage
-            .get_schedule_run(failed.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .error_message
-            .as_deref()
-            .unwrap(),
-    );
-    assert!(
-        again()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("nothing was sent again")
-    );
-    assert!(received.try_recv().is_err());
-
-    let mut req = request("true", ScriptFollowUp::WakeAgent);
-    req.script = None;
-    let direct = fixture.run(create(req.clone()).await).await;
-    check(direct.error_message.as_deref().unwrap());
-    assert_eq!(received.try_recv().unwrap(), direct.output_text.unwrap());
-    let session_id = direct.session_id.unwrap();
-    req.session = SessionPolicy::Continuation { session_id };
-    let id = create(req).await;
-    state
-        .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
-        .await;
-    let pending = fixture.run(id).await;
-    assert_eq!(pending.state, ScheduleRunState::Pending);
-    state.vacate_session(session_id).await;
-    crate::turn_queue::drain_queue(state, session_id)
-        .await
-        .unwrap();
-    let queued = fixture
-        .storage
-        .get_schedule_run(pending.id)
-        .await
-        .unwrap()
-        .unwrap();
-    check(queued.error_message.as_deref().unwrap());
-    assert_eq!(received.try_recv().unwrap(), queued.output_text.unwrap());
-
-    let id = create(request("exit 1", ScriptFollowUp::DeliverOutput)).await;
-    fixture.run(id).await;
-    fixture.run(id).await;
-    assert!(received.try_recv().unwrap().contains("failed"));
-    assert!(received.try_recv().is_err());
+            .unwrap_err();
+    }
+    assert_eq!(calls.lock().unwrap().len(), 2);
     let id = fixture
         .schedule("echo report", ScriptFollowUp::DeliverOutput)
         .await;
     let local = fixture.run(id).await.error_message.unwrap();
-    assert!(
-        local.contains("could not save") && !local.contains("accepted"),
-        "{local}"
-    );
+    assert!(local.contains("could not save"), "{local}");
     server.abort();
 }
 
@@ -2062,7 +1976,7 @@ async fn the_opening_includes_a_retry_that_finished_during_the_script() {
     assert_eq!(first.state, ScheduleRunState::Failed);
     assert!(first.error_message.unwrap().contains("status 429"));
     let firing = fixture.begin(id).await;
-    let resent = crate::schedule::send_run_again(state, id, first.id, RouteCaller::PERSON)
+    let resent = crate::schedule::send_run_again(state, id, first.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(resent.state, ScheduleRunState::Completed);
@@ -2145,7 +2059,9 @@ async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leave
         .unwrap();
     let caller = tokio::spawn({
         let state = state.clone();
-        async move { crate::schedule::send_run_again(&state, id, run_id, RouteCaller::PERSON).await }
+        async move {
+            crate::schedule::send_run_again(&state, id, run_id, None, RouteCaller::PERSON).await
+        }
     });
     tokio::time::timeout(Duration::from_secs(10), started.notified())
         .await
@@ -2161,7 +2077,7 @@ async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leave
             .unwrap();
         let run = &history.runs[0];
         assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Sent);
-        assert_eq!(run.deliveries[1].status, wire::RunDeliveryStatus::Failed);
+        assert_eq!(run.deliveries[1].status, wire::RunDeliveryStatus::Sending);
         let words = run.error_message.as_deref().unwrap();
         assert!(
             !words.contains(&first) && words.contains(&second),
@@ -2178,7 +2094,7 @@ async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leave
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     check_partial().await;
-    let competing = crate::schedule::send_run_again(state, id, run_id, RouteCaller::PERSON)
+    let competing = crate::schedule::send_run_again(state, id, run_id, None, RouteCaller::PERSON)
         .await
         .unwrap_err();
     assert!(competing.to_string().contains("already sending"));
@@ -2224,8 +2140,9 @@ async fn each_retry_updates_the_history_and_the_next_brief_from_the_latest_attem
         original.contains(&first) && original.contains(&second),
         "{original}"
     );
-    let retry =
-        async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+    let retry = async || {
+        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+    };
     let error = retry().await.unwrap_err().to_string();
     let history = crate::schedule::list_schedule_runs(state, id)
         .await
@@ -2286,8 +2203,9 @@ async fn retry_keeps_unlogged_failures_and_resolves_only_destinations_that_recov
         let run = fixture.run(id).await;
         let words = run.error_message.unwrap();
         assert!(words.contains("own log") && words.contains(&url), "{words}");
-        let retry =
-            async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+        let retry = async || {
+            crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+        };
         if !recover_log {
             retry().await.unwrap_err();
             let history = crate::schedule::list_schedule_runs(state, id)
@@ -2335,7 +2253,7 @@ async fn retry_keeps_unlogged_failures_and_resolves_only_destinations_that_recov
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_without_a_receipt() {
+async fn an_unlogged_webhook_failure_remains_retryable_beside_an_unlogged_acceptance() {
     let fixture = fixture(0, |_| {}).await;
     let state = &fixture.state;
     let (first, a, calls_a) = responding_webhook(vec![503, 429, 200]).await;
@@ -2361,11 +2279,12 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_with
         })
         .await
         .unwrap();
-    let retry =
-        async || crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+    let retry = async || {
+        crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON).await
+    };
     let error = retry().await.unwrap_err().to_string();
     assert!(
-        error.contains("status 429") && error.contains("accepted the message"),
+        error.contains("status 429") && !error.contains(&second),
         "{error}"
     );
     let history = crate::schedule::list_schedule_runs(state, id)
@@ -2374,7 +2293,7 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_with
     assert_eq!(history.runs[0].deliveries.len(), 2);
     assert_eq!(
         history.runs[0].deliveries[1].status,
-        wire::RunDeliveryStatus::MissingReceipt
+        wire::RunDeliveryStatus::Sent
     );
     assert!(
         history.runs[0].deliveries[0]
@@ -2388,21 +2307,9 @@ async fn an_unlogged_webhook_failure_remains_retryable_beside_an_acceptance_with
         .with_conn(|conn| conn.execute_batch("DROP TRIGGER reject_attempt"))
         .await
         .unwrap();
-    retry().await.unwrap_err();
-    let partial = fixture
-        .storage
-        .get_schedule_run(run.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(partial.state, ScheduleRunState::Failed);
-    let words = partial.error_message.unwrap();
-    assert!(
-        words.contains(&second)
-            && !words.contains(&first)
-            && words.contains("record is incomplete"),
-        "{words}"
-    );
+    let done = retry().await.unwrap();
+    assert_eq!(done.state, ScheduleRunState::Completed);
+    assert_eq!(done.error_message, None);
     assert_eq!(*calls_a.lock().unwrap(), ["report"; 3]);
     assert_eq!(*calls_b.lock().unwrap(), ["report"; 2]);
     a.abort();
@@ -2463,7 +2370,7 @@ async fn a_retry_keeps_the_runs_web_address_numbers_when_the_first_address_is_re
     .await
     .unwrap();
     ready.store(true, std::sync::atomic::Ordering::SeqCst);
-    crate::schedule::send_run_again(state, id, run.id, RouteCaller::PERSON)
+    crate::schedule::send_run_again(state, id, run.id, None, RouteCaller::PERSON)
         .await
         .unwrap_err();
     let history = crate::schedule::list_schedule_runs(state, id)
@@ -2541,8 +2448,9 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
         .id;
     let first = fixture.run(id).await;
     let other = fixture.run(id).await;
-    let retry =
-        async |run_id, caller| crate::schedule::send_run_again(state, id, run_id, caller).await;
+    let retry = async |run_id, caller| {
+        crate::schedule::send_run_again(state, id, run_id, None, caller).await
+    };
     let competing = async {
         started.notified().await;
         let agent = crate::config_change::AgentCaller {
@@ -2551,6 +2459,7 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         };
         for caller in [RouteCaller::PERSON, agent.into()] {
             let error = retry(first.id, caller).await.unwrap_err();

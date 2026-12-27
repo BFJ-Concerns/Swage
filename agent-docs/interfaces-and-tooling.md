@@ -2073,15 +2073,46 @@ target kinds:
 alongside any explicit targets, so the output is always retained locally
 when set.
 
-`ScheduleRun.deliveries` gives the latest attempt at each destination of a run
-(`RunDelivery`: `target`, `status` one of `sent`, `not_sent` and `failed`,
-`problem`, `at`), read from the run's delivery records. `Schedule.undelivered`
-names the latest run that tried to send anything if delivery still failed
-at a destination on the current schedule. A run keeps its original targets.
-`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content again to
-each destination whose latest attempt failed and answers with the run. It
-answers `delivery_failed` where one still could not be reached, and
-`validation_error` where nothing is waiting. A run that failed only because its
+`ScheduleRun.deliveries` gives what each destination of a run has received
+(`RunDelivery`: `position`, `target`, `status`, `problem`, `at`, `partly_received`
+where a long Telegram message stopped part-way, and `next_to_send` where a
+request that names no destination would send). One row for each destination is
+written to `schedule_deliveries` with the content before anything is sent, and
+kept as the sending goes (`schedule/delivery.rs`). `status` is one of:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | Not sent yet |
+| `sending` | On its way |
+| `sent` | Received |
+| `not_sent` | The destination takes no messages |
+| `failed` | Refused, or never reached |
+| `uncertain` | Sent with no answer to say whether it arrived: the connection broke or timed out, a proxy answered 504, or the gateway stopped first |
+
+`Schedule.undelivered` names the latest run that tried to send anything if a
+destination on the current schedule is `waiting`, `failed` or `uncertain`. A run
+keeps its original targets.
+`POST /api/schedules/{id}/runs/{run_id}/send` sends the kept content to
+each `waiting` or `failed` destination, going on from the last part received,
+and answers with the run. An `uncertain` destination is sent to only by a
+request made when nothing else is left, or by one that names it:
+`{"destination": <position>}` (`SendRunAgainRequest`) sends to that destination
+alone, whatever else is outstanding. The request answers `delivery_failed` where
+a destination, or the one named, still lacks the output or may, and
+`validation_error` where nothing is left to send there.
+
+Sending ends when the gateway begins to shut down, when the agent that asked is
+stopped, and, for a run sending as its last work, when the run is over, as
+deleting its conversation makes it (`delivery::Until`). It is asked before each
+destination and each part of a Telegram message: the request already made is
+answered and recorded, and what is left stays `waiting`. Shutdown waits up to
+15 seconds for that answer (`AppState::drain_sends`).
+
+The receipts settle what a run came to where nothing else could be written. A
+run whose output every destination has is `completed`, though its conversation
+was deleted or the gateway stopped before it was marked so. A run sending word
+of its own failure keeps that failure as its `error_message`, and that the
+trouble was told is recorded in the same write as the receipt. A run that failed only because its
 output could not be sent becomes `completed` once all of it has arrived. The
 `schedule` tool's `list` answers with `linked_chats`, each with a `target` that
 can be given in `routing` as it stands.
@@ -2104,7 +2135,7 @@ produce this record:
 | Gate skip | `skipped` (`skip_reason: gate`) | The gate model's message, or "schedule gate decided no work was needed" |
 | Overlap skip | `skipped` (`skip_reason: overlap`) | "a previous run of this schedule was still in flight" |
 | Script skip | `skipped` (`skip_reason: script`) | "the schedule's script found nothing to do" |
-| Script wrote nothing to send | `completed_empty` | "the schedule's script wrote nothing to send" |
+| The script or the agent wrote nothing to send | `completed_empty` | "the run wrote nothing to send" |
 | Script stopped | `stopped` | Who or what stopped it |
 | Failure before delivery | `failed` (`error_message` set) | The failure message from the run body |
 | Conversation or topic deleted under the run | `failed` (`error_message` set) | "The conversation this run was working in was deleted." (`swage-storage::sqlite::schedule::end_open_runs`, in the deletion's own transaction) |
@@ -2113,6 +2144,19 @@ produce this record:
 first three. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
 controls this (`schedule.rs`).
+
+### What a chat is sent
+
+A message from a channel runs as a turn of its own or, where the session is
+busy, waits in its queue. Either way the chat is sent what that turn came to,
+read from the turn itself (`channel_gateway/reply.rs`, `Reply::of`): its reply,
+or word that no answer came, with the reason where one is known that means
+something outside Swage. The delivery is recorded under that turn. A queued
+message refused on admission is told of under its own turn, while the rest of
+its batch is answered. A turn whose delegated work goes on after a restart
+sends nothing: the turn that takes up the results answers.
+`ChannelInboundResponse.answered` tells the development routes' caller whether
+`response` is the agent's answer.
 
 ## Devices
 
@@ -3342,6 +3386,32 @@ an `option` by exact label or value. To scroll, pass `direction` (`up` or
 a `secret://` reference is typed as the secret's value, only where
 [its scope covers the page](#where-a-tool-may-use-a-secret).
 
+A page showing a JavaScript dialog (`alert`, `confirm`, `prompt` or the
+`beforeunload` question) answers nothing else until the dialog is answered, so
+the call that met it returns at once with the dialog as its snapshot: an
+`alertdialog` with the dialog's message, a `button` for each answer and, for a
+`prompt`, a `textbox`, each with a `ref`. `click` and `type` on those refs
+answer it, with the effect and the approval those actions always have; `submit`
+on the `textbox` accepts. The result is the page after the answer, or its next
+dialog. Until then `browser_navigate` and any other action are refused before
+they run; `browser_snapshot` returns the dialog again, and `browser_hand_over`
+gives it to the person with the page. An address opened from a page that asks
+whether to be left opens once its `Leave` is clicked. The call's audit event
+holds the dialog under `message_box`. The address shown with a dialog is
+the document's own. An empty window or inline frame with an inherited
+site names that site. A window's document requests go through the opener's
+site decision in `watch_browser`. Showing or answering a dialog requires
+a fresh check of its site and is refused if the site is unknown.
+`browser/message_box.rs` listens for the
+dialogs of every page and of the windows it opens, for the agent and the
+person alike (`MessageBoxes`): a window's dialog holds up its opener too. A
+dialog is told of once, as it opens, so each window is held before anything in
+it runs until it is listened to (`DevToolsPipe::hold_windows`,
+`ListenedPages::listen_to_windows`). A window that cannot reach its opener
+(`noopener`, as a `target="_blank"` link opens) starts no renderer while it is
+held, so it is not held; a dialog it shows as its document first loads can go
+unheard, and holds up nothing but that window.
+
 `browser_hand_over` raises a `sign_in` question on every preset, and where
 permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
 a snapshot of the page once the person hands it back. It is refused, with
@@ -3366,8 +3436,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   waits up to 20 seconds for a view with another stamp. Frames of other
   origins and closed shadow roots are in the picture alone (`parts_missing`).
 - Inputs are pointer, wheel, key and text events, or act on a part by its
-  `reference`. A window the page opens is shown in its place, and a JavaScript
-  dialog is passed on to be answered.
+  `reference`. `text` with `into` gives that field the cursor where it has
+  lost it and checks it before each stroke. Both `text` and `fill` follow
+  the cursor to the next box of a recognised code. The first input that cannot be done ends
+  the request, and the response tells how far it got: `done` inputs, `typed`
+  characters of the `text` after them, and `stopped`, the reason in words for
+  the person. A window the page opens is shown in its place. A JavaScript
+  dialog of the page or of any of its windows takes the place of the view's
+  picture and parts, and `answer_dialog` names it by its `id`.
 - The person may open any `http` or `https` address except the gateway's own.
   Handing a page back gives its host to the session (`BrowserHost::give_site`):
   every later call of that session's opens it unasked, on every preset and
@@ -3375,8 +3451,14 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   host is forgotten. The address checks still apply, so a private address is
   refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
-  `sign_in` question. Closing without it closes the page and refuses the
-  question. A page not viewed for 30 minutes is closed without finishing.
+  `sign_in` question; with a window of the page's open or a dialog showing it
+  is refused (`validation_error`) and the page stays the person's. Where
+  handover fails after that, the question is allowed but the page closes
+  and the tool reports that the person finished without a readable page. Closing
+  without it closes the page and refuses the question. A page not viewed for
+  30 minutes is closed, and the question expires. No other answer allows the
+  question: `approved` on it is refused by every route
+  (`approval_scope::decide_approval`).
 - The timer of a `sign_in` question stands still while the person has the
   page (`ToolQuestion::under_way`, `QuestionClock`), and its stored
   `timeout_at` is null meanwhile. It runs on if the browser stops.
@@ -3384,24 +3466,30 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   (`person/field_kind.js`), asked before and after the typing, in Swage's
   isolated world of the document, which the page's scripts can neither see nor
   answer for. That world remembers a field once kept, so it stays kept whatever
-  the page makes of it. Kept: a
-  password field, one that was one earlier or that hides its text,
-  `autocomplete` of `one-time-code`, `current-password` or `new-password`, a
-  field for digits or one character with no `autocomplete` purpose, a
+  the page makes of it. Kept: a password field, one that was one earlier or
+  that hides its text, `autocomplete` of `one-time-code`, `current-password`
+  or `new-password`, a field for digits (by `type`, `inputmode` or a `pattern`
+  that takes nothing else) or one character with no `autocomplete` purpose, a
   JavaScript prompt, and anywhere a script cannot find the field, as in a
   frame of another origin. Everything else is read as the page shows it.
-- What is kept is held in memory only: each run of keys, and what the field held whenever the person left off
-  typing in it (`PersonPage::leave_off_typing`), since a correction makes the
-  value none of the runs. When the page is handed back, strings of four
-  characters or more join `SiteGate::typed_secrets`. Fields of those kinds left
-  filled are masked by element, and no screenshot is taken while one is on the
-  page (`PageSession::kept_fields`). A field the same document draws later is
-  masked where it is of those kinds and holds what was typed
-  (`keep_fields_drawn_again`).
+- What is kept is held in memory only: each run of keys, and what the field
+  held whenever the person left off typing in it
+  (`PersonPage::leave_off_typing`), since a correction makes the value none of
+  the runs. A code spread over single-character fields is held as those fields
+  have it together, worked out before each character is typed, since the last
+  may take the page away (`CursorField::boxes`). When the page is handed back,
+  strings of four characters or more join `SiteGate::typed_secrets`. Fields of
+  those kinds left filled are masked by element, and no screenshot is taken
+  while one is on the page (`PageSession::kept_fields`). A field restored
+  later, even in another document, is masked where it is of those kinds
+  and holds what was typed (`keep_fields_drawn_again`).
 - No screenshot is taken for as long as the page is open
   (`PageSession::no_pictures`) once a kept value went into a frame or a
   JavaScript prompt, is shorter than four characters, or went into fields that
-  take fewer.
+  take fewer or a recognised group of code boxes. A frame that cannot be
+  read keeps a screenshot back only on the document that was handed back.
+  After a secret the agent had entered, this applies on every later one too
+  (`SiteGate::entered_secret`).
 - What the page does to a value itself is not followed: cut, spaced, recased or
   copied to an unmarked field and corrected there, it is read. The person is
   told so beside the button that hands the page back.
@@ -3412,8 +3500,8 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   kept from the agent is recorded where the agent then reads it, in the
   tool's result and the full snapshot's file, as any page's text is.
 - `browser_page_taken` and `browser_page_returned` audit events (entity kind
-  `browser_page`) record the site's origin, whether it was finished and handed
-  back, and how long it was open.
+  `browser_page`) record the site's origin, whether it was finished, handed
+  back or left unused, and how long it was open.
 
 Chromium starts with `--restore-last-session`, which keeps cookies that name
 no end date across a restart; the saved tabs themselves are deleted first
@@ -3480,7 +3568,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left, or sends to the one destination whose `position` is given as `destination` (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring

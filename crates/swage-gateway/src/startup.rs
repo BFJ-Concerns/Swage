@@ -480,12 +480,20 @@ async fn run_admitted(
         }
     }
 
+    match crate::completion_record::turn_cost::settle_after_restart(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Settled what {n} turn(s) from before this start are known to have cost"),
+        Err(e) => {
+            return Err(format!("Turn cost startup recovery failed: {e}"));
+        }
+    }
+
     match crate::shutdown::recover_orphaned_background_runs(&*raw_storage).await {
         Ok(counts) => {
-            if counts.schedule_runs_failed > 0 {
+            if counts.schedule_runs_ended > 0 {
                 info!(
                     "Recovered {} orphaned schedule run(s) from a previous shutdown",
-                    counts.schedule_runs_failed
+                    counts.schedule_runs_ended
                 );
             }
             if counts.background_jobs_retried > 0 {
@@ -819,6 +827,7 @@ async fn run_admitted(
     if let Err(error) = model_listing_handle.await {
         warn!(%error, "background model listing loop did not shut down cleanly");
     }
+    state.drain_sends().await;
     state.model_checks.drained().await;
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;
@@ -2857,6 +2866,7 @@ mod tests {
             agent_id: "default".into(),
             policy: None,
             turn_id: Some(uuid::Uuid::new_v4()),
+            reply_control: None,
         };
 
         // The store is busy, so the restart waits to read the turn that asked.

@@ -2,7 +2,7 @@
 import type { SessionOrigin } from "./SessionOrigin";
 
 /**
- * A session some of the listed calls were made in.
+ * A session some of the listed calls are recorded under.
  */
 export type ModelCallSession = { id: string, agent_id: string,
 /**

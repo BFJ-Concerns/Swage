@@ -672,6 +672,12 @@
       "BrowserPageDialog": {
         "description": "A message a page is showing through the browser.",
         "properties": {
+          "id": {
+            "description": "Tells this message from any other of the page's, for the answer to\nname it by.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "kind": {
             "$ref": "#/components/schemas/BrowserPageDialogKind"
           },
@@ -687,6 +693,7 @@
           }
         },
         "required": [
+          "id",
           "kind",
           "message"
         ],
@@ -813,8 +820,14 @@
             "type": "object"
           },
           {
-            "description": "Type where the page's cursor is.",
+            "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it.",
             "properties": {
+              "into": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "const": "text",
                 "type": "string"
@@ -945,10 +958,15 @@
             "type": "object"
           },
           {
-            "description": "Answer the message the page is showing.",
+            "description": "Answer the message named `id`. One that has closed takes no answer, and\nneither does the one that came after it.",
             "properties": {
               "accept": {
                 "type": "boolean"
+              },
+              "id": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "kind": {
                 "const": "answer_dialog",
@@ -964,6 +982,7 @@
             },
             "required": [
               "kind",
+              "id",
               "accept"
             ],
             "type": "object"
@@ -1002,7 +1021,7 @@
         ]
       },
       "BrowserPageInputRequest": {
-        "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`.",
+        "description": "Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The\nfirst that cannot be done ends them, and the answer says how far they got.",
         "properties": {
           "inputs": {
             "items": {
@@ -1013,6 +1032,35 @@
         },
         "required": [
           "inputs"
+        ],
+        "type": "object"
+      },
+      "BrowserPageInputResponse": {
+        "description": "How far the inputs of a [`BrowserPageInputRequest`] got, so that only what\nthe page did not take is done again.",
+        "properties": {
+          "done": {
+            "description": "How many of them the page took whole, from the first.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stopped": {
+            "description": "Why the rest were not carried out, in words for the person. Absent\nwhere all of them were.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "typed": {
+            "description": "Where the one after those is a `text`, how many of its characters the\npage took, counted as Unicode code points.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "done",
+          "typed"
         ],
         "type": "object"
       },
@@ -2053,7 +2101,7 @@
         "description": "The person is done with a page: `POST /api/browser-pages/{id}/close`.",
         "properties": {
           "finished": {
-            "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands. Otherwise the page closes\nand the agent is told that it was not done.",
+            "description": "Whether they did what they opened the page for. The conversation's\nagent then has the page back as it stands, unless the website is\nshowing a message or a window of its own, which has to be dealt with\nfirst. Otherwise the page closes and the agent is told that it was not\ndone.",
             "type": "boolean"
           }
         },
@@ -10285,8 +10333,22 @@
             "format": "date-time",
             "type": "string"
           },
+          "next_to_send": {
+            "description": "Whether sending the run again, with no destination named, sends it\nhere. A destination that may have the message is left until every\nother has it.",
+            "type": "boolean"
+          },
+          "partly_received": {
+            "description": "Whether the first part of a long message arrived and the rest has\nnot. Sending it again goes on from there.",
+            "type": "boolean"
+          },
+          "position": {
+            "description": "The destination's place in the order the run sends in, which names it\nwhen the run is sent again to it alone.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "problem": {
-            "description": "Why it was not sent, where it was not.",
+            "description": "Why it was not sent, or why nobody can know, where that is so.",
             "type": [
               "string",
               "null"
@@ -10300,6 +10362,7 @@
           }
         },
         "required": [
+          "position",
           "target",
           "status",
           "at"
@@ -10307,18 +10370,24 @@
         "type": "object"
       },
       "RunDeliveryStatus": {
-        "description": "How an attempt to send something to a destination went.",
+        "description": "How far sending something to a destination has got.",
         "oneOf": [
           {
             "enum": [
+              "sending",
               "sent",
               "failed"
             ],
             "type": "string"
           },
           {
-            "const": "missing_receipt",
-            "description": "The destination accepted the message, but its receipt is incomplete.\nIt must not be retried.",
+            "const": "waiting",
+            "description": "Its turn has not come. A run that has ended sends it only when asked.",
+            "type": "string"
+          },
+          {
+            "const": "uncertain",
+            "description": "The destination may have received it: no answer came, or Swage\nstopped before one did. It is sent again only on request.",
             "type": "string"
           },
           {
@@ -12027,6 +12096,22 @@
           "kind",
           "payload"
         ],
+        "type": "object"
+      },
+      "SendRunAgainRequest": {
+        "description": "Which of a run's destinations to send its output to again.",
+        "properties": {
+          "destination": {
+            "default": null,
+            "description": "The one destination, by its delivery's `position`, whatever else is\noutstanding. With none named, it goes to each marked `next_to_send`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ServerEvent": {
@@ -15922,12 +16007,16 @@
       "TurnContextResponse": {
         "properties": {
           "cost_microcents": {
-            "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+            "description": "What the turn cost in microcents, its hooks included; absent until\nthat has settled, and where any call of it has no known price.",
             "format": "int64",
             "type": [
               "integer",
               "null"
             ]
+          },
+          "cost_pending": {
+            "description": "More may yet be charged to the turn, so its cost is still to come. A\nturn that has ended can still be waiting for the calls of its hooks.",
+            "type": "boolean"
           },
           "execution_isolation": {
             "anyOf": [
@@ -15939,6 +16028,14 @@
               }
             ],
             "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+          },
+          "known_cost_microcents": {
+            "description": "What is known of the settled cost, which came to at least this; absent\nwhere nothing is.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "report": {
             "$ref": "#/components/schemas/AssemblyReport"
@@ -15955,7 +16052,8 @@
         "required": [
           "turn_id",
           "report",
-          "running"
+          "running",
+          "cost_pending"
         ],
         "type": "object"
       },
@@ -16798,7 +16896,7 @@
         "type": "object"
       },
       "UndeliveredRun": {
-        "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive.",
+        "description": "The latest run of a schedule to have sent anything, where some of it did\nnot arrive or may not have.",
         "properties": {
           "deliveries": {
             "description": "The destinations it did not reach.",
@@ -20845,8 +20943,15 @@
           "required": true
         },
         "responses": {
-          "204": {
-            "description": "Success, no body."
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserPageInputResponse"
+                }
+              }
+            },
+            "description": "Success."
           },
           "default": {
             "$ref": "#/components/responses/Error"

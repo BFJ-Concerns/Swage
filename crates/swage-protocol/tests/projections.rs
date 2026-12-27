@@ -110,6 +110,8 @@ fn typescript_bindings_are_regenerated() {
     client::browser_page::BrowserPageView::export_all(&cfg).expect("export browser page view");
     client::browser_page::BrowserPageInputRequest::export_all(&cfg)
         .expect("export browser page input");
+    client::browser_page::BrowserPageInputResponse::export_all(&cfg)
+        .expect("export how far browser page input got");
     client::browser_page::CloseBrowserPageRequest::export_all(&cfg)
         .expect("export closing a browser page");
     client::permission::SwitchPermissionPresetRequest::export_all(&cfg)
@@ -286,6 +288,7 @@ fn typescript_bindings_are_regenerated() {
     client::provider_signin::ProviderSignInState::export_all(&cfg).expect("export sign-in state");
     client::schedule::CreateScheduleRequest::export_all(&cfg).expect("export create");
     client::schedule::UpdateScheduleRequest::export_all(&cfg).expect("export update");
+    client::schedule::SendRunAgainRequest::export_all(&cfg).expect("export send again");
     client::schedule::Schedule::export_all(&cfg).expect("export schedule");
     client::schedule::ScheduleListResponse::export_all(&cfg).expect("export list");
     client::schedule::ScheduleRunListResponse::export_all(&cfg).expect("export runs");

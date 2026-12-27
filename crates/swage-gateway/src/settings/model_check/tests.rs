@@ -512,7 +512,7 @@ impl Gateway {
     }
 
     async fn check_again(&self) -> ModelCheckResponse {
-        let checked = check_model(&self.state, "local", "chat", None)
+        let checked = check_model(&self.state, "local", "chat", Vec::new())
             .await
             .unwrap();
         self.state.model_checks.drained().await;
@@ -588,6 +588,104 @@ async fn immediate_and_queued_model_checks_inherit_all_the_schedule_checks_cause
         assert_eq!(page.calls.len(), endpoint.asked());
     }
     assert!(gateway.recorded().await.is_empty());
+}
+
+/// A check an agent asks for while it acts on another conversation's message
+/// is the work of both, and not of a conversation that only opened its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_an_agent_asks_for_is_listed_with_the_work_that_set_it_going() {
+    use swage_storage::{SessionStore, ThreadStore, TurnStore};
+    let endpoint = running(CARRIES).await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let topic = gateway.storage.general_scope().await.unwrap().id;
+    let open = async |metadata| {
+        gateway
+            .storage
+            .create_session(swage_storage::NewSession {
+                metadata,
+                ..swage_storage::fixtures::new_session(topic)
+            })
+            .await
+            .unwrap()
+            .id
+    };
+    let opener = open(None).await;
+    let sender = open(None).await;
+    let work = crate::work_behind::of_session(&gateway.state, opener)
+        .await
+        .unwrap();
+    let asked = open(Some(json!({ crate::work_behind::METADATA_KEY: work }))).await;
+    let thread = ThreadStore::create(
+        gateway.storage.as_ref(),
+        swage_storage::NewThread {
+            session_id: asked,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = gateway
+        .storage
+        .create_turn(swage_storage::NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let work = crate::work_behind::of_session(&gateway.state, sender)
+        .await
+        .unwrap();
+    crate::work_behind::keep(
+        &gateway.state,
+        Some(asked),
+        crate::work_behind::TURN,
+        turn,
+        &work,
+    )
+    .await
+    .unwrap();
+
+    let checked = crate::handlers::providers::check_provider_model(
+        axum::extract::State(gateway.state.clone()),
+        crate::config_change::AgentCaller {
+            tool: "settings",
+            session_id: asked,
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: Some(turn),
+            reply_control: None,
+        }
+        .into(),
+        crate::error::Path("local".to_owned()),
+        crate::error::Json(swage_protocol::client::settings::CheckModelRequest {
+            model_id: "chat".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(checked.0.requests > 0);
+    gateway.state.model_checks.drained().await;
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
+
+    for (session, listed) in [(asked, true), (sender, true), (opener, false)] {
+        let page = crate::model_calls::list(
+            &gateway.state,
+            swage_protocol::hosting::ModelCallQuery {
+                session_id: Some(session),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let expected = if listed { endpoint.asked() } else { 0 };
+        assert_eq!(page.calls.len(), expected);
+        assert!(page.calls.iter().all(|call| call.session_id == Some(asked)));
+        assert!(!listed || page.sessions.iter().any(|named| named.id == asked));
+    }
 }
 
 /// The first use of a model asks which API its endpoint answers, the reply

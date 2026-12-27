@@ -8,7 +8,8 @@
   options".
 -->
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { ROW_EDITS, type RowEdits } from "./row-edits";
+  import { getContext, untrack } from "svelte";
   import Icon from "../Icon.svelte";
   import { describeProviderCapabilities } from "../../api/settings";
   import type { ProviderCapabilitiesRequest } from "../../protocol/ProviderCapabilitiesRequest";
@@ -16,7 +17,7 @@
   import { installedProgram } from "../../installed-programs";
   import { providerAddresses } from "../../protocol/provider-addresses";
   import { settingsLabels } from "../../protocol/settings-labels";
-  import { providerBaseUrlError } from "./provider-endpoint";
+  import { providerBaseUrlError, providerKeyChoice, type KeyReviewReason } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -56,12 +57,13 @@
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
     onrefresh: (id: string) => void;
     savedProvider?: ProviderSettings;
-    keyChangedElsewhere: boolean;
+    draftHeld: boolean;
+    reviewReason?: KeyReviewReason;
     reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedProvider, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -73,10 +75,16 @@
     onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
+  // An answer about discarding the draft cannot authorise removing
+  // the provider now saved under that name, or the other way round.
+  $effect.pre(() => {
+    void draftHeld;
+    confirmingRemoval = false;
+  });
   const saved = $derived(!!savedProvider);
   const savedAddress = $derived(savedProvider && (savedProvider.base_url || providerAddresses[savedProvider.protocol]));
   const defaultAddress = $derived(providerAddresses[provider.protocol]);
-  let manualModelId = $state("");
+  const edits = getContext<RowEdits>(ROW_EDITS);
 
   // The gateway answers what a turn does with this provider's rows as the
   // page holds them, so a row just added or a protocol just changed shows
@@ -180,20 +188,23 @@
   });
   // The key the provider uses now, in a word or two for its heading and
   // beside its field.
+  const removed = $derived(!saved && (draftHeld || !!reviewKey));
   const keyProblem = $derived(keyRefused || !!keyUnavailable);
-  const credentialSource = $derived(keyUnavailable ? "Key unavailable" : keyRefused ? "Key refused"
+  const credentialSource = $derived(removed ? "Provider removed"
+    : keyUnavailable ? "Key unavailable" : keyRefused ? "Key refused"
     : savedProvider?.api_key_secret_ref
       ? currentSecret?.backend_kind === "managed" ? "Key stored"
         : currentSecret?.backend_kind === "env" ? "Key from the environment"
         : currentSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
       : savedProvider?.api_key_env ? "Key from the environment" : "No key");
   const keyStatus = $derived.by(() => {
-    if (keyChangedElsewhere) return "Check address and key";
+    if (reviewReason && reviewReason !== "address") return "Check address and key";
     if (!pendingKey && !reviewKey) return credentialSource;
-    return isPersisting && baseUrlDraft === undefined && !reviewKey ? "Saving the key…" : "Key not saved yet";
+    return isPersisting && baseUrlDraft === undefined && !reviewKey && !draftHeld ? "Saving the key…" : "Key not saved yet";
   });
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
+    if (removed) return "This provider was removed and uses no key.";
     if (savedProvider?.api_key_secret_ref) {
       if (!currentSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
       const shared = savedKeySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(savedKeySharedWith)} ${savedKeySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
@@ -247,17 +258,25 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    // The saved row follows refreshes and survives leaving this tab. A
-    // new provider instead keeps its first choice on the page's draft row.
-    if (!text && provider.api_key && savedProvider) {
-      provider.api_key_secret_ref = savedProvider.api_key_secret_ref;
-      provider.api_key_env = savedProvider.api_key_env;
-      provider.api_key = savedProvider.api_key;
+    // Only a continuous saved row can supply a newer choice. A held
+    // draft and a local selection keep their own choice across saves.
+    if (!text && provider.api_key) {
+      const choice = provider.keyBeforePaste ?? savedProvider;
+      Object.assign(provider, providerKeyChoice(choice));
+      delete provider.api_key;
+      delete provider.keyBeforePaste;
       return;
     }
-    if (text && !provider.api_key && savedProvider && !replaceable) {
-      provider.api_key_secret_ref = null;
-      provider.api_key_env = null;
+    if (text && !provider.api_key) {
+      if (draftHeld || !savedProvider
+        || (provider.api_key_secret_ref ?? null) !== (savedProvider.api_key_secret_ref ?? null)
+        || (provider.api_key_env ?? null) !== (savedProvider.api_key_env ?? null)) {
+        provider.keyBeforePaste = providerKeyChoice(provider);
+      }
+      if (!replaceable) {
+        provider.api_key_secret_ref = null;
+        provider.api_key_env = null;
+      }
     }
     provider.api_key = text;
   }
@@ -267,6 +286,7 @@
     if (!reference) return;
     provider.api_key_secret_ref = reference;
     provider.api_key_env = null;
+    delete provider.keyBeforePaste;
     provider.api_key = "";
     (event.currentTarget as HTMLSelectElement).value = "";
   }
@@ -274,6 +294,7 @@
   function removeKey(): void {
     provider.api_key_secret_ref = null;
     provider.api_key_env = null;
+    delete provider.keyBeforePaste;
     provider.api_key = "";
   }
   const program = $derived(installedProgram(provider.protocol));
@@ -376,14 +397,20 @@
             {#if baseUrlError}
               <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
             {/if}
+            {#if draftHeld && savedAddress && savedAddress !== destination}
+              <p class="setting-note">The saved provider uses {savedAddress}. Your draft uses {destination || "the Base URL you finish entering"}.</p>
+            {/if}
             {#if reviewKey}
-              <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
+              <p class="setting-error" role="alert">
+                {#if reviewReason === "unknown-version"}The saved key may have changed while the provider was removed.
+                {:else if reviewReason === "key"}The provider’s key changed elsewhere.
+                {:else}The provider’s address changed elsewhere.{/if}
                 {#if savedAddress && savedAddress !== destination}The saved address is {savedAddress}.{/if}
                 {#if destination}If you apply this change, requests will go to {destination}.{/if}
-                Check the key and Base URL before saving. Keeping the current key also keeps the saved address.</p>
+                Check the key and Base URL before saving. {#if saved}Keeping the current key also keeps the saved address.{/if}</p>
               <div class="key-choices">
-                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
-                <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>
+                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{reviewReason === "address" ? "Apply key change to this address" : "Use this key at this address"}</button>
+                <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>{saved ? "Keep current key" : "Leave provider removed"}</button>
               </div>
             {/if}
             {#if keyUnavailable}
@@ -459,11 +486,15 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement {modelApi} protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement {modelApi} protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} {checkEndpoint} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId={() => edits.manualModels[id] ?? "", value => edits.manualModels[id] = value} {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}
-          <p role="alert">Remove {displayName}? Its key reference and everything set on its {models.length} {models.length === 1 ? "model" : "models"} go with it.</p>
+          {#if draftHeld || removed}
+            <p role="alert">Discard your draft of {displayName} and its model edits? Saved settings stay as they are.</p>
+          {:else}
+            <p role="alert">Remove {displayName}? Its key reference and everything set on its {models.length} {models.length === 1 ? "model" : "models"} go with it.</p>
+          {/if}
           <button type="button" class="btn small danger" aria-label={`Remove provider ${displayName}`} onclick={() => onremoveprovider(id)}>Remove provider</button>
           <button type="button" class="btn small quiet" onclick={() => (confirmingRemoval = false)}>Cancel</button>
         {:else}

@@ -22,6 +22,8 @@ import {
   scriptRunWords,
   scriptTrouble,
   scriptWrote,
+  LOCAL_LOG,
+  sendAgainWords,
   undeliveredWords,
   whenWords,
 } from "../schedule-words";
@@ -173,19 +175,57 @@ describe("destination words", () => {
   });
 
   it("says what became of a delivery, and why where it did not arrive", () => {
-    expect(deliveryWords({ target: TELEGRAM, status: "sent", at: AT })).toBe("Sent to Telegram · 42 via bot");
-    expect(deliveryWords({ target: TELEGRAM, status: "failed", problem: "Telegram could not be reached.", at: AT })).toBe(
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "sent", at: AT })).toBe("Sent to Telegram · 42 via bot");
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached.", at: AT })).toBe(
       "Could not be sent to Telegram · 42 via bot: Telegram could not be reached.",
     );
-    expect(deliveryWords({ target: TELEGRAM, status: "failed", problem: null, at: AT })).toBe(
+    expect(deliveryWords({ position: 0, target: TELEGRAM, status: "failed", problem: null, at: AT })).toBe(
       "Could not be sent to Telegram · 42 via bot.",
     );
+  });
+
+  it("says what may have arrived, what has yet to be sent and what arrived in part", () => {
+    const at = { position: 0, target: TELEGRAM, at: AT };
+    const uncertain = { ...at, status: "uncertain", problem: "Swage stopped before it was answered." } as const;
+    expect(deliveryWords(uncertain)).toBe(
+      "May have reached Telegram · 42 via bot: Swage stopped before it was answered. Check there before sending it again.",
+    );
+    expect(deliveryWords({ ...at, status: "waiting" })).toBe("Not sent to Telegram · 42 via bot yet");
+    expect(deliveryWords({ ...at, status: "failed", problem: "Refused", partly_received: true })).toBe(
+      "Could not be sent to Telegram · 42 via bot: Refused. The first part arrived. Send again sends the rest.",
+    );
+    const partly = { ...at, status: "waiting", partly_received: true } as const;
+    expect(deliveryWords(partly)).toBe("Only the first part was sent to Telegram · 42 via bot. Send again sends the rest.");
+    expect(undeliveredWords(makeSchedule({ undelivered: { run_id: "run-1", deliveries: [partly] } }))).toBe(
+      "Only the first part of what it last had to send has reached Telegram · 42 via bot.",
+    );
+    expect(undeliveredWords(makeSchedule({ undelivered: { run_id: "run-1", deliveries: [uncertain, { ...at, status: "waiting" }] } }))).toBe(
+      "What it last sent may not have reached Telegram · 42 via bot: Swage stopped before it was answered. " +
+        "What it last had to send has not been sent to Telegram · 42 via bot yet.",
+    );
+  });
+
+  it("says where Send again goes only where there is a choice", () => {
+    const at = { target: TELEGRAM, at: AT };
+    const web = { kind: "webhook", url: "https://a.example/key" } as const;
+    const unsure = { ...at, position: 0, status: "uncertain" } as const;
+    const refused = { ...at, position: 1, target: web, status: "failed", next_to_send: true } as const;
+    const sent = { ...at, position: 2, target: LOCAL_LOG, status: "sent" } as const;
+    expect(sendAgainWords([unsure, refused, sent])).toBe(
+      "Send again goes to a.example. It leaves out Telegram · 42 via bot, which may have it already, until nothing else is left to send.",
+    );
+    expect(sendAgainWords([refused, { ...refused, position: 3, target: TELEGRAM }])).toBe(
+      "Send again goes to a.example and Telegram · 42 via bot.",
+    );
+    expect(sendAgainWords([refused, sent])).toBeNull();
+    // Nothing can be asked for while the run is still sending.
+    expect(sendAgainWords([{ ...unsure, status: "waiting" }, { ...refused, next_to_send: false }])).toBeNull();
   });
 
   it("says what a schedule last sent that did not arrive", () => {
     const undelivered = {
       run_id: "run-1",
-      deliveries: [{ target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: AT }],
+      deliveries: [{ position: 0, target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: AT }],
     } as const;
     expect(undeliveredWords(makeSchedule({ undelivered: { ...undelivered, deliveries: [...undelivered.deliveries] } }))).toBe(
       "What it last sent did not reach Telegram · 42 via bot: Telegram could not be reached.",

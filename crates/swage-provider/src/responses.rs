@@ -1195,6 +1195,19 @@ impl ResponsesProvider {
         };
         let trial = refused && crate::retry::correction_reporter().is_none_or(|reserve| reserve());
         let response = if trial {
+            let message = match &first {
+                Err(error) => error.to_string(),
+                Ok(response) => response
+                    .error
+                    .as_ref()
+                    .and_then(|error| error["message"].as_str().or_else(|| error.as_str()))
+                    .unwrap_or("response failed without a message")
+                    .to_owned(),
+            };
+            report(CallObservation::Refused {
+                message: crate::provider::without_key(&message, self.config.api_key.as_deref()),
+                resending: true,
+            });
             let effort = body.reasoning.and_then(|reasoning| reasoning.effort);
             body.reasoning = crate::retry::trial_request(|| self.reasoning(&body.model, effort));
             self.complete_once(&body, report).await?

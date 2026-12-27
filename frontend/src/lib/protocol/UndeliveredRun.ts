@@ -3,7 +3,7 @@ import type { RunDelivery } from "./RunDelivery";
 
 /**
  * The latest run of a schedule to have sent anything, where some of it did
- * not arrive.
+ * not arrive or may not have.
  */
 export type UndeliveredRun = { run_id: string,
 /**

@@ -674,7 +674,6 @@ pub(crate) struct InMemoryDb {
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
-    schedule_notices: HashMap<Uuid, swage_storage::ScheduleTrouble>,
     schedule_troubles_told: HashSet<(Uuid, swage_storage::ScheduleTrouble)>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
@@ -862,6 +861,7 @@ impl InMemoryDb {
             input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
             output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
             cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            known_cost_microcents: parent.known_cost_microcents.filter(|_| keeps_turn_outcome),
             structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
             // A branch copy has no parent delegation or execution of its own.
             parent_turn_id: None,
@@ -2385,23 +2385,17 @@ impl ScheduleStore for MockStorage {
             .contains(&(id, trouble)))
     }
 
-    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        if let Some(&trouble) = db.schedule_notices.get(&run_id)
-            && let Some(run) = db.schedule_runs.get(&run_id)
-        {
-            let id = run.schedule_id;
-            db.schedule_troubles_told.insert((id, trouble));
-        }
-        Ok(())
-    }
-
     async fn begin_schedule_notice(
         &self,
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
+        _: &str,
     ) -> Result<(), StorageError> {
-        self.db.lock().await.schedule_notices.insert(id, trouble);
+        // This store keeps no deliveries, so word sent counts as told.
+        let mut db = self.db.lock().await;
+        if let Some(schedule_id) = db.schedule_runs.get(&id).map(|run| run.schedule_id) {
+            db.schedule_troubles_told.insert((schedule_id, trouble));
+        }
         Ok(())
     }
 
@@ -2410,16 +2404,11 @@ impl ScheduleStore for MockStorage {
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
     ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        let db = &mut *db;
-        db.schedule_notices.retain(|run_id, kind| {
-            *kind != trouble
-                || db
-                    .schedule_runs
-                    .get(run_id)
-                    .is_some_and(|run| run.schedule_id != id)
-        });
-        db.schedule_troubles_told.remove(&(id, trouble));
+        self.db
+            .lock()
+            .await
+            .schedule_troubles_told
+            .remove(&(id, trouble));
         Ok(())
     }
 
@@ -3426,6 +3415,7 @@ impl MockStorage {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             parent_turn_id: turn.parent_turn_id,
             created_at: chrono::Utc::now(),
@@ -3756,9 +3746,14 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(
+        &self,
+        id: Uuid,
+        cost: swage_storage::TurnCost,
+    ) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.cost_microcents = Some(cost);
+            t.cost_microcents = cost.total();
+            t.known_cost_microcents = cost.known_microcents;
         }
         Ok(())
     }
@@ -4973,10 +4968,32 @@ impl ApprovalStore for MockStorage {
 
 #[async_trait]
 impl swage_storage::store::DeliveryStore for MockStorage {
-    async fn record_delivery_attempt(
+    async fn begin_schedule_deliveries(
+        &self,
+        _: swage_storage::NewScheduleDeliveries,
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    async fn record_schedule_progress(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+        _: bool,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    async fn settle_schedule_delivery(
+        &self,
+        _: &swage_storage::ScheduleDelivery,
+        _: Option<swage_storage::store::DeliveryProblem>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    async fn create_delivery_record(
         &self,
         delivery: swage_storage::NewDeliveryRecord,
-        _: Option<swage_storage::store::DeliveryProblem>,
     ) -> Result<swage_storage::DeliveryRecord, StorageError> {
         Ok(swage_storage::DeliveryRecord {
             id: Uuid::new_v4(),
@@ -5004,24 +5021,24 @@ impl swage_storage::store::DeliveryStore for MockStorage {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_run(
+    async fn list_run_deliveries(
         &self,
         _run_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
-    async fn list_delivery_records_by_schedule(
+    async fn list_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 
     async fn list_latest_schedule_deliveries(
         &self,
         _schedule_id: Uuid,
-    ) -> Result<Vec<swage_storage::DeliveryRecord>, StorageError> {
+    ) -> Result<Vec<swage_storage::ScheduleDelivery>, StorageError> {
         Ok(Vec::new())
     }
 }
@@ -5300,6 +5317,12 @@ impl swage_storage::store::AuditStore for MockStorage {
                 call,
             });
         Ok(())
+    }
+
+    async fn list_calls_of_unsettled_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::NewModelCall>, StorageError> {
+        Ok(Vec::new())
     }
 
     async fn list_model_calls(

@@ -6,7 +6,9 @@
 export type CloseBrowserPageRequest = {
 /**
  * Whether they did what they opened the page for. The conversation's
- * agent then has the page back as it stands. Otherwise the page closes
- * and the agent is told that it was not done.
+ * agent then has the page back as it stands, unless the website is
+ * showing a message or a window of its own, which has to be dealt with
+ * first. Otherwise the page closes and the agent is told that it was not
+ * done.
  */
 finished: boolean, };

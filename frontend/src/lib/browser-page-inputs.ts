@@ -1,6 +1,7 @@
 // What the person does to the picture of a page, as the inputs the gateway
 // carries out on the page itself.
 import type { BrowserPageInput } from "./protocol/BrowserPageInput";
+import type { BrowserPageInputResponse } from "./protocol/BrowserPageInputResponse";
 import type { BrowserPagePicture } from "./protocol/BrowserPagePicture";
 
 /** Keys that type nothing and go to the page. Any other stays with the person's own browser, or with what draws the page. */
@@ -49,13 +50,33 @@ export function pagePoint(
 
 /** `next` as part of `last`, where the page would see no difference. */
 function merged(last: BrowserPageInput, next: BrowserPageInput): BrowserPageInput | null {
-  if (last.kind === "text" && next.kind === "text") return { kind: "text", text: last.text + next.text };
+  if (last.kind === "text" && next.kind === "text" && (last.into ?? null) === (next.into ?? null)) {
+    return { ...last, text: last.text + next.text };
+  }
   if (last.kind === "pointer" && next.kind === "pointer" && last.phase === "move" && next.phase === "move") return next;
   if (last.kind === "scroll" && next.kind === "scroll") {
     return { ...next, across: last.across + next.across, down: last.down + next.down };
   }
   if (last.kind === "resize" && next.kind === "resize") return next;
   return null;
+}
+
+/** What one caller did, among all that waits to be sent. */
+interface Asked {
+  inputs: { input: BrowserPageInput; at: number; textBefore: number }[];
+  tell: (left: BrowserPageInput[]) => void;
+}
+
+const lengthOf = (text: string) => [...text].length;
+
+/** What the page did not take of `asked`, by how far it says it got. */
+function leftOf(asked: Asked, { done, typed }: BrowserPageInputResponse): BrowserPageInput[] {
+  return asked.inputs.flatMap(({ input, at, textBefore }) => {
+    if (at < done) return [];
+    if (at > done || input.kind !== "text") return [input];
+    const text = [...input.text].slice(Math.max(typed - textBefore, 0)).join("");
+    return text ? [{ ...input, text }] : [];
+  });
 }
 
 /**
@@ -65,28 +86,33 @@ function merged(last: BrowserPageInput, next: BrowserPageInput): BrowserPageInpu
  */
 export class InputQueue {
   #waiting: BrowserPageInput[] = [];
-  // Told whether what is waiting was carried out, once that is known.
-  #told: ((taken: boolean) => void)[] = [];
+  #asked: Asked[] = [];
   #sending: Promise<void> | null = null;
-  readonly #send: (inputs: BrowserPageInput[]) => Promise<void>;
+  readonly #send: (inputs: BrowserPageInput[]) => Promise<BrowserPageInputResponse>;
   readonly #failed: (error: unknown) => void;
 
-  constructor(send: (inputs: BrowserPageInput[]) => Promise<void>, failed: (error: unknown) => void) {
+  /** `failed` is told why inputs were not carried out: the page's own reason as a string, or the error of a request that had no answer. */
+  constructor(send: (inputs: BrowserPageInput[]) => Promise<BrowserPageInputResponse>, failed: (error: unknown) => void) {
     this.#send = send;
     this.#failed = failed;
   }
 
-  /** Resolves to whether the inputs were carried out, once that is known. */
-  add(...inputs: BrowserPageInput[]): Promise<boolean> {
-    for (const input of inputs) {
+  /**
+   * Resolves to the inputs that were not carried out, once that is known, with
+   * no more of a text than the page did not take.
+   */
+  add(...inputs: BrowserPageInput[]): Promise<BrowserPageInput[]> {
+    const placed = inputs.map((input) => {
       const last = this.#waiting.at(-1);
       const both = last && merged(last, input);
+      const textBefore = both && last.kind === "text" ? lengthOf(last.text) : 0;
       if (both) this.#waiting[this.#waiting.length - 1] = both;
       else this.#waiting.push(input);
-    }
-    const taken = new Promise<boolean>((resolve) => this.#told.push(resolve));
+      return { input, at: this.#waiting.length - 1, textBefore };
+    });
+    const left = new Promise<BrowserPageInput[]>((tell) => this.#asked.push({ inputs: placed, tell }));
     this.#sending ??= this.#drain();
-    return taken;
+    return left;
   }
 
   /** Resolves once everything added has been carried out, or could not be. */
@@ -99,21 +125,29 @@ export class InputQueue {
     await null;
     while (this.#waiting.length > 0) {
       const inputs = this.#waiting;
-      let told = this.#told;
+      const asked = this.#asked;
       this.#waiting = [];
-      this.#told = [];
-      let taken = true;
+      this.#asked = [];
+      let got: BrowserPageInputResponse = { done: 0, typed: 0 };
+      let failed: unknown;
       try {
-        await this.#send(inputs);
+        got = await this.#send(inputs);
+        failed = got.stopped;
       } catch (error) {
-        taken = false;
-        // What was done after it was meant for a page that took it.
-        told = [...told, ...this.#told];
-        this.#waiting = [];
-        this.#told = [];
-        this.#failed(error);
+        failed = error;
       }
-      for (const tell of told) tell(taken);
+      let dropped: Asked[] = [];
+      if (failed != null) {
+        // What was done after it was meant for a page that took it.
+        dropped = this.#asked;
+        this.#waiting = [];
+        this.#asked = [];
+        this.#failed(failed);
+      }
+      // The last is told first, so that each puts what it is given back
+      // before all that was done after it.
+      for (const { inputs, tell } of dropped.reverse()) tell(inputs.map(({ input }) => input));
+      for (const one of [...asked].reverse()) one.tell(leftOf(one, got));
     }
     this.#sending = null;
   }

@@ -392,7 +392,11 @@ its model, its tokens, what the provider's prompt cache served and wrote,
 its cost and how it ended; **View record** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
-recorded**.
+recorded**. A request the provider refused and Swage corrected and sent
+again is two calls, since the provider may charge for each, and a call
+stopped before anything was sent says **Not sent**. A call that the work of
+several sessions asked for is listed for each of them, and names the one it
+is recorded under.
 
 A turn that runs in a program installed on Swage's computer (Codex,
 Antigravity, or Claude Code on a Claude subscription) is the one kind whose
@@ -419,6 +423,12 @@ from the tokens and cache use the program reported for each call it made in the
 turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
+
+A turn's cost, in its context, takes in every call made for the turn, the
+calls plugins make as it ends included, whether the turn finished, failed or
+was stopped. It says the cost is not final while such a call may still come.
+Where a call reported no usage or its model has no price, it says what the
+turn cost at least, or that the cost is unknown.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -1920,7 +1930,18 @@ below it as a list of the page's own text, fields and buttons, which work
 from a keyboard, with a screen reader or by voice. To type straight onto the
 picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
-checks do, is in the picture only.
+checks do, is in the picture only. A phone's keyboard types in the box under
+the picture. If the box names a field, **Send** puts the cursor back there.
+When a website asks for a code in a row of matching boxes and moves the
+cursor along as you type, you can send the whole code from the first box.
+Before each keystroke, Swage checks that the cursor is still in the
+field or has moved to the next box of a code it recognises. If the
+cursor has moved anywhere else, typing stops.
+
+If the page stops taking what you type, because it showed a message or closed
+the window for instance, Swage says so. The box under the picture gets back
+the part that did not get there. What you typed straight onto the picture is
+not given back, so look at the page to see how much of it arrived.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
@@ -1935,8 +1956,14 @@ these fields:
 
 It is masked in the field. Where the page's own words repeat the whole of it
 just as you typed it, that is masked too, if it is four characters or longer.
-So is what you typed in a part of the page that belongs to another website, or
-in a message the website shows, where the page's words repeat it.
+Swage looks for a code as a whole when it recognises a row of matching
+boxes for single characters. The same four-character rule applies to what
+you type in a message the website shows or in a part of the page that
+belongs to another website. Swage can't see what such a part holds, so if
+you go back there and put a character right, the corrected text can show.
+A site that submits a correction immediately can also repeat it before
+Swage has seen the final value, particularly in a number field that does
+not say where the cursor is.
 
 **Finish the step before you hand the page back.** Swage cannot recognise
 every password or code that the page itself goes on showing, and the agent may
@@ -1945,12 +1972,14 @@ instance, or a password the page shows in part, spaced out or in capitals.
 Once the website has moved on from the step, there is usually nothing left to
 read.
 
-The agent gets no picture of the page while something masked is on it. After
-you type a password or a code of fewer than four characters, one that goes in
-a box for each character, or one in a page set inside the page, it gets no
-picture for as long as the page stays open in its browser. The same goes for
-anything you type in a part that belongs to another website, or in a message
-the website shows.
+The agent gets no picture of the page while something masked is on it. If you
+typed a password or a code, it also gets none of the page you hand back while
+a part of that page belongs to another website; once the website moves on, it
+does again. After you type a password or a code of fewer than four characters,
+one in a row of boxes Swage recognises as a single code, or one in a page
+set inside the page, it gets no picture for as long as the page stays open
+in its browser. The same goes for anything you type in a part that belongs
+to another website, or in a message the website shows.
 
 Swage does not record or log your typing. The audit trail records that you
 took a page and handed it back, with the website's address and nothing else
@@ -1959,6 +1988,12 @@ kept with the session, as with any page it reads: a name or an email address
 still showing is part of that, and what is masked from the agent is masked in
 it too.
 
+The agent gets the page itself, not a window the website has opened over it.
+Finish with such a window or close it, and answer any message the website is
+showing, before you hand the page back; Swage asks you to if you have not. If
+the page has stopped answering, **Close without finishing** always closes it.
+You can't take back a page once Swage has begun to hand it over.
+
 Handing a page back also lets that session's agent open the website it is on
 without asking you, whatever the session's permissions, and no other website.
 A website on the gateway's own network is the exception: the agent is refused
@@ -1966,9 +2001,11 @@ it, handed back or not, unless you have listed it among the browser's allowed
 hosts (`allow_hosts` under `[tools.browser]`).
 
 A page you leave open closes after thirty minutes without your looking at it.
-Its agent is not given it, and is told that the step was not taken. If you
-have set a time limit on questions, it does not run while you have the page
-open.
+Its agent is not given it, and is told that nobody said the step was done.
+That counts as no answer. **Hand back to agent** tells the agent you have
+finished. If the page stops responding during handover, it closes and the
+agent hears that you finished but the page could not be read. If you have
+set a time limit on questions, it does not run while you have the page open.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you
@@ -2228,8 +2265,27 @@ each run where it was sent and whether it arrived.
 When something could not be sent, the card, the run and the **Activity** page say
 so, and the first two say why. Removing a destination clears its warning on
 the card and in **Activity**. Choose **Review destinations** on the card to
-see where that run tried to send the output. **Send again** retries all the failed destinations of that run, even
-ones you have since removed. The agent and the script do not run again.
+see where that run tried to send the output, and which destinations are still
+waiting for it, refused it or may have it. **Send again** sends to the
+destinations of that run that have not had the output, even ones you have
+since removed. Of a long Telegram message that stopped part-way, only the rest
+is sent. The agent and the script do not run again.
+
+Sometimes nobody can tell whether a message arrived: the destination never
+answered, or Swage stopped while sending. The run then says that it may have
+arrived, and Swage never repeats it unasked. Look at the destination first.
+**Send again** goes to the other destinations before it repeats one of these,
+so choosing it once more, when nothing else is left, sends the message again.
+
+Where a run lacks more than one destination, a line above **Send again** names
+those it will go to. **Send here only**, under a destination, sends to that one
+and no other. Use it when one address keeps refusing and you want another
+tried all the same. The schedule stays as it is.
+
+Swage begins no further message once the run's session is deleted, Swage is
+shutting down, or an agent that was sending again is stopped. The message
+already on its way is finished, and of a long Telegram message the parts that
+arrived are kept as received. The rest waits for **Send again**.
 
 ### Scripts in schedules
 
@@ -2312,6 +2368,12 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
+
+Each message is answered in the chat it came from. If no answer comes, the chat
+is told so, and why where Swage knows: the agent was stopped, the model refused
+the request or could not be reached, a plugin did not let the message through,
+or Swage was shut down first. An answer the model's length limit cut short is
+sent with a line saying that it is unfinished.
 
 While Swage cannot read the bot's messages, the page gives Telegram's status as
 `degraded` and says why under **Problem**: that Telegram refused the bot's
@@ -2982,10 +3044,17 @@ document instead, as a flat list of elements, and one too long is cut at
 its end, `... (snapshot truncated - full snapshot saved)`, with nothing
 collapsed or kept in front. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
-model that reads images sees the page it is driving. Explicit tool grants
-and approval settings use `browser_act` for all four actions. The
-`browser_actions` bundle grants that tool. A remembered approval applies
-to the action shown on the approval card and within the scope you choose.
+model that reads images sees the page it is driving. When a website opens a
+message box, such as one asking whether to delete something, the agent is
+shown the box in place of the page and answers it by clicking its buttons,
+under the same permission as any other click. A window the page opens
+meets the same site checks as a link. Its message boxes show the address
+they came from, including when you take over the page. If Swage cannot
+identify the site behind a message, the agent cannot see or answer it.
+Explicit tool grants and approval settings use `browser_act` for all four
+actions. The `browser_actions` bundle grants that tool. A remembered
+approval applies to the action shown on the approval card and within the
+scope you choose.
 For example, allowing clicks for the session leaves typing subject to its
 own review. Typing a stored secret is a question of its own, which names
 the secret and the page (see

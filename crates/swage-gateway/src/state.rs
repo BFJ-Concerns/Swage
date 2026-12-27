@@ -443,7 +443,7 @@ pub struct GatewayState {
     /// The scripts schedules are running, to stop one by its schedule.
     pub(crate) running_scripts: crate::schedule::RunningScripts,
     /// Runs whose output is being sent again, shared by the page and tools.
-    pub(crate) retrying_runs: Arc<Mutex<HashSet<Uuid>>>,
+    pub(crate) sending_runs: Arc<Mutex<HashSet<Uuid>>>,
     /// Makes each session's effort changes one at a time.
     pub(crate) effort_changes: Arc<crate::conversation_effort::EffortChanges>,
     /// Detached workflow runs addressable by run id for cancellation.
@@ -513,6 +513,11 @@ pub struct GatewayState {
     /// work that started them was dropped; shutdown waits for them, so the
     /// record of what a stopped turn did is not lost at exit.
     pub(crate) record_writes: tokio_util::task::TaskTracker,
+
+    /// Work that ends by sending something out of Swage: a chat's reply, a
+    /// schedule's output. Shutdown waits a while for it, so what a stopped
+    /// turn has to say, and what a destination answered, is not lost at exit.
+    pub(crate) sends: tokio_util::task::TaskTracker,
 
     /// Workspace operations that finish after a dropped HTTP request.
     pub(crate) workspace_changes: tokio_util::task::TaskTracker,
@@ -611,12 +616,27 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
+/// How long shutdown waits for messages on their way out of Swage.
+const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
 }
 
 impl AppState {
+    /// Wait for what is being sent out of Swage, no longer than one request
+    /// to a destination may take.
+    pub(crate) async fn drain_sends(&self) {
+        self.sends.close();
+        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("something was still being sent out of Swage at shutdown");
+        }
+    }
+
     /// Drain admitted workspace changes after HTTP handlers have exited.
     pub(crate) async fn drain_workspace_changes(&self) {
         self.workspace_changes.close();
@@ -786,7 +806,7 @@ impl AppState {
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             running_scripts: Default::default(),
-            retrying_runs: Default::default(),
+            sending_runs: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
@@ -805,6 +825,7 @@ impl AppState {
             turn_interruption: Default::default(),
             restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
+            sends: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,

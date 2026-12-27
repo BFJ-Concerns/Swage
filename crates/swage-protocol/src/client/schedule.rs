@@ -271,14 +271,17 @@ impl ScheduleRunState {
     }
 }
 
-/// How an attempt to send something to a destination went.
+/// How far sending something to a destination has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunDeliveryStatus {
+    /// Its turn has not come. A run that has ended sends it only when asked.
+    Waiting,
+    Sending,
     Sent,
-    /// The destination accepted the message, but its receipt is incomplete.
-    /// It must not be retried.
-    MissingReceipt,
+    /// The destination may have received it: no answer came, or Swage
+    /// stopped before one did. It is sent again only on request.
+    Uncertain,
     /// The destination takes deliveries and sends none, as the development
     /// channels do.
     NotSent,
@@ -290,15 +293,39 @@ pub enum RunDeliveryStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RunDelivery {
+    /// The destination's place in the order the run sends in, which names it
+    /// when the run is sent again to it alone.
+    pub position: u32,
     pub target: DeliveryTarget,
     pub status: RunDeliveryStatus,
-    /// Why it was not sent, where it was not.
+    /// Why it was not sent, or why nobody can know, where that is so.
     pub problem: Option<String>,
+    /// Whether the first part of a long message arrived and the rest has
+    /// not. Sending it again goes on from there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub partly_received: bool,
+    /// Whether sending the run again, with no destination named, sends it
+    /// here. A destination that may have the message is left until every
+    /// other has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub next_to_send: bool,
     pub at: DateTime<Utc>,
 }
 
+/// Which of a run's destinations to send its output to again.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct SendRunAgainRequest {
+    /// The one destination, by its delivery's `position`, whatever else is
+    /// outstanding. With none named, it goes to each marked `next_to_send`.
+    #[serde(default)]
+    pub destination: Option<u32>,
+}
+
 /// The latest run of a schedule to have sent anything, where some of it did
-/// not arrive.
+/// not arrive or may not have.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct UndeliveredRun {
@@ -387,6 +414,15 @@ string_round_trip!(ScheduleRunState {
     Failed => "failed",
     Stopped => "stopped",
     Skipped => "skipped",
+});
+
+string_round_trip!(RunDeliveryStatus {
+    Waiting => "waiting",
+    Sending => "sending",
+    Sent => "sent",
+    Uncertain => "uncertain",
+    NotSent => "not_sent",
+    Failed => "failed",
 });
 
 string_round_trip!(SkipReason {

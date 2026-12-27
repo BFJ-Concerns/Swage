@@ -27,6 +27,7 @@ use swage_tool::context::ToolContext;
 use crate::config_change::AgentCaller;
 use crate::state::AppState;
 use crate::tool::Tool;
+use crate::work_behind::{AskedIn, Asker};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -272,15 +273,19 @@ impl Tool for ScheduleTool {
                                     and `run_id`; refused when the schedule is running no \
                                     script, which may have just ended. send_again: send what the \
                                     run named by `run_id` kept to each destination it did not \
-                                    reach, without running the agent or the script again, as \
-                                    run_now would. It goes where that run was to send it, so a \
-                                    change made to `routing` since then does not redirect it. \
-                                    Returns the run; refused when nothing that run sent is still \
-                                    waiting to arrive. Where a destination still cannot be \
-                                    reached, the call fails with the reason; any other has been \
-                                    sent to all the same, and another send_again goes only to \
-                                    what is left. runs: return the schedule's recorded runs with \
-                                    their outcomes, and in each one's `deliveries` whether what it sent \
+                                    reach, or only to the one `destination` names, without \
+                                    running the agent or the script again, as run_now would. It \
+                                    goes where that run was to send it, so a change made to \
+                                    `routing` since then does not redirect it. Returns the run; \
+                                    refused when nothing that run sent is still waiting to \
+                                    arrive. Where a destination it sends to still cannot be \
+                                    reached, the call fails with the reason. With no \
+                                    `destination`, any other has been sent to all the same, and \
+                                    another send_again goes only to what is left; one that may \
+                                    have received it already is sent to again only once nothing \
+                                    else is left. The run's `deliveries` mark with \
+                                    `next_to_send` each one such a call would go to. runs: return the \
+                                    schedule's recorded runs with their outcomes, and in each one's `deliveries` whether what it sent \
                                     reached each destination, with the `problem` where it did not."
                 },
                 "schedule_id": {
@@ -295,6 +300,26 @@ impl Tool for ScheduleTool {
                                     from `runs`, or `undelivered.run_id` on a schedule from \
                                     `list`, which is there while the latest run with anything to \
                                     send has not reached every destination. Required for send_again; ignored otherwise."
+                },
+                "destination": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "For send_again only, and ignored otherwise: the one \
+                                    destination to send to. Where a schedule's runs send is set \
+                                    in `routing`. Give the `position` of an entry in the run's \
+                                    `deliveries` from `runs`, or in `undelivered.deliveries` on \
+                                    a schedule from `list`. Read it from the entry and do not \
+                                    count entries, because `list` leaves out destinations that \
+                                    lack nothing and those no longer in `routing`. Name a \
+                                    destination to try it whatever else is outstanding, for \
+                                    example while another address keeps refusing. No other is \
+                                    sent to, and the schedule is not changed. It is sent to even \
+                                    where it may already have the message (`status` is \
+                                    `uncertain`), so the message can arrive there twice. The \
+                                    call succeeds or fails on this destination alone, and is \
+                                    refused, with nothing sent, where the run has no such \
+                                    destination or this one lacks nothing. Omit it to send to \
+                                    every delivery marked `next_to_send`."
                 },
                 "message": {
                     "type": "string",
@@ -522,15 +547,16 @@ impl Tool for ScheduleTool {
         let state = gateway_state(SCHEDULE_TOOL, ctx)?;
         let action = required_str(SCHEDULE_TOOL, &params, "action")?;
         let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
+        let asked_in = AskedIn {
+            session_id,
+            asker: Asker::of_tool(ctx),
+        };
         match action {
-            "create" => {
-                self.create(state, &params, ctx.agent_id(), session_id)
-                    .await
-            }
+            "create" => self.create(state, &params, ctx.agent_id(), asked_in).await,
             "list" => self.list(state).await,
-            "update" => self.update(state, &params, session_id).await,
+            "update" => self.update(state, &params, asked_in).await,
             "pause" => self.pause(state, &params, session_id).await,
-            "resume" => self.resume(state, &params, session_id).await,
+            "resume" => self.resume(state, &params, asked_in).await,
             "remove" => self.remove(state, &params, session_id).await,
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
@@ -562,7 +588,7 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         agent_id: &str,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
         let spec = build_spec(params)?;
@@ -570,7 +596,7 @@ impl ScheduleTool {
             state.storage.as_ref(),
             state.topic_store.as_ref(),
             params,
-            session_id,
+            asked_in.session_id,
         )
         .await?;
         let gate = build_gate(params)?;
@@ -592,7 +618,7 @@ impl ScheduleTool {
             request,
             creator,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -632,7 +658,7 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
             SCHEDULE_TOOL,
@@ -672,7 +698,7 @@ impl ScheduleTool {
             schedule_id,
             request,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -725,14 +751,14 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let schedule = crate::schedule::resume_schedule_change(
             state,
             schedule_id,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -821,9 +847,26 @@ impl ScheduleTool {
             "run_id",
             required_str(SCHEDULE_TOOL, params, "run_id")?,
         )?;
-        let run = crate::schedule::send_run_again(state, schedule_id, run_id, caller.into())
-            .await
-            .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
+        let destination = params
+            .get("destination")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|position| u32::try_from(position).ok())
+                    .ok_or_else(|| {
+                        invalid(
+                            SCHEDULE_TOOL,
+                            "`destination` is the `position` of one of the run's `deliveries`"
+                                .to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let run =
+            crate::schedule::send_run_again(state, schedule_id, run_id, destination, caller.into())
+                .await
+                .map_err(|error| map_service_error(SCHEDULE_TOOL, error))?;
         Ok(json!({ "status": "sent", "schedule_id": schedule_id, "run": run }))
     }
 
@@ -1212,7 +1255,10 @@ impl Tool for WakeMeLaterTool {
             request,
             creator,
             WAKE_TOOL,
-            Some(session_id),
+            Some(AskedIn {
+                session_id,
+                asker: Asker::of_tool(ctx),
+            }),
         )
         .await
         .map_err(|error| map_change_error(WAKE_TOOL, error))?;
@@ -1368,6 +1414,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         }
     }
 
@@ -1465,7 +1512,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn send_again_sends_what_the_named_run_could_not() {
         use swage_storage::{
-            DeliveryStore, NewDeliveryRecord, NewSchedule, NewScheduleRun, ScheduleKind,
+            DeliveryStore, NewSchedule, NewScheduleDeliveries, NewScheduleRun, ScheduleKind,
             ScheduleRunState, ScheduleRunTrigger, ScheduleRunUpdate, ScheduleStatus, ScheduleStore,
         };
         use swage_tool::session_policy::CallEffect;
@@ -1525,14 +1572,16 @@ mod tests {
             .await
             .unwrap();
         storage
-            .create_delivery_record(NewDeliveryRecord {
+            .begin_schedule_deliveries(NewScheduleDeliveries {
+                run_id,
                 session_id: None,
-                run_id: Some(run_id),
                 turn_id: None,
-                target: json!({ "kind": "local_storage" }),
+                targets: vec![
+                    json!({ "kind": "webhook", "url": "http://127.0.0.1:1/" }),
+                    json!({ "kind": "local_storage" }),
+                ],
                 content: "All done.".into(),
-                status: "failed".into(),
-                error: Some("why".into()),
+                is_output: true,
             })
             .await
             .unwrap();
@@ -1551,14 +1600,33 @@ mod tests {
             .unwrap_err();
         assert!(unnamed.to_string().contains("run_id"), "{unnamed}");
 
-        let named = json!({"schedule_id": schedule_id, "run_id": run_id});
-        let answer = send_again(named.clone()).await.expect("it is sent");
+        let to = |destination: Value| json!({"schedule_id": schedule_id, "run_id": run_id, "destination": destination});
+        for not_one_of_them in [json!(2), json!("local_storage")] {
+            send_again(to(not_one_of_them))
+                .await
+                .expect_err("the run has no such destination");
+        }
+        let answer = send_again(to(json!(1))).await.expect("it is sent there");
         assert_eq!(answer["status"], "sent", "{answer}");
-        assert_eq!(answer["run"]["state"], "completed", "{answer}");
-        assert_eq!(answer["run"]["deliveries"][0]["status"], "sent", "{answer}");
-        send_again(named)
+        let deliveries = &answer["run"]["deliveries"];
+        assert_eq!(deliveries[1]["status"], "sent", "{answer}");
+        assert_eq!(deliveries[0]["status"], "waiting", "{answer}");
+        assert_eq!(deliveries[0]["next_to_send"], true, "{answer}");
+        send_again(to(json!(1)))
             .await
-            .expect_err("nothing is left waiting to arrive");
+            .expect_err("that destination lacks nothing");
+
+        send_again(to(Value::Null))
+            .await
+            .expect_err("nothing answers at the address that is left");
+        let runs = ScheduleTool
+            .runs(&state, &json!({"schedule_id": schedule_id}))
+            .await
+            .unwrap();
+        assert_eq!(
+            runs["runs"][0]["deliveries"][0]["status"], "failed",
+            "{runs}"
+        );
     }
 
     /// A run that never begins is answered as what became of it.

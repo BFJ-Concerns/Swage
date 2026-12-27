@@ -50,19 +50,35 @@ pub(crate) fn correction_reporter() -> Option<impl FnOnce() -> bool> {
 }
 
 /// A bare adapter has no attempt recorder to resend a corrected request.
-/// Tell its reader the new request before forwarding the second stream.
+/// Tell its reader that the first ended on `refusal`, then the new request,
+/// before forwarding the second stream. A correction that is only a `trial`
+/// ends the stream on the first refusal where it fails as well.
 pub(crate) async fn resend_stream(
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
-    first_refusal: StreamChunk,
+    refusal: StreamChunk,
 ) {
-    if tx
-        .send(StreamChunk::ProviderRequestSent {
-            request: trial_request(|| provider.provider_request_snapshot(&request, true)),
-            destination: provider.provider_request_destination(&request, true),
-        })
-        .is_err()
+    let refused = |chunk: &StreamChunk, resending| {
+        let message = match chunk {
+            StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message } => {
+                message.clone()
+            }
+            StreamChunk::ProviderFailure(error) => error.to_string(),
+            _ => return true,
+        };
+        tx.send(StreamChunk::ProviderRequestRefused { message, resending })
+            .is_ok()
+    };
+    // Nothing told from here on is of the first request, though the reader
+    // may stop before the next one leaves.
+    if !refused(&refusal, true)
+        || tx
+            .send(StreamChunk::ProviderRequestSent {
+                request: trial_request(|| provider.provider_request_snapshot(&request, true)),
+                destination: provider.provider_request_destination(&request, true),
+            })
+            .is_err()
     {
         return;
     }
@@ -71,7 +87,9 @@ pub(crate) async fn resend_stream(
     while let Some(chunk) = stream.next().await {
         output_started |= contains_user_visible_content(&chunk);
         if !output_started && can_replace_refusal(&chunk) {
-            let _ = tx.send(first_refusal);
+            if refused(&chunk, false) {
+                let _ = tx.send(refusal);
+            }
             return;
         }
         if tx.send(chunk).is_err() {

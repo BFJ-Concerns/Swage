@@ -28,7 +28,6 @@ use swage_storage::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::channel_gateway::{DeliveryAttribution, ScheduleRunAttribution};
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool::program_output::split_streams;
@@ -267,19 +266,20 @@ pub(super) async fn run_script(
             output: record.output,
         },
         ScriptResult::Failed => {
+            let message = format!(
+                "The schedule's script failed. {}",
+                record.problem.as_deref().unwrap_or_default()
+            );
             let told = super::tell_of_trouble(
                 state,
                 schedule,
                 run_id,
                 ScheduleTrouble::ScriptFailed,
+                &message,
                 &failure_notice(schedule, &record),
             )
             .await?;
-            let problem = record.problem.unwrap_or_default();
-            ScriptOutcome::Failed {
-                message: format!("The schedule's script failed. {problem}"),
-                told,
-            }
+            ScriptOutcome::Failed { message, told }
         }
         // Nothing went wrong with the script, so nobody is sent word of it,
         // and a row of failures goes on past it.
@@ -506,32 +506,6 @@ async fn record_ending(
     Ok(())
 }
 
-/// Send `text` where the schedule's output goes, as what `run_id` had to say
-/// with no turn behind it.
-pub(super) async fn deliver(
-    state: &AppState,
-    schedule: &Schedule,
-    run_id: Uuid,
-    text: &str,
-) -> Result<super::DeliveryReport, GatewayError> {
-    let targets = super::schedule_targets(schedule)?;
-    Ok(crate::channel_gateway::deliver_and_record(
-        state,
-        super::continued_session(&schedule.session_policy),
-        DeliveryAttribution {
-            schedule_run: Some(ScheduleRunAttribution {
-                run_id,
-                schedule_id: schedule.id,
-            }),
-            turn_id: None,
-        },
-        &targets,
-        text,
-        None,
-    )
-    .await)
-}
-
 fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
     let name = super::name_in_notice(schedule);
     let mut notice = format!(
@@ -556,4 +530,4 @@ fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

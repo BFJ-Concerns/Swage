@@ -92,19 +92,60 @@ export function destinationWords(target: DeliveryTarget, addresses: string[] = [
 export function deliveryWords(delivery: RunDelivery, addresses: string[] = []): string {
   const to = destinationWords(delivery.target, addresses);
   if (delivery.status === "sent") return `Sent to ${to}`;
-  if (delivery.status === "missing_receipt") return `${to} accepted the message, but the receipt is incomplete.`;
   if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
-  return `Could not be sent to ${to}${problemWords(delivery)}`;
+  if (delivery.status === "sending") return `Being sent to ${to}`;
+  if (delivery.status === "waiting") {
+    return delivery.partly_received
+      ? `Only the first part was sent to ${to}. Send again sends the rest.`
+      : `Not sent to ${to} yet`;
+  }
+  if (delivery.status === "uncertain") {
+    return `May have reached ${to}${problemWords(delivery)} Check there before sending it again.${partWords(delivery)}`;
+  }
+  return `Could not be sent to ${to}${problemWords(delivery)}${partWords(delivery)}`;
 }
 
-/** What a schedule last sent that did not arrive, and why; null when all of it did. */
+/** Whether a destination still lacks what a run was to send it, or may. */
+export function canSendAgain({ status }: RunDelivery): boolean {
+  return status === "failed" || status === "waiting" || status === "uncertain";
+}
+
+/**
+ * Where Send again goes when a run lacks more than one destination, and which
+ * it leaves; null when there is nothing to choose between.
+ */
+export function sendAgainWords(deliveries: RunDelivery[], addresses: string[] = []): string | null {
+  const lacking = deliveries.filter(canSendAgain);
+  if (lacking.length < 2 || !lacking.some((one) => one.next_to_send)) return null;
+  const named = (next: boolean) =>
+    new Intl.ListFormat("en-GB").format(
+      lacking.filter((one) => Boolean(one.next_to_send) === next).map(({ target }) => destinationWords(target, addresses)),
+    );
+  const left = named(false);
+  return `Send again goes to ${named(true)}.${left ? ` It leaves out ${left}, which may have it already, until nothing else is left to send.` : ""}`;
+}
+
+/** What a schedule last sent that did not arrive or may not have, and why; null when all of it did. */
 export function undeliveredWords(schedule: Schedule): string | null {
   const missed = schedule.undelivered?.deliveries ?? [];
   if (missed.length === 0) return null;
   const addresses = webAddresses(scheduleDestinations(schedule));
   return missed
-    .map((delivery) => `What it last sent did not reach ${destinationWords(delivery.target, addresses)}${problemWords(delivery)}`)
+    .map((delivery) => {
+      const to = destinationWords(delivery.target, addresses);
+      if (delivery.status === "waiting") {
+        return delivery.partly_received
+          ? `Only the first part of what it last had to send has reached ${to}.`
+          : `What it last had to send has not been sent to ${to} yet.`;
+      }
+      const reached = delivery.status === "uncertain" ? "may not have reached" : "did not reach";
+      return `What it last sent ${reached} ${to}${problemWords(delivery)}`;
+    })
     .join(" ");
+}
+
+function partWords(delivery: RunDelivery): string {
+  return delivery.partly_received ? " The first part arrived. Send again sends the rest." : "";
 }
 
 function problemWords(delivery: RunDelivery): string {
