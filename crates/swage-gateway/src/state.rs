@@ -429,6 +429,8 @@ pub struct GatewayState {
     /// The checks of what each model does on its provider, waiting and
     /// under way.
     pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
+    /// What refusals have taught of the requests each model connection takes.
+    pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -803,6 +805,7 @@ impl AppState {
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
             model_checks: Arc::default(),
+            model_corrections: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(

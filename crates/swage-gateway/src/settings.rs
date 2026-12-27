@@ -1825,6 +1825,36 @@ pub(super) async fn change_catalogue_on_publish(
     let config_update = std::sync::Arc::clone(&state.config_updates)
         .lock_owned()
         .await;
+    Box::pin(change_catalogue_locked(
+        config_update,
+        state,
+        keys,
+        caller,
+        entity,
+        adopting,
+        edit,
+        published,
+    ))
+    .await
+}
+
+/// Continue a catalogue change under the lock that protected its reads.
+/// A model check has to compare the key it sent with the current one
+/// without another save slipping between the comparison and publication.
+async fn change_catalogue_locked(
+    config_update: tokio::sync::OwnedMutexGuard<()>,
+    state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    adopting: &[String],
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+        &SettingsResponse,
+    ) -> Result<SettingsEdit, ApiError>,
+    published: impl FnOnce() + Send + 'static,
+) -> Result<SettingsResponse, ApiError> {
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
@@ -2406,6 +2436,14 @@ pub(super) async fn change_catalogue_on_publish(
             // changed since, here or anywhere else; the rest are reused, by this
             // change and by the operation that holds them.
             keys.forget_changed().await;
+            if keys.retain_current_findings(&mut runtime_config).await {
+                response = settings_from_config(
+                    runtime_config.clone(),
+                    state.gateway_run,
+                    response.restart_required,
+                    state.can_restart(),
+                )?;
+            }
             let provider =
                 crate::startup::create_state_provider(state, &runtime_config, keys).await;
             let tool_dispatcher =
@@ -2444,7 +2482,7 @@ pub(super) async fn change_catalogue_on_publish(
                     before.chat.get(provider_id).is_some_and(|was| was != key)
                 });
             state.replace_runtime(runtime_config, provider, tool_dispatcher);
-            model_check::queue_newly_chosen(state, &previous_config, &state.active_config());
+            model_check::queue_newly_chosen(state, &previous_config, &state.active_config()).await;
             published();
             state.note_chat_keys_built(built.chat);
             if let Some(voice_provider) = voice_provider {
@@ -7014,6 +7052,7 @@ max_tokens = 256
                 generation_preset: Some("quick".to_string()),
                 default_effort: Some(swage_protocol::client::settings::Effort::Low),
                 capabilities: swage_config::ModelCapabilitiesConfig {
+                    instruction_layout: Default::default(),
                     reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                     effort: Some(swage_core::EffortCapability::Levels {
                         levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
@@ -7084,6 +7123,7 @@ max_tokens = 256
                     generation_preset: Some("quick".to_string()),
                     default_effort: Some(swage_protocol::client::settings::Effort::High),
                     capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
+                        instruction_layout: swage_config::InstructionLayout::SingleSystem,
                         reasoning_replay: Some(swage_core::ReasoningReplay::ToolRounds),
                         effort: Some(swage_core::EffortCapability::Levels {
                             levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
@@ -7152,6 +7192,12 @@ max_tokens = 256
                 .capabilities
                 .reasoning_replay,
             Some(swage_core::ReasoningReplay::ToolRounds)
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:fast"]
+                .capabilities
+                .instruction_layout,
+            swage_config::InstructionLayout::SingleSystem
         );
         assert_eq!(state.active_config().runtime.context.timeout, 7);
         assert_eq!(
@@ -8108,6 +8154,7 @@ max_tokens = 256
             generation_preset: Some(preset.to_string()),
             default_effort: None,
             capabilities: swage_protocol::client::settings::ModelCapabilitiesConfig {
+                instruction_layout: Default::default(),
                 reasoning_replay: None,
                 effort: None,
                 output_limit: None,

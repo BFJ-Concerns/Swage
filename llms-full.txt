@@ -3706,13 +3706,17 @@ reply-length preference. Config validation refuses `short_replies = true`
 Swage finds what neither a person nor a listing says by asking the model.
 
 - **Where answers live.** `ModelListings.checks` in `model-listings.json`, by
-  provider and model for the endpoint asked: `api`, and `findings` by the API
-  asked over (`chat_completions`, `responses` or `native`), each with `found`
-  for the endpoint itself and `upstreams` by the name a relay's replies give
-  (`provider` in OpenRouter's). A row takes the findings for the API its model
-  is spoken to in, and of several upstreams only what they agree on. Each
-  answer is a `Checked { answer, failed, checked_at }`; no `answer` is "not
-  known", and a `failed` one never replaces a found one.
+  provider and model for the endpoint asked (`ListingEndpoint`) and the mark of
+  the key sent (`KeyMark`). API discovery (`api`) belongs to that account and
+  model. `findings` holds the other answers by the API asked over
+  (`chat_completions`, `responses` or `native`), each with `found` for the
+  endpoint itself and `upstreams` by the name a relay's replies give
+  (`provider` in OpenRouter's). `ModelListings::found_of` uses the serving API
+  and requires agreement across named upstreams. Each answer is a
+  `Checked { answer, failed, checked_at }`; no `answer` is "not known". A
+  failure at one upstream leaves a disagreement or missing answer unsettled.
+  `ProviderKeys::retain_current_findings` drops the answers of a key once
+  another is read in its place. A key that cannot be read keeps them.
 - **Sources** (`CapabilitySource`): `model`, `provider` (the provider's `api`,
   or `openai-responses`), `listing`, `check`, `protocol_default`, `not_known`.
 - **API.** `ProviderEndpointConfig::settled_api` gives the model's
