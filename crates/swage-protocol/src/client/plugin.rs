@@ -245,6 +245,16 @@ pub struct ProvidedWebAction {
     pub label: String,
     /// Installation settings for new choices, before topic and agent overrides.
     pub installation_choice: Option<String>,
+    /// Effective setting for the requested topic, before agent overrides.
+    pub topic_choice: Option<String>,
+}
+
+/// Include browser control settings for the topic shown in Settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PluginListQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<Uuid>,
 }
 
 /// Browser controls offered by a package on disk, before installation.

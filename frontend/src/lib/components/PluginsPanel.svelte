@@ -44,9 +44,10 @@
   let previewError = $state<string | null>(null);
   let retryPreview = $state(0);
 
-  // Read after typing pauses. A late answer belongs to the previous directory.
+  // Ignore answers for a previous directory or enablement scope.
   $effect(() => {
     const path = sourcePath.trim();
+    const enable = installEnablement();
     void retryPreview;
     preview = null;
     previewError = null;
@@ -54,7 +55,7 @@
     let current = true;
     const timer = setTimeout(async () => {
       try {
-        const result = await previewPluginControls({ source_path: path });
+        const result = await previewPluginControls({ source_path: path, enable });
         if (current) preview = result;
       } catch (err) {
         if (current) previewError = err instanceof Error ? err.message : "Could not read the package.";
@@ -83,8 +84,10 @@
   $effect(() => {
     const generation = ++loadGeneration;
     loading = true;
+    plugins = [];
+    refreshError = null;
     error = null;
-    void listPlugins()
+    void listPlugins(topicId)
       .then((loaded) => {
         if (generation === loadGeneration) show(loaded);
       })
@@ -129,18 +132,24 @@
    * cannot be read, `updated` — the gateway's answer for the changed
    * plugin — still shows, and the panel says the rest may be out of date.
    */
-  async function reload(updated?: PluginSummary) {
+  async function reload(updated?: PluginSummary, updatedTopic: string | null = null) {
     readChoices?.();
     const generation = ++loadGeneration;
     try {
-      const loaded = await listPlugins();
+      const loaded = await listPlugins(topicId);
       if (generation !== loadGeneration) return;
       show(loaded);
       refreshError = null;
     } catch {
       if (generation !== loadGeneration) return;
       refreshError = "Could not refresh the plugin list after this change; other plugins may show stale status. Reopen Plugins to refresh.";
-      if (updated) replace(updated);
+      if (updated) {
+        // A response for a previous topic cannot describe the one now shown.
+        if (updatedTopic !== topicId) {
+          for (const action of updated.provides.web_actions ?? []) action.topic_choice = null;
+        }
+        replace(updated);
+      }
     } finally {
       if (generation === loadGeneration) loading = false;
     }
@@ -152,8 +161,9 @@
     installing = true;
     error = null;
     try {
-      const installed = await installPlugin(path, installEnablement());
-      await reload(installed);
+      const enable = installEnablement();
+      const installed = await installPlugin(path, enable);
+      await reload(installed, enable.scope === "topic" ? enable.topic_id : null);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
@@ -174,7 +184,7 @@
     changing = plugin.name;
     error = null;
     try {
-      await reload(await setPluginEnablement(plugin.name, scope, enabled));
+      await reload(await setPluginEnablement(plugin.name, scope, enabled), scope);
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not update plugin enablement.";
       input.checked = !enabled;
@@ -188,12 +198,17 @@
     changing = plugin.name;
     bindingError = null;
     try {
-      replace(await setPluginSecretBinding(plugin.name, binding));
+      const updated = await setPluginSecretBinding(plugin.name, binding);
+      if (topicId && updated.provides.web_actions?.length) await reload(updated);
+      else replace(updated);
     } catch (err: unknown) {
       bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Could not update the secret grant." };
       if (err instanceof ApiError && err.status === 409) {
         try {
-          show(await listPlugins());
+          const generation = loadGeneration;
+          const loaded = await listPlugins(topicId);
+          if (generation !== loadGeneration) return;
+          show(loaded);
           refreshError = null;
         } catch {
           bindingError = { plugin: plugin.name, message: "The plugin revision changed and could not be reloaded. Reopen Plugins to try again." };
@@ -292,15 +307,20 @@
   }
 </script>
 
-{#snippet controls(name: string, actions: ProvidedWebAction[])}
+{#snippet controls(name: string, actions: ProvidedWebAction[], showTopic: boolean)}
   <div class="controls">
     <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
     <ul class="plain">
       {#each actions as action (action.name)}
-        <li><strong>{action.label}</strong> — installation setting: {action.installation_choice ?? "unknown"}</li>
+        <li>
+          <strong>{action.label}</strong> — installation setting: {action.installation_choice ?? "unknown"}
+          {#if showTopic}
+            <div>This topic: {action.topic_choice ?? "could not read settings"}</div>
+          {/if}
+        </li>
       {/each}
     </ul>
-    <p class="catalogue-meta">Topic and agent settings can differ. Conversations keep their previous choices.</p>
+    <p class="catalogue-meta">{showTopic ? "Agents can have their own settings." : "Topic and agent settings can differ."} Conversations keep their previous choices.</p>
   </div>
 {/snippet}
 
@@ -343,7 +363,7 @@
           </header>
 
           {#if selected.provides.web_actions?.length}
-            {@render controls(selected.name, selected.provides.web_actions)}
+            {@render controls(selected.name, selected.provides.web_actions, !!topicId)}
           {/if}
           {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
@@ -545,7 +565,7 @@
       {#if previewError}
         <p class="notice warning">{previewError} <button type="button" class="btn small" onclick={() => retryPreview++}>Retry</button></p>
       {:else if preview?.web_actions.length}
-        {@render controls(preview.name, preview.web_actions)}
+        {@render controls(preview.name, preview.web_actions, enableIn === "topic" && !!topicId)}
       {:else if sourcePath.trim() && !preview}
         Reading package…
       {/if}

@@ -489,8 +489,11 @@ export async function applyMemoryInstruction(body: MemoryInstructionRequest): Pr
 }
 
 /** List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled. */
-export async function listPlugins(): Promise<PluginListResponse> {
-  return request<PluginListResponse>("GET", `/api/plugins`);
+export async function listPlugins(topicId?: string | null): Promise<PluginListResponse> {
+  const query = new URLSearchParams();
+  if (topicId != null) query.set("topic_id", topicId);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<PluginListResponse>("GET", `/api/plugins${suffix}`);
 }
 
 /** Read the browser controls a plugin package offers without installing it. */

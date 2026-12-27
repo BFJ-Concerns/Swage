@@ -1757,10 +1757,13 @@ mod tests {
         );
         let service = &state.plugins;
         service.load().await.unwrap();
-        let listed = crate::handlers::plugins::list_plugins(axum::extract::State(state.clone()))
-            .await
-            .unwrap()
-            .0;
+        let listed = crate::handlers::plugins::list_plugins(
+            axum::extract::Query(Default::default()),
+            axum::extract::State(state.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(listed.plugins.len(), 1);
         let inactive = &listed.plugins[0];
         assert_eq!(inactive.name, "echo");

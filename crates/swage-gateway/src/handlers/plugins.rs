@@ -9,10 +9,10 @@ use swage_core::GatewayError;
 use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::plugin::{
     InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-    PluginControlPreview, PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-    PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
-    ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-    SetPluginSecretBinding, WebActionModules,
+    PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+    PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+    ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+    SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
 };
 use uuid::Uuid;
 
@@ -27,9 +27,10 @@ use crate::{
 /// its grants, secrets, revisions, where it is enabled and what became of
 /// the turn-graph placements it declares.
 pub async fn list_plugins(
+    Query(query): Query<PluginListQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<PluginListResponse>, ApiError> {
-    installation::list(&state)
+    installation::list_for_topic(&state, query.topic_id)
         .await
         .map(Json)
         .map_err(plugin_service_error)
@@ -85,10 +86,15 @@ pub async fn preview_plugin_controls(
             other => ApiError::validation(other.to_string()),
         })?;
     let mut web_actions = crate::plugin::web_action::offers(&package.manifest);
-    crate::plugin::web_action::describe_choices(
-        &state.active_config().experimentation,
-        &mut web_actions,
-    );
+    let topic_id = match request.enable {
+        swage_protocol::client::plugin::PluginInstallEnablement::Topic { topic_id } => {
+            Some(topic_id)
+        }
+        _ => None,
+    };
+    crate::plugin::web_action::ControlSettings::read(&state, topic_id, None)
+        .await
+        .describe(&mut web_actions);
     Ok(Json(PluginControlPreview {
         name: package.manifest.name,
         web_actions,
@@ -154,7 +160,9 @@ pub async fn set_plugin_secret_binding(
         .set_secret_binding(&name, request, caller.config_change())
         .await
         .map_err(plugin_service_error)?;
-    Ok(Json(installation::with_placements(&state, summary).await))
+    Ok(Json(
+        installation::with_placements(&state, summary, None).await,
+    ))
 }
 
 /// Read the section defaults or the effective values for a catalogue key.

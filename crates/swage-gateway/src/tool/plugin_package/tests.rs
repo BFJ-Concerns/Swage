@@ -1084,18 +1084,22 @@ heading = "AGFzbQEAAAA="
     fixture.call(fixture.in_topic, install).await.unwrap();
     let enable = json!({"action":"enable","plugin":"writer"});
     let after = dispatcher.approval_prompt(NAME, None, &enable, &ctx).await;
-    for question in [before, after] {
-        assert!(
-            question.contains("Copy message — installation setting: plugin writer"),
-            "{question}"
-        );
-        assert!(
-            question
-                .contains("Download transcript — installation setting: Swage’s built-in control")
-        );
-        assert!(question.contains("heading — installation setting: a draw"));
-        assert!(!question.contains("AGFzbQEAAAA="));
-    }
+    assert!(
+        after.contains("Copy message — topic setting: plugin writer"),
+        "{after}"
+    );
+    assert!(after.contains("Download transcript — topic setting: Swage’s built-in control"));
+    assert!(after.contains("heading — topic setting: a draw"));
+    assert!(!after.contains("AGFzbQEAAAA="));
+    assert!(
+        before.contains("Copy message — installation setting: plugin writer"),
+        "{before}"
+    );
+    assert!(
+        before.contains("Download transcript — installation setting: Swage’s built-in control")
+    );
+    assert!(before.contains("heading — installation setting: a draw"));
+    assert!(!before.contains("AGFzbQEAAAA="));
     let listing = super::installation::list(&fixture.state).await.unwrap();
     let plugin = &listing.plugins[0];
     assert!(!plugin.enabled_for_install && plugin.enabled_topics.is_empty());
@@ -1121,6 +1125,67 @@ heading = "AGFzbQEAAAA="
         .experimentation
         .enabled = false;
     let disabled = dispatcher.approval_prompt(NAME, None, &enable, &ctx).await;
-    assert!(disabled.contains("Copy message — installation setting: Swage’s built-in control"));
-    assert!(!disabled.contains("installation setting: plugin writer"));
+    assert!(disabled.contains("Copy message — topic setting: Swage’s built-in control"));
+    assert!(!disabled.contains("topic setting: plugin writer"));
+
+    fixture
+        .state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .enabled = true;
+    let location = fixture
+        .state
+        .topic_store
+        .get(fixture.topic)
+        .await
+        .unwrap()
+        .unwrap()
+        .location();
+    let dir = location.data_dir(fixture.root.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "built_in"
+[experimentation.locations."web_actions.download_transcript"]
+forced_variant = "writer"
+"#,
+    )
+    .unwrap();
+    let agent = fixture
+        .storage
+        .get_session(fixture.in_topic)
+        .await
+        .unwrap()
+        .unwrap()
+        .agent_id;
+    let agent_dir = location.agent_dir(fixture.root.path(), &agent);
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.download_transcript"]
+forced_variant = "built_in"
+"#,
+    )
+    .unwrap();
+    let install = json!({"action":"install","source_path":source,"topic_id":fixture.topic});
+    for request in [install, enable] {
+        let question = dispatcher.approval_prompt(NAME, None, &request, &ctx).await;
+        assert!(
+            question.contains("Copy message — topic setting: Swage’s built-in control"),
+            "{question}"
+        );
+        assert!(
+            question.contains("Download transcript — topic setting: plugin writer"),
+            "{question}"
+        );
+        assert!(
+            question.contains(&format!("For agent {agent}: Swage’s built-in control")),
+            "{question}"
+        );
+    }
 }

@@ -969,7 +969,8 @@ copy_message = "AGFzbQEAAAA="
             "web_actions": [{
                 "name": "copy_message",
                 "label": "Copy message",
-                "installation_choice": "Swage’s built-in control"
+                "installation_choice": "Swage’s built-in control",
+                "topic_choice": null
             }]
         })
     );
@@ -985,7 +986,51 @@ copy_message = "AGFzbQEAAAA="
             .is_empty()
     );
 
+    let topic = fixture
+        .state
+        .topic_store
+        .get(fixture.topic)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = topic.location().data_dir(fixture.root.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        r#"
+[experimentation.locations."web_actions.copy_message"]
+forced_variant = "greeter"
+"#,
+    )
+    .unwrap();
+    let mut body = body;
+    body["enable"] = json!({"scope":"topic","topic_id":fixture.topic});
+    let (status, scoped) = fixture
+        .request("POST", "/api/plugins/package/controls", body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(scoped["web_actions"][0]["topic_choice"], "plugin greeter");
     let (status, installed) = fixture.request("POST", "/api/plugins", body).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
-    assert_eq!(installed["provides"]["web_actions"], preview["web_actions"]);
+    assert_eq!(installed["provides"]["web_actions"], scoped["web_actions"]);
+    let (status, enabled) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id":fixture.topic,"enabled":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(enabled["provides"]["web_actions"], scoped["web_actions"]);
+    let url = format!("/api/plugins?topic_id={}", fixture.topic);
+    let (_, listed) = fixture.request("GET", &url, Value::Null).await;
+    assert_eq!(
+        listed["plugins"][0]["provides"]["web_actions"],
+        scoped["web_actions"]
+    );
+    std::fs::write(dir.join("config.toml"), "invalid = [").unwrap();
+    let (_, listed) = fixture.request("GET", &url, Value::Null).await;
+    let action = &listed["plugins"][0]["provides"]["web_actions"][0];
+    assert_eq!(action["installation_choice"], "Swage’s built-in control");
+    assert!(action["topic_choice"].is_null());
 }

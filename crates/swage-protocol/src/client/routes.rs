@@ -54,10 +54,10 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginControlPreview, PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
-        PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
-        ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding, WebActionModules,
+        PluginControlPreview, PluginEnablementRequest, PluginListQuery, PluginListResponse,
+        PluginSettingsQuery, PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings,
+        ReplyControlOffers, ReplyControlOutcome, SavePluginSettingsSection,
+        SaveProviderWrappersRequest, SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -1326,7 +1326,7 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/plugins",
             path_parameters: vec![],
-            query_parameters: vec![],
+            query_parameters: query_parameters::<PluginListQuery>(),
             summary: "List the installed plugins: what each provides, its grants, secrets, revisions and where it is enabled.",
             request_optional: false,
 

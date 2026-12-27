@@ -147,6 +147,7 @@ pub struct ClientSurface {
     install_plugin_request: plugin::InstallPluginRequest,
     plugin_enablement_request: plugin::PluginEnablementRequest,
     set_plugin_secret_binding: plugin::SetPluginSecretBinding,
+    plugin_list_query: plugin::PluginListQuery,
     plugin_settings_query: plugin::PluginSettingsQuery,
     save_plugin_settings_section: plugin::SavePluginSettingsSection,
     plugin_settings_section_values: plugin::PluginSettingsSectionValues,

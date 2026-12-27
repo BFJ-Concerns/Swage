@@ -84,7 +84,7 @@ describe("PluginsPanel", () => {
     const input = packageDirectory();
     input.value = "/earlier";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier" }));
+    await vi.waitFor(() => expect(client.previewPluginControls).toHaveBeenCalledWith({ source_path: "/earlier", enable: { scope: "install" } }));
     expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
     input.value = "/writer";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -96,6 +96,52 @@ describe("PluginsPanel", () => {
       expect(area?.textContent).toContain("Download transcript — installation setting: Swage’s built-in control");
     }
     expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it("shows both switch settings and previews the chosen install scope again when it changes", async () => {
+    const actions = [
+      { name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control", topic_choice: "plugin writer" },
+      { name: "download_transcript", label: "Download transcript", installation_choice: "plugin writer", topic_choice: "Swage’s built-in control" },
+    ];
+    const installed = plugin("writer", { provides: { tools: [], web_actions: actions } });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [installed] }));
+    vi.mocked(client.previewPluginControls).mockResolvedValue({ name: "writer", web_actions: actions });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: "garden" } });
+    await vi.waitFor(() => expect(document.querySelector("article")?.textContent).toContain("This topic: plugin writer"));
+    expect(fetchSpy).toHaveBeenCalledWith("/api/plugins?topic_id=garden", { method: "GET" });
+    const input = packageDirectory();
+    input.value = "/writer";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForPreview();
+    expect(installForm().textContent).not.toContain("This topic: plugin writer");
+    const scope = installForm().querySelector<HTMLSelectElement>("select")!;
+    scope.value = "topic";
+    scope.dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    expect(installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+    await waitForPreview();
+    expect(client.previewPluginControls).toHaveBeenLastCalledWith({ source_path: "/writer", enable: { scope: "topic", topic_id: "garden" } });
+    for (const area of [document.querySelector("article")!, installForm()]) {
+      const items = Array.from(area.querySelectorAll("li"), item => item.textContent);
+      expect(items.find(text => text?.includes("Copy message"))).toContain("This topic: plugin writer");
+      expect(items.find(text => text?.includes("Download transcript"))).toContain("This topic: Swage’s built-in control");
+    }
+  });
+
+  it("drops the previous topic’s choices when the new topic cannot be read", async () => {
+    const topic = writable("garden");
+    const showing = fromStore(topic);
+    const writer = plugin("writer", { provides: { tools: [], web_actions: [
+      { name: "copy_message", label: "Copy message", installation_choice: "Swage’s built-in control", topic_choice: "plugin writer" },
+    ] } });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ plugins: [writer] }))
+      .mockRejectedValueOnce(new Error("Could not load this topic"));
+    component = mount(PluginsPanel, { target: document.body, props: { get topicId() { return showing.current; } } });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("This topic: plugin writer"));
+    topic.set("orchard");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Could not load this topic"));
+    expect(document.body.textContent).not.toContain("This topic: plugin writer");
   });
 
   it("lets the person retry a failed preview without choosing the directory again", async () => {

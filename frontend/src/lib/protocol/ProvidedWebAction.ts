@@ -7,4 +7,8 @@ export type ProvidedWebAction = { name: string, label: string,
 /**
  * Installation settings for new choices, before topic and agent overrides.
  */
-installation_choice?: string | null, };
+installation_choice?: string | null,
+/**
+ * Effective setting for the requested topic, before agent overrides.
+ */
+topic_choice?: string | null, };

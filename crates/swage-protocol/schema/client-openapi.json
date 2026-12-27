@@ -7739,6 +7739,19 @@
           }
         ]
       },
+      "PluginListQuery": {
+        "description": "Include browser control settings for the topic shown in Settings.",
+        "properties": {
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PluginListResponse": {
         "properties": {
           "plugins": {
@@ -8421,6 +8434,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "topic_choice": {
+            "description": "Effective setting for the requested topic, before agent overrides.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -21913,7 +21933,17 @@
     "/api/plugins": {
       "get": {
         "operationId": "list_plugins",
-        "parameters": [],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "topic_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
