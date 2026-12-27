@@ -7,7 +7,7 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
-  import { providerKeyChoice } from "./settings/provider-endpoint";
+  import { providerKeyChoice, type KeyReviewReason } from "./settings/provider-endpoint";
   import { ROW_EDITS, type RowEdits } from "./settings/row-edits";
   import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
@@ -112,8 +112,8 @@
   const heldPresets = $derived(new Set(conflicts.filter(row => row.group === "generation_presets").map(row => row.id)));
   const heldProviders = $derived(new Set(conflicts.filter(row => row.group === "providers").map(row => row.id)));
 
-  // Which half of the connection changed elsewhere during this edit.
-  let keysAwaitingReview = $state<Record<string, "address" | "key">>({});
+  // Why this connection needs confirmation before it can save.
+  let keysAwaitingReview = $state<Record<string, KeyReviewReason>>({});
   function reviewKey(id: string, use: boolean): void {
     if (!settings || !saved) return;
     if (!use && !saved.providers[id]) {
@@ -729,9 +729,10 @@
       // changed. Reusing the draft address then needs a fresh decision,
       // even if that key is still hidden behind a paste.
       const reference = draft.keyBeforePaste?.api_key_secret_ref ?? draft.api_key_secret_ref;
-      if (reference && current?.api_key_secret_ref === reference && current.key_updated_at !== draft.key_updated_at
+      if (reference && current?.api_key_secret_ref === reference
         && (destinationChanged(current, draft) || id in baseUrlDrafts)) {
-        keysAwaitingReview[id] = "key";
+        if (!current.key_updated_at || !draft.key_updated_at) keysAwaitingReview[id] = "unknown-version";
+        else if (current.key_updated_at !== draft.key_updated_at) keysAwaitingReview[id] = "key";
       }
     }
     if (!keep) {

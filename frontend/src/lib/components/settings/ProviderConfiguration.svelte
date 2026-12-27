@@ -17,7 +17,7 @@
   import { installedProgram } from "../../installed-programs";
   import { providerAddresses } from "../../protocol/provider-addresses";
   import { settingsLabels } from "../../protocol/settings-labels";
-  import { providerBaseUrlError, providerKeyChoice } from "./provider-endpoint";
+  import { providerBaseUrlError, providerKeyChoice, type KeyReviewReason } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -57,12 +57,12 @@
     onrefresh: (id: string) => void;
     savedProvider?: ProviderSettings;
     draftHeld: boolean;
-    keyChangedElsewhere: boolean;
+    reviewReason?: KeyReviewReason;
     reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedProvider, draftHeld, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -191,7 +191,7 @@
         : currentSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
       : savedProvider?.api_key_env ? "Key from the environment" : "No key");
   const keyStatus = $derived.by(() => {
-    if (keyChangedElsewhere) return "Check address and key";
+    if (reviewReason && reviewReason !== "address") return "Check address and key";
     if (!pendingKey && !reviewKey) return credentialSource;
     return isPersisting && baseUrlDraft === undefined && !reviewKey && !draftHeld ? "Saving the key…" : "Key not saved yet";
   });
@@ -387,12 +387,15 @@
               <p class="setting-note">The saved provider uses {savedAddress}. Your draft uses {destination || "the Base URL you finish entering"}.</p>
             {/if}
             {#if reviewKey}
-              <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
+              <p class="setting-error" role="alert">
+                {#if reviewReason === "unknown-version"}The saved key may have changed while the provider was removed.
+                {:else if reviewReason === "key"}The provider’s key changed elsewhere.
+                {:else}The provider’s address changed elsewhere.{/if}
                 {#if savedAddress && savedAddress !== destination}The saved address is {savedAddress}.{/if}
                 {#if destination}If you apply this change, requests will go to {destination}.{/if}
                 Check the key and Base URL before saving. {#if saved}Keeping the current key also keeps the saved address.{/if}</p>
               <div class="key-choices">
-                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
+                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{reviewReason === "address" ? "Apply key change to this address" : "Use this key at this address"}</button>
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>{saved ? "Keep current key" : "Leave provider removed"}</button>
               </div>
             {/if}

@@ -10,7 +10,7 @@
   import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerAddresses } from "../../protocol/provider-addresses";
-  import { providerBaseUrlError } from "./provider-endpoint";
+  import { providerBaseUrlError, type KeyReviewReason } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
@@ -29,7 +29,7 @@
     error: string | null;
     heldProviders: ReadonlySet<string>;
     discardHeld: (group: "providers" | "models", id: string) => boolean;
-    keysAwaitingReview: Record<string, "address" | "key">;
+    keysAwaitingReview: Record<string, KeyReviewReason>;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
     baseUrlDrafts?: Record<string, string>;
@@ -614,7 +614,7 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

@@ -3565,12 +3565,14 @@ describe("SettingsPage", () => {
     });
   });
 
-  it.each(["paste", "address"])("asks about a key rotated under the same reference after removal during a change to the %s", async edit => {
+  it.each([
+    ["paste", "changed"], ["address", "changed"], ["paste", "unknown"], ["address", "unchanged"],
+  ])("checks a key under the same reference after removal (%s, %s)", async (edit, version) => {
     const initial = providerForPaste("own");
-    initial.providers.proxy.key_updated_at = "2026-01-01T00:00:00Z";
+    if (version !== "unknown") initial.providers.proxy.key_updated_at = "2026-01-01T00:00:00Z";
     const other = structuredClone(initial);
     other.providers.proxy.base_url = "https://theirs.example";
-    other.providers.proxy.key_updated_at = "2026-01-02T00:00:00Z";
+    if (version === "changed") other.providers.proxy.key_updated_at = "2026-01-02T00:00:00Z";
     const refresh = await editingAcrossReadings("providers", initial);
     await openProvider();
     const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
@@ -3583,13 +3585,15 @@ describe("SettingsPage", () => {
     buttonNamed("Replace saved provider").click();
     await vi.advanceTimersByTimeAsync(1000);
     const save = vi.mocked(settingsApi.saveSettings);
-    expect(save).not.toHaveBeenCalled();
-    expect(document.body.textContent).toContain("key changed elsewhere");
-    expect(document.body.textContent).toContain("https://theirs.example");
     const destination = edit === "paste" ? "https://Proxy.Example/v1" : "https://mine.example";
-    expect(document.body.textContent).toContain(destination);
-    buttonNamed("Use this key at this address").click();
-    await vi.advanceTimersByTimeAsync(1000);
+    if (version !== "unchanged") {
+      expect(save).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain(version === "changed" ? "key changed elsewhere" : "may have changed");
+      expect(document.body.textContent).toContain("https://theirs.example");
+      expect(document.body.textContent).toContain(destination);
+      buttonNamed("Use this key at this address").click();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
     expect(save.mock.calls[0][0].providers.proxy).toMatchObject({ base_url: destination, api_key_secret_ref: "secret:existing" });
     expect(save.mock.calls[0][0].model_baseline?.key_updates?.proxy).toBe(other.providers.proxy.key_updated_at);
   });
