@@ -667,21 +667,22 @@ async fn resume_delegating_parent(
 /// Counts returned by [`recover_orphaned_background_runs`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BackgroundRunRecoveryCounts {
-    pub schedule_runs_failed: u64,
+    pub schedule_runs_ended: u64,
     pub background_jobs_retried: u64,
 }
 
 /// Repair background maintenance rows left mid-run by an unclean shutdown.
 ///
-/// Schedule runs are marked failed because their durable run row already
-/// belongs to a previous process. Attachment jobs are moved back to
+/// A schedule run cannot go on, since it belongs to a previous process. It is
+/// ended by what it had recorded: completed where its output had reached every
+/// destination, and failed or stopped otherwise. Attachment jobs are moved back to
 /// `retried`, which is already part of the runnable-job selector and lets
 /// ingestion safely resume on the next tick.
 pub async fn recover_orphaned_background_runs(
     storage: &dyn Storage,
 ) -> Result<BackgroundRunRecoveryCounts, StorageError> {
     Ok(BackgroundRunRecoveryCounts {
-        schedule_runs_failed: storage
+        schedule_runs_ended: storage
             .recover_incomplete_schedule_runs(SCHEDULE_INTERRUPTION_REASON)
             .await?,
         background_jobs_retried: storage

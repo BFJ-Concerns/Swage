@@ -58,6 +58,7 @@
     scriptTrouble,
     scriptWords,
     scriptWrote,
+    sendAgainWords,
     targetKey,
     undeliveredWords,
     webAddresses,
@@ -69,6 +70,7 @@
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { GateConfig } from "../protocol/GateConfig";
   import type { RecentSession } from "../protocol/RecentSession";
+  import type { RunDelivery } from "../protocol/RunDelivery";
   import type { Schedule } from "../protocol/Schedule";
   import type { ScheduleRun } from "../protocol/ScheduleRun";
   import type { ScheduleScript } from "../protocol/ScheduleScript";
@@ -211,10 +213,11 @@
     });
   }
 
-  function sendAgain(schedule: Schedule, runId: string): Promise<void> {
+  /** To the run's outstanding destinations, or to `only` one of them. */
+  function sendAgain(schedule: Schedule, runId: string, only?: RunDelivery): Promise<void> {
     return act(schedule, async () => {
       try {
-        await sendScheduleRunAgain(schedule.id, runId);
+        await sendScheduleRunAgain(schedule.id, runId, only?.position);
       } catch (err) {
         // A failed retry may still have reached some destinations.
         await loadSchedules();
@@ -678,6 +681,18 @@
   </button>
 {/snippet}
 
+{#snippet sendHereControl(schedule: Schedule, runId: string, delivery: RunDelivery, to: string)}
+  <button
+    type="button"
+    class="btn small"
+    aria-label={`Send again to ${to} only`}
+    onclick={() => sendAgain(schedule, runId, delivery)}
+    disabled={busyId === schedule.id}
+  >
+    <Icon name="retry" /><span>Send here only</span>
+  </button>
+{/snippet}
+
 {#snippet stopControl(schedule: Schedule)}
   <button type="button" class="btn small" onclick={() => stopScript(schedule)} disabled={busyId === schedule.id}>
     <Icon name="stop" /><span>Stop script</span>
@@ -1077,6 +1092,7 @@
             <ol class="runs" aria-label={`Runs of “${name}”, newest first`}>
               {#each runs as run (run.id)}
                 {@const runAddresses = webAddresses((run.deliveries ?? []).map(({ target }) => target))}
+                {@const choice = sendAgainWords(run.deliveries ?? [], runAddresses)}
                 {@const reply = run.state === "completed" || run.state === "failed" ? (run.output_text ?? "").trim() : ""}
                 {@const outcome = run.state === "completed" ? "" : runOutcomeWords(run)}
                 <li class="run" id={`schedule-run-${run.id}`}>
@@ -1108,13 +1124,17 @@
                       {deliveryWords(delivery, runAddresses)}
                       {#if !currentTargets.some((item) => targetKey(item) === targetKey(target))}
                         Removed from this schedule.
-                        {#if canSendAgain(delivery)}Send again will still send here.{/if}
+                        {#if delivery.next_to_send}Send again will still send here.{/if}
                       {:else if target.kind === "webhook" && currentAddresses.indexOf(target.url) !== runAddresses.indexOf(target.url)}
                         Now web address {currentAddresses.indexOf(target.url) + 1} on the schedule.
                       {/if}
                     </p>
+                    {#if choice && canSendAgain(delivery)}
+                      <div>{@render sendHereControl(schedule, run.id, delivery, destinationWords(target, runAddresses))}</div>
+                    {/if}
                   {/each}
-                  {#if run.state !== "pending" && run.state !== "running" && run.deliveries?.some(canSendAgain)}
+                  {#if run.deliveries?.some(({ next_to_send }) => next_to_send)}
+                    {#if choice}<p class="run-check">{choice}</p>{/if}
                     <div>{@render sendAgainControl(schedule, run.id)}</div>
                   {/if}
                   {#if run.script?.result === "wake_agent" && run.session_id}

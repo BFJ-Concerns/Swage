@@ -6,7 +6,8 @@
 //! gateway stopped at any point leaves what has still to be sent and which
 //! messages may have arrived. Sending again reads the same record: what is
 //! known not to have arrived goes first, and a message that may have arrived
-//! goes again only when it alone is left to ask for.
+//! goes again only when it alone is left to ask for, or when its destination is
+//! named.
 
 use swage_core::GatewayError;
 use swage_protocol::client::schedule::{RunDelivery, RunDeliveryStatus};
@@ -62,17 +63,32 @@ pub(super) enum Sends {
     Notice,
 }
 
-/// What came of sending.
-pub(super) struct Delivered {
-    /// Whether somebody outside the gateway has the message, or may have.
-    pub reached: bool,
-    /// What did not arrive or may not have; `None` where all of it did.
-    pub problem: Option<String>,
+/// What puts an end to sending. Whichever it is, and whenever Swage is shutting
+/// down, the request already made is answered and no other is made.
+#[derive(Clone, Copy)]
+pub(super) enum Until<'a> {
+    /// The run sends as its last work, and is over: deleting the conversation
+    /// it worked in ends it.
+    RunEnds,
+    /// Somebody asked for an ended run to be sent again, and has stopped.
+    Stopped(&'a CancellationToken),
+}
+
+impl Until<'_> {
+    /// Whether to make no further request. That a run has ended is read as
+    /// the request is recorded.
+    fn reached(self, state: &AppState) -> bool {
+        state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
+            || matches!(self, Self::Stopped(stop) if stop.is_cancelled())
+    }
 }
 
 /// Send `content` to every destination of `schedule`, as what `run_id` has
 /// to say. `session_id` is the conversation it came from, where it came from
-/// one. Nothing is sent that could not first be recorded.
+/// one. Nothing is sent that could not first be recorded. Answers what did
+/// not arrive or may not have, and `None` where all of it did.
 pub(super) async fn send_all(
     state: &AppState,
     schedule: &Schedule,
@@ -80,7 +96,7 @@ pub(super) async fn send_all(
     (session_id, turn_id): (Option<Uuid>, Option<Uuid>),
     content: &str,
     sends: Sends,
-) -> Result<Delivered, GatewayError> {
+) -> Result<Option<String>, GatewayError> {
     let targets = super::schedule_targets(schedule)?
         .iter()
         .map(serde_json::to_value)
@@ -101,47 +117,33 @@ pub(super) async fn send_all(
         .into_iter()
         .filter(ScheduleDelivery::is_unsent)
         .collect();
-    let reached = send(
-        state,
-        schedule.id,
-        deliveries,
-        None,
-        &CancellationToken::new(),
-    )
-    .await;
-    Ok(Delivered {
-        reached,
-        problem: problem_of(state, run_id).await?,
-    })
+    // Deleting the conversation ends the run under the last request, and
+    // its answer then settles what the run came to.
+    let settle = (sends == Sends::Output).then_some(problem as DeliveryProblem);
+    send(state, schedule.id, deliveries, settle, Until::RunEnds).await;
+    problem_of(state, run_id, None).await
 }
 
-/// Send each of `deliveries` the part of its content that has not arrived.
-/// Once `stop` is cancelled the one under way finishes and no other begins.
-/// Answers whether any reached, or may have reached, somebody outside.
+/// Send each of `deliveries` the part of its content that has not arrived,
+/// till `until` puts an end to it.
 pub(super) async fn send(
     state: &AppState,
     schedule_id: Uuid,
     deliveries: Vec<ScheduleDelivery>,
     settle: Option<DeliveryProblem>,
-    stop: &CancellationToken,
-) -> bool {
-    let mut reached = false;
+    until: Until<'_>,
+) {
+    let _sending = state.sends.token();
     for mut delivery in deliveries {
-        if stop.is_cancelled() {
-            break;
-        }
-        let recorded = match send_one(state, schedule_id, &mut delivery).await {
-            Ok(()) => {
-                reached |= delivery.target["kind"] != "local_storage"
-                    && matches!(
-                        delivery.status,
-                        RunDeliveryStatus::Sent | RunDeliveryStatus::Uncertain
-                    );
-                state
-                    .storage
-                    .settle_schedule_delivery(&delivery, settle)
-                    .await
-                    .map_err(GatewayError::from)
+        let recorded = match send_one(state, schedule_id, &mut delivery, until).await {
+            Ok(true) => state
+                .storage
+                .settle_schedule_delivery(&delivery, settle)
+                .await
+                .map_err(GatewayError::from),
+            Ok(false) => {
+                super::notify_schedules_changed(state);
+                break;
             }
             Err(unrecorded) => Err(unrecorded),
         };
@@ -150,16 +152,18 @@ pub(super) async fn send(
         }
         super::notify_schedules_changed(state);
     }
-    reached
 }
 
 /// Send one destination what it lacks, and leave in `delivery` how that
-/// ended. An error is a send that could not be recorded and was not made.
+/// ended. False where `until` came first: what had arrived is then on record,
+/// and the rest waits. An error is a send that could not be recorded and was
+/// not made.
 async fn send_one(
     state: &AppState,
     schedule_id: Uuid,
     delivery: &mut ScheduleDelivery,
-) -> Result<(), GatewayError> {
+    until: Until<'_>,
+) -> Result<bool, GatewayError> {
     let target: DeliveryTarget = serde_json::from_value(delivery.target.clone())
         .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
     let attribution = DeliveryAttribution {
@@ -169,7 +173,18 @@ async fn send_one(
         }),
         turn_id: delivery.turn_id,
     };
+    let received_before = delivery.received_bytes;
     loop {
+        if !may_send(state, delivery, &target, until).await? {
+            if delivery.received_bytes > received_before {
+                delivery.status = RunDeliveryStatus::Waiting;
+                state
+                    .storage
+                    .record_schedule_progress(delivery, false)
+                    .await?;
+            }
+            return Ok(false);
+        }
         // Only Telegram takes a message in parts. An offset that no longer
         // falls in the text means starting from its beginning.
         let part = match &target {
@@ -182,11 +197,6 @@ async fn send_one(
             _ => &delivery.content,
         }
         .to_owned();
-        delivery.status = RunDeliveryStatus::Sending;
-        // The gateway's own log takes the message as the attempt is settled.
-        if target != DeliveryTarget::LocalStorage {
-            state.storage.record_schedule_send(delivery).await?;
-        }
         let sent =
             deliver_to_target(state, delivery.session_id, &attribution, &target, &part).await;
         (delivery.status, delivery.error) = match sent {
@@ -208,7 +218,49 @@ async fn send_one(
                 Some(reason_words(&failure.error)),
             ),
         };
-        return Ok(());
+        return Ok(true);
+    }
+}
+
+/// Whether the next request may be made, with its record written if so.
+async fn may_send(
+    state: &AppState,
+    delivery: &mut ScheduleDelivery,
+    target: &DeliveryTarget,
+    until: Until<'_>,
+) -> Result<bool, GatewayError> {
+    if until.reached(state) {
+        return Ok(false);
+    }
+    let while_running = matches!(until, Until::RunEnds);
+    // The gateway's own log takes the message as the attempt is settled.
+    if *target == DeliveryTarget::LocalStorage {
+        let run = state.storage.get_schedule_run(delivery.run_id).await?;
+        return Ok(run.is_some_and(|run| !while_running || !run.state.is_terminal()));
+    }
+    let sending = ScheduleDelivery {
+        status: RunDeliveryStatus::Sending,
+        ..delivery.clone()
+    };
+    Ok(state
+        .storage
+        .record_schedule_progress(&sending, while_running)
+        .await?)
+}
+
+/// Which of a run's destinations are sent to when it is sent again with none
+/// named: each that is known to lack something or, where none is, each that
+/// may lack it, so that asking for the rest repeats no message.
+pub(super) fn goes_next(
+    deliveries: &[ScheduleDelivery],
+) -> impl Fn(&ScheduleDelivery) -> bool + use<> {
+    let any_unsent = deliveries.iter().any(ScheduleDelivery::is_unsent);
+    move |delivery| {
+        if any_unsent {
+            delivery.is_unsent()
+        } else {
+            delivery.status == RunDeliveryStatus::Uncertain
+        }
     }
 }
 
@@ -236,26 +288,33 @@ pub(super) fn is_sending(state: &AppState, run_id: Uuid) -> bool {
         .contains(&run_id)
 }
 
-/// What is left of a run's sending, once its task has finished with it.
+/// What is left of a run's sending, once its task has finished with it: at
+/// every destination, or at the one `destination` names.
 pub(super) async fn problem_of(
     state: &AppState,
     run_id: Uuid,
+    destination: Option<u32>,
 ) -> Result<Option<String>, GatewayError> {
     let deliveries = state.storage.list_run_deliveries(run_id).await?;
-    Ok(problem(&as_they_stand(deliveries, false)))
+    Ok(problem_at(&as_they_stand(deliveries, false), destination))
 }
 
-/// What a run's deliveries came to, for whoever reads of the run.
-pub(super) fn wire(deliveries: Vec<ScheduleDelivery>) -> Vec<RunDelivery> {
+/// What a run's deliveries came to, for whoever reads of the run. One that is
+/// `sending` has nothing to be asked for again.
+pub(super) fn wire(deliveries: Vec<ScheduleDelivery>, sending: bool) -> Vec<RunDelivery> {
+    let next = goes_next(&deliveries);
     deliveries
         .into_iter()
         .filter_map(|delivery| {
             let partly_received = is_partial(&delivery);
+            let next_to_send = !sending && next(&delivery);
             Some(RunDelivery {
+                position: delivery.position,
                 target: serde_json::from_value(delivery.target).ok()?,
                 status: delivery.status,
                 problem: delivery.error,
                 partly_received,
+                next_to_send,
                 at: delivery.updated_at,
             })
         })
@@ -270,6 +329,10 @@ fn is_partial(delivery: &ScheduleDelivery) -> bool {
 /// all use this account. Never include the private path or query of a
 /// webhook in the explanation.
 pub(super) fn problem(deliveries: &[ScheduleDelivery]) -> Option<String> {
+    problem_at(deliveries, None)
+}
+
+fn problem_at(deliveries: &[ScheduleDelivery], destination: Option<u32>) -> Option<String> {
     let mut problems = Vec::new();
     let mut webhook = 0;
     for delivery in deliveries {
@@ -278,6 +341,9 @@ pub(super) fn problem(deliveries: &[ScheduleDelivery]) -> Option<String> {
         };
         let is_webhook = matches!(target, DeliveryTarget::Webhook { .. });
         webhook += usize::from(is_webhook);
+        if destination.is_some_and(|position| position != delivery.position) {
+            continue;
+        }
         let destination = match target {
             DeliveryTarget::LocalStorage => "The gateway’s own log".to_owned(),
             DeliveryTarget::Channel {
@@ -303,6 +369,7 @@ pub(super) fn problem(deliveries: &[ScheduleDelivery]) -> Option<String> {
             .trim_end_matches('.');
         let mut words = match delivery.status {
             RunDeliveryStatus::Sent | RunDeliveryStatus::NotSent => continue,
+            RunDeliveryStatus::Waiting if is_partial(delivery) => format!("{destination}:"),
             RunDeliveryStatus::Waiting => {
                 format!("{destination}: Nothing has been sent there yet.")
             }

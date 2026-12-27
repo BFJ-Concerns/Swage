@@ -2231,7 +2231,8 @@ each run where it was sent and whether it arrived.
 When something could not be sent, the card, the run and the **Activity** page say
 so, and the first two say why. Removing a destination clears its warning on
 the card and in **Activity**. Choose **Review destinations** on the card to
-see where that run tried to send the output. **Send again** sends to the
+see where that run tried to send the output, and which destinations are still
+waiting for it, refused it or may have it. **Send again** sends to the
 destinations of that run that have not had the output, even ones you have
 since removed. Of a long Telegram message that stopped part-way, only the rest
 is sent. The agent and the script do not run again.
@@ -2241,6 +2242,16 @@ answered, or Swage stopped while sending. The run then says that it may have
 arrived, and Swage never repeats it unasked. Look at the destination first.
 **Send again** goes to the other destinations before it repeats one of these,
 so choosing it once more, when nothing else is left, sends the message again.
+
+Where a run lacks more than one destination, a line above **Send again** names
+those it will go to. **Send here only**, under a destination, sends to that one
+and no other. Use it when one address keeps refusing and you want another
+tried all the same. The schedule stays as it is.
+
+Swage begins no further message once the run's session is deleted, Swage is
+shutting down, or an agent that was sending again is stopped. The message
+already on its way is finished, and of a long Telegram message the parts that
+arrived are kept as received. The rest waits for **Send again**.
 
 ### Scripts in schedules
 
@@ -2323,6 +2334,12 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
+
+Each message is answered in the chat it came from. If no answer comes, the chat
+is told so, and why where Swage knows: the agent was stopped, the model refused
+the request or could not be reached, a plugin did not let the message through,
+or Swage was shut down first. An answer the model's length limit cut short is
+sent with a line saying that it is unfinished.
 
 While Swage cannot read the bot's messages, the page gives Telegram's status as
 `degraded` and says why under **Problem**: that Telegram refused the bot's
