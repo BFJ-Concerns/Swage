@@ -286,10 +286,10 @@
   }
 
   /** The other providers, by name, that use the saved key this one uses. */
-  function keySharedWith(id: string): string[] {
-    const reference = settings.providers[id]?.api_key_secret_ref;
+  function keySharedWith(id: string, providers: SettingsResponse["providers"]): string[] {
+    const reference = providers[id]?.api_key_secret_ref;
     if (!reference) return [];
-    return providerIds.filter((other) => other !== id && settings.providers[other]?.api_key_secret_ref === reference).map(providerDisplayName);
+    return Object.keys(providers).filter(other => other !== id && providers[other].api_key_secret_ref === reference).map(other => providers[other].display_name?.trim() || other);
   }
   function listedCount(id: string): number | null {
     if (!discoverySource(id)) return null;
@@ -612,7 +612,7 @@
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
-        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}

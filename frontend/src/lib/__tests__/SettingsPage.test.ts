@@ -1431,11 +1431,13 @@ describe("SettingsPage", () => {
     await openProvider();
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Use no key for Homelab proxy"]')!.click());
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
-    expect(descriptionOf(input)).toContain("This provider has no key yet.");
+    expect(descriptionOf(input)).toContain("After saving, this provider will use no key.");
+    expect(descriptionOf(input)).toContain("Homelab proxy API key");
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(sent.api_key_secret_ref).toBeNull();
     expect(sent.api_key).toBe("");
+    await vi.waitFor(() => expect(descriptionOf(input)).toContain("This provider has no key yet."));
     // The key is still among the saved ones, to be used again.
     await flushUi();
     const saved = document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]')!;
@@ -2812,6 +2814,47 @@ describe("SettingsPage", () => {
     else choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
   }
 
+  it.each(["selection", "paste"] as const)("distinguishes the current key from a %s waiting for a valid address", async source => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url, "new.example");
+    changeKey(source);
+    await flushUi();
+    expect(descriptionOf(key)).toContain("environment variable PROXY_KEY");
+    expect(descriptionOf(key)).toContain(source === "selection" ? "After saving, this provider will use the saved key “Proxy credential”" : "The key you entered");
+    expect(descriptionOf(key)).not.toContain("replacement");
+    expect(providerHead("proxy").textContent).toContain("Key from the environment");
+    expect(document.querySelector(".key-val .credential-status")?.textContent).toContain("Key not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    type(url, "https://new.example");
+    await waitForSaveCall();
+    await flushUi();
+    expect(descriptionOf(key)).not.toContain("PROXY_KEY");
+    if (source === "selection") expect(descriptionOf(key)).toContain("This provider uses the saved key “Proxy credential”");
+  });
+
+  it("keeps a rejected saved key selection separate from the current no-key setting", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("none"));
+    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Save rejected"));
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    changeKey("selection");
+    await waitForSaveCall();
+    await flushUi();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    expect(descriptionOf(key)).toContain("This provider has no key yet.");
+    expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key “Proxy credential”");
+    expect(providerHead("proxy").textContent).toContain("No key");
+    expect(document.body.textContent).toContain("Key not saved yet");
+  });
+
   for (const [protocol, destination] of [
     ["openai", "https://api.openai.com/v1"],
     ["openai-responses", "https://api.openai.com/v1"],
@@ -2840,6 +2883,9 @@ describe("SettingsPage", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
       const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
       expect(url.value).toBe("");
+      const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+      expect(descriptionOf(key)).toContain("environment variable PROXY_KEY");
+      if (source === "selection") expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key “Proxy credential”");
       expect(url.placeholder).toBe(destination);
       expect(descriptionOf(url)).toContain(destination);
       expect(document.querySelector(".provider-section [role=alert]")?.textContent).toContain(destination);
