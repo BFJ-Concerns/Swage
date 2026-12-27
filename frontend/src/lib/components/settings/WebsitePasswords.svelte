@@ -61,30 +61,37 @@
       return;
     }
     const keptFor = site;
+    const sent = { address, name, password };
     const stored = await change(
       () => generated.createSecret({
-        name: name.trim() || new URL(keptFor).host,
+        name: sent.name.trim() || new URL(keptFor).host,
         material_kind: "password",
         owner_kind: "operator",
         backend_kind: "managed",
         scope_kind: "site",
         scope_id: keptFor,
-        value: password,
+        value: sent.password,
       }),
       `Password stored for ${keptFor}.`,
       "Failed to store the password.",
     );
-    if (stored) address = name = password = "";
+    if (!stored) return;
+    // What was typed while it was being stored is the next one's, and stays.
+    if (address === sent.address) address = "";
+    if (name === sent.name) name = "";
+    if (password === sent.password) password = "";
   }
 
   async function replace(event: SubmitEvent, secret: SecretResponse): Promise<void> {
     event.preventDefault();
+    const sent = replacement;
     const replaced = await change(
-      () => generated.rotateSecret(secret.id, { value: replacement }),
+      () => generated.rotateSecret(secret.id, { value: sent }),
       `${secret.name} has its new value.`,
       "Failed to replace the value.",
     );
-    if (replaced) stopReplacing();
+    // A further value typed while that one was being saved is not saved yet.
+    if (replaced && replacement === sent) stopReplacing();
   }
 
   function stopReplacing(): void {
