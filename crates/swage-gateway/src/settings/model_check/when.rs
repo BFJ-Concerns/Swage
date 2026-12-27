@@ -19,7 +19,7 @@
 //! adapter settles the rest.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use super::asking::{
-    ApiAnswered, Examination, Greeted, Miss, Questions, Subject, Wording, which_api,
+    ApiAnswered, Examination, Greeted, Miss, Questions, Requests, Subject, Wording, which_api,
 };
 use super::{CheckFindings, Kept, store_findings};
 use crate::error::ApiError;
@@ -437,7 +437,7 @@ async fn api_for_use(
         return Ok(Some(api));
     }
     let generation = state.provider_key_changes();
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let answered = tokio::select! {
         () = checks.stopping.cancelled() => return Ok(None),
         answered = made_for(
@@ -689,6 +689,7 @@ async fn check(
             failed: None,
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     }
     let config = state.active_config();
@@ -697,9 +698,10 @@ async fn check(
             failed: Some("the provider changed before its model was checked".to_owned()),
             through: None,
             requests: 0,
+            failures: Vec::new(),
         });
     };
-    let sent = AtomicU32::new(0);
+    let sent = Requests::default();
     let examined = made_for(
         MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
         async {
@@ -708,7 +710,10 @@ async fn check(
         },
     )
     .await;
-    let requests = sent.load(Ordering::Relaxed);
+    let mut made = sent.made();
+    for words in &mut made.failures {
+        crate::answer_masking::mask_answer_text(state.storage.as_ref(), words).await;
+    }
     let (failed, through) = match examined {
         Ok(Examined {
             target,
@@ -741,7 +746,8 @@ async fn check(
     Ok(ModelCheckResponse {
         failed,
         through,
-        requests,
+        requests: made.sent,
+        failures: made.failures,
     })
 }
 
@@ -757,7 +763,7 @@ async fn examine(
     target: &Target,
     all: bool,
     wording: Wording,
-    sent: &AtomicU32,
+    sent: &Requests,
 ) -> Result<Examined, Miss> {
     let checks = &state.model_checks;
     let mut target = if all {

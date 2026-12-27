@@ -64,6 +64,8 @@ enum Images {
     Reads,
     Ignores,
     Refuses,
+    /// Tries to read the picture, and cannot.
+    CannotRead,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,6 +195,9 @@ impl Endpoint {
         let shown_image = said.contains("data:image/png");
         if shown_image && self.reads_images == Images::Refuses {
             return refused("this model takes text only");
+        }
+        if shown_image && self.reads_images == Images::CannotRead {
+            return refused("Could not process image");
         }
         let has_tools = body["tools"]
             .as_array()
@@ -507,6 +512,20 @@ impl Gateway {
     async fn row(&self) -> ModelSettings {
         let settings = crate::settings::load_settings(&self.state).await.unwrap();
         settings.models[KEY].clone()
+    }
+
+    /// Why a message with a picture is refused, where it is.
+    fn refuses_a_picture(&self) -> Option<String> {
+        let config = self.state.active_config();
+        crate::turn::check_attachment_support(
+            &crate::capabilities::WorkflowCapabilities::for_config(&config),
+            &config.runtime.attachments,
+            &[swage_protocol::client::turn::MessageAttachment::ImageUrl {
+                url: "data:image/png;base64,cG5n".into(),
+            }],
+        )
+        .err()
+        .map(|refusal| swage_core::GatewayError::from(refusal).to_string())
     }
 
     /// The purposes of the recorded model calls.
@@ -895,6 +914,63 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
         assert_eq!(found(checked.reads_images), images);
         assert_eq!(found(checked.supports_tools), tools);
         assert_eq!(found(checked.several_tool_calls), several);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_that_cannot_read_the_picture_does_not_make_its_model_blind() {
+    let endpoint = running(Endpoint {
+        reads_images: Images::CannotRead,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let checked = gateway.check_again().await;
+    assert_eq!(checked.failed, None);
+    assert_eq!(checked.failures.len(), 1, "{checked:?}");
+    assert!(
+        checked.failures[0].contains("HTTP 400")
+            && checked.failures[0].contains("Could not process image"),
+        "{checked:?}"
+    );
+    let answer = gateway.row().await.answers.unwrap().reads_images;
+    assert_eq!(answer.source, CapabilitySource::NotKnown);
+    assert_eq!(gateway.refuses_a_picture(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_refused_for_a_checks_finding_says_so_and_a_person_can_overrule_it() {
+    let endpoint = running(Endpoint {
+        reads_images: Images::Refuses,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    gateway.check_again().await;
+    let refusal = gateway.refuses_a_picture().unwrap();
+    for part in [KEY, "checking", "Settings → Providers", "Check again"] {
+        assert!(refusal.contains(part), "{refusal}");
+    }
+
+    for (own, refused) in [(true, false), (false, true)] {
+        crate::settings::change_settings(
+            &gateway.state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                let model = document.models.get_mut(KEY).unwrap();
+                model.capabilities.reads_images = Some(own);
+                Ok(crate::settings::SettingsEdit {
+                    action: "save_settings",
+                    summary: "a person's own answer".to_owned(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let refusal = gateway.refuses_a_picture();
+        assert_eq!(refusal.is_some(), refused);
+        assert!(refusal.is_none_or(|words| !words.contains("checking")));
     }
 }
 

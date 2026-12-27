@@ -294,16 +294,21 @@
   function checkKey(modelKey: string, modelId: string): string {
     return JSON.stringify([checkEndpoint, modelKey, modelId]);
   }
+  /** How many of a check's requests failed and why, said once where several met the same. */
+  function unanswered(failures: readonly string[]): string {
+    if (failures.length === 0) return "";
+    return ` ${failures.length} failed: ${[...new Set(failures)].join("; ").replace(/\.$/, "")}.`;
+  }
   async function checkAgain(modelKey: string, modelId: string): Promise<void> {
     if (!checkEndpoint || isPersisting) return;
     const key = checkKey(modelKey, modelId);
     checks[key] = { checking: true };
     try {
-      const { failed, through, requests } = await checkProviderModel(providerId, modelId);
+      const { failed, through, requests, failures = [] } = await checkProviderModel(providerId, modelId);
       const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
       checks[key] = failed
         ? { checking: false, failed: true, said: `The model could not be checked: ${failed}. ${sent} What was known before still stands.` }
-        : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}` };
+        : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}${unanswered(failures)}` };
     } catch (err) {
       checks[key] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
     }

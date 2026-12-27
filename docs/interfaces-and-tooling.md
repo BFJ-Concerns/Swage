@@ -816,8 +816,10 @@ provider can resolve the specific URL form the client submitted. A model
 that reads no images refuses the turn outright with "the selected model does
 not read images", so a text-only model behind a provider that carries
 images refuses an image at intake rather than failing the turn at the model
-call. A provider that reads images but cannot resolve the reference — for
-example, a web URL sent to a Google provider that only accepts inline data
+call. Where a check of Swage's own found that the model reads none, the refusal
+says so, and that you can set **Reads images** on the model's row in
+**Settings → Providers** if it is wrong. A provider that reads images but
+cannot resolve the reference — for example, a web URL sent to a Google provider that only accepts inline data
 or Google File API URIs — is also refused, with a message advising a base64
 `data:` URL instead. Each check returns a 422 validation error before the
 turn reaches the database.
@@ -1184,11 +1186,14 @@ answers is not asked.
 
 A model's row in **Settings → Providers** says what was found and where each
 answer came from. **Check again** asks everything afresh, for example after a
-server was upgraded. Your own answer always wins over what a check found.
+server was upgraded, and says how many requests it sent and why any of
+them failed. A failure can be an answer in itself, as from a model that takes
+no tools. Your own answer always wins over what a check found.
 
 A check never guesses. Where the requests failed, or the replies could not
 settle a question, the answer reads **Not known**, beside the one Swage goes by
-meanwhile. A server that reports no token counts, for one, can leave the
+meanwhile. An endpoint that could not read the picture it was shown says
+nothing of the model, so whether it reads images stays **Not known** too. A server that reports no token counts, for one, can leave the
 reasoning questions open. Questions whose requests failed are asked again when
 the model is used half an hour or more later; the rest wait for **Check again**.
 

@@ -6817,6 +6817,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          "failures": {
+            "description": "Why each request that failed did, in the order they were sent. A\nrefusal can itself be an answer, as from an\nendpoint whose model takes no tools.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           },
           "through": {
             "description": "The upstream provider a relay named as answering, which is what the\nfindings are kept for.",

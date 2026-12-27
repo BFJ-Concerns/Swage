@@ -1528,6 +1528,12 @@ pub struct ProviderCapabilitiesRequest {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct ModelCapabilitiesDraft {
+    /// Why each request that failed did, in the order they were sent. A
+    /// refusal can itself be an answer, as from an
+    /// endpoint whose model takes no tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub failures: Vec<String>,
     pub model_id: String,
     /// The API the row is spoken to in, on an `openai` provider; Chat
     /// Completions where none is named.

@@ -84,4 +84,5 @@ swage-workflow = { path = "../swage-workflow", features = ["test-fixtures"] }
 swage-safety = { path = "../swage-safety" }
 swage-hook = { path = "../swage-hook" }
 base64 = { workspace = true }
+png = "0.18.1"
 rusqlite = { workspace = true, features = ["trace"] }

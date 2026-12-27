@@ -892,6 +892,11 @@ describe("SettingsPage", () => {
     expect(again().disabled).toBe(true);
     answer({ requests: 9, through: "Fireworks" });
     await vi.waitFor(() => expect(document.body.textContent).toContain("Checked through Fireworks. 9 requests sent."));
+    expect(document.body.textContent).not.toContain("failed:");
+
+    vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 7, failures: ["the provider answered HTTP 400: Could not process image"] });
+    again().click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Checked. 7 requests sent. 1 failed: the provider answered HTTP 400: Could not process image."));
 
     vi.mocked(settingsApi.checkProviderModel).mockResolvedValueOnce({ requests: 1, failed: "the provider did not accept the API key" });
     again().click();

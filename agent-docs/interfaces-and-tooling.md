@@ -777,7 +777,9 @@ two passes:
    scheme. This pass runs over all references before the provider is
    consulted, so a refused scheme is the refusal given.
 2. **Provider capability.** An `image_url` when `vision()` is `false` is
-   refused (`the selected model does not read images`); one whose URL form the provider cannot resolve
+   refused (`the selected model does not read images`, and where the answer's
+   source is `check`, that a check found it and where a person overrules it:
+   `WorkflowCapabilities::images_refused`); one whose URL form the provider cannot resolve
    (`WorkflowCapabilities::accepts_image_reference`) is refused with a
    message advising a base64 `data:` URL instead.
 
@@ -1397,8 +1399,11 @@ says by asking the model. `asking.rs` sends the requests and reads the replies,
 - **Images and tools.** A two-colour picture whose colours must be named; two
   tool calls asked for at once with `parallel_tool_calls` true where the API
   takes it. A refusal counts as a no only where the same request without the
-  picture or the tool is answered. A turn's own requests keep
-  `parallel_tool_calls: false`.
+  picture or the tool is answered, and a refusal that finds fault with the
+  picture itself (`faults_the_picture`) is "could not tell". A turn's own
+  requests keep `parallel_tool_calls: false`.
+- **Reply.** `ModelCheckResponse` gives `requests`, how many were sent, and
+  `failures`, why each that failed did, masked of stored secrets.
 - **Record.** Each request is a `completion` event and a model call with purpose
   `model_check`, made outside a session and naming the session that set it off.
   The wording of a check's requests is chosen and recorded for each check at the
