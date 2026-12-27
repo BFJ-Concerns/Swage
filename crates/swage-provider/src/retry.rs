@@ -68,7 +68,7 @@ pub(crate) async fn resend_stream(
     refusal: StreamChunk,
     trial: bool,
 ) {
-    let refused = |chunk: &StreamChunk, resending| {
+    let refused = |chunk: &StreamChunk, resending: Option<swage_core::RequestDeparture>| {
         let message = match chunk {
             StreamChunk::Error { message } | StreamChunk::ProviderAnomaly { message } => {
                 message.clone()
@@ -79,9 +79,10 @@ pub(crate) async fn resend_stream(
         tx.send(StreamChunk::ProviderRequestRefused { message, resending })
             .is_ok()
     };
-    // Nothing told from here on is of the first request, though the reader
-    // may stop before the next one leaves.
-    if !refused(&refusal, true)
+    // Nothing told from here on is of the first request. The reader may stop
+    // before it hears more of the next one, so it is given its departure now.
+    let departure = swage_core::RequestDeparture::default();
+    if !refused(&refusal, Some(departure.clone()))
         || tx
             .send(StreamChunk::ProviderRequestSent {
                 request: TRYING
@@ -92,12 +93,14 @@ pub(crate) async fn resend_stream(
     {
         return;
     }
-    let mut stream = TRYING.sync_scope(trial, || provider.stream(request));
+    let mut stream = crate::departure::departing_through(&departure, || {
+        TRYING.sync_scope(trial, || provider.stream(request))
+    });
     let mut output_started = false;
     while let Some(chunk) = stream.next().await {
         output_started |= contains_user_visible_content(&chunk);
         if !output_started && trial && can_replace_refusal(&chunk) {
-            if refused(&chunk, false) {
+            if refused(&chunk, None) {
                 let _ = tx.send(refusal);
             }
             return;

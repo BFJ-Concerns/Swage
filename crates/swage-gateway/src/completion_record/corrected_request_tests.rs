@@ -15,10 +15,10 @@ use swage_storage::{AuditEventFilter, AuditStore, SqliteStorage, Storage};
 use super::RecordingProvider;
 use crate::secret::SecretManager;
 
-const REFUSAL: &str = "System message must be at the beginning.";
+pub(super) const REFUSAL: &str = "System message must be at the beginning.";
 
 /// A request whose second system message some chat templates refuse.
-fn request() -> CompletionRequest {
+pub(super) fn request() -> CompletionRequest {
     CompletionRequest {
         messages: vec![
             ChatMessage::new(Role::System, "Be brief.".to_owned()),
@@ -92,7 +92,7 @@ async fn refusing_endpoint(always: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
     (format!("http://{address}/v1"), received)
 }
 
-fn recorded(
+pub(super) fn recorded(
     url: &str,
     wrapper: Option<Arc<dyn CallWrapper>>,
 ) -> (RecordingProvider, Arc<SqliteStorage>) {
@@ -113,7 +113,7 @@ fn recorded(
 
 /// Every completion recorded, once all of them have been written, in the
 /// order their requests were sent.
-async fn completions(storage: &SqliteStorage) -> Vec<Value> {
+pub(super) async fn completions(storage: &SqliteStorage) -> Vec<Value> {
     super::completion_records_written(std::time::Duration::from_secs(5)).await;
     let mut events: Vec<Value> = storage
         .list_audit_events_filtered(AuditEventFilter {
@@ -279,7 +279,7 @@ impl LlmProvider for StopsBetweenRequests {
                 sent("first"),
                 StreamChunk::ProviderRequestRefused {
                     message: REFUSAL.into(),
-                    resending: true,
+                    resending: Some(swage_core::RequestDeparture::default()),
                 },
                 sent("second"),
             ])

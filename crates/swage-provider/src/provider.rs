@@ -271,11 +271,12 @@ where
     // the aborts reach the tasks beneath.
     let withdrawn = crate::withdrawal::child_of_current();
     let withdraw_on_drop = withdrawn.clone().drop_guard();
+    let departing = crate::departure::Departing::current();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut task = Some(AbortTaskOnDrop(tokio::spawn(
-            purpose.carried(crate::withdrawal::within(withdrawn, forwarder(tx))),
-        )));
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(purpose.carried(
+            crate::withdrawal::within(withdrawn, departing.carry(forwarder(tx))),
+        ))));
         futures::stream::poll_fn(move |cx| {
             let _ = &withdraw_on_drop;
             use std::task::Poll;
@@ -858,7 +859,9 @@ pub trait LlmProvider: Send + Sync {
     /// call learns as it goes — the body it sent
     /// ([`CallObservation::RequestSent`]), the serving model and usage
     /// reported by the endpoint — so a caller keeps them even when
-    /// the call then fails. The default reports nothing. The
+    /// the call then fails or is given up. An adapter reports each request
+    /// as it leaves: a call that ends having reported none and with no reply
+    /// is recorded as never sent. The default reports nothing. The
     /// `Arc<dyn LlmProvider>` forwarder and the builder's `ArcProvider` must
     /// delegate explicitly, as for `count_tokens`.
     async fn complete_reporting(

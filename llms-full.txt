@@ -6520,9 +6520,9 @@ masked in recorded headers and bytes, in base64 and across reply parts too.
 - Where all declared evidence was gathered they also hold `evidence`: each
   source's `read_event`, `read_at`, `sha384` and `kept`.
 - **Whether the request was sent.** An attempt's outcome is `not_sent` where the
-  request never reached the transport: vetoed, withdrawn first, or refused a
-  connection. A Stop after the transport has it records `interrupted`, whether or
-  not it reached the endpoint; `stopped_at` says how far the call got.
+  request never left: vetoed, withdrawn first, refused a connection, or stopped
+  while one was being made. A Stop once it may have left records `interrupted`,
+  whether or not it reached the endpoint; `stopped_at` says how far the call got.
 
 ### Plugin conversation position
 

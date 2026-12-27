@@ -393,8 +393,9 @@ its cost and how it ended; **View record** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
 recorded**. A request the provider refused and Swage corrected and sent
-again is two calls, since the provider may charge for each, and a call
-stopped before anything was sent says **Not sent**. A call that the work of
+again is two calls, since the provider may charge for each, and a call that
+ended before anything was sent, as when it was stopped or its provider could
+not be reached, says **Not sent**. A call that the work of
 several sessions asked for is listed for each of them, and names the one it
 is recorded under.
 
