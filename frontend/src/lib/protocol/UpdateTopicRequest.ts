@@ -6,4 +6,8 @@ export type UpdateTopicRequest = { name?: string | null, description?: string | 
  * library are listed first for the topic's sessions. Absent leaves them
  * as they are; an empty list clears them.
  */
-tags?: Array<string> | null, };
+tags?: Array<string> | null,
+/**
+ * When supplied with tags, apply only additions and removals since this reading.
+ */
+tags_baseline?: Array<string> | null, };

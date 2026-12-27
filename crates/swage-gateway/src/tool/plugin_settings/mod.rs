@@ -94,7 +94,11 @@ impl super::Tool for PluginSettingsTool {
                     &plugin,
                     &section,
                     key.as_deref(),
-                    SavePluginSettingsSection { revision, values },
+                    SavePluginSettingsSection {
+                        revision,
+                        values,
+                        baseline: None,
+                    },
                     caller,
                 )
                 .await

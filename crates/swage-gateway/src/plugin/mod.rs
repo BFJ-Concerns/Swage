@@ -1392,6 +1392,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(values(Value::Integer(3), Value::Boolean(true))),
                 },
@@ -1408,6 +1409,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([("loud".to_owned(), Value::Boolean(true))])),
                 },
@@ -1425,6 +1427,7 @@ mod tests {
                     &swage_config::ResolvedConfig::default(),
                     &Default::default(),
                     Values {
+                        baseline: None,
                         revision: 2,
                         values: Set(values(Value::Text("b.md".into()), Value::Boolean(true)))
                     },
@@ -1450,6 +1453,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 Values {
+                    baseline: None,
                     revision: 1,
                     values: Set(values(Value::Text("b.md".into()), Value::Boolean(true))),
                 },
@@ -1465,6 +1469,36 @@ mod tests {
         assert_eq!(change.entity_kind, PLUGIN_SETTINGS);
         assert_eq!(change.entity_id, "tuned/main");
         assert_eq!(change.metadata["source"], PLUGIN_SETTINGS);
+
+        // Another page still shows a.md and false. Editing only the
+        // path must leave loud on, in storage as well as the response.
+        let merged = service
+            .save_settings_section(
+                "tuned",
+                "main",
+                None,
+                &swage_config::ResolvedConfig::default(),
+                &Default::default(),
+                Values {
+                    baseline: Some(read),
+                    revision: 1,
+                    values: Set(values(Value::Text("c.md".into()), Value::Boolean(false))),
+                },
+                ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.values,
+            values(Value::Text("c.md".into()), Value::Boolean(true))
+        );
+        assert_eq!(
+            service
+                .settings_section_values("tuned", "main", None)
+                .await
+                .unwrap(),
+            merged
+        );
 
         // Revision 2 turns `loud` into a number and adds a field: the saved
         // path stands, the rest read their new defaults — after a reload too.
@@ -1494,7 +1528,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read.revision, 2);
-        assert_eq!(read.values["path"], Value::Text("b.md".into()));
+        assert_eq!(read.values["path"], Value::Text("c.md".into()));
         assert_eq!(read.values["loud"], Value::Integer(2));
         assert_eq!(read.values["title"], Value::Text("Notes".into()));
         let target = reloaded.reply_control("tuned", "none", 2, None);
@@ -1762,6 +1796,7 @@ mod tests {
                     &swage_config::ResolvedConfig::default(),
                     &Default::default(),
                     swage_protocol::client::plugin::SavePluginSettingsSection {
+                        baseline: None,
                         revision: 1,
                         values: swage_protocol::client::plugin::PluginSettingsEdit::Set(
                             BTreeMap::new()

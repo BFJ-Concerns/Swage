@@ -10248,6 +10248,17 @@
         "additionalProperties": false,
         "description": "Change the addressed section's values against the named revision.",
         "properties": {
+          "baseline": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PluginSettingsSectionValues"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reading the form edited. Unchanged fields follow the current section."
+          },
           "revision": {
             "format": "uint32",
             "minimum": 0,
@@ -16529,6 +16540,16 @@
           },
           "tags": {
             "description": "Replace the topic's tags — the labels whose entries in the surface\nlibrary are listed first for the topic's sessions. Absent leaves them\nas they are; an empty list clears them.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tags_baseline": {
+            "description": "When supplied with tags, apply only additions and removals since this reading.",
             "items": {
               "type": "string"
             },

@@ -123,6 +123,9 @@
     error = null;
     saved = false;
     const submitted = edits;
+    const sent = { ...values };
+    const baseline = { revision, values: storedValues, overridden };
+    const target = [plugin, section.name, catalogueKey];
     // A read still in flight predates this save and must not replace its
     // answer; one started while it runs may be answered on either side of it.
     // Either is read again once the save settles, so the form ends on the
@@ -132,8 +135,9 @@
     let reread = overtaken;
     try {
       const stored = await savePluginSettingsSection(
-        plugin, section.name, { revision, values: inherit ? null : values }, catalogueKey,
+        plugin, section.name, { revision, baseline, values: inherit ? null : sent }, catalogueKey,
       );
+      if (target[0] !== plugin || target[1] !== section.name || target[2] !== catalogueKey) return;
       reread = loadGeneration !== generation;
       loadError = null;
       revision = stored.revision;
@@ -143,6 +147,8 @@
       if (edits === submitted) {
         draft = null;
         saved = true;
+      } else {
+        draft = Object.fromEntries(Object.entries(draft ?? {}).filter(([key, value]) => sent[key] !== value));
       }
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not save plugin settings.";

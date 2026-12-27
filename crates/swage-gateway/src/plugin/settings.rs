@@ -261,7 +261,7 @@ impl PluginService {
         caller: ConfigChangeCaller<'_>,
     ) -> Result<PluginSettingsSectionValues, PluginServiceError> {
         let _saving = self.install_lock.lock().await;
-        let values = match request.values {
+        let mut values = match request.values {
             PluginSettingsEdit::Set(values) => Some(values),
             PluginSettingsEdit::Inherit(()) => None,
         };
@@ -280,6 +280,26 @@ impl PluginService {
             let declared = section(active, section_name)?;
             let target = target(declared, key.map(|key| (key, &config.models)))?;
             let current = read_values(plugin, active, declared, target);
+            if let Some(baseline) = &request.baseline {
+                if baseline.revision != current.revision
+                    || (baseline.overridden == Some(true) && current.overridden != Some(true))
+                    || (values.is_none() && baseline != &current)
+                {
+                    return Err(PluginServiceError::Stale(
+                        "These plugin settings changed elsewhere. Reload them before saving."
+                            .into(),
+                    ));
+                }
+                if let Some(values) = &mut values {
+                    for (name, value) in values.iter_mut() {
+                        if baseline.values.get(name) == Some(value)
+                            && let Some(latest) = current.values.get(name)
+                        {
+                            value.clone_from(latest);
+                        }
+                    }
+                }
+            }
             let prior_origin = match current.overridden {
                 Some(true) => "override",
                 Some(false) => "defaults",

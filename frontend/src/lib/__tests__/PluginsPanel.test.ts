@@ -657,6 +657,7 @@ describe("PluginsPanel", () => {
     const saved = requests.find((request) => request.init?.method === "PUT");
     expect(JSON.parse(String(saved?.init?.body))).toEqual({
       revision: 2,
+      baseline: { revision: 2, values: { destination: "kept.md", heading: false, limit: 10 } },
       values: { destination: "journal.md", heading: true, limit: 25 },
     });
 
@@ -739,8 +740,9 @@ describe("PluginsPanel", () => {
     const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
     const field = () => form()?.querySelector<HTMLInputElement>('[role="combobox"]');
     const save = async (key: string) => {
+      const baseline = { revision: 1, values };
       form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, values: { writer: key, note: "keep" } }));
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, baseline, values: { writer: key, note: "keep" } }));
       await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
     };
     await vi.waitFor(() => expect(field()).toBeInstanceOf(HTMLInputElement));
@@ -891,7 +893,7 @@ describe("PluginsPanel", () => {
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
-      expect.objectContaining({ method: "PUT", body: '{"revision":1,"values":null}' }));
+      expect.objectContaining({ method: "PUT", body: '{"revision":1,"baseline":{"revision":1,"values":{"mode":"thorough"},"overridden":true},"values":null}' }));
 
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
