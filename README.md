@@ -98,24 +98,12 @@ recipes run this step automatically. The manifest pins an archive only for
 `x86_64-unknown-linux-gnu`. To try compiling V8 for another target, see
 [Building V8 from source](docs/interfaces-and-tooling.md#building-v8-from-source).
 
-The `PATH` change applies to this terminal only. In each new terminal,
-repeat the `export PATH` command from the repository root. Examples using
+The `PATH` change applies to this terminal only. In each new terminal, repeat
+the `export PATH` command from the repository root. Examples using
 `./target/debug/swage` also assume the repository root. To keep a release
-build with the web UI in it in `~/.local/bin`, run `just install`; see
-[Install a build](docs/interfaces-and-tooling.md#install-a-build).
-
-Testing the source build needs the [just command runner](https://just.systems/)
-and, for the default Rust runner, [cargo-nextest](https://nexte.st/docs/installation/).
-From the repository root, run:
-
-```bash
-just test
-# or, without cargo-nextest:
-SWAGE_TEST_RUNNER=cargo just test
-```
-
-See [Build and test commands](docs/interfaces-and-tooling.md#build-and-test-commands)
-for the desktop and browser prerequisites.
+build with the web UI in it in `~/.local/bin`, run `just install`, which needs
+the [just command runner](https://just.systems/); see [Install a
+build](docs/interfaces-and-tooling.md#install-a-build).
 
 Start the gateway; it can run before a provider is configured. To try
 Swage without touching a real installation, start it with `SWAGE_HOME`
@@ -139,9 +127,9 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    offers an OpenAI-style API. Swage finds out which of OpenAI's APIs each
    model answers. For an OpenAI-family proxy, fill in its **Base URL**,
    including its API prefix such as `/v1`; other protocols use different paths
-   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)).
-   For **OpenAI compatible**, enter a provider name and URL, then choose
-   **Connect** to open its fields.
+   (see [Provider setup](docs/interfaces-and-tooling.md#provider-setup)). For
+   **OpenAI compatible**, enter a provider name and URL, then choose **Add
+   this provider** to open its fields.
 2. The provider you added is open, with its **Base URL** first and its
    **API key** below. Paste the provider key into **API key** and wait for
    the saved notice: the field then says the key is stored, under a name
