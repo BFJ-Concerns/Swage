@@ -2803,9 +2803,95 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
   });
 
+  function offerSavedKey() {
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+  }
+
+  it("holds a pasted key through an unrelated save until the address is valid", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url, "next.example");
+    type(key, "replacement");
+    await flushUi();
+    expect(document.body.textContent).toContain("until you correct the Base URL");
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    await flushUi();
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://Proxy.Example/v1", api_key_env: "PROXY_KEY", api: "responses",
+    });
+    expect(JSON.stringify(save.mock.calls)).not.toContain("replacement");
+    expect(key.value).toBe("replacement");
+    expect(saveState()).toBe("Changes not saved yet");
+    save.mockClear();
+    type(url, "https://next.example");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://next.example", api_key: "replacement", api_key_env: null,
+    });
+  });
+
+  it.each(["refresh", "conflict", "in flight"])("asks before applying a key to an address received by %s", async (mode) => {
+    const { ApiError } = await import("../api/error");
+    const original = configuredProvider("environment");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const changed = configuredProvider("environment");
+    changed.providers.proxy.base_url = "https://next.example";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    const save = vi.mocked(settingsApi.saveSettings);
+    let release!: (response: SettingsResponse) => void;
+    if (mode === "in flight") {
+      save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+      await waitForSaveCall();
+      changed.providers.proxy.api = "responses";
+    }
+    if (mode === "conflict") {
+      save.mockRejectedValueOnce(new ApiError(409, "conflict", "Address changed"));
+      type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "made-up");
+      await waitForSaveCall();
+      expect(save.mock.calls[0][0].providers.proxy.base_url).toBe(original.providers.proxy.base_url);
+    } else {
+      choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+      if (mode === "refresh") revision.set(1);
+      else release(changed);
+    }
+    await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+    expect(document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!.value).toBe("https://next.example");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(save).toHaveBeenCalledTimes(mode === "refresh" ? 0 : 1);
+    save.mockClear();
+    if (mode === "in flight") {
+      buttonNamed("Keep current key").click();
+      await flushUi();
+      expect(saveState()).toBe("All changes saved");
+      expect(document.body.textContent).toContain("PROXY_KEY");
+      return;
+    }
+    buttonNamed("Apply key change to this address").click();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://next.example", api_key_env: null,
+      ...(mode === "refresh" ? { api_key_secret_ref: "secret:chosen" } : { api_key: "made-up" }),
+    });
+  });
+
   it("uses another saved key by reference without putting its value in the key's field", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    offerSavedKey();
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     await openProvider();
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]');

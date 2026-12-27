@@ -52,10 +52,12 @@
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
     onrefresh: (id: string) => void;
+    savedAddress?: string | null;
+    reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedAddress, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -169,6 +171,10 @@
         : selectedSecret?.backend_kind === "env" ? "Key from the environment"
         : selectedSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
       : provider.api_key_env ? "Key from the environment" : "No key");
+  const keyStatus = $derived.by(() => {
+    if (!provider.api_key && !reviewKey) return credentialSource;
+    return isPersisting && !baseUrlError && !reviewKey ? "Saving the key…" : "Key not saved yet";
+  });
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
     if (provider.api_key) return "The key you entered is stored on this machine once it is saved, and is never shown again.";
@@ -333,8 +339,20 @@
                 placeholder={hasKeyChoice ? "Paste a new key" : "Paste the key"}
                 autocomplete="off"
               />
-              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !provider.api_key}>{provider.api_key ? isPersisting ? "Saving the key…" : "Key not saved yet" : credentialSource}</span>
+              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !provider.api_key}>{keyStatus}</span>
             </div>
+            {#if baseUrlError}
+              <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
+            {/if}
+            {#if reviewKey}
+              <p class="setting-error" role="alert">The provider’s address changed elsewhere.
+                {#if (savedAddress ?? "") !== baseUrlText}The saved address is {savedAddress || "the provider’s own address"}.{/if}
+                Check the Base URL before saving your key change.</p>
+              <div class="key-choices">
+                <button type="button" class="btn small" disabled={!!baseUrlError} onclick={() => reviewKey?.(true)}>Apply key change to this address</button>
+                <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>
+              </div>
+            {/if}
             {#if keyRefused}
               <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}

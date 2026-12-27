@@ -834,6 +834,19 @@ fn unserved_new_default_efforts(
         .collect()
 }
 
+// A newly selected reference needs the same destination checks as a paste,
+// even though it writes nothing to the credential store.
+fn supplies_provider_key(
+    edited: &SaveProviderSettings,
+    previous_reference: Option<&str>,
+    previous_env: Option<&str>,
+) -> bool {
+    edited.api_key.as_deref().is_some_and(|key| !key.is_empty())
+        || (edited.api_key_secret_ref.is_some()
+            && edited.api_key_secret_ref.as_deref() != previous_reference)
+        || (edited.api_key_env.is_some() && edited.api_key_env.as_deref() != previous_env)
+}
+
 /// Save the install's settings. A catalogue baseline lets a page apply its
 /// provider, model and default edits over the configuration under the write
 /// lock, and a runtime baseline does the same for the settings of each
@@ -873,6 +886,25 @@ pub async fn save_settings(
                 // So is the Light work model.
                 if request.light_model.is_none() || request.light_model == baseline.light_model {
                     request.light_model.clone_from(&document.light_model);
+                }
+                // The key and its destination are a single choice. Check the
+                // page's reading under the write lock, before the field merge
+                // can pair a pasted or selected key with another address.
+                for (id, edited) in &request.providers {
+                    let (Some(before), Some(live)) =
+                        (baseline.providers.get(id), document.providers.get(id))
+                    else {
+                        continue;
+                    };
+                    if supplies_provider_key(edited, before.api_key_secret_ref.as_deref(), before.api_key_env.as_deref())
+                        && (live.base_url != before.base_url
+                            || live.adapter != before.adapter
+                            || json!(live.protocol) != json!(before.protocol))
+                    {
+                        return Err(ApiError::conflict(format!(
+                            "The address for provider '{id}' changed elsewhere. Check its Base URL before saving the key."
+                        )));
+                    }
                 }
                 request.providers = apply_catalogue_edits(
                     "Provider",
@@ -2075,7 +2107,15 @@ pub(super) async fn change_catalogue_on_publish(
         &prior_file,
         &path,
     ));
-    for (id, _) in &credentials {
+    for (id, edited) in &requested_providers {
+        let previous = previous_config.providers.entries.get(id);
+        if !supplies_provider_key(
+            edited,
+            previous.and_then(|old| old.api_key_secret_ref.as_deref()),
+            previous.and_then(|old| old.api_key_env.as_deref()),
+        ) {
+            continue;
+        }
         if !written
             .providers
             .entries
@@ -4768,6 +4808,72 @@ mod tests {
         let written: toml::Table =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(written["models"].get("light").is_none(), "{written:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_key_edits_off_an_address_changed_elsewhere() {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, "");
+        let mut initial = succession_settings_request(None);
+        initial.models.clear();
+        initial.default_model.clear();
+        let initial = save_settings(&state, initial).await.unwrap();
+        assert_eq!(initial.default_provider, "local");
+
+        let mut stale = saved_document(&initial);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            light_model: None,
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            default_model_automatic: false,
+            models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
+        });
+        let mut moved = saved_document(&initial);
+        moved.providers.get_mut("local").unwrap().base_url = Some("https://other.example".into());
+        let moved = save_settings(&state, moved).await.unwrap();
+        let path = global_config_path(home.path());
+        let file = std::fs::read(&path).unwrap();
+
+        let mut pasted = stale.clone();
+        pasted.providers.get_mut("local").unwrap().api_key = Some("made-up".into());
+        let mut selected = stale.clone();
+        selected
+            .providers
+            .get_mut("local")
+            .unwrap()
+            .api_key_secret_ref =
+            Some("secret://managed/00000000-0000-4000-8000-000000000001".into());
+        for change in [pasted, selected] {
+            let error = save_settings(&state, change).await.unwrap_err();
+            assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+            assert!(error.message().contains("changed elsewhere"), "{error:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+        }
+        // An unrelated edit still merges onto the new address.
+        stale.providers.get_mut("local").unwrap().display_name = Some("Local".into());
+        let saved = save_settings(&state, stale).await.unwrap();
+        assert_eq!(
+            saved.providers["local"].base_url,
+            moved.providers["local"].base_url
+        );
+        assert!(!saved.providers["local"].has_credential);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_key_edits_off_an_address_changed_on_disk() {
+        let home = SwageHomeGuard::new();
+        let config = "[providers]\ndefault = 'local'\n[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://first.example'\n";
+        let state = state_from_file(&home, config);
+        let mut request = saved_document(&load_settings(&state).await.unwrap());
+        request.providers.get_mut("local").unwrap().api_key_env = Some("OTHER_KEY".into());
+        let path = global_config_path(home.path());
+        let edited = config.replace("first.example", "second.example");
+        std::fs::write(&path, &edited).unwrap();
+        let error = save_settings(&state, request).await.unwrap_err();
+        assert!(error.message().contains("config.toml differs"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
     }
 
     #[tokio::test(flavor = "multi_thread")]
