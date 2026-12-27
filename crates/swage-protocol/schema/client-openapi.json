@@ -4708,6 +4708,11 @@
             "type": "string"
           },
           {
+            "const": "provider_key_unavailable",
+            "description": "A configured key could not be read locally. No request left.",
+            "type": "string"
+          },
+          {
             "const": "sign_in_unsupported",
             "description": "The selected provider offers no sign-in flow of the requested kind.",
             "type": "string"
@@ -6309,6 +6314,16 @@
             "description": "The recorded message number within its thread.",
             "format": "int32",
             "type": "integer"
+          },
+          "provider_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "role": {
             "type": "string"
@@ -8747,6 +8762,28 @@
           "block_type",
           "count",
           "bytes"
+        ],
+        "type": "object"
+      },
+      "ProviderFailure": {
+        "description": "The cause to show in the conversation and the route to open in\nSettings. The full diagnostic remains in the failure message.",
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model",
+          "cause"
         ],
         "type": "object"
       },
@@ -13167,6 +13204,16 @@
               },
               "message": {
                 "type": "string"
+              },
+              "provider_failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProviderFailure"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "turn_id": {
                 "format": "uuid",

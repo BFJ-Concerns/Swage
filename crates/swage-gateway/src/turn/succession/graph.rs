@@ -69,7 +69,7 @@ pub(in crate::turn) async fn apply_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, String> {
+) -> Result<SuccessionOutcome, swage_agent::AgentError> {
     // The session provider and each diagnosis stage may need a check
     // before it can serve a call. Include resolution in the turn.
     Box::pin(COMPLETION_ATTRIBUTION.scope(
@@ -87,7 +87,7 @@ async fn attributed_succession(
     elements: Vec<Box<dyn ContextElement>>,
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
-) -> Result<SuccessionOutcome, String> {
+) -> Result<SuccessionOutcome, swage_agent::AgentError> {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return Ok(SuccessionOutcome {
             output,
@@ -351,7 +351,10 @@ impl CompactionSummariser for SummaryVisit {
             .and_then(StepFailurePolicy::stopped)
     }
 
-    async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
+    async fn summarise(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<SummaryAnswer, swage_core::ProviderError> {
         let mut calls = Vec::new();
         let summary = COMPLETION_ATTRIBUTION
             .scope(
@@ -361,9 +364,12 @@ impl CompactionSummariser for SummaryVisit {
                 },
                 self.run(request, &mut calls),
             )
-            .await
-            .map_err(|error| error.to_string());
-        SummaryAnswer { summary, calls }
+            .await;
+        let summary = match summary {
+            Err(SuccessionError::Provider(error)) if error.is_key_failure() => return Err(error),
+            result => result.map_err(|error| error.to_string()),
+        };
+        Ok(SummaryAnswer { summary, calls })
     }
 }
 

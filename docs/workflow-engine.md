@@ -147,9 +147,10 @@ arguments the workflow's opening comment lists, usually `models`. A workflow
 that checks one reader's work with another says in its result which model
 and family answered each side's calls, and how many of those calls answered:
 name models of two families to have the check cross families. Its
-`cross_family` is `true` only where both sides' work came back, from models
-of known families that differ, so a reader whose calls all failed, or whose
-model another family's stood in for, does not make it true. `grounding`
+`cross_family` is `true` only where both sides' work came back for each piece
+they were both given, from models of known families that differ. A piece only
+one reader answered for, or one where another family's model stood in, does
+not make it true. `grounding`
 clears a candidate to shed only where the models that answered as its finder
 and its verifier were of different families.
 
@@ -846,7 +847,7 @@ as cancelled, and any other is replayed from its journal. A composed child
 whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
-To cancel a run, use **Cancel the run** on its row under *Running* on the
+To cancel a run, use **Cancel run** on its row under *Running* on the
 **Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. What
 the request returns depends on the run:
 

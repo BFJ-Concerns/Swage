@@ -2594,7 +2594,7 @@ left) and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
-completion can carry a session ID with no turn ID. **What it returned**
+completion can carry a session ID with no turn ID. **Output**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
@@ -2652,8 +2652,9 @@ are still kept.
 ### A schedule whose agent is gone
 
 `refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
-run begins and again after its gate. Where no agent has that id, the run fails
-before a session opens, with an `error_message` that names the agent and what to
+run begins and again after its gate. Where no agent has that id, or the
+schedule ran as a topic's own agent that was deleted while a global one has the
+same id (`requires_topic_agent`), the run fails before a session opens, with an `error_message` that names the agent and what to
 do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
 Creating a schedule for an agent that does not exist answers `validation_error`.
 `Schedule.agent_missing` says so on a list, including for a finished one-off
@@ -2741,7 +2742,7 @@ The inspector panel displays:
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
-| Declared omissions | `declared_omissions` is non-empty | Element and reason |
+| Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -2885,9 +2886,10 @@ closed.
   `request_recorded` frame names its `client_id`, sent as soon as storage
   holds the message and its attachments on an admitted turn, once a turn
   followed continuously from the live queue drain replies to it, or once
-  the record shows it on a turn that has ended. After a reconnect, an
-  answer can cover just the other inputs in the batch, so the page checks
-  each held message by client id. A turn that ends in any way
+  the record shows it on a turn that has ended. A branch copy carries
+  the client id without the turn and cannot confirm delivery. After a
+  reconnect, an answer can cover just the other inputs in the batch, so
+  the page checks each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
@@ -2898,16 +2900,19 @@ closed.
   its attachments because a plugin may still refuse it: `message_refused`
   gives it back, and so does an idle record that lacks it where nobody was
   connected to be told. `retry_of` is preserved across refusals and
-  resends. `page` names the open page that sent it. Another page takes it up
-  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  resends. `page` names the open page responsible for a socket write.
+  Every page checks queued and refused messages against the record.
+  A write still on its way passes to another page once the sender is
+  gone, which `frontend/src/lib/open-pages.ts` tells by
   the browser's locks, or by asking over a `BroadcastChannel` where the page
   is served over plain HTTP and has none. Silence may mean the page is
   frozen. Both waiting and written messages from a silent page are checked
   against the record and shown as uncertain if absent. A message is not
-  called missing while the record names it in `arriving`, or its `view` is
-  still the page that sent it. In either case, or when a running turn
-  prevents a decision about a missing message, the record is read again
-  after two seconds, as it is if the read fails. Notices are tracked per
+  called missing while the record names it in `arriving`, or while a
+  frame may still be on its way from the page named by `view`. In either
+  case, or when a running turn prevents a decision about a missing
+  message, the record is read again after two seconds, as it is if the
+  read fails. Notices are tracked per
   message and thread. On load, startup verifies kept sends per conversation
   in the background so one slow read never blocks the page. Each is looked
   for by `client_id` in its thread's record before it can be offered back.
@@ -3098,10 +3103,11 @@ key, else the first offered key in sort order. A save that names another
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
 a saved provider's section is opened in Settings (a closed one is not
-asked), on **Read listing**, and
+asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
-(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read, and 502 `provider_refused_key` where its
+(`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
+where the configured key could not be read locally, 502 `provider_error`
+where the provider cannot be read, and 502 `provider_refused_key` where its
 endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
 reason or an `INVALID_ARGUMENT` whose message names the API key, or its
 adapter reported an authentication failure; an `openrouter` provider with a
@@ -3240,7 +3246,8 @@ the shared one. **Use another saved
 key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
 with `provider_refused_key` is said at the key field (**Key refused**) while
 the provider has a key, and beside the models as a key not yet entered
-while it has none.
+while it has none. A local failure to read the configured key
+(`provider_key_unavailable`) appears at the key field as **Key unavailable**.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -3273,7 +3280,7 @@ respectively). The **OpenAI** kind defaults to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
-cannot answer chat; **Read listing** reads it
+cannot answer chat; **Refresh models** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row opens with a switch (`role="switch"`,
 no visible label, accessible name `Offer <key>`) that withholds the model
@@ -4630,6 +4637,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
@@ -5088,7 +5096,11 @@ one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required
-step failed. `step_failure_notices` carries reasons
+step failed. For a key or connection failure or a call stopped by a
+wrapper, the live `turn_failed` event and that message also carry
+`provider_failure`. Its `cause`, `model` and optional `provider_id` give
+the heading and link to provider settings independently of the full
+diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
@@ -7459,7 +7471,7 @@ replaying its journal. A run whose engine cannot be prepared returns to
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails
-on a write tries again on the next.
+on a read or a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -7504,7 +7516,11 @@ selected action with its zero-based finding index and any note. It displays
 the dispositions from the answer beside the original findings. The page
 counts the question answered once a subsequent `await_event` entry records
 a `decision.answer` with that nonce, an offered verdict and, if present,
-a string note. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
+a string note. An optional field given as null is one left out, here and in
+the shipped pipelines. `ANSWERED_QUESTION` in the store's `workflow.rs` holds
+the same rule for the standing endpoint and `workflow_run_status`, whose
+`latest_decision_seq` names only an unanswered question. The question's event
+stays readable until the script retires it, with `answered` beside it. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
 (`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
 open holds and unanswered script decisions without loading worker bodies.
 A run started by `workflow_run` records its starting turn. The thread's
@@ -7512,8 +7528,13 @@ detached result delivery reports a run left going on cancellation.
 A run that ends after the tool returned a progress update gets an ending
 notice even if the starting turn was still in progress. A matching terminal
 result recorded on that turn suppresses the duplicate unless the turn was
-cancelled or interrupted. Each notice carries `workflow_run_id` and serves
-as its own delivery receipt.
+cancelled or interrupted. A run given an `interrupted_without_resume` account
+has ended for this purpose, though its stored state stays `interrupted`. Each
+notice carries `workflow_run_id` and serves as its own delivery receipt. A
+notice that arrives while a turn holds the thread waits for it, and is
+delivered as the turn is handed on (`deliver_as_turn_lets_go`) whether or not
+the turn ever opened. One that could not be written is tried again by the
+wake loop.
 
 ### Awaiting events
 

@@ -1549,6 +1549,11 @@ mod tests {
         assert!(!provider.sends_requests(&request()));
         let refused = provider.complete(request()).await.unwrap_err();
         server.abort();
+        assert!(
+            matches!(refused, ProviderError::KeyUnavailable { .. }),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("refused"));
         assert!(refused.to_string().contains("cannot be read"), "{refused}");
         assert!(seen.lock().unwrap().is_empty());
     }

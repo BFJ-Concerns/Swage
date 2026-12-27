@@ -451,10 +451,17 @@ async fn drain_claimed(
             }
         }
     };
-    let turn = drained.turn;
+    let batch = Box::new(drained);
+    let turn = batch.turn.clone();
+    let attended = batch.attended;
+    let request_origin = batch
+        .messages
+        .first()
+        .map(|message| message.origin)
+        .unwrap_or(MessageOrigin::User);
     let thread_id = turn.thread_id;
     let turn_id = turn.id;
-    let request = drained.inputs.first();
+    let request = batch.inputs.first();
     let requested_model = request.and_then(|input| input.requested_model.clone());
     let turn_options = request.and_then(|input| input.turn_options.clone());
     let (output_schema, compaction_focus, retry_of) = match turn_options {
@@ -468,102 +475,53 @@ async fn drain_claimed(
 
     let mut owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
     let settlement = owner.observe_settlement();
-    let result = async {
-        // A schedule's queued brief brings the work behind its firing to the
-        // turn that runs it.
-        for run_id in &drained.schedule_run_ids {
-            if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
-                crate::work_behind::keep(
-                    state,
-                    Some(session_id),
-                    crate::work_behind::TURN,
-                    turn_id,
-                    &behind,
-                )
-                .await?;
-            }
-        }
-        for input in &drained.inputs {
-            if input.origin != MessageOrigin::Delegation {
-                continue;
-            }
-            let behind =
-                crate::work_behind::of_continued_turn(state, thread_id, input.created_at).await?;
-            crate::work_behind::keep(
-                state,
-                Some(session_id),
-                crate::work_behind::TURN,
-                turn_id,
-                &behind,
-            )
-            .await?;
-        }
-        // Each recorded row replaces the queued input it came from, before
-        // the turn opens on the views.
-        for (recorded, input) in drained.messages.iter().zip(&drained.inputs) {
-            state
-                .send_to_session(
-                    session_id,
-                    &ServerEvent::QueuedMessageSent {
-                        session_id,
-                        queued_id: input.id,
-                        message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
-                    },
-                )
-                .await;
-        }
-        // The recorded rows hold the attachments the turn's history is
-        // rebuilt from, and the turn admits each row's against its provider.
-        let input = TurnInput {
-            client_id: None,
-            retry_of,
-            instructions: None,
-            text: turn.user_input.clone().unwrap_or_default(),
-            attachments: Vec::new(),
-            origin: drained
-                .messages
-                .first()
-                .map(|message| message.origin)
-                .unwrap_or(MessageOrigin::User),
-            reply_request: None,
-            step_failure_plan: None,
-            held_turn_end: None,
-            model_choice: None,
-            model_from: crate::turn::ModelFrom::Session,
-            // Each admitted row's own skills are read from its account.
-            skill_names: Vec::new(),
-        };
-        Box::pin(crate::turn::process_turn_with_composition_and_focus(
-            state,
-            session_id,
-            Some(thread_id),
-            input,
-            None,
-            output_schema,
-            None,
-            None,
-            crate::turn::TurnAuthority::Drained {
-                owner,
-                queued_ids: drained.inputs.iter().map(|input| input.id).collect(),
-            },
-            // Person-facing inputs make the whole batch attended; a batch of
-            // channel and schedule inputs keeps their unattended execution.
-            if drained.attended {
-                TurnAttendance::Attended
-            } else {
-                TurnAttendance::Unattended
-            },
-            Default::default(),
-            None,
-            compaction_focus,
-            requested_model,
-            None,
-            None,
-            None,
-            true,
-        ))
-        .await
-    }
+    // The store has taken the inputs, so nothing may fail between here and the
+    // coordinator, which settles a turn that cannot start. What a queued turn
+    // needs set up first is done there (`keep_origins`).
+    //
+    // The recorded rows hold the attachments the turn's history is
+    // rebuilt from, and the turn admits each row's against its provider.
+    let input = TurnInput {
+        client_id: None,
+        retry_of,
+        instructions: None,
+        text: turn.user_input.clone().unwrap_or_default(),
+        attachments: Vec::new(),
+        origin: request_origin,
+        reply_request: None,
+        step_failure_plan: None,
+        held_turn_end: None,
+        model_choice: None,
+        model_from: crate::turn::ModelFrom::Session,
+        // Each admitted row's own skills are read from its account.
+        skill_names: Vec::new(),
+    };
+    let result = Box::pin(crate::turn::process_turn_with_composition_and_focus(
+        state,
+        session_id,
+        Some(thread_id),
+        input,
+        None,
+        output_schema,
+        None,
+        None,
+        crate::turn::TurnAuthority::Drained { owner, batch },
+        // Person-facing inputs make the whole batch attended; a batch of
+        // channel and schedule inputs keeps their unattended execution.
+        if attended {
+            TurnAttendance::Attended
+        } else {
+            TurnAttendance::Unattended
+        },
+        Default::default(),
+        None,
+        compaction_focus,
+        requested_model,
+        None,
+        None,
+        None,
+        true,
+    ))
     .await;
     // The coordinator can return while hand-off retries a failed ending.
     // Keep schedule accounting and channel delivery behind that hand-off.
@@ -686,6 +644,67 @@ async fn drain_claimed(
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// Tell the session's views that each recorded row has replaced the queued
+/// input it came from. Said before the turn opens on them.
+pub(crate) async fn announce_taken(
+    state: &AppState,
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<(), GatewayError> {
+    for (recorded, input) in batch.messages.iter().zip(&batch.inputs) {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::QueuedMessageSent {
+                    session_id,
+                    queued_id: input.id,
+                    message: message_view(recorded.clone(), pending_turn_state(), Vec::new())?,
+                },
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Keep with the queued turn what each of its inputs came from, before the
+/// turn is admitted under it: the work behind a schedule's firing and that
+/// behind a message another agent sent.
+pub(crate) async fn keep_origins(
+    state: &AppState,
+    session_id: Uuid,
+    batch: &swage_storage::DrainedTurnQueue,
+) -> Result<(), GatewayError> {
+    let keep = async |behind: &crate::work_behind::Behind| {
+        crate::work_behind::keep(
+            state,
+            Some(session_id),
+            crate::work_behind::TURN,
+            batch.turn.id,
+            behind,
+        )
+        .await
+    };
+    for run_id in &batch.schedule_run_ids {
+        if let Some(behind) = crate::work_behind::kept(state, "schedule_run", *run_id).await? {
+            keep(&behind).await?;
+        }
+    }
+    for input in &batch.inputs {
+        if input.origin == MessageOrigin::Delegation {
+            keep(
+                &crate::work_behind::of_continued_turn(
+                    state,
+                    batch.turn.thread_id,
+                    input.created_at,
+                )
+                .await?,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// After a restart: every session with a queue and no live turn runs its
@@ -2175,6 +2194,176 @@ mod tests {
             }
         }
         assert_eq!(order, ["drained", "first_failed", "drained", "completed"]);
+    }
+
+    /// Records of whose work a queued input came from are written once the
+    /// store has taken the input and opened its turn. One that cannot be
+    /// written ends that turn as any refused at admission, so the person sees
+    /// what did not run and the next message does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_turn_whose_origin_cannot_be_kept_ends_and_the_next_message_runs() {
+        use swage_storage::{MessageStore, ScheduleStore, TurnQueueStore, TurnStore};
+        for scheduled in [true, false] {
+            let (mut state, _) = make_state_with_session(reply("next answered")).await;
+            let root = tempfile::tempdir().unwrap();
+            let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+            let topic = swage_storage::store::TopicStore::general_scope(storage.as_ref())
+                .await
+                .unwrap();
+            state.storage = storage.clone();
+            state.topic_store = storage.clone();
+            state.config_root = root.path().to_path_buf();
+            let session_id = swage_storage::store::SessionStore::create_session(
+                storage.as_ref(),
+                swage_storage::fixtures::new_session(topic.id),
+            )
+            .await
+            .unwrap()
+            .id;
+            let thread = swage_storage::store::ThreadStore::create(
+                storage.as_ref(),
+                swage_storage::model::NewThread {
+                    session_id,
+                    agent_id: "gateway".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let work = crate::work_behind::Behind::of_one(session_id);
+            let earlier = crate::automated_turn::create_placeholder_turn(
+                &state, session_id, "gateway", "earlier",
+            )
+            .await
+            .unwrap();
+            crate::work_behind::keep(
+                &state,
+                Some(session_id),
+                crate::work_behind::TURN,
+                earlier,
+                &work,
+            )
+            .await
+            .unwrap();
+            state
+                .occupy_session(session_id, CancellationToken::new())
+                .await;
+            let run_id = if scheduled {
+                use swage_protocol::client::schedule::{
+                    CreateScheduleRequest, ScheduleCreator, ScheduleSpec, SessionPolicy,
+                };
+                let schedule = crate::schedule::create_schedule(
+                    &state,
+                    CreateScheduleRequest {
+                        message: "first".into(),
+                        spec: ScheduleSpec::Interval {
+                            every: "every 5 hours".into(),
+                        },
+                        session: SessionPolicy::Continuation { session_id },
+                        routing: None,
+                        gate: None,
+                        script: None,
+                    },
+                    ScheduleCreator::User,
+                )
+                .await
+                .unwrap();
+                crate::schedule::trigger_schedule(&state, schedule.id)
+                    .await
+                    .unwrap();
+                let run_id = storage.list_queued_turn_inputs(session_id).await.unwrap()[0]
+                    .schedule_run_id
+                    .unwrap();
+                crate::work_behind::keep(&state, Some(session_id), "schedule_run", run_id, &work)
+                    .await
+                    .unwrap();
+                Some(run_id)
+            } else {
+                queue_input(
+                    &state,
+                    session_id,
+                    thread.id,
+                    TurnInput::text("first").with_origin(MessageOrigin::Delegation),
+                    None,
+                )
+                .await
+                .unwrap();
+                None
+            };
+            state
+                .storage
+                .update_turn_state(earlier, TurnState::Failed)
+                .await
+                .unwrap();
+            state.vacate_session(session_id).await;
+            let (listener, mut events) = mpsc::unbounded_channel();
+            state.listen_to_session(session_id, listener).await;
+            storage
+                .with_conn(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER no_room BEFORE INSERT ON audit_events
+                         WHEN NEW.event_kind = 'work_behind'
+                         BEGIN SELECT RAISE(ABORT, 'no room for the record'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+
+            let error = drain_queue(&state, session_id)
+                .await
+                .expect_err("the origin could not be kept")
+                .to_string();
+            assert!(error.contains("no room for the record"), "{error}");
+
+            let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+            let failed = turns.last().unwrap();
+            assert_eq!(failed.state, TurnState::Failed, "scheduled: {scheduled}");
+            assert!(
+                failed
+                    .failure_message
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("no room for the record"))
+            );
+            let shown = storage.list_messages_by_thread(thread.id).await.unwrap();
+            assert!(
+                shown
+                    .iter()
+                    .any(|message| message.turn_id == Some(failed.id)
+                        && message.content.contains("first")),
+                "the conversation keeps what did not run"
+            );
+            if let Some(run_id) = run_id {
+                assert_eq!(
+                    storage
+                        .get_schedule_run(run_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state,
+                    swage_protocol::client::schedule::ScheduleRunState::Failed
+                );
+            }
+            let mut told = false;
+            while let Ok(event) = events.try_recv() {
+                told |= matches!(event, ServerEvent::TurnFailed { turn_id, .. } if turn_id == failed.id);
+            }
+            assert!(told, "an open view hears that the turn failed");
+            assert!(!state.session_is_occupied(session_id).await);
+
+            storage
+                .with_conn(|conn| conn.execute_batch("DROP TRIGGER no_room"))
+                .await
+                .unwrap();
+            queue_input(&state, session_id, thread.id, TurnInput::text("next"), None)
+                .await
+                .unwrap();
+            let next = completed_turn_on(&state, thread.id).await;
+            assert_eq!(next.user_input.as_deref(), Some("next"));
+            assert_eq!(
+                storage.list_turns_by_thread(thread.id).await.unwrap().len(),
+                turns.len() + 1,
+                "the turn that failed is not run again"
+            );
+        }
     }
 
     /// A person's turn that fails tells the views so while the session is

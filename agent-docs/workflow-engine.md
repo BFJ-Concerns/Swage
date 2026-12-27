@@ -829,7 +829,7 @@ replaying its journal. A run whose engine cannot be prepared returns to
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails
-on a write tries again on the next.
+on a read or a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -874,7 +874,11 @@ selected action with its zero-based finding index and any note. It displays
 the dispositions from the answer beside the original findings. The page
 counts the question answered once a subsequent `await_event` entry records
 a `decision.answer` with that nonce, an offered verdict and, if present,
-a string note. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
+a string note. An optional field given as null is one left out, here and in
+the shipped pipelines. `ANSWERED_QUESTION` in the store's `workflow.rs` holds
+the same rule for the standing endpoint and `workflow_run_status`, whose
+`latest_decision_seq` names only an unanswered question. The question's event
+stays readable until the script retires it, with `answered` beside it. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
 (`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
 open holds and unanswered script decisions without loading worker bodies.
 A run started by `workflow_run` records its starting turn. The thread's
@@ -882,8 +886,13 @@ detached result delivery reports a run left going on cancellation.
 A run that ends after the tool returned a progress update gets an ending
 notice even if the starting turn was still in progress. A matching terminal
 result recorded on that turn suppresses the duplicate unless the turn was
-cancelled or interrupted. Each notice carries `workflow_run_id` and serves
-as its own delivery receipt.
+cancelled or interrupted. A run given an `interrupted_without_resume` account
+has ended for this purpose, though its stored state stays `interrupted`. Each
+notice carries `workflow_run_id` and serves as its own delivery receipt. A
+notice that arrives while a turn holds the thread waits for it, and is
+delivered as the turn is handed on (`deliver_as_turn_lets_go`) whether or not
+the turn ever opened. One that could not be written is tried again by the
+wake loop.
 
 ### Awaiting events
 

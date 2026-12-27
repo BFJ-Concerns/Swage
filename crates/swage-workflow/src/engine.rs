@@ -2946,6 +2946,24 @@ mod tests {
         }
     }
 
+    /// An optional field written as null says nothing, as leaving it out does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_pipelines_take_an_answer_whose_optional_fields_are_null() {
+        for source in DECISION_PIPELINES {
+            let (output, _) = run_pipeline_decisions(
+                source,
+                vec![
+                    json!({"nonce": "triage1-2", "verdict": "land", "note": null, "dispositions": [{"finding": 0, "disposition": "fix", "note": null}]}),
+                    json!({"nonce": "triage2-3", "verdict": "park", "note": null, "dispositions": null}),
+                ],
+                true,
+            )
+            .await;
+            assert_eq!(output["outcome"], "parked", "{output}");
+            assert!(output["fixReport"].is_string(), "the repair ran: {output}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn shipped_pipelines_repair_and_reverify_before_reconsidering_land() {
         for source in DECISION_PIPELINES {
@@ -4306,10 +4324,18 @@ mod tests {
     /// up on two families. A call is answered by `stand_ins`, and an attack
     /// whose label starts with one of `lost` gets no reply that validates.
     async fn draft_review(stand_ins: StandIns<'_>, lost: &'static [&'static str]) -> Value {
+        draft_review_through(&["consistency"], stand_ins, lost).await
+    }
+
+    async fn draft_review_through(
+        lenses: &[&str],
+        stand_ins: StandIns<'_>,
+        lost: &'static [&'static str],
+    ) -> Value {
         let answered_by = stood_in_for(stand_ins);
         run_shipped(
             include_str!("../../../shipped/skills/commission/workflows/draft-review.js"),
-            json!({"draft": "Notes are kept.", "lenses": ["consistency"]}),
+            json!({"draft": "Notes are kept.", "lenses": lenses}),
             &two_readers(),
             move |request: &AgentCallRequest| {
                 let label = request.label.as_deref().unwrap_or_default();
@@ -4386,12 +4412,56 @@ mod tests {
         assert_eq!(output["readers"]["second"]["family"], "gpt");
     }
 
+    /// Each reader's attack through one of the two lenses fails: the draft was
+    /// read twice, by two families, and through neither lens by both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_draft_review_claims_no_second_family_where_no_lens_was_read_twice() {
+        let lenses = ["consistency", "agent-reader"];
+        let output = draft_review_through(
+            &lenses,
+            TWO_FAMILIES,
+            &["attack:first:0", "attack:second:1"],
+        )
+        .await;
+        for reader in ["first", "second"] {
+            assert_eq!(output["readers"][reader]["attacks"], 2, "{output}");
+            assert_eq!(output["readers"][reader]["attacks_answered"], 1);
+        }
+        assert_eq!(output["cross_family"], false, "{output}");
+        let output = draft_review_through(&lenses, TWO_FAMILIES, &[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+    }
+
     /// Runs the shipped grounding over two candidates, each judged built by
     /// its finder and confirmed by its verifier. The first reader finds the
     /// first candidate and verifies the second. A call is answered by the
     /// model it asked for, except that `strays` names who answers a call
     /// whose label starts with its first part.
     async fn grounding(strays: &'static [(&'static str, &'static str, &'static str)]) -> Value {
+        grounding_where(strays, |label| {
+            Ok(if label.starts_with("verify:") {
+                json!({
+                    "confirmed_built": true, "reason": "it is there",
+                    "evidence": "src/notes.rs", "out_of_scope_concerns": "",
+                })
+            } else {
+                found("built")
+            })
+        })
+        .await
+    }
+
+    fn found(built: &str) -> Value {
+        json!({
+            "built": built, "evidence": "src/notes.rs",
+            "files": ["src/notes.rs"], "observed_vs_inferred": "observed",
+        })
+    }
+
+    async fn grounding_where(
+        strays: &'static [(&'static str, &'static str, &'static str)],
+        reply: impl Fn(&str) -> Result<Value, WorkflowHostError> + Send + Sync + 'static,
+    ) -> Value {
         let answered_by = stood_in_for(TWO_FAMILIES);
         run_shipped(
             include_str!("../../../shipped/skills/commission/workflows/grounding.js"),
@@ -4405,17 +4475,6 @@ mod tests {
             &two_readers(),
             move |request: &AgentCallRequest| {
                 let label = request.label.as_deref().unwrap_or_default();
-                let output = if label.starts_with("verify:") {
-                    json!({
-                        "confirmed_built": true, "reason": "it is there",
-                        "evidence": "src/notes.rs", "out_of_scope_concerns": "",
-                    })
-                } else {
-                    json!({
-                        "built": "built", "evidence": "src/notes.rs",
-                        "files": ["src/notes.rs"], "observed_vs_inferred": "observed",
-                    })
-                };
                 let stray = strays
                     .iter()
                     .find(|(prefix, _, _)| label.starts_with(prefix))
@@ -4423,7 +4482,7 @@ mod tests {
                         (Some((*model).to_owned()), Some((*family).to_owned()))
                     });
                 Scripted {
-                    output: Some(Ok(output)),
+                    output: Some(reply(label)),
                     answered_by: stray.or_else(|| answered_by(request)),
                 }
             },
@@ -4466,10 +4525,70 @@ mod tests {
         assert_eq!(output["readers"]["first"]["family"], Value::Null);
     }
 
+    /// The first candidate's verifier fails outright. What its finder found
+    /// is kept beside it, and one confirmed candidate does not speak for both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_keeps_the_find_beside_a_verifier_that_failed() {
+        let output = grounding_where(&[], |label| {
+            if label.starts_with("verify:second") {
+                Err(WorkflowHostError::Message("connection lost".into()))
+            } else if label.starts_with("verify:") {
+                Ok(json!({
+                    "confirmed_built": true, "reason": "it is there",
+                    "evidence": "src/notes.rs", "out_of_scope_concerns": "",
+                }))
+            } else {
+                Ok(found("built"))
+            }
+        })
+        .await;
+        let lost = &output["cut_keep_list"][0];
+        assert_eq!(lost["verdict"], "keep", "{output}");
+        assert_eq!(lost["finder_family"], "gpt", "{output}");
+        assert_eq!(lost["built"], "built");
+        assert_eq!(lost["verifier_family"], Value::Null);
+        assert_eq!(lost["cross_family"], false);
+        assert_eq!(output["cut_keep_list"][1]["cross_family"], true);
+        assert_eq!(output["cross_family"], false, "{output}");
+    }
+
+    /// Two finders of two families each read a candidate of their own and
+    /// found it unbuilt, so nothing was read by both.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_grounding_claims_nothing_about_families_where_nothing_was_verified() {
+        let output = grounding_where(&[], |_| Ok(found("not_built"))).await;
+        assert_eq!(output["readers"]["first"]["answered"], 1, "{output}");
+        assert_eq!(output["readers"]["second"]["answered"], 1);
+        assert_eq!(output["cross_family"], Value::Null, "{output}");
+    }
+
     /// Runs the shipped commitment audit over one transcript and one
     /// commitment, its readers set up on two families and its miners on the
     /// models given.
     async fn commitment_audit(miners: [&str; 2]) -> Value {
+        commitment_audit_losing(miners, &[]).await
+    }
+
+    /// The same audit over two transcripts and two commitments where `lost`
+    /// names any calls that never answer.
+    async fn commitment_audit_losing(
+        miners: [&str; 2],
+        lost: &'static [(&'static str, &'static str)],
+    ) -> Value {
+        let (transcripts, commitments) = if lost.is_empty() {
+            (
+                json!(["transcript.jsonl"]),
+                json!([{"id": "C1", "text": "Notes are kept."}]),
+            )
+        } else {
+            (
+                json!(["monday.jsonl", "tuesday.jsonl"]),
+                json!([
+                    {"id": "C1", "text": "Notes are kept."},
+                    {"id": "C2", "text": "Notes are found again."},
+                ]),
+            )
+        };
         let answered_by = stood_in_for(&[
             (Some("sol-key"), "sol", Some("gpt")),
             (Some("opus-key"), "opus", Some("claude")),
@@ -4478,8 +4597,8 @@ mod tests {
         run_shipped(
             include_str!("../../../shipped/skills/commission/workflows/commitment-audit.js"),
             json!({
-                "transcripts": ["transcript.jsonl"],
-                "commitments": [{"id": "C1", "text": "Notes are kept."}],
+                "transcripts": transcripts,
+                "commitments": commitments,
             }),
             &role_models(&[
                 ("miner.first", Some(miners[0])),
@@ -4503,8 +4622,15 @@ mod tests {
                         "out_of_scope_concerns": "",
                     })
                 };
+                let unanswered = lost
+                    .iter()
+                    .any(|(call, about)| label.starts_with(call) && request.prompt.contains(about));
                 Scripted {
-                    output: Some(Ok(output)),
+                    output: Some(if unanswered {
+                        no_valid_reply()
+                    } else {
+                        Ok(output)
+                    }),
                     answered_by: answered_by(request),
                 }
             },
@@ -4533,6 +4659,114 @@ mod tests {
         let output = commitment_audit(["sol-key", "opus-key"]).await;
         assert_eq!(output["mining_cross_family"], true, "{output}");
         assert_eq!(output["cross_family"], true);
+    }
+
+    /// Each miner reads a transcript the other lost, and each reader judges a
+    /// line the other lost. Two families worked throughout and nothing they
+    /// did was done twice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_commitment_audit_claims_no_second_family_for_work_done_once() {
+        let output = commitment_audit_losing(
+            ["sol-key", "opus-key"],
+            &[
+                ("mine:first", "monday.jsonl"),
+                ("mine:second", "tuesday.jsonl"),
+                ("hollow:first:C1", ""),
+                ("hollow:second:C2", ""),
+            ],
+        )
+        .await;
+        for side in ["miners", "readers"] {
+            assert_eq!(output[side]["first"]["family"], "gpt", "{output}");
+            assert_eq!(output[side]["second"]["family"], "claude", "{output}");
+        }
+        assert_eq!(output["mining_cross_family"], false, "{output}");
+        assert_eq!(output["reading_cross_family"], false, "{output}");
+        assert_eq!(output["cross_family"], false);
+        let families = output["hollow_verdicts"]
+            .as_array()
+            .expect("hollow verdicts")
+            .iter()
+            .map(|verdict| {
+                (
+                    format!("{}:{}", verdict["reader"], verdict["id"]).replace('"', ""),
+                    verdict["family"].clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            families,
+            BTreeMap::from([
+                ("first:C1".into(), Value::Null),
+                ("first:C2".into(), json!("gpt")),
+                ("second:C1".into(), json!("claude")),
+                ("second:C2".into(), Value::Null),
+            ])
+        );
+    }
+
+    /// Runs the shipped preservation review over a candidate that adds a
+    /// claim, its two readers set up on two families. A call whose label
+    /// starts with one of `lost` gets no reply that validates.
+    async fn preservation(lost: &'static [&'static str]) -> Value {
+        let answered_by = stood_in_for(TWO_FAMILIES);
+        run_shipped(
+            include_str!("../../../shipped/skills/commission/workflows/preservation.js"),
+            json!({"baseline": "Notes are kept.", "candidate": "Notes are kept for a year."}),
+            &two_readers(),
+            move |request: &AgentCallRequest| {
+                let label = request.label.as_deref().unwrap_or_default();
+                let output = if lost.iter().any(|prefix| label.starts_with(prefix)) {
+                    no_valid_reply()
+                } else if label.starts_with("blind:") {
+                    Ok(json!({
+                        "coverage": "both texts", "intent_protected": [], "concerns": [],
+                        "new_claims": [{
+                            "claim": "notes last a year", "kind": "constraint", "where": "README",
+                            "candidate_evidence": "for a year", "builder_effect": "deletes them",
+                        }],
+                        "rejected_concerns": [], "insufficient_evidence": [],
+                    }))
+                } else {
+                    Ok(json!({
+                        "adjudications": [], "additional_issues": [], "record_concerns": "",
+                        "claim_adjudications": [{
+                            "claim": "notes last a year", "verdict": "unsettled-addition",
+                            "collision": "", "confidence": "high", "basis": "no record",
+                            "recommended_action": "ask",
+                        }],
+                    }))
+                };
+                Scripted {
+                    output: Some(output),
+                    answered_by: answered_by(request),
+                }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_preservation_claims_a_second_family_only_for_what_both_answered() {
+        // The second reader answered on the claims, and never on what the
+        // candidate lost.
+        let output = preservation(&["adjudicate:second"]).await;
+        assert_eq!(output["readers"]["second"]["family"], "claude");
+        assert_eq!(output["cross_family"], false, "{output}");
+        assert_eq!(
+            output["gaps"],
+            json!([{"reader": "second", "call": "adjudicate:0"}])
+        );
+
+        let output = preservation(&[]).await;
+        assert_eq!(output["cross_family"], true, "{output}");
+        assert_eq!(output["gaps"], json!([]));
+        assert_eq!(output["blind_findings"][0]["family"], "gpt");
+        assert_eq!(output["blind_findings"][1]["family"], "claude");
+        assert_eq!(
+            output["adjudications"][1]["claim_adjudications"][0]["family"],
+            "claude"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

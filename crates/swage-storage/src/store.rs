@@ -2282,6 +2282,10 @@ pub trait WorkflowStore: Send + Sync {
         run_id: Uuid,
         message: crate::model::AppendMessage,
     ) -> Result<crate::model::Message, StorageError>;
+    /// The sequences of the run's own questions whose answer its script has
+    /// taken. An answer still queued, or one the script passes over, takes
+    /// none.
+    async fn answered_workflow_questions(&self, run_id: Uuid) -> Result<Vec<u64>, StorageError>;
     /// What a conversation card needs, without loading worker instructions or results.
     async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
@@ -4741,6 +4745,9 @@ mod tests {
             _: crate::model::AppendMessage,
         ) -> Result<crate::model::Message, StorageError> {
             unimplemented!()
+        }
+        async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
+            Ok(Vec::new())
         }
         async fn workflow_run_standing(
             &self,

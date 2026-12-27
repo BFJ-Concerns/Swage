@@ -38,6 +38,8 @@ struct Endpoint {
     stream_provider: Option<&'static str>,
     /// The status it answers everything with, where it only fails.
     fails: Option<u16>,
+    /// Accept the greeting, then reject the key on a later question.
+    refuse_key_at: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +90,7 @@ const CARRIES: Endpoint = Endpoint {
     upstreams: Vec::new(),
     stream_provider: None,
     fails: None,
+    refuse_key_at: None,
 };
 
 struct Running {
@@ -151,6 +154,9 @@ fn refused(why: &str) -> Response {
 
 impl Endpoint {
     fn answer(&self, path: &str, body: &Value, before: usize) -> Response {
+        if self.refuse_key_at == Some(before) {
+            return (StatusCode::UNAUTHORIZED, "private response body").into_response();
+        }
         if let Some(status) = self.fails {
             return (StatusCode::from_u16(status).unwrap(), "no").into_response();
         }
@@ -484,8 +490,10 @@ impl Gateway {
             .unwrap();
     }
 
-    async fn use_model(&self) -> Option<ResolvedConfig> {
-        before_use(&self.state, &self.state.active_config(), KEY, None).await
+    async fn use_model(&self) -> Option<Box<ResolvedConfig>> {
+        before_use(&self.state, &self.state.active_config(), KEY, None)
+            .await
+            .unwrap()
     }
 
     async fn check_again(&self) -> ModelCheckResponse {
@@ -907,9 +915,84 @@ async fn a_use_that_could_not_ask_is_not_repeated_at_once() {
     let config = gateway.state.active_config();
     let target = super::when::tests::target(&config, KEY);
     let ask = || super::when::tests::api_for_use(&gateway.state, &config, &target);
-    assert_eq!(ask().await, None);
-    assert_eq!(ask().await, None);
+    for _ in 0..2 {
+        assert!(matches!(
+            ask().await,
+            Err(swage_core::ProviderError::Auth { .. })
+        ));
+    }
     assert_eq!(endpoint.paths(), ["/v1/chat/completions"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_refused_after_the_greeting_ends_the_remaining_questions() {
+    for (protocol, only) in [
+        ("openai", OpenAiApi::ChatCompletions),
+        ("openai-responses", OpenAiApi::Responses),
+    ] {
+        for index in [1, 2] {
+            let endpoint = running(Endpoint {
+                only: Some(only),
+                refuse_key_at: Some(index),
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+            let checked = gateway.check_again().await;
+            let failure = checked.failed.expect("a refused check");
+            assert!(failure.contains("refused the key"), "{failure}");
+            assert!(!failure.contains("private response body"));
+            assert_eq!(endpoint.asked(), index + 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_greeting_is_shared_by_callers_until_the_key_changes() {
+    use swage_core::{CompletionRequest, ProviderError};
+    let endpoint = running(Endpoint {
+        fails: Some(401),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+    let state = &gateway.state;
+    state.model_checks.start();
+    let config = state.active_config();
+    let (a, b) = tokio::join!(
+        before_use(state, &config, KEY, None),
+        before_use(state, &config, KEY, None)
+    );
+    for answer in [a, b] {
+        assert!(matches!(answer, Err(ProviderError::Auth { .. })));
+    }
+    let route =
+        swage_config::resolve_provider_route(&config.models, &config.providers, Some(KEY)).unwrap();
+    assert!(matches!(
+        crate::startup::pinned_completion_provider(state, &config, route).await,
+        Err(ProviderError::Auth { .. })
+    ));
+    let provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let result = provider
+        .complete(CompletionRequest {
+            model: None,
+            messages: vec![],
+            max_tokens: None,
+            effort: None,
+            temperature: None,
+            metadata: None,
+            tool_definitions: vec![],
+            stop_sequences: None,
+        })
+        .await;
+    assert!(matches!(result, Err(ProviderError::Auth { .. })));
+    state.model_checks.drained().await;
+    assert_eq!(endpoint.asked(), 1);
+    endpoint.now(CARRIES);
+    state.note_provider_keys_changed();
+    assert!(gateway.use_model().await.is_some());
+    state.model_checks.drained().await;
+    assert!(endpoint.asked() > 1);
 }
 
 /// The API a person sets, and an `openai-responses` provider a release
@@ -1061,10 +1144,51 @@ async fn a_model_behind_an_installed_program_is_not_asked() {
     assert!(
         before_use(&gateway.state, &config, KEY, None)
             .await
+            .unwrap()
             .is_none()
     );
     gateway.state.model_checks.drained().await;
     assert_eq!(endpoint.asked(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_key_cancels_waiting_checks_only_on_its_own_endpoint() {
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let local = running(Endpoint {
+        fails: Some(401),
+        wait: Some(ready.clone()),
+        ..CARRIES
+    })
+    .await;
+    let other = running(Endpoint {
+        fails: Some(401),
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&local, "openai-responses", json!({})).await;
+    gateway.state.model_checks.start();
+    // Hold the first greeting until the save has queued all three checks.
+    gateway
+        .save(json!({
+            "default_provider": "local",
+            "providers": {
+                "local": { "protocol": "openai-responses", "base_url": local.base_url },
+                "other": { "protocol": "openai-responses", "base_url": other.base_url },
+            },
+            "default_model": KEY,
+            "models": {
+                KEY: { "provider_id": "local", "model_id": "chat", "aliases": [] },
+                "local:a": { "provider_id": "local", "model_id": "a", "aliases": [] },
+                "local:b": { "provider_id": "local", "model_id": "b", "aliases": [] },
+                "other:a": { "provider_id": "other", "model_id": "a", "aliases": [] },
+            },
+            "generation_presets": {},
+        }))
+        .await;
+    ready.notify_one();
+    gateway.state.model_checks.drained().await;
+    assert_eq!(local.paths(), ["/v1/responses"]);
+    assert_eq!(other.paths(), ["/v1/responses"]);
 }
 
 /// Saving a few models asks about each; taking a listing over asks about

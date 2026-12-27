@@ -91,6 +91,7 @@ export interface ConversationStore {
     timestamp: string;
     thread_id?: string;
     failure_message?: string;
+    provider_failure?: MessageView["provider_failure"];
   }, conversationId?: string | null): void;
   appendAssistantMessage(message: {
     content: string;
@@ -105,6 +106,7 @@ export interface ConversationStore {
     /** The reply as it was drawn while it ran; absent, its text alone. */
     parts?: MessageView["parts"];
     failure_message?: string;
+    provider_failure?: MessageView["provider_failure"];
   }, conversationId?: string | null): void;
   /**
    * Install a message the gateway recorded and announced — a row nobody at
@@ -133,6 +135,7 @@ export interface ConversationStore {
       /** The client id the request was sent with, while no row names its turn. */
       client_id?: string;
       failure_message?: string;
+      provider_failure?: MessageView["provider_failure"];
       step_failure_notices?: MessageView["step_failure_notices"];
     },
     conversationId?: string | null,
@@ -206,7 +209,7 @@ export function createConversationStore(
   /** Resolves once no conversation is being opened: each first read is in view or was given up. */
   whenOpened(): Promise<void>;
 } {
-  const drainedQueueIds = new Map<string, Set<string>>();
+  const drainedQueueIds = new Map<string, Map<string, number>>();
 
   // Back the custom API with real Svelte stores so async updates re-render
   // mounted components instead of leaving them stuck on initial state.
@@ -311,7 +314,7 @@ export function createConversationStore(
     threadSelection += 1;
     // Stop may have put a message back after the root was read. Always
     // pair a transcript with the queue from its own snapshot.
-    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued }
+    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued, processing: branch.state === "processing" }
       : branch === null ? { ...detail, messages: [] } : detail;
     activeConversationStore.set(selected);
     activeThreadIdStore.set(branchId);
@@ -429,6 +432,7 @@ export function createConversationStore(
         turn_state: current.turn_state,
         parts: current.parts ?? incoming.parts,
         failure_message: current.failure_message ?? incoming.failure_message,
+        provider_failure: current.provider_failure ?? incoming.provider_failure,
         step_failure_notices: current.step_failure_notices ?? incoming.step_failure_notices,
       };
     }
@@ -471,7 +475,7 @@ export function createConversationStore(
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
       threadProcessing = branch?.state === "processing";
-      record = branch ? { ...root, messages: branch.messages, queued: branch.queued } : root;
+      record = branch ? { ...root, messages: branch.messages, queued: branch.queued, processing: threadProcessing } : root;
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -499,7 +503,13 @@ export function createConversationStore(
     let queued = current.queued;
     if (!knownConversation && read > (installedQueueReads.get(id) ?? 0)) {
       const drained = drainedQueueIds.get(id);
-      const held = (record.queued ?? []).filter((input) => !drained?.has(input.id));
+      // A drain only invalidates reads already under way. A later read
+      // can show the same input restored by Stop while we were away.
+      const held = (record.queued ?? []).filter((input) => {
+        if ((drained?.get(input.id) ?? -1) >= read) return false;
+        drained?.delete(input.id);
+        return true;
+      });
       const ids = new Set(held.map((input) => input.id));
       queued = sortQueued([
         ...held,
@@ -529,8 +539,8 @@ export function createConversationStore(
   }
 
   function rememberDrained(conversationId: string, ids: string[]): void {
-    const seen = drainedQueueIds.get(conversationId) ?? new Set<string>();
-    for (const id of ids) seen.add(id);
+    const seen = drainedQueueIds.get(conversationId) ?? new Map<string, number>();
+    for (const id of ids) seen.set(id, nextRecordRead);
     drainedQueueIds.set(conversationId, seen);
   }
 
@@ -559,6 +569,7 @@ export function createConversationStore(
       turn_id?: string;
       parts?: MessageView["parts"];
       failure_message?: string;
+      provider_failure?: MessageView["provider_failure"];
       step_failure_notices?: MessageView["step_failure_notices"];
     },
     conversationId?: string | null,
@@ -596,6 +607,7 @@ export function createConversationStore(
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
       ...(message.parts === undefined ? {} : { parts: message.parts }),
       ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+      ...(message.provider_failure ? { provider_failure: message.provider_failure } : {}),
       ...(message.step_failure_notices?.length ? { step_failure_notices: message.step_failure_notices } : {}),
     };
 
@@ -658,6 +670,7 @@ export function createConversationStore(
         ? {}
         : { turn_id: message.turn_id }),
       ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+      ...(message.provider_failure ? { provider_failure: message.provider_failure } : {}),
       step_failure_notices: message.step_failure_notices,
       // The wire parts narrow to the display view the same way the
       // conversation API's fetch does.
@@ -838,6 +851,7 @@ export function createConversationStore(
         turn_state: message.failure_message ? "failed" : "pending",
         ...(message.thread_id === undefined ? {} : { thread_id: message.thread_id }),
         ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+        ...(message.provider_failure ? { provider_failure: message.provider_failure } : {}),
       }, conversationId);
     },
 
@@ -851,6 +865,7 @@ export function createConversationStore(
         ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
         ...(message.parts === undefined ? {} : { parts: message.parts }),
         ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
+        ...(message.provider_failure ? { provider_failure: message.provider_failure } : {}),
       }, conversationId);
     },
 
@@ -892,6 +907,7 @@ export function createConversationStore(
         ...messages[index],
         turn_state: settlement.turn_state,
         ...(settlement.failure_message ? { failure_message: settlement.failure_message } : {}),
+        ...(settlement.provider_failure ? { provider_failure: settlement.provider_failure } : {}),
         // The request was written before any reasoning or call its turn made.
         ...(extraParts ? { parts: extraParts } : {}),
       };
@@ -936,7 +952,7 @@ export function createConversationStore(
         appendRecordedMessage(message, conversationId);
         return;
       }
-      const { attachments: _shown, failure_message: _failure, client_id: _clientId, ...pending } = activeConversation.messages[index]!;
+      const { attachments: _shown, failure_message: _failure, provider_failure: _providerFailure, client_id: _clientId, ...pending } = activeConversation.messages[index]!;
       const ended = message.turn_state != null && !liveTurnStates.has(message.turn_state);
       const messages = [...activeConversation.messages];
       // The recorded row's identity, text, attachments and cause. A turn
@@ -955,6 +971,7 @@ export function createConversationStore(
         ...(message.attachments?.length ? { attachments: message.attachments } : {}),
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
+        ...(message.provider_failure ? { provider_failure: message.provider_failure } : {}),
         step_failure_notices: message.step_failure_notices,
         // The wire parts narrow to the display view the same way the
         // conversation API's fetch does.

@@ -110,6 +110,11 @@ it("says a turn asks, what an approval allows later, and where it is not the ins
   expect(text).toContain("unless a topic or agent sets otherwise");
   expect(text).toContain("For turns using that fallback, Landlock still restricts shell and Python writes");
   expect(text).toContain("as far as this machine's kernel supports it");
+  // The yes is asked for here, so what stays open to such a turn is named.
+  expect(text).toContain("blocks them from this gateway and from most of your local sockets");
+  expect(text).toContain(
+    "The sockets left open to them are your SSH agent's, those in the folders the turn was given, the system's lookups of names, and any you have listed under Settings → Security.",
+  );
 });
 
 it("says turns run without asking where the install's configuration permits it", async () => {

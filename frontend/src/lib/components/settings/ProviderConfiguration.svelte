@@ -45,6 +45,7 @@
     startsOpen?: boolean;
     /** Whether the provider's endpoint refused the key the provider uses now. */
     keyRefused?: boolean;
+    keyUnavailable?: string;
     /** The other providers, by name, that use the saved key this one uses. */
     savedKeySharedWith?: readonly string[];
     keySharedWith?: readonly string[];
@@ -62,7 +63,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, draftHeld, reviewReason, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keyUnavailable, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -184,7 +185,9 @@
   // The key the provider uses now, in a word or two for its heading and
   // beside its field.
   const removed = $derived(!saved && (draftHeld || !!reviewKey));
-  const credentialSource = $derived(removed ? "Provider removed" : keyRefused ? "Key refused"
+  const keyProblem = $derived(keyRefused || !!keyUnavailable);
+  const credentialSource = $derived(removed ? "Provider removed"
+    : keyUnavailable ? "Key unavailable" : keyRefused ? "Key refused"
     : savedProvider?.api_key_secret_ref
       ? currentSecret?.backend_kind === "managed" ? "Key stored"
         : currentSecret?.backend_kind === "env" ? "Key from the environment"
@@ -338,7 +341,7 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !keyRefused}>{program ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !keyProblem}>{program ? signInWords : credentialSource}</span>
     </button>
   </div>
   {#if !collapsed}
@@ -368,8 +371,8 @@
               <input
                 id={`provider-${id}-key`}
                 aria-label={`${settingsLabels["providers.*.api_key"]} for ${displayName}`}
-                aria-describedby={`provider-${id}-key-in-use provider-${id}-key-help${keyRefused ? ` provider-${id}-key-refused` : ""}`}
-                aria-invalid={keyRefused}
+                aria-describedby={`provider-${id}-key-in-use provider-${id}-key-help${keyProblem ? ` provider-${id}-key-problem` : ""}`}
+                aria-invalid={keyProblem}
                 type="password"
                 class="input mono"
                 disabled={!canPaste}
@@ -378,7 +381,7 @@
                 placeholder={hasKeyChoice ? "Paste a new key" : "Paste the key"}
                 autocomplete="off"
               />
-              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !pendingKey && !reviewKey}>{keyStatus}</span>
+              <span class="credential-status" class:set={hasKeyChoice && !keyProblem && !pendingKey && !reviewKey}>{keyStatus}</span>
             </div>
             {#if baseUrlError}
               <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
@@ -399,8 +402,10 @@
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>{saved ? "Keep current key" : "Leave provider removed"}</button>
               </div>
             {/if}
-            {#if keyRefused}
-              <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
+            {#if keyUnavailable}
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{keyUnavailable}</p>
+            {:else if keyRefused}
+              <p id={`provider-${id}-key-problem`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}
             {#if otherSecrets.length > 0 || hasKeyChoice}
               <div class="key-choices">
