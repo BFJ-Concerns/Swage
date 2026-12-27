@@ -1202,7 +1202,7 @@ describe("ambient channel control path", () => {
       setStatus("connected", undefined, []);
       await vi.waitFor(() => expect(readBranch).toHaveBeenCalledOnce());
       await tick();
-      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("sending");
+      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("checking delivery");
       expect(button("Send again")).toBeUndefined();
 
       sendFollowUp("Sent after reconnect");
@@ -1268,7 +1268,7 @@ describe("ambient channel control path", () => {
       // A running turn may yet take a message the record lacks.
       await vi.waitFor(() => expect(getConversation).toHaveBeenCalled());
       await tick();
-      expect(note(waiting()[0])).toBe("sending");
+      expect(note(waiting()[0])).toBe("checking delivery");
       recordWith("completed");
       receive({ type: "turn_complete", turn_id: "turn-1" });
     }
@@ -1323,7 +1323,7 @@ describe("ambient channel control path", () => {
 
       await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Never left the page"));
       expect(document.body.textContent).toContain(
-        "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+        "Your message was not sent. Swage has no record of it. Send it again.",
       );
       expect(wsClient.send).not.toHaveBeenCalled();
     });
@@ -1394,6 +1394,41 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(unsent()?.querySelector("header .margin-note")?.textContent).toBe("not sent"));
       expect(unsent()!.textContent).toContain("Sent from the other tab");
       expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Waiting in the other tab");
+    });
+
+    it("keeps a disconnected tab's message unsettled until the gateway can answer", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const sender = openPage("disconnected");
+      const url = "data:image/png;base64,aGVsbG8=";
+      const saved = {
+        ...sent, client_id: "waited", conversation_id: "conv-1", page: "disconnected",
+        state: "waiting", content: "My plan", attachments: [{ kind: "image_url", url }],
+      };
+      const shelf = await mountWith({ "sent:waited": saved });
+      const offline = new Error("Offline");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const read = vi.mocked(getConversation).mockRejectedValue(offline);
+      onTestFinished(() => {
+        warn.mockRestore();
+        read.mockImplementation(async (id) => detail(id));
+      });
+      sender.close();
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.any(String), offline));
+      const waiting = document.querySelector('[aria-label="Waiting message"]');
+      expect(waiting?.querySelector(".margin-note")?.textContent).toBe("checking delivery");
+      expect(waiting?.querySelector("img")?.getAttribute("src")).toBe(url);
+      expect(button("Send again")).toBeUndefined();
+      expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("");
+      expect(shelf.kept.get("sent:waited")).toEqual(saved);
+
+      read.mockImplementation(async (id) => detail(id));
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("My plan"),
+        { timeout: 4_000 });
+      expect(document.querySelector(`${sessionRegion} img[src="${url}"]`)).not.toBeNull();
+      expect(document.body.textContent).toContain("Your message was not sent.");
+      expect(document.body.textContent).not.toContain("may have arrived");
+      expect(wsClient.send).not.toHaveBeenCalled();
     });
 
     it("checks a held message inherited after connecting, where the earlier tab missed its refusal", async () => {
@@ -1663,7 +1698,32 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.body.textContent).toContain("A message you sent in another session was not sent."));
     });
 
+    it("checks a saved waiting message again when its branch is processing without a row yet", async () => {
+      const read = vi.mocked(getThread);
+      const thread = { id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "processing", messages: [] };
+      read.mockResolvedValue(thread);
+      onTestFinished(() => { read.mockReset(); });
+      const saved = {
+        ...sent, client_id: "later", conversation_id: "conv-1", thread_id: "branch-1",
+        state: "waiting", content: "On the branch",
+      };
+      const shelf = await mountWith({ "sent:later": saved });
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith("branch-1"));
+      await tick();
+      expect(button("Open branch")).toBeUndefined();
+      expect(shelf.kept.get("sent:later")).toEqual(saved);
+
+      read.mockResolvedValue({ ...thread, state: "idle", messages: [{
+        ...saved, role: "user", turn_state: "completed",
+      }] });
+      await vi.waitFor(() => expect(shelf.kept.has("sent:later")).toBe(false), { timeout: 4_000 });
+      expect(button("Open branch")).toBeUndefined();
+    });
+
     it("shows a notice for a message given back on another branch of the conversation in view", async () => {
+      vi.mocked(getThread).mockResolvedValueOnce({
+        id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [],
+      });
       await mountWith({
         "sent:on-branch": {
           client_id: "on-branch",

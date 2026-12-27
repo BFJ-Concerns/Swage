@@ -2527,21 +2527,20 @@ describe("a sent message, until the gateway answers for it", () => {
     ]);
 
     const stream = store.streamFor("conv-1");
-    // One that had not gone was not sent behind the person's back.
     expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(stream.refusedSends).toEqual([]);
+    expect(mayHaveGone).toEqual(stream.waitingSends);
+    const looking = store.sendsLookedFor("conv-1", null);
+    expect([...looking]).toEqual(["waited", "written", "returned"]);
+    store.reconcileWaitingSends("conv-1", null, [], [], looking);
     expect(stream.refusedSends).toEqual([
       expect.objectContaining({
         client_id: "waited", content: "Never left the page",
-        reason: "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.",
+        reason: "Your message was not sent. Swage has no record of it. Send it again.",
       }),
       expect.objectContaining({ client_id: "returned", reason: "The chosen model is switched off." }),
     ]);
-    // One that may have gone waits for the record to say.
-    expect(stream.waitingSends).toEqual([expect.objectContaining({ client_id: "written" })]);
-    expect(mayHaveGone).toEqual(stream.waitingSends);
     expect(kept.get("waited")).toEqual(expect.objectContaining({ state: "returned" }));
-
-    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
     expect(stream.waitingSends).toEqual([expect.objectContaining({
       client_id: "written", unconfirmed: "This message did not arrive: Swage has no record of it.",
     })]);
@@ -2558,6 +2557,7 @@ describe("a sent message, until the gateway answers for it", () => {
     kept.set("returned", { ...send, client_id: "returned", content: "Refused before the reload", state: "returned" });
     store.startTurn("Waiting for a connection");
     expect(kept.has(lastSent())).toBe(true);
+    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["returned"]));
     expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
     store.forgetSends("conv-1");
@@ -2623,7 +2623,8 @@ describe("a sent message, until the gateway answers for it", () => {
       state: "returned",
       reason: "Model switched off.",
     }]);
-    expect(taken).toEqual([]);
+    expect(taken).toEqual([expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" })]);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
     expect(store.streamFor("conv-1").refusedSends).toEqual([
       expect.objectContaining({ client_id: "refused-retry", retry_of: "failed-turn-8" }),
     ]);
@@ -2693,6 +2694,7 @@ describe("a sent message, until the gateway answers for it", () => {
       state: "returned",
       reason: "Model switched off.",
     }]);
+    store.reconcileWaitingSends("conv-2", null, [], [], store.sendsLookedFor("conv-2", null));
     expect(store.givenBackIn).toEqual([{ clientId: "returned-elsewhere", conversationId: "conv-2", threadId: null }]);
     expect(store.streamFor("conv-2").refusedSends).toHaveLength(1);
 
@@ -2724,7 +2726,7 @@ describe("a sent message, until the gateway answers for it", () => {
       { ...send, client_id: "refused", content: "Look at this", state: "returned", reason: "Model switched off." },
       { ...send, client_id: "written", content: "And this", state: "written" },
     ]);
-    store.reconcileWaitingSends("conv-1", null, [], [], new Set(["written"]));
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
     const lost = "Its pictures did not come back, because the page was reloaded before the browser had kept them. Attach them again.";
     expect(store.streamFor("conv-1").refusedSends[0]!.reason).toBe(`Model switched off. ${lost}`);
     expect(store.streamFor("conv-1").waitingSends[0]!.unconfirmed)
@@ -2900,6 +2902,44 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(store.givenBackIn).toEqual([{ clientId: "on-its-way", conversationId: "conv-1", threadId: null }]);
   });
 
+  it("trusts the queue over a saved refusal and checks for a later veto as a held message", () => {
+    const { store } = conversation(true);
+    store.takeUpKeptSends([{
+      client_id: "later", conversation_id: "conv-1", thread_id: null, content: "Follow-up",
+      timestamp: "2026-12-26T00:00:00Z", state: "returned", reason: "Old reason", attachments: [image],
+    }]);
+    const looking = () => store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView("later")], looking());
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", null, [], [], looking());
+    expect(store.streamFor("conv-1").waitingSends).toEqual([expect.objectContaining({
+      client_id: "later", attachments: [image], unconfirmed: expect.stringContaining("a plugin refused it"),
+    })]);
+  });
+
+  it("checks a branch's saved waiting message even when another tab reports it returned", async () => {
+    const { store, kept } = conversation(true);
+    const saved = {
+      client_id: "later", conversation_id: "conv-1", thread_id: "branch", content: "A follow-up",
+      timestamp: "2026-12-26T00:00:00Z", state: "waiting" as const, page: "previous",
+    };
+    store.takeUpKeptSends([saved]);
+    const looking = () => store.sendsLookedFor("conv-1", "branch");
+    expect(store.sendsLookedFor("conv-1", null).size).toBe(0);
+    for (const record of [{ view: "previous" }, { arriving: ["later"] }]) {
+      expect(store.reconcileWaitingSends("conv-1", "branch", [], [], looking(), record)).toBe(true);
+      expect(store.givenBackIn).toEqual([]);
+    }
+
+    const before = looking();
+    await store.syncKeptSendFromStorage("later", async () => ({ ...saved, state: "returned", reason: "Not sent." }));
+    store.reconcileWaitingSends("conv-1", "branch", [], [], before);
+    expect(store.givenBackIn).toEqual([]);
+    store.reconcileWaitingSends("conv-1", "branch", [], [{ ...queuedView("later"), thread_id: "branch" }], looking());
+    expect(store.givenBackIn).toEqual([]);
+    expect(kept.get("later")?.state).toBe("held");
+  });
+
   it("goes on waiting in its place where it began the turn and is still being taken in after a reconnect", () => {
     const { store, conversationStore, lastSent } = conversation(true);
     store.startTurn("Sent as the connection dropped");
@@ -2948,6 +2988,7 @@ describe("a sent message, until the gateway answers for it", () => {
       client_id: "waited", conversation_id: "conv-1", thread_id: null, content: "Never left the other page",
       timestamp: "2026-12-26T00:00:00Z", state: "waiting", page: "page-before",
     }]);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
     expect(kept.get("waited")).toEqual(expect.objectContaining({ page: "page-before", state: "returned" }));
   });
 });

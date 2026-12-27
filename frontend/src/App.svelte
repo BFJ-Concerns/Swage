@@ -348,7 +348,11 @@
       const read = activeShelf.get(key);
       void streamingStore.syncKeptSendFromStorage(clientId, () => read);
       read.then((send) => {
-        if (isKeptSend(send) && isAnotherPages(send)) follow(send.page!);
+        if (!isKeptSend(send)) return;
+        if (isAnotherPages(send)) follow(send.page!);
+        else if (streamingStore.adriftSends(send.conversation_id).some((item) => item.clientId === clientId)) {
+          lookForWhatIsKept(send.conversation_id);
+        }
       }, () => {
         // What cannot be read now is read when the page next opens.
       });
@@ -412,21 +416,30 @@
             record = await getConversation(id);
           } catch (error) {
             if (error instanceof ApiError && error.status === 404) sessionDeleted(id);
-            else console.warn("Could not check kept messages in conversation record:", error);
+            else {
+              console.warn("Could not check kept messages in conversation record:", error);
+              if (threads.size) lookAgainSoon(id);
+            }
             return;
           }
           for (const [threadId, sends] of threads) {
             let snapshot: Pick<ConversationDetail, "messages" | "queued">;
+            let processing = false;
             try {
-              snapshot = threadId === null ? record : await getThread(threadId);
+              const branch = threadId === null ? undefined : await getThread(threadId);
+              snapshot = branch ?? record;
+              processing = branch?.state === "processing";
             } catch (error) {
               if (error instanceof ApiError && error.status === 404) snapshot = { messages: [], queued: record.queued };
               else {
                 console.warn("Could not check kept messages in thread record:", error);
+                lookAgainSoon(id);
                 continue;
               }
             }
-            if (streamingStore.reconcileWaitingSends(id, threadId, snapshot.messages, snapshot.queued, sends, record)) {
+            if (streamingStore.reconcileWaitingSends(id, threadId, snapshot.messages, snapshot.queued, sends, {
+              arriving: record.arriving, view: record.view, processing,
+            })) {
               lookAgainSoon(id);
             }
           }

@@ -2848,11 +2848,13 @@ closed.
   called missing while the record names it in `arriving`, or its `view` is
   still the page that sent it. In either case, or when a running turn
   prevents a decision about a missing message, the record is read again
-  after two seconds. Notices are tracked per message and thread. On load, startup
-  verifies kept sends per conversation in the background so one slow read
-  never blocks the page; `waiting` becomes a returned message and is not
-  sent, and `written` is looked for by `client_id` in its thread's record
-  and re-checked on `session_updated` once a working conversation finishes.
+  after two seconds, as it is if the read fails. Notices are tracked per
+  message and thread. On load, startup verifies kept sends per conversation
+  in the background so one slow read never blocks the page. Each is looked
+  for by `client_id` in its thread's record before it can be offered back.
+  A saved `waiting` can outlast a socket write. Only an idle record without
+  the message lets the page restore it or a saved refusal to the composer.
+  A working conversation is checked again on `session_updated` too.
   The same check asks whether a conversation out of view that holds a
   returned message or a draft still exists, and moves both to the unstarted
   session's draft where it does not. A saved picture has its own

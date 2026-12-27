@@ -51,6 +51,8 @@ import type { MessageAttachment } from "../protocol/MessageAttachment";
 /** A message sent while a turn runs (or waiting to be confirmed), kept in view
  *  until the gateway says it holds it for the next turn or runs it. */
 export interface WaitingSend {
+  /** Waiting for the conversation record, with no new send in progress. */
+  readonly checkingDelivery?: boolean;
   /** The page that sent this may be frozen and still able to send. */
   readonly mayHaveArrived?: boolean;
   readonly client_id: string;
@@ -88,6 +90,7 @@ export interface KeptSend {
   readonly retry_of?: string;
   readonly timestamp: string;
   /**
+   * The last state the browser saved, which can lag behind the connection.
    * `waiting`: not yet written to a connection. `written`: written to
    * one, with no word from the gateway since. `held`: the gateway holds it
    * for a later turn, which may yet refuse it. `returned`: given back to
@@ -118,6 +121,8 @@ export function isKeptSend(value: unknown): value is KeptSend {
 
 /** What a conversation's record says of messages it does not show yet. */
 export interface OnTheWay {
+  /** A branch may already be working before its first row appears. */
+  readonly processing?: boolean;
   /** The client ids of the messages the gateway is taking in. */
   readonly arriving?: readonly string[];
   /** The page whose connection the gateway holds for the conversation. */
@@ -165,6 +170,8 @@ export interface TrackedSend {
   readonly retry_of?: string;
   readonly timestamp: string;
   readonly state: "waiting" | "written" | "held" | "unconfirmed" | "returned";
+  /** Why the send came back. For an inherited send still being checked,
+   *  restore it with this reason only if a fresh record lacks it. */
   readonly reason?: string;
   readonly page?: string;
   /** Written to a connection now gone, or left without a word when its turn
@@ -244,9 +251,9 @@ export interface KeptSendsLedger {
    */
   turnEnded(conversationId: string, clientId: string, reason: string): void;
   /**
-   * An idle record lacks these sends: transition those `written` or `held` to
-   * `unconfirmed`, a held one for `heldReason`. One that changed after the
-   * read began, by `asOf`, is left as it is.
+   * An idle record lacks these sends. Restore a saved refusal or a message
+   * left waiting, and mark the others unconfirmed. Leave any send that
+   * changed after the read began, by `asOf`, as it is.
    */
   markUnconfirmed(conversationId: string, clientIds: SendsLookedFor, reason: string, heldReason?: string): void;
   /** Forget sends the gateway has confirmed by `client_id`. */
@@ -265,7 +272,7 @@ export interface KeptSendsLedger {
    * changed on this page or in another tab since `kept` was read, when this
    * ledger had seen `readAt` changes, is left as that change made it.
    */
-  takeUp(kept: readonly KeptSend[], pageClosedReason: string, readAt?: number, silent?: boolean): WaitingSend[];
+  takeUp(kept: readonly KeptSend[], missingReason: string, readAt?: number, silent?: boolean): WaitingSend[];
   /**
    * Synchronise one kept send after another tab changed or removed its
    * browser record. Returns true when this ledger removed `clientId`.
@@ -308,6 +315,7 @@ function toWaitingSend(send: TrackedSend): WaitingSend {
     thread_id: send.thread_id,
     timestamp: send.timestamp,
     ...(send.mayHaveArrived ? { mayHaveArrived: true } : {}),
+    ...(send.state === "written" && send.adrift ? { checkingDelivery: true } : {}),
     ...(send.state === "unconfirmed" && send.reason ? { unconfirmed: givenBackBecause(send) } : {}),
     ...(send.state === "written" && send.endedBecause ? { turnEnded: true } : {}),
   };
@@ -608,6 +616,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if (!clientIds.has(send.client_id) || (revisions.get(send.client_id) ?? 0) > asOf) return send;
         if (send.state === "held") return { ...send, state: "unconfirmed", was: "held", reason: heldReason };
         if (send.state === "written") {
+          if (send.reason !== undefined && !send.mayHaveArrived) return { ...send, state: "returned" };
           const explanation = send.mayHaveArrived
             ? "The other tab did not answer. Your message may have arrived. Check the conversation before sending it again."
             : send.endedBecause ?? reason;
@@ -659,7 +668,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       for (const send of standing) syncRemove(send.client_id);
     },
 
-    takeUp(kept, pageClosedReason, readAt = 0, silent = false) {
+    takeUp(kept, missingReason, readAt = 0, silent = false) {
       const waiting: WaitingSend[] = [];
       for (const send of kept) {
         if (gone.has(send.conversation_id)) {
@@ -670,22 +679,19 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if ((revisions.get(send.client_id) ?? 0) > readAt) continue;
         const tracked = get(byConversation).get(send.conversation_id) ?? [];
         if (tracked.some((existing) => existing.client_id === send.client_id)) continue;
-        // Record what was already on disk so unchanged entries are not
-        // rewritten, while `"waiting"` -> `"returned"` updates storage.
         persisted.set(send.client_id, shelfSignature(send));
         const { state, reason, ...message } = send;
-        // A silent tab might still flush a waiting send. Look for it in
-        // the record without overwriting the tab's copy or its draft.
-        const uncertain = silent && send.page !== undefined && (state === "waiting" || state === "written");
-        const taken: TrackedSend = state === "written" || uncertain
-          ? { ...message, state: "written", adrift: true, mayHaveArrived: uncertain }
-          : state === "held"
-            ? { ...message, state }
-            : { ...message, state: "returned", reason: reason ?? pageClosedReason };
+        // The socket can flush before the browser saves that it did. Even
+        // a saved waiting message needs the same check as a written one.
+        // Keep any reason for giving it back until the record settles it.
+        const taken: TrackedSend = state === "held" ? send : {
+          ...message, state: "written", adrift: true,
+          mayHaveArrived: silent && send.page !== undefined && state !== "returned",
+          reason: state === "written" ? undefined : reason ?? missingReason,
+        };
         updateConversation(send.conversation_id, (current) => [...current, taken]);
         bumpRevision(taken.client_id);
         if (taken.state === "written") waiting.push(toWaitingSend(taken));
-        else if (taken.state === "returned") syncPut(taken);
       }
       return waiting;
     },
@@ -723,13 +729,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
           const index = current.findIndex((send) => send.client_id === clientId);
           if (index < 0) return all;
           const existing = current[index]!;
-          if (existing.state === "returned" && existing.reason === value.reason) return all;
-          const next: TrackedSend = {
-            ...existing,
-            state: "returned",
-            reason: value.reason ?? existing.reason,
-            mayHaveArrived: false,
-          };
+          // Another tab's saved reason cannot by itself settle a delivery.
+          // The page sending on a live connection still owns its message.
+          const reason = value.reason ?? existing.reason;
+          if (existing.state !== "written" || !existing.adrift || existing.reason === reason) return all;
+          const next = { ...existing, reason };
           const updated = new Map(all);
           updated.set(value.conversation_id, current.map((send, i) => (i === index ? next : send)));
           persisted.set(clientId, shelfSignature(value));

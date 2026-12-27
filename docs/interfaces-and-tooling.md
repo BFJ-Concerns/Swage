@@ -700,11 +700,12 @@ agent has it:
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
 
-After a reload, a message that had not gone is back in the message box
-with the reason, and is not sent for you. One that may have gone is looked
-for in the session's record, which says whether it arrived. While the
-gateway is still taking it in, the page waits, and says that it did not
-arrive only once that is certain.
+After a reload or a lost connection, **checking delivery** means Swage is
+looking for your message in the session. This includes a message that was
+waiting for a connection when you closed the page. If Swage is unreachable
+or still taking the message in, the page keeps it and checks again. Once
+Swage confirms that the waiting message never arrived, it comes back to
+the message box with its pictures. Nothing is sent again for you.
 
 With Swage open in several tabs, a message on its way is followed by the tab
 that sent it, and the others do not offer it. Close that tab, and another

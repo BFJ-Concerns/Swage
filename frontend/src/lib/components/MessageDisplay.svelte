@@ -1059,7 +1059,11 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent") : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
+          <span class="margin-note">{
+            send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
+              : send.checkingDelivery ? "checking delivery"
+              : notYetSent.has(send.client_id) ? "not sent yet" : "sending"
+          }</span>
         </header>
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}

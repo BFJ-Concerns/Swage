@@ -2,6 +2,8 @@
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { keepDrafts } from "../stores/drafts";
+import { createStreamingStore, type KeptSend } from "../stores/streaming";
 import { forgetWhatIsKept, openShelf } from "../kept-in-browser";
 
 const PENDING = "swage-kept-pending:";
@@ -159,6 +161,81 @@ describe("what the browser keeps for a person", () => {
     await written();
     expect(await reloaded!.get(key)).toEqual(value);
   });
+
+  it.each(["queued", "queued before acknowledgement", "running", "answered", "missing", "never reconnected"])(
+    "checks a saved waiting message after reopening when it was %s", async (outcome) => {
+      vi.stubGlobal("BroadcastChannel", undefined);
+      async function open(page: string) {
+        const shelf = (await openShelf("this install"))!;
+        await keepDrafts(shelf);
+        const sendMessage = vi.fn(() => false);
+        const store = createStreamingStore({
+          page,
+          conversationStore: {
+            activeConversation: { id: "conv-1", messages: [] },
+            appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
+          },
+          connectionStore: { sendMessage },
+          keptSends: {
+            put: (send) => shelf.put("sent:" + send.client_id, send),
+            remove: (id) => shelf.remove("sent:" + id),
+          },
+        });
+        return { shelf, store, sendMessage };
+      }
+
+      const first = await open("first");
+      const attachments = [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }];
+      await first.store.startTurn("Hello", null, null, null, attachments);
+      await written();
+      const [[key, saved]] = [...await first.shelf.entries()] as [string, KeptSend][];
+      expect(saved).toMatchObject({ state: "waiting", content: "Hello", attachments });
+      const id = saved.client_id;
+      const queued = {
+        id: "queue-1", client_id: id, thread_id: "root", origin: "user" as const,
+        content: saved.content, attachments, queued_at: saved.timestamp,
+      };
+      if (outcome !== "never reconnected") {
+        // Admission flushes the frame even when neither store can save the new state.
+        localStorage.setItem("full", "x".repeat(4_999_990));
+        await withNoRoom(async () => {
+          first.store.messagesWritten("conv-1", [id]);
+          first.store.connectionReplaced("conv-1", new Set([id]));
+          expect(first.store.streamFor("conv-1").awaitingConnection.size).toBe(0);
+          if (outcome === "queued") {
+            first.store.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued }, "conv-1");
+            expect(first.store.adriftSends("conv-1")).toHaveLength(1);
+          }
+          expect(await first.shelf.get(key)).toEqual(saved);
+        }, true);
+        localStorage.removeItem("full");
+      }
+
+      const { shelf, store, sendMessage } = await open("next");
+      const reopened = await shelf.get(key) as KeptSend;
+      expect(reopened).toEqual(saved);
+      store.takeUpKeptSends([reopened]);
+      expect(store.givenBackIn).toEqual([]);
+      const looking = store.sendsLookedFor("conv-1", null);
+      expect(looking.has(id)).toBe(true);
+      const messages = outcome === "answered" || outcome === "running" ? [{
+        ...queued, role: "user" as const, timestamp: saved.timestamp, turn_id: "turn-1",
+        turn_state: outcome === "answered" ? "completed" as const : "pending" as const,
+      }] : [];
+      store.reconcileWaitingSends("conv-1", null, messages, outcome.startsWith("queued") ? [queued] : [], looking);
+      expect(sendMessage).not.toHaveBeenCalled();
+      if (outcome === "missing" || outcome === "never reconnected") {
+        expect(store.streamFor("conv-1").refusedSends).toEqual([expect.objectContaining({
+          client_id: id, content: "Hello", attachments, reason: expect.stringContaining("was not sent"),
+        })]);
+      } else {
+        expect(store.givenBackIn).toEqual([]);
+        expect(store.streamFor("conv-1").waitingSends).toEqual([]);
+        if (outcome === "answered") expect(await shelf.get(key)).toBeUndefined();
+        else expect(await shelf.get(key)).toMatchObject({ state: "held", attachments });
+      }
+    },
+  );
 
   // A picture that alone is more than the browser's quick store holds.
   const oversized = {

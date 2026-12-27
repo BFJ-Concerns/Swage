@@ -201,7 +201,7 @@ export interface StreamingStore {
    * Settle the messages sent on a thread while a turn ran against the
    * gateway's record of it: those it recorded or holds stop waiting, and
    * when the thread is idle, sends missing from the record that were
-   * pending before the read are marked unconfirmed. One that the gateway may
+   * pending before the read are given back. One that the gateway may
    * still be taking in, by `onTheWay`, is left as it is. Returns whether
    * arrival or a running turn prevented a decision and needs another read.
    */
@@ -223,8 +223,8 @@ const UNCONFIRMED_SEND =
 const REFUSED_WHILE_HELD =
   "Swage held this message for the next turn, and then a plugin refused it, so it did not reach the agent. The conversation says why.";
 
-const NOT_SENT_PAGE_CLOSED =
-  "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.";
+const NOT_SENT_AFTER_RELOAD =
+  "Your message was not sent. Swage has no record of it. Send it again.";
 
 const NOT_SENT_STOPPED = "Your message was not sent, because you pressed Stop.";
 
@@ -360,9 +360,8 @@ export function createStreamingStore(
   messagesWritten(conversationId: string, clientIds: readonly string[]): void;
   /**
    * Take up the sends this browser kept from a page now gone, read when
-   * `keptSendChanges` was `readAt`. One that had not gone is given back with
-   * the reason. One that had been written waits, and is returned: the next
-   * read of its thread's record says whether it arrived.
+   * `keptSendChanges` was `readAt`. The next read of each thread's record
+   * says whether its messages arrived, even those last saved as waiting.
    */
   takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, silent?: boolean): WaitingSend[];
   /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
@@ -1577,7 +1576,7 @@ export function createStreamingStore(
         (request?.queued || send.client_id !== request?.message.client_id));
       // A running thread can still take a missing send. Check again even
       // if its ending and the session update both pass before we connect.
-      if (runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
+      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
       const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
       ledger.markUnconfirmed(
         conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
@@ -1604,7 +1603,7 @@ export function createStreamingStore(
 
     takeUpKeptSends(kept, readAt, silent): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
-      return ledger.takeUp(kept, NOT_SENT_PAGE_CLOSED, readAt, silent);
+      return ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, silent);
     },
 
     get keptSendChanges(): number {
