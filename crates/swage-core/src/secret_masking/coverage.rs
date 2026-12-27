@@ -612,3 +612,91 @@ fn live_url_matches_preserve_every_public_byte() {
         },
     );
 }
+
+/// What a page has of `text` before the reply ends, sent a character at a time.
+fn shown_so_far(text: &str, values: &[String]) -> String {
+    let mut stream = StreamMasking::default();
+    text.chars()
+        .map(|ch| stream.push(&ch.to_string(), values))
+        .collect()
+}
+
+const STORED: &str = r#"{"type":"service_account","project_id":"garden","scopes":["read all","write"],"port":7391,"nested":{"key":"a\nb"}}"#;
+
+#[test]
+fn unrelated_documents_appear_as_they_are_written() {
+    let values = [
+        STORED.to_owned(),
+        r#"["read all",12,{"key":"blue"}]"#.into(),
+    ];
+    for text in [
+        r#"Here: [{"id":1,"name":"rake"},{"id":2,"name":"ho"#,
+        r#"{"type":"plant","name":"a long description"#,
+        r#"{"path":"a.json","content":"{\"type\":\"plant\",\"name\":\"ros"#,
+        r#"["read about soil"#,
+        r#"["read all",13,{"key":"a long"#,
+        r#"["read all",12,{"key":"blue"},"mor"#,
+        r#"["read all",12,{"key":"red"},"#,
+        r#"{"unfinished": [[[1, 2, {"deep": "text"#,
+        "%7B%22id%22%3A1%2C%22note%22%3A%22wat",
+        "fn main() { let rows = [first, second]; if rows.len() > 1 { pri",
+    ] {
+        let shown = shown_so_far(text, &values);
+        let held = text
+            .strip_prefix(shown.as_str())
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(held.len() <= 3, "{text} was held from {held:?}");
+    }
+}
+
+#[test]
+fn only_the_part_that_could_become_a_stored_document_waits() {
+    let values = [STORED.to_owned()];
+    for (text, shown) in [
+        ("see [1, {", "see [1, "),
+        (r#"see {"type":"service_acc"#, "see "),
+        // Another name shows that this is a different document.
+        (
+            r#"see {"type":"plant","name""#,
+            r#"see {"type":"plant","name""#,
+        ),
+        // The same names can still be written again with the stored values.
+        (r#"see {"type":"plant","port":1"#, "see "),
+        (r#"see {"type":"plant"} and"#, r#"see {"type":"plant"} and"#),
+        (r#"[{"type":"plant"}, {"port""#, r#"[{"type":"plant"}, "#),
+        (r#"see {"proj%65ct_id":"x"#, "see "),
+        (r#"see { \"type\" : \"serv"#, "see "),
+    ] {
+        assert_eq!(shown_so_far(text, &values), shown, "{text}");
+    }
+}
+
+#[test]
+fn a_stored_document_is_hidden_however_it_is_spaced_ordered_and_split() {
+    let reordered = r#"{"nested":{"key":"a\u000ab"},"port":7391,"scopes":["read%20all","write"],"project_id":"g\u0061rden","type":"service_account"}"#;
+    let repeated = STORED.replacen('{', r#"{"port":1,"nested":[{"key":"other"}],"#, 1);
+    let pretty =
+        serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(STORED).unwrap())
+            .unwrap();
+    let values = [STORED.to_owned()];
+    for document in [STORED, reordered, repeated.as_str(), pretty.as_str()] {
+        let quoted = serde_json::to_string(document).unwrap();
+        let encoded =
+            percent_encoding::utf8_percent_encode(document, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
+        for input in [
+            format!("Here it is: {document} done"),
+            format!(r#"[{{"id":1}},{document},{{"id":2}}]"#),
+            format!(r#"{{"type":"plant","inner":{document}}}"#),
+            format!(r#"{{"path":"a","content":{quoted}}}"#),
+            format!("?key={encoded}&more=1"),
+        ] {
+            check_delivery(&input, &values, |_, shown| {
+                shown.contains(REDACTED_SECRET)
+                    && !shown.contains("garden")
+                    && !shown.contains("rden")
+                    && !shown.contains("7391")
+            });
+        }
+    }
+}
