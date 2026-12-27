@@ -3098,6 +3098,27 @@ describe("SettingsPage", () => {
     expect(offered.textContent).toContain("Stands for url_fetch, file_read.");
   });
 
+  it("keeps the bundle as read for conflict detection when a refresh races a rename", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Name of the bundle reading"]')!;
+    name.value = "looking";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    const live = emptySettings();
+    live.tools.bundles = { reading: ["file_read", "url_fetch"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    await waitForSaveCall();
+    const [sent] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(sent.runtime_baseline?.tools?.bundles).toEqual({ reading: ["file_read"] });
+  });
+
   it("keeps a renamed bundle in the allow rules under its new name", async () => {
     const settings = emptySettings();
     settings.tools.allow = ["reading", "shell"];
@@ -3117,6 +3138,7 @@ describe("SettingsPage", () => {
   it("holds a tool's name once in the allow rules when a bundle is renamed to it", async () => {
     const settings = emptySettings();
     settings.tools.allow = ["research", "shell"];
+    settings.tools.require_approval = [];
     settings.tools.bundles = { research: ["web_search"] };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });

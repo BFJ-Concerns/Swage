@@ -24,12 +24,12 @@
      */
     waitingForYes?: readonly string[];
     /** Lists that would follow a rename onto a tool of the same name. */
-    rules?: readonly (readonly string[])[];
+    rules?: { allow: readonly string[]; deny: readonly string[] };
     /** The bundles as changed, and the renaming where the change was one. */
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, toolNames, known, waitingForYes = [], rules = [], onchange }: Props = $props();
+  let { id, labelledBy, bundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -40,12 +40,21 @@
   function nameProblem(name: string, renaming?: string): string | null {
     if (name === "") return "A bundle needs a name.";
     if (/[*?[]/.test(name)) return "Choose a bundle name without pattern characters (*, ? or [).";
-    if (renaming && !known && rules.some((list) => list.includes(renaming))) {
+    if (renaming && !known && Object.values(rules).some((list) => list.includes(renaming))) {
       return "Wait for the tool list or try loading it again before renaming this bundle. A tool may share either name.";
     }
-    if (renaming && toolNames.has(name)
-        && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
-      return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;
+    if (renaming) {
+      for (const [rule, entries] of Object.entries(rules)) {
+        if (toolNames.has(name) && entries.includes(renaming) && !entries.includes(name)) {
+          return `Choose another name. Moving the ${rule} rule for ${renaming} to ${name} would change access to the tool called ${name}.`;
+        }
+        if (entries.includes(name) && !entries.includes(renaming)) {
+          return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
+        }
+      }
+      if (waitingForYes.includes(name)) {
+        return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
+      }
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;

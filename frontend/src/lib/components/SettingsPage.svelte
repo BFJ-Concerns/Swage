@@ -450,6 +450,19 @@
     return rows;
   }
 
+  // A removal (including the old name in a rename) takes the whole
+  // bundle. A refresh must not tell the gateway we saw members added
+  // meanwhile. Keep the original tools reading for its conflict check.
+  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
+    for (const [name, members] of Object.entries(read.tools.bundles)) {
+      if (!Object.hasOwn(draft.tools.bundles, name)
+        && requestKey(live.tools.bundles[name]) !== requestKey(members)) {
+        return { ...live, tools: read.tools };
+      }
+    }
+    return live;
+  }
+
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
   function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
@@ -507,6 +520,7 @@
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       const draft = settings;
+      live = keepBundleReading(draft, baseline, live);
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptRows(draft.providers, baseline.providers, live.providers);
@@ -558,7 +572,7 @@
     status = "";
     saveSucceeded = false;
     try {
-      const answer = await saveSettings({
+      const response = await saveSettings({
         ...withoutUnchangedSettings(request, saved),
         model_baseline: {
           default_provider: saved.default_provider,
@@ -570,6 +584,7 @@
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
+      const answer = keepBundleReading(settings, sentCopy, response);
       const stored: SettingsPayload = structuredClone(request);
       for (const [id, sent] of Object.entries(request.providers)) {
         if (sent.api_key?.trim() && answer.providers[id]) {
