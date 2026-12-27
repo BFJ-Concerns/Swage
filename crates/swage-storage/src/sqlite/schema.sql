@@ -165,9 +165,6 @@ CREATE TABLE schedules (
     script_json    TEXT,
     -- A deleted topic agent may not be replaced by a global namesake.
     requires_topic_agent INTEGER NOT NULL DEFAULT 0 CHECK (requires_topic_agent IN (0, 1)),
-    -- The trouble whoever this delivers to was last sent word of, 'script_failed'
-    -- or 'agent_missing', and NULL once it is over or where none was sent.
-    trouble_told   TEXT CHECK (trouble_told IN ('script_failed', 'agent_missing')),
     next_run_at    TEXT,
     last_run_at    TEXT,
     created_at     TEXT NOT NULL,
@@ -179,6 +176,13 @@ CREATE INDEX idx_schedules_next_run
 
 CREATE INDEX idx_schedules_session_id
         ON schedules(session_id);
+
+-- Independent of run retention and of other unresolved problems.
+CREATE TABLE schedule_notices_sent (
+    schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+    trouble TEXT NOT NULL CHECK (trouble IN ('script_failed', 'agent_missing')),
+    PRIMARY KEY (schedule_id, trouble)
+);
 
 CREATE TABLE schedule_runs (
     id             TEXT NOT NULL PRIMARY KEY,

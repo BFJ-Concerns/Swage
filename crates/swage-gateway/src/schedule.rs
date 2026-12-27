@@ -2142,7 +2142,11 @@ async fn tell_of_trouble(
     trouble: ScheduleTrouble,
     notice: &str,
 ) -> Result<bool, GatewayError> {
-    if state.storage.schedule_trouble_told(schedule.id).await? == Some(trouble) {
+    if state
+        .storage
+        .schedule_trouble_told(schedule.id, trouble)
+        .await?
+    {
         return Ok(false);
     }
     state.storage.begin_schedule_notice(run_id, trouble).await?;

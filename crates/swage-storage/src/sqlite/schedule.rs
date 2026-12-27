@@ -739,17 +739,14 @@ impl ScheduleStore for SqliteStorage {
     async fn schedule_trouble_told(
         &self,
         id: Uuid,
-    ) -> Result<Option<ScheduleTrouble>, StorageError> {
+        trouble: ScheduleTrouble,
+    ) -> Result<bool, StorageError> {
         self.with_conn(move |conn| {
-            let told = conn
-                .query_row(
-                    "SELECT trouble_told FROM schedules WHERE id = ?1",
-                    params![id.to_string()],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten();
-            told.map(|told| parse_enum(0, &told)).transpose()
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schedule_notices_sent WHERE schedule_id = ?1 AND trouble = ?2)",
+                params![id.to_string(), trouble.to_string()],
+                |row| row.get(0),
+            )
         })
         .await
     }
@@ -757,9 +754,10 @@ impl ScheduleStore for SqliteStorage {
     async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE schedules SET trouble_told = r.active_notice
-                 FROM schedule_runs AS r
-                 WHERE r.id = ?1 AND r.schedule_id = schedules.id AND r.active_notice IS NOT NULL",
+                "INSERT INTO schedule_notices_sent (schedule_id, trouble)
+                 SELECT schedule_id, active_notice FROM schedule_runs
+                 WHERE id = ?1 AND active_notice IS NOT NULL
+                 ON CONFLICT DO NOTHING",
                 params![run_id.to_string()],
             )?;
             Ok(())
@@ -791,7 +789,7 @@ impl ScheduleStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             let args = params![id.to_string(), trouble.to_string()];
             tx.execute(
-                "UPDATE schedules SET trouble_told = NULL WHERE id = ?1 AND trouble_told = ?2",
+                "DELETE FROM schedule_notices_sent WHERE schedule_id = ?1 AND trouble = ?2",
                 args,
             )?;
             tx.execute(
@@ -1162,7 +1160,12 @@ mod tests {
             .await
             .unwrap()
             .id;
-        assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
+        assert!(
+            !storage
+                .schedule_trouble_told(id, ScriptFailed)
+                .await
+                .unwrap()
+        );
 
         let run = storage
             .create_schedule_run(NewScheduleRun::pending(
@@ -1177,20 +1180,54 @@ mod tests {
             .await
             .unwrap();
         storage.record_schedule_notice_sent(run.id).await.unwrap();
+        let missing = storage
+            .create_schedule_run(NewScheduleRun {
+                state: ScheduleRunState::Failed,
+                ..NewScheduleRun::pending(id, ScheduleRunTrigger::Manual, None)
+            })
+            .await
+            .unwrap();
+        storage
+            .begin_schedule_notice(missing.id, AgentMissing)
+            .await
+            .unwrap();
+        for retry in [missing.id, run.id, missing.id] {
+            storage.record_schedule_notice_sent(retry).await.unwrap();
+            for trouble in [ScriptFailed, AgentMissing] {
+                assert!(storage.schedule_trouble_told(id, trouble).await.unwrap());
+            }
+        }
         storage
             .clear_schedule_trouble_told(id, AgentMissing)
             .await
             .unwrap();
-        assert_eq!(
-            storage.schedule_trouble_told(id).await.unwrap(),
-            Some(ScriptFailed)
+        storage
+            .record_schedule_notice_sent(missing.id)
+            .await
+            .unwrap();
+        assert!(
+            !storage
+                .schedule_trouble_told(id, AgentMissing)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .schedule_trouble_told(id, ScriptFailed)
+                .await
+                .unwrap()
         );
         storage
             .clear_schedule_trouble_told(id, ScriptFailed)
             .await
             .unwrap();
         storage.record_schedule_notice_sent(run.id).await.unwrap();
-        assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
+        assert!(
+            !storage
+                .schedule_trouble_told(id, ScriptFailed)
+                .await
+                .unwrap()
+        );
     }
 
     /// The latest run to have sent something is the one read, past a later

@@ -2601,8 +2601,8 @@ starts and again as it ends; the run stays `pending` in between.
 `stopped`. An ending also writes a `script_ended` audit event on the
 `schedule_run`. `Schedule.last_script_run` is the newest of them, its output
 cut to an opening. A failure notice goes to the schedule's delivery targets
-once, until the script works again: `schedules.trouble_told` keeps what the
-person was last told (`ScheduleTrouble`), so it does not depend on which runs
+once, until the script works again. `schedule_notices_sent` keeps a record
+for each unresolved problem (`ScheduleTrouble`), independent of which runs
 are still kept.
 
 ### A schedule whose agent is gone

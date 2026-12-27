@@ -394,6 +394,41 @@ async fn a_failing_script_is_told_of_once_until_it_has_worked_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn losing_and_restoring_an_agent_does_not_end_a_script_failure() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let mut agent = reader();
+    agent.tool_permissions = None;
+    crate::service::upsert_agent_definition(state, agent.clone(), "test", None)
+        .await
+        .unwrap();
+    let mut req = request("exit 4", ScriptFollowUp::DeliverOutput);
+    req.session = SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: agent.id.clone(),
+    };
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let failed = fixture.run(id).await;
+    assert!(failed.error_message.unwrap().contains("exit status 4"));
+    assert_eq!(fixture.sent().await.len(), 1);
+    crate::service::delete_agent_definition(state, "reader", None, "test", None)
+        .await
+        .unwrap();
+    let missing = fixture.run(id).await;
+    assert!(missing.error_message.unwrap().contains("has been deleted"));
+    assert_eq!(fixture.sent().await.len(), 2);
+    crate::service::upsert_agent_definition(state, agent, "test", None)
+        .await
+        .unwrap();
+    let failed = fixture.run(id).await;
+    assert!(failed.error_message.unwrap().contains("exit status 4"));
+    assert_eq!(fixture.sent().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_script_runs_only_where_its_agent_may_run_a_command() {
     for change in [
         (|config: &mut swage_config::ResolvedConfig| {

@@ -2056,12 +2056,12 @@ pub trait ScheduleStore: Send + Sync {
     /// namesake cannot stand in for it.
     async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// The trouble whoever the schedule delivers to was last sent word of,
-    /// while it lasts.
+    /// Whether this problem has already been reported since it began.
     async fn schedule_trouble_told(
         &self,
         id: Uuid,
-    ) -> Result<Option<ScheduleTrouble>, StorageError>;
+        trouble: ScheduleTrouble,
+    ) -> Result<bool, StorageError>;
 
     /// Associate a notice with its run before attempting delivery.
     async fn begin_schedule_notice(
@@ -4501,7 +4501,8 @@ mod tests {
         async fn schedule_trouble_told(
             &self,
             _: Uuid,
-        ) -> Result<Option<ScheduleTrouble>, StorageError> {
+            _: ScheduleTrouble,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn record_schedule_notice_sent(&self, _: Uuid) -> Result<(), StorageError> {

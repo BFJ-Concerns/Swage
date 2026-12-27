@@ -654,7 +654,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
     schedule_notices: HashMap<Uuid, swage_storage::ScheduleTrouble>,
-    pub(crate) schedule_troubles_told: HashMap<Uuid, swage_storage::ScheduleTrouble>,
+    schedule_troubles_told: HashSet<(Uuid, swage_storage::ScheduleTrouble)>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
     pub(crate) materials: HashMap<Uuid, Material>,
@@ -2312,14 +2312,14 @@ impl ScheduleStore for MockStorage {
     async fn schedule_trouble_told(
         &self,
         id: Uuid,
-    ) -> Result<Option<swage_storage::ScheduleTrouble>, StorageError> {
+        trouble: swage_storage::ScheduleTrouble,
+    ) -> Result<bool, StorageError> {
         Ok(self
             .db
             .lock()
             .await
             .schedule_troubles_told
-            .get(&id)
-            .copied())
+            .contains(&(id, trouble)))
     }
 
     async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
@@ -2328,7 +2328,7 @@ impl ScheduleStore for MockStorage {
             && let Some(run) = db.schedule_runs.get(&run_id)
         {
             let id = run.schedule_id;
-            db.schedule_troubles_told.insert(id, trouble);
+            db.schedule_troubles_told.insert((id, trouble));
         }
         Ok(())
     }
@@ -2356,10 +2356,7 @@ impl ScheduleStore for MockStorage {
                     .get(run_id)
                     .is_some_and(|run| run.schedule_id != id)
         });
-        let told = &mut db.schedule_troubles_told;
-        if told.get(&id) == Some(&trouble) {
-            told.remove(&id);
-        }
+        db.schedule_troubles_told.remove(&(id, trouble));
         Ok(())
     }
 

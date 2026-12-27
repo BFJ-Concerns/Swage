@@ -2489,7 +2489,7 @@ pub enum ScheduleKind {
 /// What keeps a schedule's runs from starting well, once whoever it delivers
 /// to has been sent word of it. Kept with the schedule so that the word is
 /// sent once for each time the trouble begins, however few runs are kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleTrouble {
     /// Its script fails.
