@@ -4582,7 +4582,7 @@ async fn an_inline_question_has_a_site_to_hand_over() {
 }
 
 async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&str>) {
-    let temp = TempDir::new().unwrap();
+    let temp = TempDir::new().expect("browser profile directory");
     let site = SignInSite::spawn().await;
     let mut browser = browser_config(binary, temp.path(), "127.0.0.1".into());
     browser.allow_hosts.push("localhost".into());
@@ -4594,7 +4594,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
         "browser-channel-model",
         vec![navigate_round, hand_over_round, finish_round],
     );
-    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory audit store"));
     let (router, addr, host) =
         start_browser_tool_server(temp.path(), provider, browser.clone(), storage.clone()).await;
     let (session, _kept_up, mut ws_read) =
@@ -4607,7 +4607,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
     let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
     if let Some(origin) = &expected {
         assert_eq!(question["subject"]["site"], *origin, "{question}");
-        let shown = agent.snapshot().await.unwrap();
+        let shown = agent.snapshot().await.expect("read an allowed message");
         assert!(shown.output.contains("Framed?"), "{}", shown.output);
         assert_eq!(shown.url, *origin);
         // Inheriting a site does not make the frame a destination for a login.
@@ -4627,10 +4627,10 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
             let error = restricted.snapshot().await.expect_err("reading is refused");
             assert!(error.to_string().contains("refused here"), "{error}");
             assert_eq!(
-                asked.lock().unwrap().pop(),
+                asked.lock().expect("site questions").pop(),
                 Some(("localhost".into(), origin.clone()))
             );
-            let ok = extract_ref_for_name(&shown.output, "OK").unwrap();
+            let ok = extract_ref_for_name(&shown.output, "OK").expect("the prompt's OK button");
             let error = restricted
                 .click(&ok)
                 .await
@@ -4642,14 +4642,23 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
         assert!(
             question["prompt"]
                 .as_str()
-                .unwrap()
+                .expect("hand-over question")
                 .contains("could not identify"),
             "{question}"
         );
         for error in [
-            agent.snapshot().await.unwrap_err(),
-            agent.navigate(&site.url("/")).await.unwrap_err(),
-            agent.click("e1").await.unwrap_err(),
+            agent
+                .snapshot()
+                .await
+                .expect_err("an unknown message is private"),
+            agent
+                .navigate(&site.url("/"))
+                .await
+                .expect_err("the message holds up navigation"),
+            agent
+                .click("e1")
+                .await
+                .expect_err("the agent cannot answer the message"),
         ] {
             let message = error.to_string();
             assert!(message.contains("could not be identified"), "{message}");
@@ -4661,7 +4670,7 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
     }
     let (_, taken) = send_json(&router, "/api/browser-pages", json!({"session_id":session})).await;
     assert_eq!(taken["site"], json!(expected), "{taken}");
-    let page = taken["id"].as_str().unwrap();
+    let page = taken["id"].as_str().expect("id of the page taken");
     let view = view_until(&router, page, |v| v["dialog"].is_object()).await;
     assert_eq!(view["address"], expected.as_deref().unwrap_or_default());
     assert_eq!(view["dialog"]["message"], "Framed?");
@@ -4682,19 +4691,22 @@ async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&st
             content: "Done.".into(),
         })
         .await
-        .unwrap();
+        .expect("send the last reply");
     finish
         .send(StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
         })
         .await
-        .unwrap();
+        .expect("finish the turn");
     ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
-    let audits = storage.list_audit_events().await.unwrap();
+    let audits = storage
+        .list_audit_events()
+        .await
+        .expect("read the audit trail");
     let taken = audits
         .iter()
         .find(|event| event.entity_id == page && event.event_kind == "browser_page_taken")
-        .unwrap();
+        .expect("record of the person taking the page");
     assert_eq!(taken.metadata, json!({"site": expected}));
     host.shutdown().await;
 }
