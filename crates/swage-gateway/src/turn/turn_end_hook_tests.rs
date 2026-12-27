@@ -1093,9 +1093,23 @@ async fn end_hook_completions_settle_the_turn_cost_after_the_reply() {
     }
 }
 
-/// A gateway that records its model calls and charges a microcent a token,
-/// whose `turn_end` hook asks the model something.
+/// [`recording_gateway`], whose `turn_end` hook asks the model something.
 async fn priced_gateway(
+    root: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+) -> (Arc<AppState>, Uuid) {
+    let (state, session_id) = recording_gateway(root, provider).await;
+    attach_end_hook(
+        &state,
+        root,
+        r#"await swage.complete({ messages: [{ role: "user", content: event.turnId }] });"#,
+    )
+    .await;
+    (state, session_id)
+}
+
+/// A gateway that records its model calls and charges a microcent a token.
+async fn recording_gateway(
     root: &std::path::Path,
     provider: Arc<dyn LlmProvider>,
 ) -> (Arc<AppState>, Uuid) {
@@ -1116,14 +1130,7 @@ async fn priced_gateway(
         storage.clone(),
         crate::secret::SecretManager::new(storage.clone()),
     );
-    let (state, session_id) = gateway_for_hooks(root, Arc::new(recording), config, storage).await;
-    attach_end_hook(
-        &state,
-        root,
-        r#"await swage.complete({ messages: [{ role: "user", content: event.turnId }] });"#,
-    )
-    .await;
-    (state, session_id)
+    gateway_for_hooks(root, Arc::new(recording), config, storage).await
 }
 
 /// The turn, once nothing more can be charged to it.
@@ -1391,4 +1398,80 @@ async fn a_turn_refused_before_it_ran_is_charged_for_its_end_hook() {
     let turn = settled(&state, turn_id).await;
     assert_eq!(turn.known_cost_microcents, Some(2));
     assert_eq!(turn.cost_microcents, Some(2));
+}
+
+/// While the pass a turn serves can still charge it, the turn's cost is not
+/// given as final, and a call the pass then makes is in what it comes to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_whose_pass_goes_on_after_its_reply_has_no_final_cost_until_the_pass_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let mut chunks = crate::test_support::provider_witness_chunks();
+    chunks.insert(
+        1,
+        swage_core::StreamChunk::Usage(swage_core::TokenUsage::new(9, 2)),
+    );
+    let provider = Arc::new(crate::test_support::MockProvider::new(chunks));
+    let (state, session_id) = recording_gateway(root.path(), provider).await;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let turn_id = crate::automated_turn::create_placeholder_turn(
+        &state,
+        session_id,
+        &session.agent_id,
+        "Run me",
+    )
+    .await
+    .unwrap();
+    let end = HeldTurnEnd::charging(&state, turn_id);
+    crate::automated_turn::run_placeholder_turn(
+        &state,
+        session_id,
+        TurnInput::text("Run me").with_turn_end_held(end.clone()),
+        turn_id,
+    )
+    .await
+    .unwrap();
+
+    let context = turn_context(&state, turn_id).await;
+    assert!(!context.running);
+    assert!(context.cost_pending, "a step of the pass is still to run");
+    assert_eq!(context.cost_microcents, None);
+
+    // What a plugin's step around the pass asks once the reply is in.
+    let attribution = swage_provider::attribution::CompletionAttribution {
+        session_id,
+        turn_id: Some(turn_id),
+    };
+    swage_provider::attribution::COMPLETION_ATTRIBUTION
+        .scope(
+            attribution,
+            state
+                .active_provider()
+                .complete(swage_core::CompletionRequest {
+                    messages: vec![swage_core::ChatMessage::new(
+                        swage_core::Role::User,
+                        "And then?",
+                    )],
+                    model: None,
+                    effort: None,
+                    max_tokens: None,
+                    temperature: None,
+                    stop_sequences: None,
+                    metadata: None,
+                    tool_definitions: vec![],
+                }),
+        )
+        .await
+        .unwrap();
+    let graph = state.turn_graph.served(Some(session.topic_id)).await;
+    end.tell(&state, session_id, turn_id, graph, ModelFrom::Session)
+        .await;
+
+    let turn = settled(&state, turn_id).await;
+    assert_eq!(turn.cost_microcents, Some(13));
+    assert!(!turn_context(&state, turn_id).await.cost_pending);
 }

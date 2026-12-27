@@ -71,7 +71,8 @@ struct Figures {
     /// calls do.
     attempts: Option<i64>,
     unrecorded: UnrecordedReply,
-    end_hooks: bool,
+    /// The turn goes on being charged once its reply is complete.
+    more_to_come: bool,
 }
 
 /// A sum that remembers whether everything in it was known.
@@ -249,12 +250,13 @@ pub(super) fn ended(completion: &CompletionAccount) {
     }
 }
 
-/// The turn has hooks to tell of its end. They run once its reply is
-/// delivered and its session released, and can call models themselves, so
-/// there is no total to announce with the reply.
-pub(crate) fn wait_for_hooks(turn: Uuid) {
+/// Something can still ask a model on the turn's behalf once its reply is
+/// complete: a hook told of its end, or a step of the pass it serves. There
+/// is then no total to announce with the reply, and the turn's cost is told
+/// when its account closes.
+pub(crate) fn expect_more_after_reply(turn: Uuid) {
     if let Some(account) = account(turn) {
-        account.figures().end_hooks = true;
+        account.figures().more_to_come = true;
     }
 }
 
@@ -269,8 +271,8 @@ pub(crate) fn reply_unrecorded(turn: Uuid) {
     }
 }
 
-pub(crate) fn awaiting_hook_costs(turn: Uuid) -> bool {
-    account(turn).is_some_and(|account| account.figures().end_hooks)
+pub(crate) fn more_to_come(turn: Uuid) -> bool {
+    account(turn).is_some_and(|account| account.figures().more_to_come)
 }
 
 /// Whether something of the turn can still be charged for, or what it came
@@ -302,7 +304,7 @@ pub(crate) fn completed(
             figures.prices = reply.prices;
             figures.attempts = reply.attempts;
             figures.unrecorded = reply.unrecorded;
-            if figures.end_hooks {
+            if figures.more_to_come {
                 return None;
             }
             figures.cost()

@@ -566,8 +566,8 @@ pub(super) async fn project_agent_events<T>(
                     .is_none()
                     .then_some("provider reported no output count");
                 let cost_unavailable_reason = cost_microcents.is_none().then(|| {
-                    if crate::completion_record::turn_cost::awaiting_hook_costs(turn_id) {
-                        "turn end hooks are still pending"
+                    if crate::completion_record::turn_cost::more_to_come(turn_id) {
+                        "more can still be charged to the turn"
                     } else if input_tokens.is_none() || output_tokens.is_none() {
                         "provider reported no cost and token usage is incomplete"
                     } else {

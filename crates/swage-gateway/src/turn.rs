@@ -357,9 +357,11 @@ impl HeldTurnEnd {
     /// The end of a turn whose pass can be charged for more than the turn
     /// itself asks, from before the turn begins until its end is told.
     pub(crate) fn charging(state: &AppState, turn_id: Uuid) -> Self {
+        let costs = TurnCosts::watch(state, turn_id);
+        crate::completion_record::turn_cost::expect_more_after_reply(turn_id);
         Self(Arc::new(std::sync::Mutex::new(HeldEnding {
             hooks: None,
-            costs: Some(TurnCosts::watch(state, turn_id)),
+            costs: Some(costs),
         })))
     }
 
@@ -1389,7 +1391,7 @@ async fn coordinate_turn(
     // leaves them to the pass.
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
     if !turn_end_hooks.is_empty() {
-        crate::completion_record::turn_cost::wait_for_hooks(prepared_turn_id);
+        crate::completion_record::turn_cost::expect_more_after_reply(prepared_turn_id);
     }
     let turn_end_hooks = PendingHooks {
         slots: turn_end_hooks,
