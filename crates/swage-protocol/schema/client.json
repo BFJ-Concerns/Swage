@@ -4739,7 +4739,7 @@
         },
         {
           "const": "provider_unreachable",
-          "description": "No reply could be had from the upstream model provider's server: no\nconnection to it could be made, or it never answered.",
+          "description": "No connection to the upstream model provider's server could be made.",
           "type": "string"
         },
         {
@@ -8849,7 +8849,7 @@
         },
         {
           "const": "not_reached",
-          "description": "No reply could be had from its server, or the gateway may not or\ncannot send it a request as it is set up.",
+          "description": "No connection to its server could be made, or the gateway may not or\ncannot send it a request as it is set up.",
           "type": "string"
         }
       ]

@@ -2463,6 +2463,22 @@ describe("SettingsPage", () => {
     expect(fieldError(input)).toBeNull();
   });
 
+  it("keeps the key of a provider called good when only its listing is kept from the key", async () => {
+    const { ApiError } = await import("../api/error");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    const reason = "https://proxy.example does not let this key list its models (HTTP 403). The key may still run them: add the ones you use by their ids";
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new ApiError(502, "provider_error", reason));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+    const mark = providerHead("proxy").querySelector(".credential-status")!;
+    expect(mark.textContent).toBe("Key saved");
+    expect(mark.classList.contains("set")).toBe(true);
+    expect(document.body.textContent).not.toContain("cannot be used");
+    expect(document.body.textContent).not.toContain("Key refused");
+  });
+
   it("says an address that wants a key asks for one, where the provider has none yet, and raises no error", async () => {
     const { ApiError } = await import("../api/error");
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
@@ -2472,7 +2488,7 @@ describe("SettingsPage", () => {
     await openProvider();
     expect(document.querySelector(".listing-note")?.textContent).toBe("This address asks for a key. Enter the API key and this provider's models are listed here.");
     expect(document.querySelector(".notice.error")).toBeNull();
-    expect(providerHead("proxy").textContent).toContain("Key needed");
+    expect(providerHead("proxy").textContent).toContain("No key");
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 

@@ -1358,7 +1358,7 @@ pub enum ProviderProblem {
     KeyRefused,
     /// Its configured key could not be read on the gateway's machine.
     KeyUnavailable,
-    /// No reply could be had from its server, or the gateway may not or
+    /// No connection to its server could be made, or the gateway may not or
     /// cannot send it a request as it is set up.
     NotReached,
 }

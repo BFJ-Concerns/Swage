@@ -62,6 +62,8 @@
   let openProviders = $state<string[]>([]);
   interface Listing {
     source: string;
+    /** Which reading of the settings stood when the listing's answer came. */
+    reading?: number;
     count?: number;
     note?: string;
     problem?: ProviderProblem;
@@ -291,9 +293,10 @@
     return listings[id]?.source === discoverySource(id) ? listings[id] : undefined;
   }
 
-  /** What stops a provider being used: as its listing has just told an open section, and otherwise as the gateway last found of the saved one. */
+  /** What stops a provider being used: as its listing has just told an open section, until the settings are read again, and otherwise as the gateway last found of the saved one. */
   function providerProblem(id: string): ProviderProblem | undefined {
-    const listing = openProviders.includes(id) || !(id in savedProviders) ? currentListing(id) : undefined;
+    const read = currentListing(id);
+    const listing = !(id in savedProviders) || (openProviders.includes(id) && read?.reading === readings) ? read : undefined;
     if (listing?.problem) return listing.problem;
     if (id in baseUrlDrafts || discoveryWaitingForSave(id)) return undefined;
     const noted = settings.provider_problems?.[id];
@@ -353,18 +356,21 @@
       const response = await discoverModels(id, undefined, discoveryDraft);
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       listings[id].count = response.models.length;
+      listings[id].reading = readings;
     } catch (err) {
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
+      listings[id].reading = readings;
       if (err instanceof ApiError && err.is("provider_key_unavailable")) {
         listings[id].problem = "key_unavailable";
         listings[id].keyUnavailable = reason;
       } else if (err instanceof ApiError && err.is("provider_refused_key")) {
-        listings[id].problem = "key_refused";
-        if (!hasKey(provider)) listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
+        // An address that keeps its listing from a request without a key may
+        // still answer messages.
+        if (hasKey(provider)) listings[id].problem = "key_refused";
+        else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
       } else {
-        // The gateway refuses to ask where it may not connect.
-        if (err instanceof ApiError && (err.is("provider_unreachable") || err.is("validation_error"))) listings[id].problem = "not_reached";
+        if (err instanceof ApiError && err.is("provider_unreachable")) listings[id].problem = "not_reached";
         if (hasKey(provider)) listings[id].error = reason;
         else listings[id].note = `Could not load models from this provider: ${reason}`;
       }

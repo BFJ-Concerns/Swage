@@ -1,4 +1,4 @@
-//! What last stopped Swage using each provider.
+//! What stops Swage using each provider, as its latest requests found.
 //!
 //! The Providers page shows a provider it has not opened by what the
 //! gateway knows of it, so the gateway keeps what its latest requests met: a
@@ -7,21 +7,22 @@
 //! sent with. A listing is read again as the gateway starts, so a restart
 //! asks afresh.
 //!
-//! Some endpoints give a listing to anyone, so one that is read clears a
-//! refused key only where a listing found it so. A completion that is
-//! answered clears everything.
+//! What is asked is whether messages can be sent, and a listing answers for
+//! that only in part. Some endpoints give one to anyone, so a listing that is
+//! read leaves standing a key refused for a completion. Others keep it from a
+//! key that may run models, so one withheld says nothing against the key, and
+//! one refused counts for nothing once a completion has been answered in spite
+//! of it. Each trouble is held apart from the others, so one that passes, such
+//! as an outage, does not take another with it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use swage_config::{ProviderEndpointConfig, model_listing::ListingEndpoint};
 use swage_core::ProviderError;
-use swage_protocol::client::error::ErrorCode;
 use swage_protocol::client::settings::ProviderProblem;
 use swage_protocol::client::websocket::ServerEvent;
 use tokio::sync::broadcast;
-
-use crate::error::ApiError;
 
 #[derive(Default)]
 pub(crate) struct ProviderStandings {
@@ -36,13 +37,57 @@ struct Held {
     /// How many times the key has been replaced. A request sent with an
     /// earlier one says nothing of the key now stored.
     key: u64,
-    problem: Option<(ProviderProblem, FoundBy)>,
+    /// The key could not be read on this machine.
+    unread: bool,
+    /// No connection could be made, or Swage may not make one.
+    unreached: bool,
+    refused_by_listing: bool,
+    refused_by_message: bool,
+    /// The endpoint forbade a request (HTTP 403) without saying that the key
+    /// is at fault. One such answer may be about the request alone.
+    listing_forbidden: bool,
+    message_forbidden: bool,
+    /// A completion was answered with this key.
+    answered: bool,
+    /// A completion was answered while the listing refused the key.
+    listing_refuses_a_good_key: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FoundBy {
-    Listing,
-    Completion,
+impl Held {
+    fn problem(&self) -> Option<ProviderProblem> {
+        // An endpoint that has forbidden everything asked with a key has
+        // refused it, whatever it said.
+        let forbidden = self.listing_forbidden && self.message_forbidden && !self.answered;
+        if self.unread {
+            Some(ProviderProblem::KeyUnavailable)
+        } else if self.unreached {
+            Some(ProviderProblem::NotReached)
+        } else if self.refused_by_listing || self.refused_by_message || forbidden {
+            Some(ProviderProblem::KeyRefused)
+        } else {
+            None
+        }
+    }
+
+    /// The endpoint was asked, so the key was read and it was reached.
+    fn asked(&mut self) {
+        self.unread = false;
+        self.unreached = false;
+    }
+}
+
+/// How a read of a provider's model listing went, for what it says of
+/// sending the provider a message.
+pub(crate) enum ListingOutcome {
+    Read,
+    KeyRefused,
+    /// Forbidden, without a word against the key.
+    Forbidden,
+    KeyUnread,
+    /// Not connected to, or not to be sent a request as it is set up.
+    NotReached,
+    /// It failed in a way that says nothing of a message.
+    Failed,
 }
 
 /// One provider's address and key, as a request about to be sent has them.
@@ -82,17 +127,30 @@ impl ProviderStandings {
         provider_id: &str,
         endpoint: &ProviderEndpointConfig,
     ) -> Option<ProviderProblem> {
-        self.change(&named(provider_id, endpoint), |held| {
-            held.problem.map(|(problem, _)| problem)
-        })
+        self.change(&named(provider_id, endpoint), |held| held.problem())
     }
 
     /// The provider's stored key was replaced, revoked or restored under the
     /// same name: nothing met with the one before says anything of it.
     pub(crate) fn key_changed(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) {
         self.change(&named(provider_id, endpoint), |held| {
+            *held = Held {
+                key: held.key + 1,
+                ..Held::default()
+            };
+        });
+    }
+
+    /// A listing read found the provider's key changed where the gateway did
+    /// not see it: what that read met is of the key as it now is, and what
+    /// completions met is not.
+    pub(crate) fn key_found_changed(&self, provider_id: &str, endpoint: &ProviderEndpointConfig) {
+        self.change(&named(provider_id, endpoint), |held| {
             held.key += 1;
-            held.problem = None;
+            held.refused_by_message = false;
+            held.message_forbidden = false;
+            held.answered = false;
+            held.listing_refuses_a_good_key = false;
         });
     }
 
@@ -103,63 +161,61 @@ impl ProviderStandings {
 }
 
 impl ProviderStanding {
-    pub(crate) fn listing_read<T>(&self, listing: &Result<T, ApiError>) {
-        let error = match listing {
-            Ok(_) => {
-                return self.clear(|problem, found_by| {
-                    problem != ProviderProblem::KeyRefused || found_by == FoundBy::Listing
-                });
-            }
-            Err(error) => error,
-        };
-        match error.code() {
-            ErrorCode::ProviderRefusedKey => {
-                self.met(ProviderProblem::KeyRefused, FoundBy::Listing);
-            }
-            ErrorCode::ProviderKeyUnavailable => {
-                self.met(ProviderProblem::KeyUnavailable, FoundBy::Listing);
-            }
-            // Swage would not send the request, or could not deliver it.
-            ErrorCode::ValidationError | ErrorCode::ProviderUnreachable => {
-                self.met(ProviderProblem::NotReached, FoundBy::Listing);
-            }
-            // An endpoint need not give a listing to serve a model.
-            _ => self.clear(|problem, _| problem == ProviderProblem::NotReached),
-        }
-    }
-
-    pub(crate) fn answered(&self) {
-        self.clear(|_, _| true);
-    }
-
-    pub(crate) fn failed(&self, error: &ProviderError) {
-        let problem = match error {
-            ProviderError::Auth { .. } => ProviderProblem::KeyRefused,
-            ProviderError::KeyUnavailable { .. } => ProviderProblem::KeyUnavailable,
-            ProviderError::NotConnected(_) => ProviderProblem::NotReached,
-            _ => return,
-        };
-        self.met(problem, FoundBy::Completion);
-    }
-
-    fn met(&self, problem: ProviderProblem, found_by: FoundBy) {
+    pub(crate) fn listing(&self, outcome: ListingOutcome) {
         self.change(|held| {
-            // The listing meeting the same trouble leaves it for a
-            // completion to clear.
-            if held.problem != Some((problem, FoundBy::Completion)) {
-                held.problem = Some((problem, found_by));
+            match outcome {
+                ListingOutcome::KeyUnread => return held.unread = true,
+                ListingOutcome::NotReached => {
+                    held.unread = false;
+                    return held.unreached = true;
+                }
+                _ => held.asked(),
+            }
+            match outcome {
+                ListingOutcome::Read => {
+                    held.refused_by_listing = false;
+                    held.listing_forbidden = false;
+                    held.listing_refuses_a_good_key = false;
+                }
+                ListingOutcome::KeyRefused => {
+                    held.refused_by_listing = !held.listing_refuses_a_good_key;
+                }
+                ListingOutcome::Forbidden => held.listing_forbidden = true,
+                _ => {}
             }
         });
     }
 
-    fn clear(&self, clears: impl FnOnce(ProviderProblem, FoundBy) -> bool) {
+    /// Whether the listing refuses a key that completions are answered with.
+    pub(crate) fn listing_refuses_a_good_key(&self) -> bool {
+        self.standings
+            .change(&self.endpoint, |held| held.listing_refuses_a_good_key)
+    }
+
+    pub(crate) fn answered(&self) {
         self.change(|held| {
-            if held
-                .problem
-                .is_some_and(|(problem, found_by)| clears(problem, found_by))
-            {
-                held.problem = None;
+            held.asked();
+            held.listing_refuses_a_good_key |= held.refused_by_listing;
+            held.refused_by_listing = false;
+            held.refused_by_message = false;
+            held.message_forbidden = false;
+            held.answered = true;
+        });
+    }
+
+    pub(crate) fn failed(&self, error: &ProviderError) {
+        self.change(|held| match error {
+            ProviderError::Auth { .. } => {
+                held.asked();
+                held.refused_by_message = true;
             }
+            ProviderError::HttpError { status: 403, .. } => {
+                held.asked();
+                held.message_forbidden = true;
+            }
+            ProviderError::KeyUnavailable { .. } => held.unread = true,
+            ProviderError::NotConnected(_) => held.unreached = true,
+            _ => {}
         });
     }
 
@@ -168,9 +224,9 @@ impl ProviderStanding {
             if held.key != self.key {
                 return false;
             }
-            let before = held.problem.map(|(problem, _)| problem);
+            let before = held.problem();
             change(held);
-            held.problem.map(|(problem, _)| problem) != before
+            held.problem() != before
         });
         if changed && let Some(broadcast) = self.standings.broadcast.get() {
             let _ = broadcast.send(ServerEvent::SettingsChanged);
@@ -186,6 +242,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use serde_json::json;
+    use swage_protocol::client::error::ErrorCode;
     use swage_protocol::client::settings::ProviderProblem;
     use swage_protocol::client::websocket::ServerEvent;
     use swage_storage::{SqliteStorage, Storage, TopicStore};
@@ -357,6 +414,7 @@ mod tests {
         let server = Server::start().await;
         let provider = |key: &str| json!({"protocol": "openai", "api": "chat_completions", "base_url": server.base_url, "api_key": key});
         let gateway = Gateway::with(provider("revoked")).await;
+        assert_eq!(gateway.problem().await, None);
         server.completion.store(401, Ordering::SeqCst);
         let refusal = gateway.ask().await.unwrap_err();
         assert!(refusal.is_key_failure(), "{refusal}");
@@ -429,5 +487,152 @@ mod tests {
         );
         gateway.read_listings().await;
         assert_eq!(gateway.problem().await, Some(ProviderProblem::NotReached));
+    }
+
+    /// A key may be let run models and not list them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_kept_from_the_listing_is_not_called_refused_while_messages_may_be_answered() {
+        let server = Server::start().await;
+        let gateway = Gateway::with(json!({
+            "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+            "api_key": "may-run-models",
+        }))
+        .await;
+        server.listing.store(403, Ordering::SeqCst);
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, None, "before any message");
+        gateway.ask().await.unwrap();
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, None, "after one is answered");
+        let told = crate::settings::discover_models(&gateway.state, "local".into(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(told.code(), ErrorCode::ProviderError);
+        assert!(told.to_string().contains("may still run them"), "{told}");
+
+        // A plain refusal is believed until a message is answered in spite of it.
+        server.listing.store(401, Ordering::SeqCst);
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        gateway.ask().await.unwrap();
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, None);
+        let told = crate::settings::discover_models(&gateway.state, "local".into(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(told.code(), ErrorCode::ProviderError);
+        // The listing is a guide again once it has been read.
+        server.listing.store(200, Ordering::SeqCst);
+        gateway.read_listings().await;
+        server.listing.store(401, Ordering::SeqCst);
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_forbidden_everything_is_refused() {
+        let server = Server::start().await;
+        let gateway = Gateway::with(json!({
+            "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+            "api_key": "unknown",
+        }))
+        .await;
+        server.listing.store(403, Ordering::SeqCst);
+        server.completion.store(403, Ordering::SeqCst);
+        gateway.read_listings().await;
+        gateway.ask().await.unwrap_err();
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        server.task.abort();
+    }
+
+    /// A server with no need of a key may still keep its listing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_without_a_key_is_not_called_unusable_for_a_forbidden_listing() {
+        let server = Server::start().await;
+        let gateway =
+            Gateway::with(json!({"protocol": "openai", "base_url": server.base_url})).await;
+        server.listing.store(403, Ordering::SeqCst);
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, None);
+        server.task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_key_is_still_refused_after_an_outage() {
+        let server = Server::start().await;
+        let gateway = Gateway::with(json!({
+            "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+            "api_key": "revoked",
+        }))
+        .await;
+        server.completion.store(401, Ordering::SeqCst);
+        gateway.ask().await.unwrap_err();
+        let address = server.base_url.clone();
+        server.task.abort();
+        let _ = server.task.await;
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::NotReached));
+
+        let listener = tokio::net::TcpListener::bind(
+            address
+                .trim_start_matches("http://")
+                .trim_end_matches("/v1"),
+        )
+        .await
+        .unwrap();
+        let app = axum::Router::new()
+            .fallback(|| async { axum::Json(json!({"data": [{"id": "model"}]})) });
+        let back = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        gateway.read_listings().await;
+        assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+        back.abort();
+    }
+
+    /// The key file is edited where the gateway does not see it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_ends_with_the_key_a_file_held() {
+        for noticed_by_a_save in [false, true] {
+            let server = Server::start().await;
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("key");
+            std::fs::write(&file, "revoked").unwrap();
+            let gateway =
+                Gateway::with(json!({"protocol": "openai", "base_url": server.base_url})).await;
+            let secret = gateway
+                .state
+                .secret_manager
+                .create_secret(crate::secret::CreateSecretRequest {
+                    name: "Key in a file".into(),
+                    material_kind: "provider_key".into(),
+                    owner_kind: "service".into(),
+                    backend_kind: "file".into(),
+                    scope_kind: "gateway".into(),
+                    scope_id: None,
+                    metadata: None,
+                    value: None,
+                    external_reference: Some(file.to_string_lossy().into_owned()),
+                })
+                .await
+                .unwrap();
+            let provider = json!({
+                "protocol": "openai", "api": "chat_completions", "base_url": server.base_url,
+                "api_key_secret_ref": secret.reference,
+            });
+            gateway.save(provider.clone()).await;
+            server.completion.store(401, Ordering::SeqCst);
+            gateway.ask().await.unwrap_err();
+            assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+            std::fs::write(&file, "fresh").unwrap();
+            if noticed_by_a_save {
+                gateway.save(provider).await;
+            } else {
+                gateway.read_listings().await;
+            }
+            assert_eq!(gateway.problem().await, None, "save: {noticed_by_a_save}");
+            gateway.ask().await.unwrap_err();
+            assert_eq!(gateway.problem().await, Some(ProviderProblem::KeyRefused));
+            server.task.abort();
+        }
     }
 }

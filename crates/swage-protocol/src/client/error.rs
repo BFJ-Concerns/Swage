@@ -42,8 +42,7 @@ pub enum ErrorCode {
     AlreadyConnected,
     /// An upstream model provider failed.
     ProviderError,
-    /// No reply could be had from the upstream model provider's server: no
-    /// connection to it could be made, or it never answered.
+    /// No connection to the upstream model provider's server could be made.
     ProviderUnreachable,
     /// An upstream model provider refused the key it was sent, or asked for
     /// one where none was sent: a new key is what mends it.

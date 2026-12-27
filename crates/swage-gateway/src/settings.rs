@@ -2425,6 +2425,7 @@ pub(super) async fn change_catalogue_on_publish(
                     state.provider_standings.key_changed(provider_id, endpoint);
                 }
             }
+            crate::provider_keys::note_keys_found_changed(state, keys, &runtime_config).await;
             let provider =
                 crate::startup::create_state_provider(state, &runtime_config, keys).await;
             let tool_dispatcher =
@@ -2634,10 +2635,10 @@ pub async fn discover_models_for(
     let read = state.listing_reads.begin();
     let standing = follows_listing.then(|| state.provider_standings.of(&provider_id, &provider));
     let listing = list_models(state, &keys, &provider_id, &provider, draft_api_key).await;
-    if let Some(standing) = standing {
-        standing.listing_read(&listing);
-    }
-    let mut models = listing?;
+    let mut models = match standing {
+        Some(standing) => note_listing(state, &standing, &provider_id, &provider, listing)?,
+        None => listing?,
+    };
     if follows_listing {
         listing_refresh::follow_listing_for(
             state,
@@ -2666,6 +2667,35 @@ pub async fn discover_models_for(
     Ok(ModelDiscoveryResponse {
         provider_id,
         models,
+    })
+}
+
+/// Note what `listing`, read from `provider`, says of sending it a message,
+/// and give the listing back. A refusal of a key that messages are answered
+/// with is told as a listing kept from it.
+fn note_listing<T>(
+    state: &AppState,
+    standing: &crate::provider_standing::ProviderStanding,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+    listing: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let agent_address = state
+        .active_config()
+        .provider_endpoint_chosen_by(provider_id, provider)
+        == swage_config::EndpointChosenBy::Agent;
+    standing.listing(listing_call::outcome(&listing, agent_address));
+    listing.map_err(|error| {
+        if error.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey
+            && standing.listing_refuses_a_good_key()
+        {
+            return listing_call::listing_failure(
+                "The provider answers messages but does not list its models for this request. \
+                 Add the ones you use by their ids"
+                    .to_owned(),
+            );
+        }
+        error
     })
 }
 
@@ -2849,15 +2879,35 @@ fn adapter_listing_failure(error: &swage_core::ProviderError) -> ApiError {
             swage_protocol::client::error::ErrorCode::ProviderKeyUnavailable,
             error.to_string(),
         ),
-        ProviderError::InvalidConfig { .. }
-        | ProviderError::ClientUnavailable { .. }
-        | ProviderError::CallStopped { sent: false, .. } => ApiError::validation(error.to_string()),
+        ProviderError::InvalidConfig { .. } | ProviderError::ClientUnavailable { .. } => {
+            ApiError::validation(error.to_string())
+        }
+        ProviderError::CallStopped {
+            sent: false,
+            provider,
+            reason,
+        } => ApiError::validation(error.to_string()).caused_by(ProviderError::CallStopped {
+            provider: provider.clone(),
+            reason: reason.clone(),
+            sent: false,
+        }),
+        ProviderError::HttpError { status, body }
+            if swage_provider::http::key_refused(*status, body) =>
+        {
+            listing_call::key_refused("the provider's server", format_args!("HTTP {status}"))
+        }
+        ProviderError::HttpError { status: 403, .. } => {
+            listing_call::listing_withheld("The provider's server", 403).caused_by(
+                ProviderError::HttpError {
+                    status: 403,
+                    body: String::new(),
+                },
+            )
+        }
         ProviderError::Auth { provider } => {
             listing_call::key_refused(&format!("provider {provider}"), "its adapter said so")
         }
-        ProviderError::NotConnected(_) | ProviderError::Timeout { .. } => {
-            listing_call::unreachable(error.to_string())
-        }
+        ProviderError::NotConnected(_) => listing_call::unreachable(error.to_string()),
         _ => listing_call::listing_failure(error.to_string()),
     }
 }
@@ -3529,7 +3579,7 @@ async fn discover_openai_compatible_models(
     }
     let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(call.failed_status(response).await);
+        return Err(call.failed_status(response, api_key.is_some()).await);
     }
     let body: serde_json::Value = response
         .json()
@@ -3569,7 +3619,9 @@ async fn openrouter_key_refusal(
         response.status(),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) {
-        return Some(call.failed_status(response).await);
+        let failure = call.failed_status(response, true).await;
+        return (failure.code() == swage_protocol::client::error::ErrorCode::ProviderRefusedKey)
+            .then_some(failure);
     }
     // Whatever stands around the call reads the reply whole.
     let _ = response.bytes().await;

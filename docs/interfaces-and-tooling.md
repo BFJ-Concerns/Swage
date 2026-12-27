@@ -924,9 +924,10 @@ key** leaves the provider without one. A stored key is never shown again.
 When the provider refuses the key, the field says so in place of its stored
 mark, and a new key goes in the same field. Swage learns of a refusal as it
 reads the provider's models: most providers answer a key they do not know
-with HTTP 401 or 403, Google answers HTTP 400 and says the key is not valid,
+with HTTP 401, Google answers HTTP 400 and says the key is not valid,
 and OpenRouter, which lists its models for any key, is asked about the key
-itself. An address that wants a key
+itself. HTTP 403 alone does not count: some keys may run models and not list
+them, and the models then need adding by id. An address that wants a key
 where the provider has none says so beside the models, as a step not yet
 taken.
 
@@ -1471,8 +1472,11 @@ where its key comes from: **Key refused**, **Key needed** where it has none,
 **Key unavailable** where the key could not be read, or **Cannot connect**.
 Reading a listing and sending a message both count. Many servers list their
 models to anyone, so a key refused for a message is called good again only once
-a message is answered or the key is replaced. Open the provider to read what
-went wrong. Swage starts afresh each time the gateway does.
+a message is answered or the key is replaced, whatever happens to the server
+meanwhile. A listing that is slow, stopped by a plugin or not open to your key
+says nothing against the provider, as it may still answer messages. Open the
+provider to read what went wrong. Swage starts afresh each time the gateway
+does.
 
 A Google provider reads the Gemini API's listing
 (`GET /v1beta/models`) and offers the models that serve `generateContent`,
@@ -2815,7 +2819,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
-| `provider_unreachable` | 502 | No connection to the upstream model provider's server could be made, or it never replied |
+| `provider_unreachable` | 502 | No connection to the upstream model provider's server could be made |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |

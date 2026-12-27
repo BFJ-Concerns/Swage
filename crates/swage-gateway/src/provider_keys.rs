@@ -453,12 +453,36 @@ pub(crate) async fn follow_key_changes(
     if changed.is_empty() {
         return;
     }
+    for provider_id in &changed {
+        state
+            .provider_standings
+            .key_found_changed(provider_id, &config.providers.entries[provider_id]);
+    }
     let stale = Stale {
         chat: changed.iter().any(|id| built.chat.contains_key(id)),
         voice: changed.iter().any(|id| built.voice_sends_for(id)),
     };
     rebuild_running_providers(state, keys, stale).await;
     state.note_provider_keys_changed();
+}
+
+/// Before the chat providers are built for `config`, note those whose key now
+/// reads otherwise than the running ones were built with.
+pub(crate) async fn note_keys_found_changed(
+    state: &AppState,
+    keys: &ProviderKeys,
+    config: &swage_config::ResolvedConfig,
+) {
+    for (provider_id, was) in state.keys_built().chat {
+        if let Some(provider) = config.providers.entries.get(&provider_id)
+            && let Ok(key) = keys.key(provider).await
+            && BuiltKey::of(&Ok(key)) != was
+        {
+            state
+                .provider_standings
+                .key_found_changed(&provider_id, provider);
+        }
+    }
 }
 
 /// Whether the running voice provider was built with the key `config`'s

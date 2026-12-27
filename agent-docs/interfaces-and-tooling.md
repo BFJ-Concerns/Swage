@@ -925,13 +925,15 @@ asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
 (`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
 where the configured key could not be read locally, 502
-`provider_unreachable` where its server could not be connected to or did not
-reply, 502 `provider_error` where the provider cannot be read otherwise, and
-502 `provider_refused_key` where its endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
-reason or an `INVALID_ARGUMENT` whose message names the API key, or its
-adapter reported an authentication failure; an `openrouter` provider with a
-key is also asked at `<base>/key`, since its listing answers any key, and a
-401 or 403 there is the same refusal). No read changes an owner setting or
+`provider_unreachable` where its server could not be connected to, 502
+`provider_error` where the provider cannot be read otherwise, a 403 to a key
+included, and 502 `provider_refused_key` where its endpoint answered 401,
+answered 403 to a request with no key or with a code that names the key,
+answered 400 with Google's `API_KEY_INVALID` reason or an `INVALID_ARGUMENT`
+whose message names the API key, or its adapter reported an authentication
+failure; an `openrouter` provider with a key is also asked at `<base>/key`,
+since its listing answers any key, and a 401 there, or a 403 that names the
+key, is the same refusal). No read changes an owner setting or
 `config.toml`. One that changes the saved listing is recorded as a
 `configuration_change` with action `follow_model_listing`. Its source is
 `settings`, with the calling session, for `discover_provider_models`, and
@@ -1072,8 +1074,12 @@ from the settings reading's `provider_problems` (`key_refused`,
 `key_unavailable`, `not_reached`, by provider id): **Key refused** (**Key
 needed** with no key), **Key unavailable**, **Cannot connect**. It is held in
 memory for the provider's address and key (`provider_standing.rs`), noted by
-listing reads and completions. A listing read clears all but a refusal a
-completion met, which an answered completion or a replaced key clears.
+listing reads and completions, each trouble apart from the others. A listing
+read clears all but a refusal a completion met, which an answered completion or
+a replaced key clears. A listing that times out, is stopped by a provider
+wrapper or answers 403 notes nothing, but for a key whose completions are
+forbidden too. A 401 to a listing counts for nothing once a completion is
+answered in spite of it, until a listing is read.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -2510,9 +2516,9 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
-| `provider_unreachable` | 502 | No connection to the provider's server, or no reply from it |
+| `provider_unreachable` | 502 | No connection to the provider's server |
 | `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
-| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
+| `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401, 400 naming the key as not valid, or 403 to a request without one; OpenRouter's `/key` answered 401; or any 403 that names the key) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
 | `provider_runtime_unavailable` | 503 | Provider runtime could not be started or reached |
