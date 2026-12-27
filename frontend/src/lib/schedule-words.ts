@@ -51,8 +51,8 @@ export function scheduleName(schedule: Schedule, longest = 120): string {
 export function agentMissingWords(schedule: Schedule): string | null {
   if (!schedule.agent_missing) return null;
   return schedule.session.policy === "fresh"
-    ? `The agent this schedule runs as, “${schedule.session.agent_id}”, has been deleted, so the schedule does not run. Make an agent with that id again, or delete this schedule and make one that runs as another agent.`
-    : "The agent of the session this schedule continues has been deleted, so the schedule does not run. Make that agent again, or delete this schedule and make one that continues another session.";
+    ? `The agent this schedule runs as, “${schedule.session.agent_id}”, has been deleted, so the schedule does not run. Restore the agent where it was deleted, or delete this schedule and make one that runs as another agent.`
+    : "The agent of the session this schedule continues has been deleted, so the schedule does not run. Restore the agent where it was deleted, or delete this schedule and make one that continues another session.";
 }
 
 /** Where a schedule sends its output, beyond keeping it with its runs. */

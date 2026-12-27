@@ -2096,9 +2096,10 @@ outcome, with a link to its session.
 
 A schedule needs the agent it runs as. If that agent is deleted, its runs do not
 start. The schedule's card and the **Activity** page say so, and one message goes
-where the schedule sends its output. Make an agent with the same id again, or
+where the schedule sends its output. Restore the agent where it was deleted, or
 delete the schedule and make one that runs as another agent. An agent that
-deletes another is told which schedules used it.
+deletes another is told which schedules used it. A global agent with the same
+id cannot take over after you delete a topic’s agent.
 
 ### Where a schedule's output goes
 
@@ -2111,8 +2112,8 @@ each run where it was sent and whether it arrived.
 
 When something could not be sent, the card, the run and the **Activity** page say
 so, and the first two say why. Removing a destination clears its warning on
-the card and in **Activity**. The run still shows where it tried to send the
-output. **Send again** retries all the failed destinations of that run, even
+the card and in **Activity**. Choose **Review destinations** on the card to
+see where that run tried to send the output. **Send again** retries all the failed destinations of that run, even
 ones you have since removed. The agent and the script do not run again.
 
 ### Scripts in schedules
@@ -2128,8 +2129,8 @@ Choose what follows a script that ends without an error:
 - **Wake the agent** gives the agent the schedule's instruction and what the
   script wrote. When the last line the script writes is
   `{"wakeAgent": false}`, with nothing else on it, the agent is not woken and
-  the run is recorded as skipped. Any other ending wakes it, one that wrote
-  nothing included.
+  the run is recorded as skipped. Otherwise the run continues, even if the
+  script wrote nothing. A check can still skip the run before the agent starts.
 - **Send what it wrote** makes the script the whole job. Its output goes
   where the schedule delivers, with no model called. A script that writes
   nothing sends nothing, and neither does one whose last line is

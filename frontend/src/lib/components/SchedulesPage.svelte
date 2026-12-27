@@ -6,7 +6,7 @@
 <script lang="ts">
   import DOMPurify from "dompurify";
   import { Marked } from "marked";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import "./settings/controls.css";
   import Icon from "./Icon.svelte";
   import StatusBadge from "./StatusBadge.svelte";
@@ -228,6 +228,14 @@
       if (editing?.id === schedule.id) closeForm();
       return "Schedule deleted.";
     });
+  }
+
+  async function reviewDestinations(schedule: Schedule): Promise<void> {
+    const runId = schedule.undelivered?.run_id;
+    openRunsId = schedule.id;
+    await readRuns(schedule.id);
+    await tick();
+    document.getElementById(`schedule-run-${runId}`)?.scrollIntoView({ block: "nearest" });
   }
 
   async function toggleRuns(schedule: Schedule): Promise<void> {
@@ -939,6 +947,8 @@
             </div>
             {#if schedule.script}
               <div><dt>Script</dt><dd>{scriptWords(schedule.script)}</dd></div>
+            {/if}
+            {#if schedule.script || scriptRunning(schedule)}
               <div>
                 <dt>Script last ran</dt>
                 <dd class="with-control">
@@ -971,7 +981,7 @@
           {#if undelivered && schedule.undelivered}
             <p class="notice error" role="note">
               <span>{undelivered}</span>
-              {@render sendAgainControl(schedule, schedule.undelivered.run_id)}
+              <button type="button" class="btn small" onclick={() => reviewDestinations(schedule)}>Review destinations</button>
             </p>
           {/if}
           {#if trouble}
@@ -1040,7 +1050,7 @@
               {#each runs as run (run.id)}
                 {@const reply = run.state === "completed" || run.state === "failed" ? (run.output_text ?? "").trim() : ""}
                 {@const outcome = run.state === "completed" ? "" : runOutcomeWords(run)}
-                <li class="run">
+                <li class="run" id={`schedule-run-${run.id}`}>
                   <div class="run-head">
                     <StatusBadge register={runRegister(run)} label={runStateWords(run)} />
                     <time datetime={run.created_at}>{momentWords(run.created_at)}</time>
@@ -1066,7 +1076,12 @@
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {#if delivery.target.kind !== "local_storage" || delivery.status === "failed"}
-                      <p class="run-check" class:failed={delivery.status === "failed"}>{deliveryWords(delivery)}</p>
+                      <p class="run-check" class:failed={delivery.status === "failed"}>
+                        {deliveryWords(delivery)}
+                        {#if delivery.status === "failed" && delivery.target.kind !== "local_storage" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
+                          Removed from this schedule. Send again will still send here.
+                        {/if}
+                      </p>
                     {/if}
                   {/each}
                   {#if run.deliveries?.some(({ status }) => status === "failed")}

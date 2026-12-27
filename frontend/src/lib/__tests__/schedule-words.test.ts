@@ -205,7 +205,7 @@ describe("a schedule's name and agent", () => {
     expect(agentMissingWords(makeSchedule())).toBeNull();
     const words = agentMissingWords(makeSchedule({ agent_missing: true }));
     expect(words).toContain("“gateway”, has been deleted");
-    expect(words).toContain("Make an agent with that id again, or delete this schedule");
+    expect(words).toContain("Restore the agent where it was deleted, or delete this schedule");
   });
 
   it("knows when a script is running", () => {

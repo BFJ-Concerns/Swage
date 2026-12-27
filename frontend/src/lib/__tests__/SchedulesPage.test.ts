@@ -906,6 +906,10 @@ describe("SchedulesPage", () => {
 
     const controls = () => [...item.querySelectorAll("button")].filter((button) => button.textContent?.trim() === "Stop script");
     expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, script: null, last_script_run: running }] });
+    for (const signal of gatewaySignals) signal({ type: "schedules_changed" });
+    await flushUi();
+    expect(controls().map((button) => Boolean(button.closest("ol")))).toEqual([false, true]);
     vi.mocked(operatorApi.stopScheduleScript).mockImplementation(async () => {
       list(stopped, { state: "stopped", error_message: "You stopped the script before it finished." });
     });
@@ -983,18 +987,23 @@ describe("SchedulesPage", () => {
   it("says that output did not arrive, on the schedule and its run, and sends it again", async () => {
     const missed = { target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: RUN.created_at } as const;
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
-      schedules: [{ ...SCHEDULE, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
+      schedules: [{ ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [TELEGRAM], store_local_output: false }, undelivered: { run_id: RUN.id, deliveries: [missed] } }],
     });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
-      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed] }],
+      runs: [{ ...RUN, state: "failed", error_message: "This run could not send its output.", deliveries: [missed, { ...missed, target: { kind: "webhook", url: "https://example.org/private" }, problem: "Unavailable" }] }],
     });
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
     expect(item.querySelector(".notice.error")?.textContent).toContain("What it last sent did not reach Telegram · 42");
-    buttonIn(item, "Show runs")!.click();
+    expect(buttonIn(item, "Send again")).toBeUndefined();
+    buttonIn(item, "Review destinations")!.click();
     await flushUi();
+    expect(operatorApi.sendScheduleRunAgain).not.toHaveBeenCalled();
     const run = item.querySelector("ol li")!;
+    expect(run.textContent).toContain("example.org");
+    expect(run.textContent).not.toContain("private");
+    expect(run.textContent?.match(/Removed from this schedule/g)).toHaveLength(1);
     expect(run.textContent).toContain("Could not be sent to Telegram · 42: Telegram could not be reached.");
     // What was to be sent is still there to read.
     expect(run.textContent).toContain("did the thing");

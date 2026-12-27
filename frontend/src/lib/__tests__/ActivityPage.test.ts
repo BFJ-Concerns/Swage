@@ -747,7 +747,7 @@ describe("ActivityPage", () => {
     const script = { command: "./long.sh", then: "deliver_output" } as const;
     const overview = makeOverview({ sessions: [], workflow_runs: [], schedules: { schedules: [
       makeSchedule({
-        message: "Report the disk.", script,
+        message: "Report the disk.", script: null,
         last_script_run: { script, started_at: "2026-01-01T00:00:00Z", output: "", errors: "" },
       }),
     ] } });
