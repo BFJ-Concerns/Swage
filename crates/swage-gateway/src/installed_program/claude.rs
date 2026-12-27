@@ -778,7 +778,7 @@ mod tests {
             ["9f8Kq27XwZ41mN0pLr"]
         );
         assert_eq!(
-            found(json!({ "env": { "GATEWAY_KEY": 12345678 } })),
+            found(json!({ "env": { "GATEWAY_KEY": 12_345_678 } })),
             ["12345678"]
         );
         for (name, value) in [
