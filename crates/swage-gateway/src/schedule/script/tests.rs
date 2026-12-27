@@ -1278,15 +1278,18 @@ fn reader() -> swage_storage::NewAgentDefinition {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_schedule_loses_its_agent_while_the_conversation_is_busy() {
-    for shadowed in [false, true] {
-        delete_while_queued(shadowed).await;
+    for (shadowed, scripted) in [(false, false), (true, false), (false, true)] {
+        delete_while_queued(shadowed, scripted).await;
     }
 }
 
-async fn delete_while_queued(shadowed: bool) {
+async fn delete_while_queued(shadowed: bool, scripted: bool) {
     let fixture = fixture(1, |_| {}).await;
     let state = &fixture.state;
     let mut restricted = reader();
+    if scripted {
+        restricted.tool_permissions = None;
+    }
     if shadowed {
         let mut global = reader();
         global.tool_permissions = None;
@@ -1320,11 +1323,41 @@ async fn delete_while_queued(shadowed: bool) {
     let session_id = fixture.run(first.id).await.session_id.unwrap();
     let continuation = || SessionPolicy::Continuation { session_id };
     let schedule = make(continuation()).await.unwrap();
+    let marker = fixture.marks(schedule.id);
+    if scripted {
+        crate::schedule::update_schedule(
+            state,
+            schedule.id,
+            wire::UpdateScheduleRequest {
+                script: Some(wire::ScheduleScriptUpdate::Set(ScheduleScript {
+                    command: format!("echo done > '{}'", marker.display()),
+                    then: ScriptFollowUp::WakeAgent,
+                    timeout_secs: None,
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
     state
         .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
         .await;
     let queued = fixture.run(schedule.id).await;
     assert_eq!(queued.state, ScheduleRunState::Pending);
+    if scripted {
+        assert!(marker.exists());
+        crate::schedule::update_schedule(
+            state,
+            schedule.id,
+            wire::UpdateScheduleRequest {
+                script: Some(wire::ScheduleScriptUpdate::Clear),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
     let deleted = crate::service::delete_agent_definition(state, "reader", scope, "test", None)
         .await
         .unwrap();
@@ -1368,16 +1401,19 @@ async fn delete_while_queued(shadowed: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(run.state, ScheduleRunState::Failed);
-    assert!(run.error_message.unwrap().contains("has been deleted"));
+    let notice = fixture
+        .sent()
+        .await
+        .into_iter()
+        .find(|record| record.run_id == Some(queued.id))
+        .unwrap();
+    for text in [run.error_message.unwrap(), notice.content] {
+        assert!(text.contains("has been deleted"), "{text}");
+        assert!(text.contains("agent did not start"), "{text}");
+        assert_eq!(text.contains("script finished"), scripted, "{text}");
+        assert!(!text.contains("did not run"), "{text}");
+    }
     assert_eq!(fixture.times_asked(), 1);
-    assert!(
-        fixture
-            .sent()
-            .await
-            .iter()
-            .any(|record| record.run_id == Some(queued.id)
-                && record.content.contains("has been deleted"))
-    );
     assert_eq!(
         fixture.run(schedule.id).await.state,
         ScheduleRunState::Failed
@@ -1470,6 +1506,10 @@ async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
             assert!(run.script.is_none(), "{run:?}");
             let message = run.error_message.expect("why it did not run");
             assert!(message.contains("“reader”, has been deleted"), "{message}");
+            assert!(
+                message.contains("agent did not start") && !message.contains("script finished"),
+                "{message}"
+            );
             assert_eq!(run.deliveries.len(), usize::from(time == 0), "{time}");
         }
         let listed = crate::schedule::get_schedule_wire(&fixture.state, schedule)
@@ -1675,4 +1715,63 @@ async fn run_now_is_remembered_after_a_skipped_script_ages_out() {
         );
         assert!(!asked.contains("first run"), "{asked}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_an_agent_during_a_script_reports_the_work_already_done() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let mut agent = reader();
+    agent.tool_permissions = None;
+    crate::service::upsert_agent_definition(state, agent, "test", None)
+        .await
+        .unwrap();
+    let mut req = request("true", ScriptFollowUp::WakeAgent);
+    req.session = SessionPolicy::Fresh {
+        topic_id: None,
+        agent_id: "reader".into(),
+    };
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let marker = fixture.marks(id);
+    let command = format!(
+        "echo begun > '{0}'; while ! test -f '{0}.release'; do sleep 0.1; done; echo done >> '{0}'",
+        marker.display()
+    );
+    crate::schedule::update_schedule(
+        state,
+        id,
+        wire::UpdateScheduleRequest {
+            script: Some(wire::ScheduleScriptUpdate::Set(ScheduleScript {
+                command,
+                then: ScriptFollowUp::WakeAgent,
+                timeout_secs: None,
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let firing = fixture.begin(id).await;
+    crate::service::delete_agent_definition(state, "reader", None, "test", None)
+        .await
+        .unwrap();
+    tokio::fs::write(marker.with_extension("release"), b"")
+        .await
+        .unwrap();
+    let run = Fixture::ended(firing).await.unwrap().run;
+    assert_eq!(run.state, ScheduleRunState::Failed);
+    assert_eq!(
+        tokio::fs::read_to_string(marker).await.unwrap(),
+        "begun\ndone\n"
+    );
+    assert_eq!(fixture.times_asked(), 0);
+    let notice = &fixture.sent().await[0].content;
+    assert!(
+        notice.contains("The script finished, but the agent did not start"),
+        "{notice}"
+    );
+    assert!(notice.contains(&run.error_message.unwrap()));
 }

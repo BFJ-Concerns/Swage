@@ -2091,11 +2091,21 @@ async fn refuse_missing_agent(
             .await?;
         return Ok(());
     };
-    let message = agent_missing_words(&agent_id, ", so this run did not go ahead");
-    let mut notice = format!(
-        "The schedule “{}” did not run.\n\n{message}",
-        name_in_notice(schedule)
-    );
+    // The brief may have waited in the queue after the script finished.
+    // The schedule itself can have been edited since that run began.
+    let run = fetch_run(state, run_id).await?;
+    let progress = if run
+        .script
+        .is_some_and(|script| script.result == Some(ScriptResult::WakeAgent))
+    {
+        ". The script finished, but the agent did not start"
+    } else if run.gate.is_some() {
+        ". The check finished, but the agent did not start"
+    } else {
+        ", so the agent did not start"
+    };
+    let message = agent_missing_words(&agent_id, progress);
+    let mut notice = format!("“{}”\n\n{message}", name_in_notice(schedule));
     if schedule.kind != ScheduleKind::OneShot {
         notice.push_str(
             "\n\nNone of its runs will go ahead until then, and you will not be sent another \
