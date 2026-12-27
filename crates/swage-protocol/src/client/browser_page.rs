@@ -243,8 +243,12 @@ pub struct BrowserPageInputResponse {
     /// How many of them the page took whole, from the first.
     pub done: u32,
     /// Where the one after those is a `text`, how many of its characters the
-    /// page took, counted as Unicode code points.
+    /// page has confirmed, counted as Unicode code points. A page that was slow
+    /// to answer may have taken more.
     pub typed: u32,
+    /// The field the rest of that text goes in, where it was named. A code in
+    /// several boxes goes on in the one it had reached.
+    pub resume: Option<String>,
     /// Why the rest were not carried out, in words for the person. Absent
     /// where all of them were.
     pub stopped: Option<String>,
@@ -287,7 +291,9 @@ pub enum BrowserPageInput {
         meta: bool,
     },
     /// Type where the page's cursor is, or in the field `into` names, which
-    /// is given the cursor first where it has lost it.
+    /// is given the cursor first where it has lost it. Typing stops where the
+    /// page moves the cursor to anything but the next box of a code. So does
+    /// one `text` that follows another where the page moved it in between.
     Text {
         text: String,
         into: Option<String>,

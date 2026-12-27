@@ -4550,6 +4550,224 @@ fn watching(router: &Router, page: &str) -> AbortOnDropHandle<()> {
     }))
 }
 
+/// What a person types straight onto the picture goes on only where they were
+/// typing, whether the website moves the cursor within one request or between
+/// two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_on_the_picture_stops_when_the_site_moves_the_cursor() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for typed in [&["12345"][..], &["12", "345"]] {
+        let page = pages.open("/interrupts").await;
+        let shown = view_until(&pages.router, &page, |view| {
+            part(view, "field", "Pin").is_some()
+        })
+        .await;
+        // Nothing typed yet, the cursor is put in the field as a click would.
+        act(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": "", "into": reference(&shown, "field", "Pin")}]),
+        )
+        .await;
+        let (last, before) = typed.split_last().expect("something typed");
+        for text in before {
+            act(
+                &pages.router,
+                &page,
+                json!([{"kind": "text", "text": text}]),
+            )
+            .await;
+        }
+        let got = try_to(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": last}, {"kind": "key", "key": "Enter"}]),
+        )
+        .await;
+        assert_eq!(got["done"], 0, "{typed:?}: {got}");
+        assert_eq!(
+            got["typed"],
+            if before.is_empty() { 2 } else { 0 },
+            "{typed:?}: {got}"
+        );
+        assert!(got["stopped"].to_string().contains("cursor"), "{got}");
+        let shown = view_until(&pages.router, &page, |view| {
+            part(view, "field", "Other").is_some_and(|field| field["focused"] == true)
+        })
+        .await;
+        let other = part(&shown, "field", "Other").expect("the other field");
+        assert_eq!(other["filled"], false, "{typed:?}: {other}");
+
+        // Told so, they go on where the cursor is now.
+        act(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": "Ada"}]),
+        )
+        .await;
+        view_until(&pages.router, &page, |view| {
+            part(view, "field", "Other").is_some_and(|field| field["value"] == "Ada")
+        })
+        .await;
+        close_page(&pages.router, &page, false).await;
+    }
+    pages.host.shutdown().await;
+}
+
+/// A code goes on in its next part, typed at once or a key at a time, and no
+/// further than the last of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_on_the_picture_follows_a_code_along_its_parts() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let whole = vec![SITE_CODE.to_owned()];
+    let by_key: Vec<String> = SITE_CODE.chars().map(String::from).collect();
+    for typed in [whole, by_key] {
+        for path in ["/code-in-halves", "/digits?advance", "/digits?unlimited"] {
+            let page = pages.open(path).await;
+            let first = if path == "/code-in-halves" {
+                "First half"
+            } else {
+                "Digit 1"
+            };
+            let shown = view_until(&pages.router, &page, |view| {
+                part(view, "field", first).is_some()
+            })
+            .await;
+            act(
+                &pages.router,
+                &page,
+                json!([{"kind": "text", "text": "", "into": reference(&shown, "field", first)}]),
+            )
+            .await;
+            for text in &typed {
+                act(
+                    &pages.router,
+                    &page,
+                    json!([{"kind": "text", "text": text}]),
+                )
+                .await;
+            }
+            if path == "/code-in-halves" {
+                view_until(&pages.router, &page, |view| {
+                    part(view, "field", "First half").is_some_and(|half| half["value"] == "493")
+                        && part(view, "field", "Second half")
+                            .is_some_and(|half| half["value"] == "817")
+                })
+                .await;
+                let got =
+                    try_to(&pages.router, &page, json!([{"kind": "text", "text": "9"}])).await;
+                assert_eq!(got["done"], 0, "the name is no part of the code: {got}");
+            } else {
+                view_until(&pages.router, &page, |view| {
+                    part(view, "text", "Your code: 493817").is_some()
+                })
+                .await;
+            }
+            close_page(&pages.router, &page, false).await;
+        }
+    }
+    pages.host.shutdown().await;
+}
+
+/// The last digits complete what the field already holds, on a page that is
+/// gone with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_typed_in_two_goes_is_masked_where_the_next_page_repeats_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let read = pages
+        .used(
+            "/automatic-code",
+            &[&fill("Code", "493"), &put_right(0, "817")],
+        )
+        .await
+        .read;
+    assert!(read.contains("Your code: "), "{read}");
+    assert!(!read.contains(SITE_CODE), "{read}");
+    pages.host.shutdown().await;
+}
+
+/// Only what may have reached the website is hidden from the agent: a number
+/// that shares a digit with a code is the website's own, and an answer to a
+/// message that had closed went nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_but_what_was_typed_is_hidden() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let ordered = pages
+        .used("/code-and-quantity", &[&fill("Code", SITE_CODE)])
+        .await;
+    assert!(!ordered.read.contains(SITE_CODE), "{}", ordered.read);
+    let next = ordered
+        .agent
+        .navigate(&pages.site.url("/fields"))
+        .await
+        .expect("go on");
+    assert!(!next.output.contains("[masked]"), "{}", next.output);
+    assert!(
+        pictured(&ordered.agent).await,
+        "the code is long enough to look for"
+    );
+
+    let boxes = pages
+        .used("/digits?then=go&advance", &[&|view: &Value| {
+            json!([{"kind": "text", "into": reference(view, "field", "Digit 1"), "text": SITE_CODE}])
+        }])
+        .await;
+    let next = boxes
+        .agent
+        .navigate(&pages.site.url("/code-and-quantity"))
+        .await
+        .expect("go on");
+    assert!(
+        next.output.contains("value=\"3\""),
+        "the quantity is no digit of the code: {}",
+        next.output
+    );
+
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    agent
+        .navigate(&pages.site.url("/boxes"))
+        .await
+        .expect("open");
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    let page = taken["id"].as_str().expect("page id");
+    let got = try_to(
+        &pages.router,
+        page,
+        json!([{"kind": "answer_dialog", "id": 7, "accept": true, "text": "Ada Lovelace"}]),
+    )
+    .await;
+    assert!(got["stopped"].to_string().contains("had closed"), "{got}");
+    assert_eq!(
+        close_page(&pages.router, page, true).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(pictured(&agent).await, "no website was given the answer");
+    pages.host.shutdown().await;
+}
+
 /// A message that opens as Swage hides a field puts that off and does not
 /// undo it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4574,6 +4792,197 @@ async fn a_field_is_hidden_whole_though_a_message_opens_meanwhile() {
         !pictured(&given.agent).await,
         "a picture would show the code"
     );
+    pages.host.shutdown().await;
+}
+
+/// Where a message comes between a press and what was to be pressed, the
+/// person is told that it was not. A key that did go down is let go once they
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_leaves_no_press_half_done() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/asks-when-used").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Pay").is_some()
+    })
+    .await;
+    let got = try_to(&pages.router, &page, press("Pay")(&shown)).await;
+    assert_eq!(got["done"], 0, "{got}");
+    assert!(got["stopped"].to_string().contains("message"), "{got}");
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    let shown = view_until(&pages.router, &page, |view| view["dialog"].is_null()).await;
+    assert!(part(&shown, "text", "Paid 1").is_none(), "{shown}");
+    act(&pages.router, &page, press("Pay")(&shown)).await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "text", "Paid 1").is_some()
+    })
+    .await;
+
+    // The space that ticks the box ticks it as it comes up.
+    let agree = part(&shown, "check", "Agree").expect("the box to tick");
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "press", "reference": agree["reference"]}]),
+    )
+    .await;
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "check", "Agree").is_some_and(|agree| agree["checked"] == true)
+            && part(view, "text", "Keys down: 0").is_some()
+    })
+    .await;
+
+    act(
+        &pages.router,
+        &page,
+        json!([
+            {"kind": "text", "text": "shoes", "into": reference(&shown, "field", "Search")},
+            {"kind": "key", "key": "Enter"},
+        ]),
+    )
+    .await;
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Keys down: 0").is_some()
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
+/// A mouse button let go as a message opens is up once that is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_button_let_go_as_a_message_opens_comes_up() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/busy-then-asks").await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Not pressed").is_some()
+    })
+    .await;
+    let watched = watching(&pages.router, &page);
+    let at = |phase: &str| json!([{"kind": "pointer", "phase": phase, "x": 60.0, "y": 60.0}]);
+    act(&pages.router, &page, at("down")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    act(&pages.router, &page, at("up")).await;
+    let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Let go").is_some()
+    })
+    .await;
+    drop(watched);
+    pages.host.shutdown().await;
+}
+
+/// The rest of a code cut short by a message goes on in the box it had
+/// reached, and one filled in again replaces what got there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_cut_short_goes_on_in_the_box_it_had_reached() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for path in ["/digits?advance&asks", "/digits?unlimited&asks"] {
+        for filled in [false, true] {
+            let page = pages.open(path).await;
+            let shown = view_until(&pages.router, &page, |view| {
+                part(view, "field", "Digit 1").is_some()
+            })
+            .await;
+            let first = reference(&shown, "field", "Digit 1");
+            let input = if filled {
+                fill("Digit 1", SITE_CODE)(&shown)
+            } else {
+                json!([{"kind": "text", "text": SITE_CODE, "into": first}])
+            };
+            let got = try_to(&pages.router, &page, input.clone()).await;
+            assert_eq!(got["done"], 0, "{got}");
+            let asked = view_until(&pages.router, &page, |view| view["dialog"].is_object()).await;
+            act(&pages.router, &page, answer_box(&asked)).await;
+            if filled {
+                act(&pages.router, &page, input).await;
+            } else {
+                assert_eq!(got["typed"], 3, "{got}");
+                assert_eq!(
+                    got["resume"],
+                    json!(reference(&shown, "field", "Digit 4")),
+                    "{got}"
+                );
+                act(
+                    &pages.router,
+                    &page,
+                    json!([{"kind": "text", "text": "817", "into": got["resume"]}]),
+                )
+                .await;
+            }
+            view_until(&pages.router, &page, |view| {
+                part(view, "text", "Your code: 493817").is_some()
+            })
+            .await;
+            close_page(&pages.router, &page, false).await;
+        }
+    }
+    pages.host.shutdown().await;
+}
+
+/// Swage counts as arrived only what the website has confirmed, and does not
+/// blame the cursor for a website that is slow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_slow_page_has_not_confirmed_is_not_said_to_have_arrived() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let paste = "a long paste ".repeat(30);
+    // The page gets round to being busy at some point between the keys.
+    let keys = "Ada Lovelace ".repeat(10);
+    for (path, text) in [
+        ("/busy", "Ada"),
+        ("/busy", paste.as_str()),
+        ("/busy-between-keys", keys.as_str()),
+    ] {
+        let page = pages.open(path).await;
+        let shown = view_until(&pages.router, &page, |view| {
+            part(view, "field", "Name").is_some()
+        })
+        .await;
+        let got = try_to(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": text, "into": reference(&shown, "field", "Name")}]),
+        )
+        .await;
+        assert_eq!(got["done"], 0, "{path}: {got}");
+        let typed = usize::try_from(got["typed"].as_u64().expect("a count")).expect("a count");
+        if path == "/busy" {
+            assert_eq!(typed, 0, "{path}: {got}");
+        } else {
+            assert!(typed >= 3, "{path}: {got}");
+        }
+        let why = got["stopped"].as_str().expect("why it stopped");
+        assert!(!why.contains("cursor"), "{path}: {why}");
+        // All that was counted is there once the page answers again.
+        view_until(&pages.router, &page, |view| {
+            part(view, "field", "Name")
+                .and_then(|name| name["value"].as_str())
+                .is_some_and(|value| value.starts_with(&text[..typed]))
+        })
+        .await;
+        close_page(&pages.router, &page, false).await;
+    }
     pages.host.shutdown().await;
 }
 
@@ -7713,6 +8122,11 @@ impl SignInSite {
             }))
             .route("/asks-as-it-loads", get(asks_as_it_loads_page))
             .route("/asks-once-loaded", get(asks_once_loaded_page))
+            .route("/asks-when-used", get(asks_when_used_page))
+            .route("/busy-then-asks", get(busy_then_asks_page))
+            .route("/busy-between-keys", get(busy_between_keys_page))
+            .route("/code-in-halves", get(code_in_halves_page))
+            .route("/code-and-quantity", get(code_and_quantity_page))
             .route("/drawn-again-in-pieces", get(drawn_again_in_pieces_page))
             .route("/stuck", get(stuck_page))
             .route("/allow", get(|| async { sent_on(SIGNED_IN, "/allowed") }))
@@ -7926,6 +8340,7 @@ async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<Strin
     let goes = asked.contains_key("then");
     let advance = asked.contains_key("advance") || asked.contains_key("unlimited");
     let jump = asked.contains_key("jump");
+    let asks = asked.contains_key("asks");
     Html(format!(
         r#"<!doctype html>
         <title>Digits</title>
@@ -7940,6 +8355,10 @@ async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<Strin
             whole.textContent = "Restored";
         }}
         addEventListener("input", (event) => {{
+            if ({asks} && event.target.ariaLabel === "Digit 3" && !window.asked) {{
+                window.asked = true;
+                alert("Half way");
+            }}
             if ({advance}) event.target.nextElementSibling?.focus();
             if ({jump}) document.querySelectorAll("input")[4].focus();
             const code = Array.from(document.querySelectorAll("input"), (box) => box.value).join("");
@@ -8256,6 +8675,98 @@ async fn touch_page() -> Html<&'static str> {
         addEventListener("resize", say);
         say();
         </script>"#,
+    )
+}
+
+/// Fields and controls that answer being used with a message, once each.
+async fn asks_when_used_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Asks when used</title>
+        <h1>Asks when used</h1>
+        <button onfocus="this.onfocus = null; alert('Before the press')"
+            onclick="paid.textContent = 'Paid ' + ++times">Pay</button>
+        <label><input type="checkbox" id="agree" onkeydown="this.onkeydown = null; alert('As a key goes down')"> Agree</label>
+        <label>Search <input id="search" onkeydown="if (event.key === 'Enter' && !this.asked) { this.asked = true; alert('As Enter goes down') }"></label>
+        <p id="paid"></p><p id="down"></p>
+        <script>
+        let times = 0;
+        const keys = new Set();
+        const tell = () => { down.textContent = "Keys down: " + keys.size; };
+        addEventListener("keydown", (event) => { keys.add(event.code); tell(); });
+        addEventListener("keyup", (event) => { keys.delete(event.code); tell(); });
+        </script>"#,
+    )
+}
+
+/// Is busy for a moment once pressed, and then shows a message.
+async fn busy_then_asks_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy, then asks</title>
+        <style>html, body { height: 100% }</style>
+        <p id="told">Not pressed</p>
+        <script>
+        let pressed = false;
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = () => {
+            const until = Date.now() + 1500;
+            while (Date.now() < until);
+            alert("Pressed");
+        };
+        addEventListener("mousedown", () => {
+            if (pressed) return;
+            pressed = true;
+            port2.postMessage(null);
+        });
+        addEventListener("mouseup", () => { told.textContent = "Let go"; });
+        </script>"#,
+    )
+}
+
+/// Stops answering for a while once it has taken three characters.
+async fn busy_between_keys_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Busy between keys</title>
+        <label>Name <input id="name"></label>
+        <script>
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = () => {
+            const until = Date.now() + 7000;
+            while (Date.now() < until);
+        };
+        let keys = 0;
+        addEventListener("keyup", () => { if (++keys === 3) port2.postMessage(null); });
+        </script>"#,
+    )
+}
+
+/// A code asked for in two fields of three digits, which the page moves
+/// between, and a name the page goes on to once both are full.
+async fn code_in_halves_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>A code in halves</title>
+        <h1>A code in halves</h1>
+        <label>First half <input id="first" maxlength="3" inputmode="numeric"></label>
+        <label>Second half <input id="second" maxlength="3" inputmode="numeric"></label>
+        <label>Name <input id="who"></label>
+        <script>
+        first.addEventListener("input", () => { if (first.value.length === 3) second.focus(); });
+        second.addEventListener("input", () => { if (second.value.length === 3) who.focus(); });
+        </script>"#,
+    )
+}
+
+/// A code in one field, beside a number that is no part of it.
+async fn code_and_quantity_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Code and quantity</title>
+        <h1>Confirm your order</h1>
+        <label>Code <input autocomplete="one-time-code"></label>
+        <label>Quantity <input type="number" value="3"></label>"#,
     )
 }
 

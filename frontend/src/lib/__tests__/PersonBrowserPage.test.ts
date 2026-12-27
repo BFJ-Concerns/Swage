@@ -271,6 +271,23 @@ describe("a page as a picture", () => {
     ]));
   });
 
+  it("gives the keyboard back when the page did not take what was typed", async () => {
+    await open(showing({}));
+    picture().focus();
+    press(picture(), "Enter");
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(refuse("Typing stopped because the field lost the cursor.", 1));
+    for (const key of ["h", "u", "n"]) press(picture(), key);
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("lost the cursor"));
+    await settle();
+    // The fingers go on, and nothing of it reaches the page.
+    for (const key of ["t", "e", "r"]) press(picture(), key);
+    await settle();
+    expect(sent()).toEqual([{ kind: "text", text: "hun" }]);
+    press(picture(), "Enter");
+    press(picture(), "2");
+    await vi.waitFor(() => expect(sent()).toEqual([{ kind: "text", text: "hun" }, { kind: "text", text: "2" }]));
+  });
+
   it("sends each thing to the window it was done on", async () => {
     await open(showing({ parts: [{ kind: "button", reference: "b", text: "Finish", disabled: false }], window: "w2", popup: true }));
     let finished = () => {};
@@ -331,6 +348,41 @@ describe("a page as a picture", () => {
     // The next thing typed is for where the cursor is now.
     await vi.waitFor(() => expect(labelled("Type in “Name” on the page")).toBeDefined());
     expect(typingField().type).toBe("text");
+  });
+
+  it("keeps a draft hidden once the page has hidden its field, though only for a while", async () => {
+    const name = field({ label: "Answer", secret: false, input_type: "text", value: "", focused: true });
+    await open(showing({ parts: [name] }));
+    type(typingField(), "maiden name");
+    expect(typingField().type).toBe("text");
+    give(showing({ stamp: "s2", title: "Hidden", parts: [{ ...name, secret: true, value: null } as BrowserPagePart] }));
+    await vi.waitFor(() => expect(typingField().type).toBe("password"));
+    give(showing({ stamp: "s3", title: "Shown", parts: [name] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Shown"));
+    expect(typingField().type).toBe("password");
+    give(showing({ stamp: "s4", title: "Gone", parts: [] }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Gone"));
+    expect(typingField().value).toBe("maiden name");
+    expect(typingField().type).toBe("password");
+    // The next thing typed is hidden only if its own field is.
+    button("Clear").click();
+    flushSync();
+    type(typingField(), "x");
+    expect(typingField().type).toBe("text");
+  });
+
+  it("goes on with a code in the box it had reached", async () => {
+    const boxes = [1, 2, 3, 4].map((at) => field({ reference: `f${at}`, label: `Digit ${at}`, secret: false, input_type: "text", focused: at === 1 }));
+    await open(showing({ parts: boxes }));
+    vi.mocked(generated.useBrowserPage).mockResolvedValueOnce({ done: 0, typed: 2, resume: "f3", stopped: "The page showed a message." });
+    type(typingField(), "4938");
+    button("Send").click();
+    await vi.waitFor(() => expect(typingField().value).toBe("38"));
+    expect(labelled("Type in “Digit 3” on the page")).toBeDefined();
+    button("Send").click();
+    await vi.waitFor(() => expect(sent()).toEqual([
+      { kind: "text", text: "4938", into: "f1" }, { kind: "text", text: "38", into: "f3" },
+    ]));
   });
 
   it("types what was meant for a field nowhere else once the field is gone", async () => {

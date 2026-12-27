@@ -814,7 +814,7 @@
           "type": "object"
         },
         {
-          "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it.",
+          "description": "Type where the page's cursor is, or in the field `into` names, which\nis given the cursor first where it has lost it. Typing stops where the\npage moves the cursor to anything but the next box of a code. So does\none `text` that follows another where the page moved it in between.",
           "properties": {
             "into": {
               "type": [
@@ -1045,6 +1045,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "resume": {
+          "description": "The field the rest of that text goes in, where it was named. A code in\nseveral boxes goes on in the one it had reached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "stopped": {
           "description": "Why the rest were not carried out, in words for the person. Absent\nwhere all of them were.",
           "type": [
@@ -1053,7 +1060,7 @@
           ]
         },
         "typed": {
-          "description": "Where the one after those is a `text`, how many of its characters the\npage took, counted as Unicode code points.",
+          "description": "Where the one after those is a `text`, how many of its characters the\npage has confirmed, counted as Unicode code points. A page that was slow\nto answer may have taken more.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"

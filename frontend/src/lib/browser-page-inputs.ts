@@ -77,12 +77,14 @@ interface Batch {
 const lengthOf = (text: string) => [...text].length;
 
 /** What the page did not take of `asked`, by how far it says it got. */
-function leftOf(asked: Asked, { done, typed }: BrowserPageInputResponse): BrowserPageInput[] {
+function leftOf(asked: Asked, { done, typed, resume }: BrowserPageInputResponse): BrowserPageInput[] {
   return asked.inputs.flatMap(({ input, at, textBefore }) => {
     if (at < done) return [];
     if (at > done || input.kind !== "text") return [input];
     const text = [...input.text].slice(Math.max(typed - textBefore, 0)).join("");
-    return text ? [{ ...input, text }] : [];
+    if (!text) return [];
+    // A code may have got as far as a later one of its boxes.
+    return [{ ...input, text, into: input.into == null ? input.into : resume ?? input.into }];
   });
 }
 

@@ -1902,12 +1902,22 @@ When a website asks for a code in a row of matching boxes and moves the
 cursor along as you type, you can send the whole code from the first box.
 Before each keystroke, Swage checks that the cursor is still in the
 field or has moved to the next box of a code it recognises. If the
-cursor has moved anywhere else, typing stops.
+cursor has moved anywhere else, typing stops. That goes for what you type
+straight onto the picture too: Swage gives the keyboard back, so that the
+rest of a password you are still typing goes nowhere, and you go on by
+clicking the field you want. Swage can't see where the cursor goes between
+fields inside a part of the page that belongs to another website.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back
-the part that did not get there. What you typed straight onto the picture is
-not given back, so look at the page to see how much of it arrived.
+the part that did not get there, and names the box of a code that it goes on
+in. Where the page was too slow to confirm the last of it, the box gets that
+back as well, though it may have arrived. What you typed straight onto the
+picture is not given back, so look at the page to see how much of it arrived.
+
+What you do in a window the website has opened is done in that window. If it
+closes before a key or a click reaches it, Swage says so and does not pass it
+to the page beneath.
 
 While you have a session's page, its agent can neither see nor use it. When
 you hand it back, the agent carries on from what the page then shows, and
