@@ -14,7 +14,9 @@ use swage_agent::model_call::{ModelCallSteps, ModelReply, ReplyCalls};
 use swage_agent::{
     AgentError, AgentEvent, HostedTurn, OutboundMessage, extraction::extract_json_values,
 };
-use swage_codex::{AppServerClient, ClientError, DynamicToolSpec, ThreadEvent};
+use swage_codex::{
+    AppServerClient, ClientError, DynamicToolSpec, ServerEvent, ThreadEvent, ThreadEvents,
+};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
 use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::{
@@ -26,8 +28,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
-use self::turns::CodexTurns;
+use self::turns::{CodexTurns, ToldCall};
 use self::work::{Piece, Work};
+use crate::completion_record::turn_cost;
 use crate::state::AppState;
 use swage_protocol::client::provider_signin::{
     ProviderAccount, ProviderSignInState, ProviderSignInStatus, SignInMethod,
@@ -350,10 +353,12 @@ pub async fn run_turn(
     let mut schema_failure = None;
     let mut codex_turns = CodexTurns::default();
     let mut work = Work::default();
+    let mut events = None;
     let result = Box::pin(run_model(
         &state,
         &request,
         &mut reply,
+        &mut events,
         &mut codex_turns,
         &mut work,
         &mut schema_failure,
@@ -362,7 +367,7 @@ pub async fn run_turn(
     // However the turn ended short, its record says what was cut off.
     record_unfinished(&state, turn, &mut work).await;
     let Err(error) = &result else {
-        codex_turns.stop().await;
+        stop_codex(&state, &request, &mut codex_turns, events).await;
         return result;
     };
     turn.stop();
@@ -403,8 +408,73 @@ pub async fn run_turn(
     }
     // The ending is written before Codex is asked to stop: a shutdown does
     // not wait on its answer.
-    codex_turns.stop().await;
+    stop_codex(&state, &request, &mut codex_turns, events).await;
     result
+}
+
+/// Stop what Codex still has going for the turn, and record what it told of
+/// its model calls until it had stopped.
+async fn stop_codex(
+    state: &AppState,
+    request: &CodexTurnRequest,
+    codex_turns: &mut CodexTurns,
+    events: Option<ThreadEvents>,
+) {
+    let Some(mut events) = events else {
+        return;
+    };
+    let mut told = Vec::new();
+    let mut hear = |event, events: &ThreadEvents| match event {
+        ThreadEvent::Notification(notification) => told.push(notification),
+        // Refused at once: Codex may be waiting on it to stop.
+        ThreadEvent::Request(incoming) => events.refuse(incoming),
+    };
+    {
+        let stopping = codex_turns.stop();
+        tokio::pin!(stopping);
+        loop {
+            tokio::select! {
+                () = &mut stopping => break,
+                Some(event) = events.recv() => hear(event, &events),
+            }
+        }
+    }
+    while let Some(event) = events.unread() {
+        hear(event, &events);
+    }
+    for notification in told {
+        codex_turns.note(&notification);
+        record_told_call(state, request, codex_turns, &notification).await;
+    }
+    if codex_turns.agent_cut_short() {
+        turn_cost::call_untold(request.turn_id());
+    }
+}
+
+/// Take in what has arrived from Codex and not been read: an agent it
+/// started just now is one of the turn's, and what it did and used just now
+/// is recorded.
+async fn record_unread(
+    state: &AppState,
+    request: &CodexTurnRequest,
+    events: &mut ThreadEvents,
+    codex_turns: &mut CodexTurns,
+    work: &mut Work,
+) {
+    while let Some(event) = events.unread() {
+        match event {
+            ThreadEvent::Notification(notification) => {
+                codex_turns.note(&notification);
+                if codex_turns.include(&notification.params)
+                    && let Some(piece) = work.note(&notification)
+                {
+                    record_piece(state, &request.turn, &piece).await;
+                }
+                record_told_call(state, request, codex_turns, &notification).await;
+            }
+            ThreadEvent::Request(incoming) => events.refuse(incoming),
+        }
+    }
 }
 
 /// Start the turn's Codex thread, or resume the one its conversation has,
@@ -506,6 +576,7 @@ async fn run_model(
     state: &AppState,
     request: &CodexTurnRequest,
     reply: &mut ReplySoFar<'_>,
+    listening: &mut Option<ThreadEvents>,
     codex_turns: &mut CodexTurns,
     work: &mut Work,
     schema_failure: &mut Option<AgentEvent>,
@@ -552,7 +623,7 @@ async fn run_model(
         &confinement,
     )
     .await?;
-    let mut events = client.subscribe_thread(&codex_thread_id);
+    let events = listening.insert(client.subscribe_thread(&codex_thread_id));
 
     let config = turn.config();
     let validator = config
@@ -571,9 +642,8 @@ async fn run_model(
         reply.awaits_steps = request.serves_after();
         let round = attempt as usize + 1;
         let mut attempt_usage: Option<CallsUsage> = None;
-        // Whether a model call of this attempt has had its use of the
-        // prompt cache recorded.
-        let mut attempt_cache_recorded = false;
+        // Whether Codex has told of a model call of this attempt.
+        let mut attempt_told = false;
         let mut attempt_tool_count = 0u32;
         let mut serving_model = thread_model.clone();
         // A retry corrects the shape of the previous answer. The user request
@@ -614,7 +684,8 @@ async fn run_model(
             );
             return Err(error);
         };
-        codex_turns.started(&client, &codex_thread_id, &codex_turn_id);
+        let thread_serves = serving_model.as_ref().map(|model| model.model_id.clone());
+        codex_turns.started(&client, &codex_thread_id, &codex_turn_id, thread_serves);
         // The thread also carries what is left of an earlier turn on it, and
         // its events come with those of the agents Codex started for this
         // one, whose requests are this turn's and whose words are not.
@@ -689,6 +760,7 @@ async fn run_model(
                 None => break Err(provider_error("Codex stopped before it finished the turn")),
             };
             codex_turns.note(&notification);
+            let told_call = record_told_call(state, request, codex_turns, &notification).await;
             let params = &notification.params;
             if !codex_turns.include(params) {
                 tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
@@ -728,21 +800,19 @@ async fn run_model(
                         reply.push(text);
                     }
                 }
-                "thread/tokenUsage/updated" => {
-                    let last = last_call(params);
-                    record_cache_use(state, request, last, serving_model.as_ref()).await;
+                "thread/tokenUsage/updated" if told_call => {
                     // Each notification is of one model call: an attempt
                     // that calls a tool makes several, and took what they
                     // took together.
-                    let call = last.and_then(CallsUsage::of_call);
-                    attempt_usage = if attempt_cache_recorded {
+                    let call = last_call(params).and_then(CallsUsage::of_call);
+                    attempt_usage = if attempt_told {
                         attempt_usage
                             .zip(call)
                             .map(|(calls, call)| calls.with(call))
                     } else {
                         call
                     };
-                    attempt_cache_recorded = true;
+                    attempt_told = true;
                 }
                 "turn/completed" => {
                     if params.pointer("/turn/status").and_then(Value::as_str) != Some("completed") {
@@ -754,11 +824,6 @@ async fn run_model(
                         ));
                     }
                     record_output_model(&serving_model);
-                    // A turn that answered made a model call, whose usage
-                    // Codex did not report.
-                    if !attempt_cache_recorded {
-                        record_cache_use(state, request, None, serving_model.as_ref()).await;
-                    }
                     break Ok(());
                 }
                 // Noted with the rest of Codex's work above.
@@ -783,33 +848,7 @@ async fn run_model(
             }
         };
         if outcome.is_err() {
-            // What arrived and was not read is still this turn's: an agent
-            // Codex started just now is stopped with the rest, and what
-            // Codex did and used just now is recorded.
-            while let Some(event) = events.unread() {
-                match event {
-                    ThreadEvent::Notification(notification) => {
-                        codex_turns.note(&notification);
-                        if codex_turns.include(&notification.params)
-                            && let Some(piece) = work.note(&notification)
-                        {
-                            record_piece(state, turn, &piece).await;
-                        }
-                        let params = &notification.params;
-                        match notification.method.as_str() {
-                            _ if !is_this_turn(params) => {}
-                            "model/rerouted" => reroute(&mut serving_model, params),
-                            "thread/tokenUsage/updated" => {
-                                let last = last_call(params);
-                                record_cache_use(state, request, last, serving_model.as_ref())
-                                    .await;
-                            }
-                            _ => {}
-                        }
-                    }
-                    ThreadEvent::Request(request) => client.refuse_stray(request),
-                }
-            }
+            record_unread(state, request, events, codex_turns, work).await;
         }
         if !pending_reasoning.is_empty() {
             turn.send(AgentEvent::ProviderReasoningCaptured {
@@ -900,8 +939,12 @@ async fn run_model(
         });
     }
     // Before the turn reads as completed: what is still going is stopped
-    // with it.
+    // with it, and its total is no more than Codex has told.
+    record_unread(state, request, events, codex_turns, work).await;
     record_unfinished(state, turn, work).await;
+    if codex_turns.agent_cut_short() {
+        turn_cost::call_untold(turn_id);
+    }
     let response = turn.safe_reply(&reply.current);
     state.storage.update_response(turn_id, &response).await?;
     state
@@ -1115,17 +1158,27 @@ fn provider_error(message: impl Into<String>) -> AgentError {
     AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(message.into()))
 }
 
-/// Record one model call Codex made inside a turn, in the turn's cost and
-/// the record of prompt-cache use, from the usage it reported for the call (`usage`, its `last`
-/// usage; `None` where it reported none). Codex sends its requests itself,
-/// so the call is judged by its own report alone, and has no `completion`
-/// event for its record to name.
-async fn record_cache_use(
+/// Record the model call `notification` tells of, where it tells of one that
+/// a Codex turn doing this turn's work made, and say whether it does.
+async fn record_told_call(
     state: &AppState,
     request: &CodexTurnRequest,
-    usage: Option<&Value>,
-    serving: Option<&TurnServingModel>,
-) {
+    codex_turns: &mut CodexTurns,
+    notification: &ServerEvent,
+) -> bool {
+    let Some(call) = codex_turns.told_call(notification) else {
+        return false;
+    };
+    record_call(state, request, call).await;
+    true
+}
+
+/// Record one model call Codex made inside a turn, in the turn's cost and
+/// the record of prompt-cache use, from the usage it reported for the call.
+/// Codex sends its requests itself, so the call is judged by its own report
+/// alone, and has no `completion` event for its record to name.
+async fn record_call(state: &AppState, request: &CodexTurnRequest, call: ToldCall<'_>) {
+    let usage = call.usage;
     let count = |key: &str| {
         usage?
             .get(key)
@@ -1147,7 +1200,15 @@ async fn record_cache_use(
             .provider_id
             .clone()
             .unwrap_or_else(|| "codex".to_owned()),
-        model: serving.map_or_else(|| request.model.clone(), |model| model.model_id.clone()),
+        // An agent can run on another model than the turn's, so where Codex
+        // names none for it, its model is not known and has no price.
+        model: call.model.unwrap_or_else(|| {
+            if call.by_agent {
+                String::new()
+            } else {
+                request.model.clone()
+            }
+        }),
         session_id: Some(request.turn.execution().session_id),
         turn_id: Some(request.turn_id()),
         input_tokens,
@@ -1161,8 +1222,14 @@ async fn record_cache_use(
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
+    // The figures Codex gives for the reply leave out its agents' calls.
+    let part = if call.by_agent {
+        turn_cost::Part::Beside
+    } else {
+        turn_cost::Part::Program
+    };
     // Codex tells of a call once it has ended.
-    crate::model_calls::record_program_call(state, observation, true).await;
+    crate::model_calls::record_program_call(state, observation, part, true).await;
 }
 #[cfg(test)]
 mod tests {
@@ -1478,6 +1545,19 @@ mod tests {
             let person = tokio::spawn(async move {
                 let mut seen = Vec::new();
                 while let Some(event) = events.recv().await {
+                    if let AgentEvent::TurnCompleted {
+                        turn_id,
+                        input_tokens,
+                        output_tokens,
+                        ..
+                    } = &event
+                    {
+                        // As the turn's context does once it is told this.
+                        let took = input_tokens.zip(*output_tokens);
+                        let took = took.map(|(read, wrote)| i64::from(read) + i64::from(wrote));
+                        let prices = person_state.active_config().runtime.pricing;
+                        turn_cost::completed(*turn_id, &prices, None, took).await;
+                    }
                     if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                         asked.store(true, std::sync::atomic::Ordering::SeqCst);
                         if grants_change {
@@ -2651,12 +2731,13 @@ mod tests {
     /// the price of the model that served it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stopped_codex_turn_is_charged_for_the_calls_still_waiting_to_be_read() {
-        let took = |turn: &str, input: u32| {
-            json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{
-                "threadId":"fake-thread","turnId":turn,
-                "tokenUsage":{"last":{"inputTokens":input,"outputTokens":3}}
-            }})
+        // Codex gives a thread's last count again as it interrupts a turn.
+        let again = |mut told: Value| {
+            told["params"]["tokenUsage"]["total"] = json!({"totalTokens":9});
+            told
         };
+        let took = |turn: &str, input: u32| took("fake-thread", turn, input);
+        let [turn_starts, agent_starts] = agent_starts();
         let scenario = json!({"steps":[
             {
                 "receive":{"method":"thread/start"},
@@ -2675,12 +2756,25 @@ mod tests {
                     {"jsonrpc":"2.0","method":"model/rerouted","params":{
                         "threadId":"fake-thread","turnId":"fake-turn","toModel":"fallback"
                     }},
-                    took("fake-turn", 400)
+                    again(took("fake-turn", 400)),
+                    turn_starts,
+                    agent_starts,
+                    took_agent(7000),
+                    agent_runs_on("fallback"),
+                    again(took_agent(30))
                 ]
             },
             {
                 "receive":{"method":"turn/interrupt"},
-                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+                "send":[
+                    again(took("fake-turn", 400)),
+                    again(took_agent(30)),
+                    {"jsonrpc":"2.0","id":"$request_id","result":{}}
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt"},
+                "send":[took_agent(50), {"jsonrpc":"2.0","id":"$request_id","result":{}}]
             }
         ]});
         let cancellation = CancellationToken::new();
@@ -2689,11 +2783,7 @@ mod tests {
                 Arc::new(StopsTheTurn(cancellation.clone())) as Arc<dyn Tool>
             ]),
             cancellation,
-            price: Some(swage_config::ModelPricing {
-                input_price_per_mtok: 1_000_000,
-                output_price_per_mtok: 1_000_000,
-                ..Default::default()
-            }),
+            price: Some(a_microcent_a_token()),
             ..Scripted::new(scenario)
         }
         .run()
@@ -2703,28 +2793,238 @@ mod tests {
             "{:?}",
             ran.result
         );
-        let written = std::time::Duration::from_secs(5);
-        crate::completion_record::completion_records_written(written).await;
-        let calls: Vec<_> = ran
-            .storage
-            .db
-            .lock()
-            .await
-            .prompt_cache_observations
+        let calls = ran.told_calls().await;
+        let calls: Vec<_> = calls
             .iter()
-            .map(|call| (call.model.clone(), call.input_tokens))
+            .map(|(model, input)| (model.as_str(), *input))
             .collect();
         assert_eq!(
             calls,
             [
-                ("fake-codex".to_owned(), Some(10)),
-                ("fake-codex".to_owned(), Some(200)),
-                ("fallback".to_owned(), Some(400)),
+                ("fake-codex", Some(10)),
+                ("fake-codex", Some(200)),
+                ("fallback", Some(400)),
+                // An agent's, before Codex had said what it runs on.
+                ("", Some(7000)),
+                ("fallback", Some(30)),
+                // Told as Codex was being stopped.
+                ("fallback", Some(50)),
             ]
         );
-        let turn = ran.turn().await;
-        assert_eq!(turn.known_cost_microcents, Some(13 + 203 + 403));
-        assert_eq!(turn.cost_microcents, None);
+        let known = 13 + 203 + 403 + 33 + 53;
+        assert_eq!(ran.cost().await, (Some(known), None));
+    }
+
+    fn a_microcent_a_token() -> swage_config::ModelPricing {
+        swage_config::ModelPricing {
+            input_price_per_mtok: 1_000_000,
+            output_price_per_mtok: 1_000_000,
+            ..Default::default()
+        }
+    }
+
+    /// Codex reports a model call that read `input` tokens and wrote 3.
+    fn took(thread: &str, turn: &str, input: u32) -> Value {
+        json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{
+            "threadId":thread,"turnId":turn,
+            "tokenUsage":{"last":{"inputTokens":input,"outputTokens":3}}
+        }})
+    }
+
+    fn took_agent(input: u32) -> Value {
+        took("agent-thread", "agent-turn", input)
+    }
+
+    /// Codex begins the turn, and an agent it started begins work for it.
+    fn agent_starts() -> [Value; 2] {
+        [("fake-thread", "fake-turn"), ("agent-thread", "agent-turn")].map(|(thread, turn)| {
+            json!({"jsonrpc":"2.0","method":"turn/started","params":{
+                "threadId":thread,"turn":{"id":turn,"rootTurnId":"fake-turn"}
+            }})
+        })
+    }
+
+    /// The thread that started the agent says which model it was given.
+    fn agent_runs_on(model: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+            "id":"a","type":"subAgentActivity","kind":"started","agentPath":"/root/a",
+            "agentThreadId":"agent-thread","model":model
+        }}})
+    }
+
+    fn agent_ends(status: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+            "threadId":"agent-thread","turn":{"id":"agent-turn","status":status}
+        }})
+    }
+
+    impl Ran {
+        /// The model and input of each call Codex told of, as kept for a
+        /// restart.
+        async fn told_calls(&self) -> Vec<(String, Option<u32>)> {
+            let db = self.storage.db.lock().await;
+            db.prompt_cache_observations
+                .iter()
+                .map(|call| (call.model.clone(), call.input_tokens))
+                .collect()
+        }
+
+        /// What is known of the turn's cost, and its total where that is all.
+        async fn cost(&self) -> (Option<i64>, Option<i64>) {
+            let written = std::time::Duration::from_secs(5);
+            crate::completion_record::completion_records_written(written).await;
+            let turn = self.turn().await;
+            (turn.known_cost_microcents, turn.cost_microcents)
+        }
+    }
+
+    /// The calls of the agents Codex starts for a turn are in the turn's
+    /// cost. It is a total only where every one is known to be told and
+    /// priced.
+    #[tokio::test]
+    async fn a_completed_codex_turn_is_charged_for_the_agents_codex_started() {
+        let rerouted = || {
+            json!({"jsonrpc":"2.0","method":"model/rerouted","params":{
+                "threadId":"agent-thread","turnId":"agent-turn","toModel":"fallback"
+            }})
+        };
+        let asks_for = json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+            "id":"s","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed",
+            "receiverThreadIds":["agent-thread"],"model":"fallback"
+        }}});
+        // The turn's own call read 10 tokens and wrote 3.
+        let cases = [
+            (
+                "finished, on a model Codex named",
+                vec![
+                    agent_runs_on("fallback"),
+                    took_agent(7000),
+                    took_agent(20),
+                    agent_ends("completed"),
+                ],
+                (13 + 7003 + 23, true),
+            ),
+            (
+                "moved to another model",
+                vec![
+                    agent_runs_on("no-price"),
+                    rerouted(),
+                    took_agent(7000),
+                    agent_ends("completed"),
+                ],
+                (13 + 7003, true),
+            ),
+            (
+                "on a model Codex did not name",
+                vec![took_agent(7000), agent_ends("completed")],
+                (13, false),
+            ),
+            (
+                "on a model asked for, which it need not have been given",
+                vec![asks_for, took_agent(7000), agent_ends("completed")],
+                (13, false),
+            ),
+            (
+                "on a model without a price",
+                vec![
+                    agent_runs_on("no-price"),
+                    took_agent(7000),
+                    agent_ends("completed"),
+                ],
+                (13, false),
+            ),
+            (
+                "finished with nothing told of its calls",
+                vec![agent_runs_on("fallback"), agent_ends("completed")],
+                (13, false),
+            ),
+            (
+                "failed",
+                vec![
+                    agent_runs_on("fallback"),
+                    took_agent(7000),
+                    agent_ends("failed"),
+                ],
+                (13 + 7003, false),
+            ),
+            (
+                "still at work as the turn ends",
+                vec![agent_runs_on("fallback"), took_agent(7000)],
+                (13 + 7003, false),
+            ),
+        ];
+        for (agent, told, (known, whole)) in cases {
+            let mut events = agent_starts().to_vec();
+            events.extend(told);
+            events.push(took("fake-thread", "fake-turn", 10));
+            events.extend(successful_turn_notifications());
+            let ran = Scripted {
+                price: Some(a_microcent_a_token()),
+                ..Scripted::new(json!({"keepOpen":true,"steps":[opening(), turn_sending(events)]}))
+            }
+            .run()
+            .await;
+            let reply = ran.result.as_ref().expect("the turn completes");
+            assert_eq!(
+                (reply.input_tokens, reply.output_tokens),
+                (10, 3),
+                "{agent}"
+            );
+            let total = whole.then_some(known);
+            assert_eq!(ran.cost().await, (Some(known), total), "{agent}");
+        }
+    }
+
+    /// An agent that has not yet been heard of as the reply ends is heard as
+    /// Codex is stopped, and what it asks for then does not hold that up.
+    #[tokio::test]
+    async fn an_agent_heard_of_as_codex_is_stopped_is_in_the_turn_s_cost() {
+        let first_call = |mut told: Value| {
+            let usage = &mut told["params"]["tokenUsage"];
+            usage["total"] = usage["last"].clone();
+            told
+        };
+        // The last count of an agent that worked for earlier turns, and has
+        // yet to ask its model anything in this one.
+        let mut earlier = took("old-agent", "old-agent-turn", 500);
+        earlier["params"]["tokenUsage"]["total"] = json!({"totalTokens":9000});
+        let mut old_agent = agent_starts()[1].clone();
+        old_agent["params"]["threadId"] = "old-agent".into();
+        old_agent["params"]["turn"]["id"] = "old-agent-turn".into();
+        let mut events = agent_starts().to_vec();
+        events.push(took("fake-thread", "fake-turn", 10));
+        events.extend(successful_turn_notifications());
+        let ran = Scripted {
+            price: Some(a_microcent_a_token()),
+            ..Scripted::new(json!({"keepOpen":true,"steps":[
+                opening(),
+                turn_sending(events),
+                {
+                    "receive":{"method":"turn/interrupt"},
+                    "send":[
+                        agent_runs_on("fallback"),
+                        first_call(took_agent(7000)),
+                        old_agent,
+                        {"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+                            "type":"subAgentActivity","agentThreadId":"old-agent","model":"fallback"
+                        }}},
+                        earlier,
+                        {"jsonrpc":"2.0","id":"late","method":"item/tool/call","params":{
+                            "threadId":"agent-thread","turnId":"agent-turn",
+                            "tool":"file_read","callId":"late","arguments":{}
+                        }}
+                    ]
+                },
+                {
+                    "receive":{"id":"late","error":{"code":-32601}},
+                    "send":[agent_ends("interrupted")]
+                }
+            ]}))
+        }
+        .run()
+        .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.cost().await, (Some(13 + 7003), None));
     }
 
     /// Two calls sharing a call id each run under their own record, which

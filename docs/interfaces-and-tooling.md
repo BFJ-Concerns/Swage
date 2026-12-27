@@ -436,6 +436,13 @@ least, or that the cost is unknown. So does a turn that Swage itself stopped
 under, and one whose installed program ended before it had finished: they count
 the calls on record and those the program had reported.
 
+An agent that Codex starts for a turn is paid for by that turn, so what Codex
+reports of the agent's calls is in the turn's cost. The turn says what it cost
+at least where Codex does not say which model the agent ran on, where that
+model has no price, or where the agent was cut off, as one still at work when
+the turn ends is. The turn's own token counts are those of its reply, and leave
+the agent's out.
+
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
 one provider or model appears under it, as in "Models › local:fast › Default
@@ -480,7 +487,8 @@ A call made outside a session carries no cache key.
 model over the last 30 days, or over the number of days given as `?days=`.
 It gives the calls judged, the input tokens sent and how many of those the
 cache served or stored, and counts the calls by verdict. A call that failed
-before the provider reported any usage is left out.
+before the provider reported any usage is left out. `model` is empty for the
+calls of an agent whose model Codex did not name.
 
 | Verdict | The call |
 |---|---|

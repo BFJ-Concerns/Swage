@@ -50,12 +50,13 @@ impl Charge {
 
 /// What part of the turn a call is, which says what else can tell its cost.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     /// A round of the reply, which the turn's record keeps an attempt of.
     Reply,
     /// A call an installed program told of, one of those behind the figures
     /// it gives for the whole reply.
     Program,
+    /// A call no figure for the reply takes in, whoever made it.
     Beside,
 }
 
@@ -295,6 +296,7 @@ pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
 /// had used when it was cut short where it was not `finished`.
 pub(crate) fn program_call(
     turn: Uuid,
+    part: Part,
     model: String,
     usage: swage_core::TokenUsage,
     finished: bool,
@@ -303,7 +305,7 @@ pub(crate) fn program_call(
         let recorded = CancellationToken::new();
         recorded.cancel();
         account.figures().calls.push(Listed {
-            part: Part::Program,
+            part,
             charge: Arc::new(OnceLock::from(Charge {
                 model,
                 usage,
@@ -314,6 +316,14 @@ pub(crate) fn program_call(
             recorded,
         });
     }
+}
+
+/// An installed program was cut off where it can have made a call for the
+/// turn that it never tells of, beside those of its reply: what is known of
+/// the turn's cost is no total.
+pub(crate) fn call_untold(turn: Uuid) {
+    let usage = swage_core::TokenUsage::default();
+    program_call(turn, Part::Beside, String::new(), usage, false);
 }
 
 pub(super) fn ended(completion: &CompletionAccount) {

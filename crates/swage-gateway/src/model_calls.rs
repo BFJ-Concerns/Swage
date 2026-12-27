@@ -134,9 +134,12 @@ pub(crate) async fn record_installed_program_turn(
 /// turn: in the turn's cost, and in the record of prompt-cache use. The
 /// record is reconstructive: a failed write is logged and the turn goes on.
 /// A call that was not `finished` can have taken more than the program told.
+/// `part` says whether the figures the program gives for its reply take the
+/// call in.
 pub(crate) async fn record_program_call(
     state: &AppState,
     call: PromptCacheObservation,
+    part: crate::completion_record::turn_cost::Part,
     finished: bool,
 ) {
     if let Some(turn_id) = call.turn_id {
@@ -148,6 +151,7 @@ pub(crate) async fn record_program_call(
             );
         crate::completion_record::turn_cost::program_call(
             turn_id,
+            part,
             call.model.clone(),
             usage,
             finished,

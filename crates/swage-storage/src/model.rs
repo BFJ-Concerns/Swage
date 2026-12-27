@@ -1381,6 +1381,8 @@ pub struct PromptCacheObservation {
     pub call_id: Uuid,
     pub observed_at: DateTime<Utc>,
     pub provider_id: String,
+    /// Empty where an installed program told of the call and not of its
+    /// model.
     pub model: String,
     pub session_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,

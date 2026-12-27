@@ -391,7 +391,8 @@ CREATE INDEX idx_audit_events_acted_on_session
 -- cache served and wrote, and how it fared with the cache it could expect
 -- from the earlier requests of its conversation on the same provider and
 -- model. `call_id` is the call's `completion` audit event where it has one;
--- a call a native harness made inside a turn has an id of its own.
+-- a call a native harness made inside a turn has an id of its own. `model` is
+-- empty where the harness did not say which model served the call.
 CREATE TABLE prompt_cache_observations (
     call_id TEXT NOT NULL PRIMARY KEY,
     observed_at TEXT NOT NULL,

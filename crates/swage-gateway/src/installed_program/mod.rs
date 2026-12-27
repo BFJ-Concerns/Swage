@@ -1017,5 +1017,6 @@ async fn record_cache_use(
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
-    crate::model_calls::record_program_call(state, observation, finished).await;
+    let part = crate::completion_record::turn_cost::Part::Program;
+    crate::model_calls::record_program_call(state, observation, part, finished).await;
 }
