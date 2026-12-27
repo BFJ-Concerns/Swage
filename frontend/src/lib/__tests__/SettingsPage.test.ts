@@ -3724,7 +3724,7 @@ describe("SettingsPage", () => {
     });
   });
 
-  it.each(["remove", "undo", "rename again", "add a rule and remove"])("keeps the saved rules when I %s during a rename save then restore", async (action) => {
+  it.each(["remove", "undo", "rename again", "add a rule and remove", "reuse the name"])("keeps the saved rules when I %s during a rename save then restore", async (action) => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
     initial.tools.allow = ["shell", "reading"];
@@ -3744,7 +3744,10 @@ describe("SettingsPage", () => {
     };
     const next = action === "undo" ? "reading" : "checking";
     const removing = action === "remove" || action === "add a rule and remove";
-    if (removing) remove("looking");
+    if (action === "reuse the name") {
+      remove("looking");
+      addBundle("looking");
+    } else if (removing) remove("looking");
     else renameBundle("looking", next);
     const live = structuredClone(initial);
     live.tools.bundles = { looking: ["file_read"] };
@@ -3759,7 +3762,10 @@ describe("SettingsPage", () => {
       expect(save.mock.calls[1][0].tools?.bundles).toEqual({});
       expect(save.mock.calls[1][0].tools).toMatchObject({ allow: live.tools.allow, deny: live.tools.deny });
     }
-    if (!removing) remove(next);
+    if (action === "reuse the name") {
+      expect(save.mock.calls[1][0].tools).toMatchObject({ bundles: { looking: [] }, allow: live.tools.allow, deny: live.tools.deny });
+      remove("looking");
+    } else if (!removing) remove(next);
     addBundle("looking");
     buttonNamed("Restore saved bundle looking").click();
     await flushUi();

@@ -33,7 +33,9 @@ export function acceptBundleRenames(
 ): void {
   for (const [name, history] of sentNames) {
     const from = history.findLast(key => Object.hasOwn(before.bundles, key));
-    if (!from || Object.hasOwn(draft.bundles, name)) continue;
+    // The same name can already belong to a replacement bundle.
+    // Only the original rename still carries its earlier name.
+    if (!from || bundleNames.get(name)?.includes(from)) continue;
     const current = Object.hasOwn(draft.bundles, from) ? from
       : [...bundleNames].find(([, path]) => path.includes(from))?.[0];
     if (current) {
