@@ -100,6 +100,7 @@
   type Group = keyof typeof rowLabels;
   type Conflict = { group: Group; id: string };
   let conflicts = $state<Conflict[]>([]);
+  const heldPresets = $derived(new Set(conflicts.filter(row => row.group === "generation_presets").map(row => row.id)));
   const heldProviders = $derived(new Set(conflicts.filter(row => row.group === "providers").map(row => row.id)));
 
   // Which half of the connection changed elsewhere during this edit.
@@ -645,6 +646,26 @@
     const current = rowsOf(last, group);
     if (Object.hasOwn(current, id)) target[id] = $state.snapshot(current[id]);
     else delete target[id];
+
+    // A reference picked from the draft must not start using different
+    // parameters or tools just because another row took the same name.
+    if (group === "generation_presets") {
+      for (const [key, model] of Object.entries(page.models)) {
+        if (model.generation_preset === id) {
+          page.models[key] = { ...model, generation_preset: last.models[key]?.generation_preset };
+        }
+      }
+    }
+    if (group === "bundles") {
+      for (const list of ["allow", "deny"] as const) {
+        const rules = page.tools[list];
+        const index = last.tools[list].indexOf(id);
+        if (rules.includes(id) === (index >= 0)) continue;
+        const kept = rules.filter(name => name !== id);
+        if (index >= 0) kept.splice(index, 0, id);
+        page.tools[list] = kept;
+      }
+    }
   }
 
   // Use the gateway's actual rows for both the request and the copy we
@@ -660,8 +681,10 @@
     // Adding a model to a held provider must not attach it to another
     // provider of the same name, or change the default before it saves.
     const waiting = (id: string) => heldProviders.has(id) || (!!keysAwaitingReview[id] && !last.providers[id]);
-    for (const [id, model] of Object.entries(current.models)) {
-      if (waiting(model.provider_id)) takeSavedRow(page, last, { group: "models", id });
+    for (const id of new Set([...Object.keys(current.models), ...Object.keys(last.models)])) {
+      if (waiting(current.models[id]?.provider_id) || waiting(last.models[id]?.provider_id)) {
+        takeSavedRow(page, last, { group: "models", id });
+      }
     }
     const heldModel = (id: string) => waiting(current.models[id]?.provider_id)
       || conflicts.some(row => row.group === "models" && row.id === id);
@@ -1078,7 +1101,7 @@
       />
       {/key}
     {:else if tab === "generation" && settings}
-      <GenerationSettingsPanel {discardHeld} bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+      <GenerationSettingsPanel {heldPresets} {discardHeld} bind:unreadable={unreadableNumbers} bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
     {:else if tab === "voice" && settings}
       {@render choicesNotice()}
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />

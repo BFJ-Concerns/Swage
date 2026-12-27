@@ -5,8 +5,15 @@
 
   // refusal says which presets the page will not send as they stand.
   // metadataDrafts holds each preset's metadata text that does not yet parse.
-  interface Props { discardHeld: (group: "generation_presets", id: string) => boolean; unreadable?: Partial<Record<NumberSetting, true>>; settings: SettingsResponse; refusal?: string; metadataDrafts?: Record<string, string>; }
-  let { discardHeld, unreadable = $bindable({}), settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
+  interface Props {
+    settings: SettingsResponse;
+    heldPresets: ReadonlySet<string>;
+    discardHeld: (group: "generation_presets", id: string) => boolean;
+    unreadable?: Partial<Record<NumberSetting, true>>;
+    refusal?: string;
+    metadataDrafts?: Record<string, string>;
+  }
+  let { heldPresets, discardHeld, unreadable = $bindable({}), settings = $bindable(), refusal, metadataDrafts = $bindable({}) }: Props = $props();
   const id = $props.id();
   let selectedPreset = $state(Object.keys(settings.generation_presets)[0] ?? "");
   const presetIds = $derived(Object.keys(settings.generation_presets));
@@ -109,9 +116,12 @@
   <div class="field"><div class="key">No preset selected<small>Pick a preset above, or create one.</small></div><div class="val"><p class="empty">Models without a preset use the provider's defaults.</p></div></div>
 {/if}
 {#if modelIds.length > 0}<div class="field"><div class="key">{settingsLabels["models.*.generation_preset"]}<small>Choose a preset for each model, or None for the provider default.</small></div><div class="val val-stack">
-  {#each modelIds as id (id)}<div class="model-row"><span class="model-id">{id}</span><div class="opt-row">
+  {#each modelIds as id (id)}
+    {@const binding = settings.models[id].generation_preset}
+    <div class="model-row"><span class="model-id">{id}</span><div class="opt-row">
     <button type="button" class="opt" class:active={!settings.models[id].generation_preset} onclick={() => { settings.models[id].generation_preset = null; changed(); }}>None</button>
     {#each presetIds as presetId (presetId)}<button type="button" class="opt" class:active={settings.models[id].generation_preset === presetId} onclick={() => { settings.models[id].generation_preset = presetId; changed(); }}>{presetId}</button>{/each}
+    {#if binding && heldPresets.has(binding)}<small>Changes to this choice wait for you to save or discard the preset draft.</small>{/if}
   </div></div>{/each}
 </div></div>{/if}
 

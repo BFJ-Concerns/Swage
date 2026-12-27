@@ -2591,6 +2591,67 @@ describe("SettingsPage", () => {
     expect(saveState()).toBe("All changes saved");
   });
 
+  it.each(["discard", "replace", "restore"])("waits for a held preset before binding a model until I %s", async action => {
+    const key = "proxy:MixedCase-Model";
+    const preset = { max_tokens: 5, temperature: null, stop_sequences: [] };
+    const initial = configuredProvider();
+    initial.generation_presets.fast = preset;
+    const refresh = await editingAcrossReadings("generation", initial);
+    type(document.querySelector<HTMLInputElement>('input[type="number"]')!, "512");
+    const gone = configuredProvider();
+    gone.generation_presets.previous = preset;
+    gone.models[key].generation_preset = "previous";
+    await refresh(gone);
+    if (action !== "restore") {
+      const replacement = structuredClone(gone);
+      replacement.generation_presets.fast = { ...preset, max_tokens: 999 };
+      await refresh(replacement);
+    }
+    vi.useFakeTimers();
+    const options = () => [...document.querySelectorAll<HTMLButtonElement>(".model-row button")];
+    options().find(b => b.textContent === "fast")!.click();
+    await vi.advanceTimersByTimeAsync(1000);
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save).not.toHaveBeenCalled();
+    // An unrelated save must keep the prior binding, including in the
+    // copy used to recognise edits while the answer was outstanding.
+    buttonNamed("+ New").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(save.mock.calls[0][0].models[key].generation_preset).toBe("previous");
+    expect(save.mock.calls[0][0].generation_presets.fast?.max_tokens).toBe(action === "restore" ? undefined : 999);
+    expect(document.querySelector(".model-row .active")?.textContent).toBe("fast");
+    save.mockClear();
+    buttonNamed(action === "discard" ? "Discard my draft" : action === "restore" ? "Restore preset" : "Replace saved preset").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    if (action === "discard") {
+      expect(document.querySelector(".model-row .active")?.textContent).toBe("previous");
+      expect(save).not.toHaveBeenCalled();
+    } else {
+      expect(save.mock.calls[0][0].models[key].generation_preset).toBe("fast");
+      expect(save.mock.calls[0][0].generation_presets.fast.max_tokens).toBe(512);
+    }
+  });
+
+  it.each(["allow", "deny"])("keeps an added %s rule with the held bundle it names", async list => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    const refresh = await editingAcrossReadings("tools", initial);
+    pick("Add to Tools in reading", "web_search");
+    await refresh(emptySettings());
+    const other = emptySettings();
+    other.tools.bundles = { reading: ["shell"] };
+    await refresh(other);
+    expect(buttonNamed("Replace saved bundle")).toBeTruthy();
+    vi.useFakeTimers();
+    pick("Add to Tool " + list + " rules", "reading");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    buttonNamed("Discard my draft").click();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(document.querySelector('[aria-label="Tool ' + list + ' rules"]')?.textContent).not.toContain("reading");
+  });
+
   it("deletes only my draft when another preset has taken its name", async () => {
     const live = emptySettings();
     live.generation_presets["preset-1"] = { max_tokens: 73, temperature: null, stop_sequences: [] };
