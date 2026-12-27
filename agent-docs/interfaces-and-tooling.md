@@ -1925,13 +1925,20 @@ the new request replaces the old one under a fresh id.
 
 The conversation is then queued a message of platform origin with the login's
 name, or word that it was declined (`resumption::take_up`). The message
-carries the destinations of the turn that asked, so the reply goes to the
-chats that turn answered, while they are still linked to the conversation, and
-to where its schedule sends output, though its history has been cleared since. A
+carries the destinations and attendance of the inputs that turn admitted, so
+the reply goes to the chats they came from and to whatever they named, and to
+where its schedule sends output, though its history has been cleared since.
+Whether a chat is still linked to the conversation is asked as the reply is
+sent (`channel_gateway::reply_targets`). A
 request made by a delegated agent or a workflow's worker belongs to the
 conversation that handed the work on (`resumption::conversation_of`). The
-message keeps the attendance and permission limits of the work that asked.
+message keeps the permission limits of the work that asked, and names every
+turn and workflow run behind it, those of an earlier answer included
+(`QueuedTurnOptions.resume_turns`, `resume_runs`).
 A stop or a missing link in the chain prevents resumption through admission.
+A Stop that lands later takes a waiting answer out of its queue, with a
+`messages_removed` event, and stops a turn already running on one
+(`resumption::stop_what_follows`).
 A settled request answers `validation_error`. The settlement, any grant and
 `pending_name` commit together. The gateway retries pending answers at
 startup and every 30 seconds. The `login_answer_queued` receipt commits
@@ -1964,6 +1971,15 @@ local write switches the pointer, ownership and grants together. Only
 detached entries appear as notices. Confirmed removal clears the notice.
 An interrupted save or unconfirmed removal leaves it for manual checking
 without running another command on a later sweep or restart.
+
+`publish_entry` first runs `read_command` for the new entry, under
+`SWAGE_LOGIN_ID` and `SWAGE_LOGIN_NAME`, and refuses the save where it prints
+something: the store files entries by name, and the save would write over the
+one in use. `metadata.kept_with.entry_name` keeps the name an entry was saved
+under, which every later command for it is given, so a renamed login is still
+found. After a replacement the old entry is removed only where the store is
+known to keep the two apart: all three commands contain `SWAGE_LOGIN_ID`, or a
+read under an id nobody has finds nothing.
 
 ### Codex auth store registration
 

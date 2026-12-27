@@ -1919,7 +1919,8 @@ agent is then told that the login is there, by its name, and goes on. It can
 also see the user name, the website and what the login is for. Its next reply
 goes back to the chat that asked if it is still linked. The work keeps
 the permissions it had when it asked. If you stopped that work, including
-a helper or workflow, your answer does not start it again. **Don't store it**
+a helper or workflow, your answer does not start it again. If you stop it
+after answering, whatever went on from your answer stops too. **Don't store it**
 tells the agent no. **Later** puts the box away, and the request waits under
 Settings → Logins too.
 
@@ -1998,6 +1999,16 @@ fresh entry id while the login keeps its name and reference. All three are
 needed, and an agent cannot change them. Each has a minute to finish, so a
 store that asks to be unlocked has time to be answered. One that takes
 longer is stopped, with everything it started.
+
+Before it saves a login, Swage runs the read command for the new entry, which
+should fail or print nothing. If it prints something, Swage saves nothing,
+because the save would write over what is there. Commands that file a login
+under its name meet this whenever you replace one. Swage goes on reading and
+removing such a login, but cannot replace it: change it in your password
+manager itself, and Swage reads the new value. You can also have the
+commands go by `SWAGE_LOGIN_ID`. Swage keeps the read command each login was
+saved with, so those you have already stored stay readable.
+
 Swage reads a login when something uses it. It also reads them
 once as it starts, so that it can blank them in what it records. If your store
 is locked then, it asks you once, and a login Swage could not read is blanked
