@@ -6,6 +6,9 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
         add(value.replace('\'', r"'\''"));
         add(value.replace('\'', r#"'"'"'"#));
     }
+    if value.chars().any(|ch| ch.is_ascii_control()) {
+        add(adjacent_quotes(value));
+    }
     let mut word = String::new();
     let mut double = String::new();
     let mut ansi = String::new();
@@ -28,25 +31,18 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
         double.push(ch);
 
         // Both xtrace and %q use ANSI-C quoting for control characters.
-        match ch {
-            '\u{7}' => ansi.push_str(r"\a"),
-            '\u{8}' => ansi.push_str(r"\b"),
-            '\t' => ansi.push_str(r"\t"),
-            '\n' => ansi.push_str(r"\n"),
-            '\u{b}' => ansi.push_str(r"\v"),
-            '\u{c}' => ansi.push_str(r"\f"),
-            '\r' => ansi.push_str(r"\r"),
-            '\u{1b}' => ansi.push_str(r"\E"),
-            '\\' | '\'' => {
+        if ch.is_ascii_control() {
+            control(&mut ansi, ch, true);
+        } else {
+            if matches!(ch, '\\' | '\'') {
                 ansi.push('\\');
-                ansi.push(ch);
             }
-            ch if ch.is_ascii_control() => {
-                use std::fmt::Write;
-                write!(ansi, "\\{:03o}", ch as u8).expect("write to string");
-            }
-            ch => ansi.push(ch),
+            ansi.push(ch);
         }
+    }
+    // The value may also follow a prefix in the same argument.
+    if value.starts_with(['#', '~']) && word[1..] != *value {
+        add(word[1..].to_owned());
     }
     if word != value {
         add(word);
@@ -73,5 +69,47 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
             add(ansi.replace(r"\E", r"\e"));
         }
         add(ansi);
+    }
+}
+
+/// GNU printf %q closes its single quotes for each run of controls,
+/// then resumes ordinary quoting. Leave the two outer quotes in place.
+fn adjacent_quotes(value: &str) -> String {
+    let mut body = String::new();
+    let mut controls = false;
+    for ch in value.chars() {
+        if ch.is_ascii_control() {
+            if !controls {
+                body.push_str("'$'");
+            }
+            control(&mut body, ch, false);
+            controls = true;
+        } else {
+            if ch == '\'' {
+                body.push_str(r"'\''");
+            } else {
+                if controls {
+                    body.push_str("''");
+                }
+                body.push(ch);
+            }
+            controls = false;
+        }
+    }
+    body
+}
+
+fn control(out: &mut String, ch: char, bash: bool) {
+    use std::fmt::Write;
+    match ch {
+        '\u{7}' => out.push_str(r"\a"),
+        '\u{8}' => out.push_str(r"\b"),
+        '\t' => out.push_str(r"\t"),
+        '\n' => out.push_str(r"\n"),
+        '\u{b}' => out.push_str(r"\v"),
+        '\u{c}' => out.push_str(r"\f"),
+        '\r' => out.push_str(r"\r"),
+        '\u{1b}' if bash => out.push_str(r"\E"),
+        _ => write!(out, "\\{:03o}", ch as u8).expect("write to string"),
     }
 }

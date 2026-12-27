@@ -232,3 +232,46 @@ fn ordinary_lookalikes_survive() {
         check_splits(input, &values, input);
     }
 }
+
+fn check_all_pieces(value: &str, input: &str) {
+    let values = [value.to_owned()];
+    let mut record = input.to_owned();
+    assert!(mask_record_text(&mut record, &values), "record {input}");
+    for pieces in (0..=input.len())
+        .filter(|&cut| input.is_char_boundary(cut))
+        .map(|cut| vec![&input[..cut], &input[cut..]])
+        .chain([input
+            .char_indices()
+            .map(|(i, c)| &input[i..i + c.len_utf8()])
+            .collect()])
+    {
+        for mut stream in [StreamMasking::default(), StreamMasking::records()] {
+            let mut shown = String::new();
+            for piece in &pieces {
+                shown += &stream.push(piece, &values);
+            }
+            shown += &stream.finish(&values);
+            assert!(
+                shown.contains(REDACTED_SECRET),
+                "pieces {pieces:?} gave {shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_words_with_prefixes_and_adjacent_quoted_segments() {
+    for (value, body) in [
+        ("#blue sky", r"token=#blue\ sky"),
+        ("~blue sky", r"arg~blue\ sky"),
+        ("~blue sky", r"arg=\~blue\ sky"),
+        ("blue\npears", r"'blue'$'\n''pears'"),
+        ("blue\n\tpears", r"'blue'$'\n\t''pears'"),
+        ("blue's\npear", r"'blue'\''s'$'\n''pear'"),
+        ("\nblue\u{1b}", r"''$'\n''blue'$'\033'"),
+        ("a\n'b", r"'a'$'\n'\''b'"),
+    ] {
+        check_all_pieces(value, body);
+        check_all_pieces(value, &serde_json::json!({"out":body}).to_string());
+    }
+}
