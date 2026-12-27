@@ -4389,7 +4389,11 @@ The hooks and branches in a revision follow these rules:
 
 **Settings → Turn graph** shows the active revision and revision history,
 and above them the steps and hooks installed plugins place themselves, with
-what became of each.
+what became of each. **Who does each step** at the top hands a step to an
+installed plugin that provides it, or back to Swage: assembling the context,
+summarising earlier messages, or tidying memories. The change is saved as a new
+revision and serves from the next turn. A choice that does not validate changes
+nothing, and the page says why.
 The API offers these operations:
 
 | Request | Operation |

@@ -89,6 +89,56 @@ function jsonResponse(body: unknown): Response {
 describe("TurnGraphPanel", () => {
   let component: MountedComponent | undefined;
 
+  it("hands a step to an installed plugin as a new revision of what serves now", async () => {
+    const start: TurnGraphResponse = {
+      active: 0, placements: [], composed: shipped,
+      revisions: [{ ...response.revisions[0], activation: "active" }],
+    };
+    const proposals: { graph: TurnGraph }[] = [];
+    let refuse = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/plugins")) {
+        return jsonResponse({ plugins: [
+          { name: "house-note", provides: { tools: [], slots: ["context_program"] } },
+          { name: "other", provides: { tools: [], slots: ["prepare_notes"] } },
+        ] });
+      }
+      if (init?.method === "POST") {
+        const proposal = JSON.parse(String(init.body)) as { graph: TurnGraph };
+        proposals.push(proposal);
+        return jsonResponse({
+          revision: 1, graph: proposal.graph, created_at: "2026-10-16T20:01:00Z",
+          activation: refuse ? "failed" : "active", failure: refuse ? "plugin 'house-note' is disabled" : null,
+        });
+      }
+      return jsonResponse(start);
+    });
+    component = mount(TurnGraphPanel, { target: document.body });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="Who does each step"] select')).not.toBeNull());
+
+    const section = document.querySelector('[aria-label="Who does each step"]')!;
+    expect(section.querySelectorAll("select")).toHaveLength(1);
+    const choose = () => {
+      const select = section.querySelector("select")!;
+      expect([...select.options].map((option) => option.textContent)).toEqual(["Swage", "plugin house-note"]);
+      select.value = "plugin:house-note";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+    choose();
+    await vi.waitFor(() => expect(section.querySelector('[role="status"]')?.textContent).toContain("Saved as revision 1"));
+    expect(proposals[0].graph.steps).toEqual([
+      { ...shipped.steps[0], filler: { kind: "plugin", name: "house-note" } }, shipped.steps[1],
+    ]);
+
+    refuse = true;
+    choose();
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent)
+      .toContain("Nothing was changed: plugin 'house-note' is disabled"));
+    expect(section.querySelector('[role="status"]')).toBeNull();
+    await vi.waitFor(() => expect(section.querySelector("select")!.value).toBe("builtin"));
+  });
+
   afterEach(() => {
     if (component) unmount(component);
     component = undefined;
@@ -99,6 +149,7 @@ describe("TurnGraphPanel", () => {
   it("lists every revision with how it ended and what it changed, and lets an earlier one serve", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/api/plugins")) return jsonResponse({ plugins: [] });
       if (url.endsWith("/api/turn-graph")) return jsonResponse(response);
       if (url.includes("/diff/0/1")) {
         return jsonResponse({
