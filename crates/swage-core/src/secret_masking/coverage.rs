@@ -354,3 +354,24 @@ fn unicode_escapes_preserve_nearby_prose_and_lookalikes() {
     assert!(mask_record_text(&mut text, &values));
     assert_eq!(text, expected);
 }
+
+#[test]
+fn overlapping_matches_stay_together_across_stream_boundaries() {
+    for (values, input) in [
+        (vec!["abc123abc123".into()], "abc123abc123abc123"),
+        (
+            vec!["abcdef".into(), "efghi".into(), "hijk".into()],
+            "abcdefghijk",
+        ),
+    ] {
+        check_splits(input, &values, REDACTED_SECRET);
+        for mut stream in [StreamMasking::default(), StreamMasking::records()] {
+            let mut shown = String::new();
+            for ch in input.chars() {
+                shown += &stream.push(&ch.to_string(), &values);
+            }
+            shown += &stream.finish(&values);
+            assert_eq!(shown, REDACTED_SECRET);
+        }
+    }
+}

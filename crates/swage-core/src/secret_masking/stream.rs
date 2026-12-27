@@ -97,12 +97,19 @@ impl Matcher<'_> {
         }
         let mut held = recognise::unfinished_literal(&text[..end], &self.forms);
         if held < text.len() {
-            for form in &self.forms {
-                for (start, _) in text.match_indices(form.as_ref()) {
-                    if start < held && start + form.len() > held {
-                        held = start;
-                    }
+            // Walk complete matches from right to left. Moving the
+            // boundary can put it inside another, earlier match.
+            let mut matches = Vec::new();
+            self.any_match(text, |span| {
+                matches.push(span);
+                false
+            });
+            matches.sort_unstable_by_key(|span| std::cmp::Reverse(span.end));
+            for span in matches {
+                if span.end <= held {
+                    break;
                 }
+                held = held.min(span.start);
             }
         }
         held
