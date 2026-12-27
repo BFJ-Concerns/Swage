@@ -2724,6 +2724,62 @@
       ],
       "type": "object"
     },
+    "ConversationMatch": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "excerpt": {
+          "type": "string"
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "speaker": {
+          "$ref": "#/$defs/MessageOrigin"
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "archived",
+        "thread_id",
+        "message_id",
+        "timestamp",
+        "speaker",
+        "agent_id",
+        "excerpt"
+      ],
+      "type": "object"
+    },
     "ConversationModelCatalogue": {
       "description": "The model choices and default available to a conversation in this scope.",
       "properties": {
@@ -2837,6 +2893,43 @@
         "permission_preset",
         "created_at",
         "last_activity"
+      ],
+      "type": "object"
+    },
+    "ConversationSearchQuery": {
+      "properties": {
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ConversationSearchResponse": {
+      "properties": {
+        "matches": {
+          "items": {
+            "$ref": "#/$defs/ConversationMatch"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "matches"
       ],
       "type": "object"
     },
@@ -15118,6 +15211,18 @@
       ],
       "type": "string"
     },
+    "ThreadQuery": {
+      "properties": {
+        "around_message_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "TokenCount": {
       "description": "An independently reported token count within one provider call.",
       "enum": [
@@ -20654,6 +20759,12 @@
     "conversation_model": {
       "$ref": "#/$defs/ConversationModelResponse"
     },
+    "conversation_search": {
+      "$ref": "#/$defs/ConversationSearchResponse"
+    },
+    "conversation_search_query": {
+      "$ref": "#/$defs/ConversationSearchQuery"
+    },
     "conversation_socket_query": {
       "$ref": "#/$defs/ConversationSocketQuery"
     },
@@ -21002,6 +21113,9 @@
     "synthesise_speech_response": {
       "$ref": "#/$defs/SynthesiseSpeechResponse"
     },
+    "thread_query": {
+      "$ref": "#/$defs/ThreadQuery"
+    },
     "topic_default_surface_request": {
       "$ref": "#/$defs/TopicDefaultSurfaceRequest"
     },
@@ -21201,6 +21315,9 @@
     "conversation_deletion",
     "conversation_detail",
     "conversation_thread",
+    "thread_query",
+    "conversation_search_query",
+    "conversation_search",
     "conversation_branch",
     "conversation_branch_list",
     "document_list",
