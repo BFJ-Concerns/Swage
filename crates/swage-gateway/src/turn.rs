@@ -87,9 +87,9 @@ use context_selection::{AssemblySettings, ContextProgram, select_context_assembl
 pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
     ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, ModelFrom, WORKER_MODEL_METADATA_KEY,
-    agent_model_choice, conversation_model, delegated_selection, own_provider_scope,
-    recorded_catalogue_scope, recorded_worker_model, restore_conversation_model,
-    settle_child_model,
+    agent_model_choice, conversation_model, delegated_selection, inherited_selection,
+    own_provider_scope, recorded_catalogue_scope, recorded_worker_model, restore_child_model,
+    restore_session_model, settle_child_model,
 };
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
@@ -534,6 +534,9 @@ async fn resolve_turn_end(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
+    if model_from == ModelFrom::Session {
+        restore_session_model(state, &mut config, &session).await?;
+    }
     model_from
         .put_in_place(state, &mut config, &mut session)
         .await?;
@@ -913,6 +916,7 @@ async fn coordinate_turn(
             .await?;
         }
         let pin_default_model = model_from == ModelFrom::Session
+            && inherited_selection(&session).is_none()
             && session.unmatched_model_choice.is_none()
             && requested_model.is_none()
             && session

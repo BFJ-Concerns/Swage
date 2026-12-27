@@ -1748,7 +1748,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
-                super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
+                super::restore_child_model(&self.state, &mut target_resolved, &selection)
                     .await
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !selection.model_key.is_empty() {
@@ -1759,16 +1759,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                         "Start a new child under a different name with an offered model.",
                     )
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                    let offered = &target_resolved.models.entries[&selection.model_key];
-                    if selection.model.as_ref().is_some_and(|pinned| {
-                        pinned.provider_id != offered.provider_id
-                            || pinned.model_id != offered.model_id
-                    }) {
-                        return Err(AgentError::InvalidConfig(format!(
-                            "The named child's model '{}' now points to a different model. Start a new child under a different name.",
-                            selection.model_key
-                        )));
-                    }
                 }
                 selection
             }
@@ -1823,32 +1813,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         target_resolved.models.default = selection.model_key.clone();
-        if let Some(model) = &selection.model {
-            // The child keeps its original settings and listing. The API
-            // and checks belong to the endpoint serving it now, and live
-            // on the catalogue row, never in the saved selection.
-            let served = target_resolved
-                .models
-                .entries
-                .get_mut(&selection.model_key)
-                .ok_or_else(|| {
-                    AgentError::InvalidConfig(format!("Missing model '{}'", selection.model_key))
-                })?;
-            *served = swage_config::ModelEndpointConfig {
-                checked: std::mem::take(&mut served.checked),
-                served_api: served.served_api,
-                ..model.as_ref().clone()
-            };
-            if let Some(id) = &model.generation_preset {
-                target_resolved.generation.presets.remove(id);
-                if let Some(preset) = &selection.preset {
-                    target_resolved
-                        .generation
-                        .presets
-                        .insert(id.clone(), preset.clone());
-                }
-            }
-        }
         tokio::select! {
             () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
             () = crate::settings::model_check::prepare_selected_model(

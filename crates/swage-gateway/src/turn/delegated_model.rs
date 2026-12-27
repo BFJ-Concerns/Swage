@@ -178,6 +178,46 @@ pub(crate) struct ChildModelRequest {
     pub(crate) light: bool,
 }
 
+/// Until a person chooses a model, the child's creation selection is
+/// its model. The key alone cannot identify a parent-scoped provider.
+pub(crate) fn inherited_selection(session: &Session) -> Option<&DelegatedSelection> {
+    if session.unmatched_model_choice.is_some()
+        || session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        return None;
+    }
+    session
+        .delegated_selection
+        .as_ref()
+        .filter(|selection| !selection.model_key.is_empty())
+}
+
+/// Keep the entry and preset chosen at creation, checking the model and
+/// refreshing the API and capabilities where the entry came from.
+fn as_selected(standing: ModelStanding, selection: &DelegatedSelection) -> ModelStanding {
+    let Some(pinned) = selection.model.as_deref() else {
+        return standing;
+    };
+    match standing {
+        ModelStanding::Offered {
+            entry, provider, ..
+        } if same_model(&entry, pinned) => ModelStanding::Offered {
+            entry: ModelEndpointConfig {
+                checked: entry.checked,
+                served_api: entry.served_api,
+                ..pinned.clone()
+            },
+            provider,
+            preset: selection.preset.clone(),
+        },
+        ModelStanding::Offered { entry, .. } => ModelStanding::Replaced(entry),
+        other => other,
+    }
+}
+
 /// The model `session` is on: the one chosen for it, else the one a
 /// delegated child was created on, else its agent's configured one, with
 /// what the configuration it came from says of it now. A model that configuration has since switched off or
@@ -189,31 +229,17 @@ pub(crate) async fn conversation_model(
     session: &Session,
 ) -> Result<Option<ConversationModel>, GatewayError> {
     let chosen_effort = crate::conversation_effort::chosen_effort(session);
-    // Delegation leaves a child's own selection empty; only a turn a person
-    // starts there fills it, and the child is on that model from then on.
-    let has_own_choice = session.unmatched_model_choice.is_some()
-        || session
-            .selected_model_id
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty());
-    if let Some(selection) = session
-        .delegated_selection
-        .as_ref()
-        .filter(|selection| !has_own_choice && !selection.model_key.is_empty())
-        && let Some(entry) = selection.model.as_deref()
-    {
+    if let Some(selection) = inherited_selection(session) {
         let provider_scope = selection
             .provider_scope
             .clone()
             .unwrap_or_else(|| own_provider_scope(session));
         // The model a child was handed stands only while the configuration
         // it came from still offers it, as the same model.
-        let standing = match origin_model(state, &provider_scope, &selection.model_key).await? {
-            ModelStanding::Offered { entry: current, .. } if !same_model(&current, entry) => {
-                ModelStanding::Replaced(current)
-            }
-            standing => standing,
-        };
+        let standing = as_selected(
+            origin_model(state, &provider_scope, &selection.model_key).await?,
+            selection,
+        );
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
             provider_scope,
@@ -536,25 +562,38 @@ fn put_model_in_place(config: &mut ResolvedConfig, key: &str, standing: ModelSta
     key.clone_into(&mut config.models.default);
 }
 
-/// Put a continued child's model back in `config` where it came from its
-/// conversation rather than the child's own configuration, as that
-/// configuration offers it now: so the child is checked against the model
-/// and endpoint it started on, and refused where the person has since
-/// switched that model off, removed it or pointed its key at another model.
-/// Selections on the child's own models are left to be checked against its
-/// configuration as it stands.
-pub(crate) async fn restore_conversation_model(
+/// Resolve both a direct message and a delegation against the same
+/// creation selection. A lost model stays unavailable under its own key.
+pub(crate) async fn restore_child_model(
     state: &AppState,
     config: &mut ResolvedConfig,
     selection: &DelegatedSelection,
 ) -> Result<(), GatewayError> {
-    let (Some(DelegatedModelSource::Conversation), Some(scope)) =
-        (selection.model_source, selection.provider_scope.as_ref())
-    else {
-        return Ok(());
+    let key = &selection.model_key;
+    let current = match selection.provider_scope.as_ref() {
+        Some(scope) => origin_model(state, scope, key).await?,
+        None => catalogue_standing(config, key),
     };
-    let standing = origin_model(state, scope, &selection.model_key).await?;
-    put_model_in_place(config, &selection.model_key, standing);
+    let standing = as_selected(current, selection);
+    if matches!(standing, ModelStanding::Replaced(_)) {
+        return Err(GatewayError::ValidationError(format!(
+            "The named child's model '{key}' now points to a different model. Start a new child under a different name."
+        )));
+    }
+    put_model_in_place(config, key, standing);
+    Ok(())
+}
+
+/// Resolve the inherited default only for work using the session's model.
+/// A request that explicitly chooses another entry uses its own catalogue.
+pub(crate) async fn restore_session_model(
+    state: &AppState,
+    config: &mut ResolvedConfig,
+    session: &Session,
+) -> Result<(), GatewayError> {
+    if let Some(selection) = inherited_selection(session) {
+        restore_child_model(state, config, selection).await?;
+    }
     Ok(())
 }
 

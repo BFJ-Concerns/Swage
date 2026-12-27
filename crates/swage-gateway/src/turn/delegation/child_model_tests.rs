@@ -549,6 +549,13 @@ fn assert_own_generation_settings(body: &serde_json::Value) {
 async fn continue_named_child(
     fixture: &DelegationBoundsFixture,
 ) -> Result<swage_agent::DelegationOutcome, swage_agent::AgentError> {
+    call_named_child(fixture, false).await
+}
+
+async fn call_named_child(
+    fixture: &DelegationBoundsFixture,
+    light: bool,
+) -> Result<swage_agent::DelegationOutcome, swage_agent::AgentError> {
     GatewayDelegationHandler::new(fixture.state.clone())
         .handle_delegation(
             "a",
@@ -566,7 +573,7 @@ async fn continue_named_child(
             fixture.topic,
             CancellationToken::new(),
             DelegateCompletionMode::Wait,
-            false,
+            light,
         )
         .await
 }
@@ -701,15 +708,15 @@ pub(crate) fn offered_base_url(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_child_keeps_its_responses_api_when_addressed_both_ways() {
-    address_both_ways("protocol = \"openai\"\napi = \"responses\"").await;
+    address_both_ways("protocol = \"openai\"\napi = \"responses\"", "root").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_child_keeps_its_folder_when_addressed_both_ways() {
-    address_both_ways("protocol = \"openai-responses\"").await;
+    address_both_ways("protocol = \"openai-responses\"", "a").await;
 }
 
-async fn address_both_ways(protocol: &str) {
+async fn address_both_ways(protocol: &str, owner: &str) {
     use axum::{Json, Router, routing::post};
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
@@ -746,7 +753,7 @@ async fn address_both_ways(protocol: &str) {
     let fixture = delegation_bounds_state(vec![], config.clone()).await;
     write_installation_config(&fixture, config);
     let scope = swage_core::ScopeLocation::General;
-    let dir = scope.agent_dir(&fixture.state.config_root, "a");
+    let dir = scope.agent_dir(&fixture.state.config_root, owner);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("config.toml"),
@@ -785,8 +792,18 @@ async fn address_both_ways(protocol: &str) {
     )
     .await
     .unwrap();
+    // A first direct message must not turn the inherited key into a
+    // selection from the helper's own, potentially different catalogue.
+    crate::turn::entry_points::process_person_turn(
+        &fixture.state,
+        child.id,
+        None,
+        "continue again".to_owned().into(),
+    )
+    .await
+    .unwrap();
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(!folder.parent().unwrap().join(child.id.to_string()).exists());
     let (root, _) = crate::turn::configuration::resolve_turn_tool_root(
         &fixture.state.config_root,
@@ -811,6 +828,55 @@ async fn address_both_ways(protocol: &str) {
                 .contains(&format!("Tool paths resolve at {},", folder.display())),
             "folder on call {}: {body}",
             i + 1
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_messages_follow_the_inherited_or_light_model_until_a_person_chooses() {
+    for (light, expected) in [(false, "gpt-5.6-terra"), (true, "gpt-5.6-luna")] {
+        let mut config = two_model_config();
+        config.models.light = "light".into();
+        let fixture = delegation_bounds_state(vec![delegation_answer(); 5], config.clone()).await;
+        write_installation_config(&fixture, config);
+        let parent = parent_session(&fixture).await;
+        fixture
+            .storage
+            .set_session_selected_model(parent, Some("conversation".into()))
+            .await
+            .unwrap();
+        if let Err(error) = call_named_child(&fixture, light).await {
+            panic!("{error}");
+        }
+        if let Err(error) = continue_named_child(&fixture).await {
+            panic!("{error}");
+        }
+        let child = fixture
+            .storage
+            .list_sessions_by_agent_id("a")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(child.selected_model_id.is_none());
+        for choice in [None, Some("install-default".to_owned()), None] {
+            crate::turn::entry_points::process_person_turn(
+                &fixture.state,
+                child.id,
+                None,
+                crate::turn::TurnInput::text("continue").with_model_choice(choice),
+            )
+            .await
+            .unwrap();
+        }
+        let captured = fixture.captured.lock().unwrap();
+        let models: Vec<_> = captured
+            .iter()
+            .map(|call| call.model.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            models,
+            [expected, expected, expected, "gpt-5.6-sol", "gpt-5.6-sol"]
         );
     }
 }
