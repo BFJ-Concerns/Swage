@@ -520,6 +520,21 @@
     return rows;
   }
 
+  // The list merger sees a moved rule as an independent addition.
+  // Drop its draft copy when the saved rule it came from is withdrawn.
+  function withdrawMovedRules(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): void {
+    for (const [name, history] of bundleNames) {
+      const source = history.findLast(key => Object.hasOwn(read.tools.bundles, key));
+      if (!source || source === name) continue;
+      for (const list of ["allow", "deny"] as const) {
+        const before = read.tools[list];
+        if (before.includes(source) && !before.includes(name) && !live.tools[list].includes(source)) {
+          draft.tools[list] = draft.tools[list].filter(entry => entry !== name);
+        }
+      }
+    }
+  }
+
   let deferredBundles = $state<SettingsResponse["tools"]["bundles"] | null>(null);
 
   // A removal (including the old name in a rename) takes the whole
@@ -620,6 +635,7 @@
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
+        withdrawMovedRules(draft, baseline, live);
         adoptRuntime(draft, runtimeSections(baseline), live);
         draft.sandbox = live.sandbox;
         draft.restart_required = live.restart_required;

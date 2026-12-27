@@ -51,10 +51,10 @@
     return Object.hasOwn(savedBundles, name) && !Object.hasOwn(bundles, name);
   }
 
-  // A rename also moves the allow and deny entries. Putting a copy
-  // back under the old name would leave those entries on the new one.
+  // Restore a removal only once the bundle is no longer in the draft,
+  // even under another name. Unrelated additions can stay in place.
   function canRestore(name: string): boolean {
-    return stillSaved(name) && names.every(key => Object.hasOwn(savedBundles, key));
+    return stillSaved(name) && !names.some(key => savedName(key) === name);
   }
 
   function restore(name: string): void {
