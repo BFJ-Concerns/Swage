@@ -385,6 +385,22 @@ describe("two tabs of one browser", () => {
     for (const tab of tabs) tab.close();
   });
 
+  it("restores a newer choice read while a save was awaiting its reply", async () => {
+    const reads: Answer[] = [];
+    const tab = openTab(reads);
+    let reply!: Answer;
+    vi.mocked(client.changeSettings).mockReturnValue(new Promise(resolve => { reply = resolve; }));
+    const saving = saveDisplayPreferences({ theme: "light" }, tab.page);
+    reads[0](newer);
+    await settle();
+    expect(tab.drawn.theme).toBe("light");
+    reply(older);
+    await saving;
+    expect(tab.drawn.theme).toBe("dark");
+    expect(readDisplayPreferences(tab.page).theme).toBe("dark");
+    tab.close();
+  });
+
   it("keeps a save the restarted gateway took when earlier reads answer before it", async () => {
     const reads: Answer[] = [];
     const tabs = [openTab(reads), openTab(reads)];

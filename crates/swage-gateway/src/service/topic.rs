@@ -225,7 +225,10 @@ impl TopicService {
 
         // The one tag rule (`swage_core::tags`): trimmed, lower-cased, kept
         // once — the same form the library saves and the catalogue filters by.
-        let tags = req.tags.map(swage_core::tags::canonical_tags);
+        let tags = req.tags.map(|tags| swage_storage::store::TopicTags {
+            tags: swage_core::tags::canonical_tags(tags),
+            baseline: req.tags_baseline.map(swage_core::tags::canonical_tags),
+        });
         let topic = self
             .topic_store
             .update(id, req.name, req.description, None, tags)

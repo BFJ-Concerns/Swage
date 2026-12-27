@@ -89,6 +89,17 @@ impl ListingReads {
     }
 }
 
+// A row may carry its own listing key as an alias. It still takes the
+// provider's declarations, without creating a second catalogue entry.
+fn reserved_aliases<'a>(
+    provider: &str,
+    model: &str,
+    aliases: &'a [String],
+) -> impl Iterator<Item = &'a String> + use<'a> {
+    let own = swage_config::listing_key(provider, model);
+    aliases.iter().filter(move |name| **name != own)
+}
+
 /// Reserve names when a listing first introduces a key. A key already
 /// in a saved listing takes precedence over an alias, including when
 /// recovering a conversation's model from an earlier release.
@@ -172,7 +183,9 @@ pub(crate) async fn follow_listing_for(
             provider_id,
             queried,
             listing,
-            models.every_row().flat_map(|(_, row)| &row.aliases),
+            models.every_row().flat_map(|(_, row)| {
+                reserved_aliases(&row.provider_id, &row.model_id, &row.aliases)
+            }),
         )
         .is_empty()
         {
@@ -214,7 +227,9 @@ pub(crate) async fn follow_listing_for(
                 provider_id,
                 queried,
                 listing,
-                document.models.values().flat_map(|row| &row.aliases),
+                document.models.values().flat_map(|row| {
+                    reserved_aliases(&row.provider_id, &row.model_id, &row.aliases)
+                }),
             )
             .into_iter()
             .map(|change| match change {
@@ -437,6 +452,41 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alias_for_the_rows_own_listing_keeps_its_declarations() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .get_mut("local:vision")
+                .unwrap()
+                .aliases
+                .push("local/vision".into());
+        })
+        .await
+        .unwrap();
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = [DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+        follow_listing(
+            &state,
+            &ProviderKeys::new(&state.secret_manager),
+            state.listing_reads.begin(),
+            "local",
+            &queried,
+            &listing,
+        )
+        .await
+        .unwrap();
+        let models = state.active_config().models.entries;
+        assert_eq!(models.len(), 1);
+        let row = &models["local:vision"];
+        assert!(!row.missing_from_listing);
+        assert_eq!(row.listed.name.as_deref(), Some("Vision"));
+    }
+
     /// A plugin says what a listed model can do by standing a provider
     /// wrapper around the listing read: it rewrites the endpoint's own
     /// account of each model into Swage's words under `swage`, and the
@@ -639,6 +689,48 @@ mod tests {
         let reloaded = swage_config::load_running_config_from(home.path()).unwrap();
         assert_eq!(reloaded.models.entries["local/listed"].model_id, "edited");
         assert!(!reloaded.models.entries["local/listed"].from_listing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_key_cannot_strand_light_work_on_the_previous_listing() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
+        let _key = crate::secret::tests::with_secret_env().await;
+        let provider = state.active_config().providers.entries["local"].clone();
+        let mut listings = swage_config::ModelListings::default();
+        listings.follow("local", &provider, [("quick".into(), listed("Quick"))]);
+        std::fs::write(
+            swage_config::ModelListings::path(home.path()),
+            listings.to_json(),
+        )
+        .unwrap();
+        let mut file: toml::Table = read_config_file(&home).parse().unwrap();
+        file["models"]
+            .as_table_mut()
+            .unwrap()
+            .insert("light".into(), "local/quick".into());
+        std::fs::write(home.path().join("config.toml"), file.to_string()).unwrap();
+        let state = started_from_file(&home);
+        let original = read_config_file(&home);
+        let refusal = save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().api_key = Some("replacement".into());
+        })
+        .await
+        .unwrap_err();
+        assert!(refusal.message().contains("models.light"), "{refusal}");
+        assert_eq!(read_config_file(&home), original);
+        assert_eq!(state.active_config().models.light, "local/quick");
+        assert!(
+            state.active_config().providers.entries["local"]
+                .api_key_secret_ref
+                .is_none()
+        );
+        assert!(
+            swage_config::load_running_config_from(home.path())
+                .unwrap()
+                .models
+                .entries
+                .contains_key("local/quick")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

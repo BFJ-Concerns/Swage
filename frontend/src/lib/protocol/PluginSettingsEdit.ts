@@ -2,6 +2,7 @@
 import type { PluginSettingValue } from "./PluginSettingValue";
 
 /**
- * All declared fields, or null to return a catalogue key to its default.
+ * With a baseline, the fields edited. Without one, all declared fields.
+ * Null returns a catalogue key to its default.
  */
 export type PluginSettingsEdit = { [key in string]: PluginSettingValue } | null;

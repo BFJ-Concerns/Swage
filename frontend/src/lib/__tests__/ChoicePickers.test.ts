@@ -98,6 +98,19 @@ describe("the field that finds a choice", () => {
     expect(onpick).toHaveBeenCalledExactlyOnceWith("web_search");
   });
 
+  it("opens on the saved voice when two voices share a label", () => {
+    const onchange = vi.fn();
+    component = mount(ChoiceField, { target: document.body, props: {
+      id: "voice", label: "Voice", value: "second", onchange,
+      choices: ["first", "second"].map(value => ({ value, label: "Narrator" })),
+    } });
+    flushSync();
+    press(field(), "ArrowDown");
+    expect(field()).toHaveAttribute("aria-activedescendant", options()[1].id);
+    press(field(), "Enter");
+    expect(onchange).toHaveBeenCalledExactlyOnceWith("second");
+  });
+
   it("opens on the choice it shows, and takes a choice that is clicked", () => {
     const onpick = vi.fn();
     component = mount(ChoiceCombobox, { target: document.body, props: { id: "tool", label: "Tool", choices: tools, text: "web_search", onpick } });

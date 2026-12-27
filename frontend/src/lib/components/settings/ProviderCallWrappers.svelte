@@ -45,11 +45,15 @@
     adding = "";
   }
 
+  let reading = 0;
   async function load(): Promise<void> {
+    const request = ++reading;
     problem = "";
     try {
-      show(await fetchProviderWrappers());
+      const live = await fetchProviderWrappers();
+      if (request === reading) show(live);
     } catch (err) {
+      if (request !== reading) return;
       problem = err instanceof Error ? err.message : "Could not load the saved wrapper list.";
     }
   }
@@ -58,11 +62,13 @@
   // gateway. A change being made here stays, and with it the list it is a
   // change to: saving it is refused where that is no longer the saved one.
   async function reread(): Promise<void> {
+    const request = ++reading;
     const before = held;
     try {
       const live = await fetchProviderWrappers();
-      if (held !== before || busy) return;
-      if (edited && before) held = { ...before, restart_required: live.restart_required };
+      if (request !== reading || held !== before || busy) return;
+      if (!live.offered.some(choice => keyOf(choice) === adding)) adding = "";
+      if (edited && before) held = { ...live, saved: before.saved };
       else if (before && keysOf(live.saved) === keysOf(before.saved)) held = live;
       else show(live);
     } catch (err) {
@@ -88,19 +94,49 @@
     draft = draft.toSpliced(index - 1, 2, draft[index], draft[index - 1]);
   }
 
+  // Retain remote additions and the current revisions of untouched
+  // wrappers. A local reorder changes only the slots of wrappers the
+  // person saw. The person reviews the combined list before retrying.
+  function keepEdits(original: ProviderWrapperChoice[], live: ProviderWrapperSettings): void {
+    const id = (choice: ProviderWrapperChoice) => JSON.stringify([choice.plugin, choice.wrapper]);
+    const read = new Map(original.map(choice => [id(choice), choice]));
+    const local = new Map(draft.map(choice => [id(choice), choice]));
+    const combined = choicesIn(live.saved).filter(choice => !read.has(id(choice)) || local.has(id(choice)));
+    const expected = original.filter(choice => local.has(id(choice))).map(id);
+    for (const choice of draft) {
+      const key = id(choice);
+      const old = read.get(key);
+      if (old && keyOf(old) === keyOf(choice)) continue;
+      const index = combined.findIndex(entry => id(entry) === key);
+      if (index === -1) combined.push(choice);
+      else combined[index] = choice;
+      if (!old) expected.push(key);
+    }
+    if (JSON.stringify(expected) !== JSON.stringify(draft.map(id))) {
+      const byId = new Map(combined.map(choice => [id(choice), choice]));
+      const ordered = draft.flatMap(choice => byId.get(id(choice)) ?? []);
+      let next = 0;
+      draft = combined.map(choice => local.has(id(choice)) ? ordered[next++] : choice);
+    } else draft = combined;
+    held = live;
+    adding = "";
+  }
+
   async function save(): Promise<void> {
     if (!held) return;
     busy = true;
     problem = "";
-    const from = keysOf(held.saved);
+    ++reading;
+    const original = choicesIn(held.saved);
     try {
-      show(await saveProviderWrappers($state.snapshot(draft), choicesIn(held.saved)));
+      show(await saveProviderWrappers($state.snapshot(draft), original));
     } catch (err) {
       problem = err instanceof Error ? err.message : "Could not save the wrapper list.";
-      // Refused because the list has moved on, the change is made again from
-      // the list as it is; refused for any other reason, it is still here.
       const live = await fetchProviderWrappers().catch(() => null);
-      if (live && keysOf(live.saved) !== from) show(live);
+      if (live && keysOf(live.saved) !== keysOf(original)) {
+        keepEdits(original, live);
+        problem += " Check the combined list before saving again.";
+      } else if (live) held = live;
     } finally {
       busy = false;
     }

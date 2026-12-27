@@ -942,7 +942,12 @@ provider offers](#models-a-provider-offers) says which models are offered, and
 learns about each.
 
 Settings saves as you go. A save that changes nothing leaves `config.toml` as
-it is on disk, comments included. A save that changes a provider's protocol, or
+it is on disk, comments included. A save writes only the settings you changed,
+leaving hand edits to other settings in place until restart, including edits to
+providers, models and generation presets. If the combined changes would prevent
+Swage from loading the file, the save is refused and tells you what to check.
+
+A save that changes a provider's protocol, or
 removes a provider or a model, is refused if it would break a topic's or an
 agent's own `config.toml` that loads today; the refusal names each such file
 and setting, so you can correct them first.

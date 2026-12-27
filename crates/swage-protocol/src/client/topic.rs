@@ -59,6 +59,9 @@ pub struct UpdateTopicRequest {
     /// library are listed first for the topic's sessions. Absent leaves them
     /// as they are; an empty list clears them.
     pub tags: Option<Vec<String>>,
+    /// When supplied with tags, apply only additions and removals since this reading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags_baseline: Option<Vec<String>>,
 }
 
 /// What deleting a topic did besides removing it and its conversations.
