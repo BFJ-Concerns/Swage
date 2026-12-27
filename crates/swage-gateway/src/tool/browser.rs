@@ -599,6 +599,11 @@ impl Tool for BrowserHandOverTool {
         // Kept while the question waits, so that the page is still there to
         // be shown however long the person takes to come to it.
         let page = browser.page_for_person(self.name()).await?;
+        let warning = if page.unknown_message_site {
+            "Swage could not identify the site that opened the message box on this page.\n\n"
+        } else {
+            ""
+        };
         // Whatever the session may do unasked, this is asked: nobody but the
         // person can do it.
         let question = ToolQuestion {
@@ -609,7 +614,7 @@ impl Tool for BrowserHandOverTool {
             tool_name: self.name().into(),
             arguments: json!({ "reason": reason }),
             prompt: format!(
-                "The agent asks you to do something yourself in its browser, on {}: {reason}\n\n{}",
+                "The agent asks you to do something yourself in its browser, on {}: {reason}\n\n{warning}{}",
                 page.site,
                 hand_over_definition::BEFORE_HANDING_BACK
             ),

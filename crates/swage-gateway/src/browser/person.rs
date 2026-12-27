@@ -268,6 +268,8 @@ pub(crate) enum Taken {
 pub(crate) struct AskedPage {
     /// The origin of the page.
     pub(crate) site: String,
+    /// The site above is the page's alone when the message has none.
+    pub(crate) unknown_message_site: bool,
     /// Whether the person has it now.
     pub(crate) with_person: watch::Receiver<bool>,
     _open: PageUse,
@@ -288,15 +290,16 @@ impl BrowserTurn {
             .sessions
             .existing(&self.session_id)?
             .ok_or_else(|| refused(hand_over_definition::NO_PAGE).before_execution())?;
-        let site = page
+        let (site, unknown_message_site) = page
             .clone()
             .run(self.page_idle, async |slot| {
                 let page = slot
                     .as_ref()
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?;
-                let address = match page.boxes.now() {
-                    Some(open) => open.url.clone(),
-                    None => current_url(&page.page).await?,
+                let open = page.boxes.now();
+                let (address, unknown) = match open.as_ref().and_then(|open| open.url.as_ref()) {
+                    Some(address) => (address.clone(), false),
+                    None => (current_url(&page.page).await?, open.is_some()),
                 };
                 let mut site = destination_of(&address)
                     .ok_or_else(|| refused(hand_over_definition::NO_PAGE))?
@@ -304,12 +307,13 @@ impl BrowserTurn {
                 if mask_record_text(&mut site, &self.page_secrets(page)) {
                     return Err(refused(hand_over_definition::SECRET_ADDRESS));
                 }
-                Ok(site)
+                Ok((site, unknown))
             })
             .await
             .map_err(ToolError::before_execution)?;
         Ok(AskedPage {
             site,
+            unknown_message_site,
             with_person: page.with_person(),
             _open: page,
         })

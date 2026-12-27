@@ -11,10 +11,10 @@
 //! the one that knows the path made for it, and closes as that client
 //! connects.
 //!
-//! The pipes carry one thing of the gateway's own beside what its client
-//! says. A window that a page opens can put up a message box as it loads,
-//! and Chromium tells of a box once, as it opens, to whoever is listening
-//! then. The client is not until it has asked several things of the window,
+//! The gateway also listens for windows and for the origins of frames
+//! Chromium runs in separate processes. A window can put up a message box
+//! as it loads. Chromium tells of a box once, as it opens, to whoever is
+//! listening then. The client first asks several things of the window,
 //! none of which is answered under a box. So each window is held before
 //! anything in it runs ([`DevToolsPipe::hold_windows`]), over a session the
 //! client never sees.
@@ -25,11 +25,14 @@
 //! first moments goes unheard.
 
 use super::message_box::ListenedPages;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
+use chromiumoxide::cdp::js_protocol::runtime::{
+    EventExecutionContextCreated, EventExecutionContextDestroyed,
+};
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -61,17 +64,17 @@ pub(super) struct DevToolsPipe {
     commands: pipe::Sender,
     answers: BufReader<pipe::Receiver>,
     windows: Windows,
-    /// The sessions of windows that may run now.
-    released: mpsc::UnboundedReceiver<String>,
+    control: mpsc::UnboundedReceiver<Value>,
 }
 
 /// What of the browser's answers is for the pipe itself.
 struct Windows {
-    /// The session windows are heard of on, and one for each window.
-    sessions: HashSet<String>,
+    /// The browser session (None) and the page each page or frame
+    /// session belongs to, however deeply the frames are nested.
+    sessions: HashMap<String, Option<TargetId>>,
     pages: ListenedPages,
     opened: Option<mpsc::UnboundedSender<OpenedWindow>>,
-    release: mpsc::UnboundedSender<String>,
+    control: mpsc::UnboundedSender<Value>,
 }
 
 /// A window that a page has opened.
@@ -85,13 +88,15 @@ pub(super) struct OpenedWindow {
 
 struct Held {
     session: String,
-    release: mpsc::UnboundedSender<String>,
+    control: mpsc::UnboundedSender<Value>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         // With the pipe gone, so is the window.
-        let _ = self.release.send(std::mem::take(&mut self.session));
+        let _ = self.control.send(json!({
+            "id": 0, "sessionId": self.session, "method": "Runtime.runIfWaitingForDebugger",
+        }));
     }
 }
 
@@ -113,6 +118,12 @@ enum OfWindows {
     },
     #[serde(rename = "Target.detachedFromTarget", rename_all = "camelCase")]
     Detached { session_id: String },
+    #[serde(rename = "Runtime.executionContextCreated")]
+    Created(EventExecutionContextCreated),
+    #[serde(rename = "Runtime.executionContextDestroyed")]
+    Destroyed(EventExecutionContextDestroyed),
+    #[serde(rename = "Runtime.executionContextsCleared")]
+    Cleared {},
 }
 
 #[derive(Deserialize)]
@@ -131,25 +142,44 @@ impl Windows {
         if self.sessions.is_empty() {
             return true;
         }
-        let ours = serde_json::from_str::<Envelope>(answer)
+        let Some(session) = serde_json::from_str::<Envelope>(answer)
             .ok()
             .and_then(|envelope| envelope.session_id)
-            .is_some_and(|session| self.sessions.contains(&session));
-        if !ours {
+        else {
             return true;
-        }
+        };
+        let Some(owner) = self.sessions.get(&session).cloned() else {
+            return true;
+        };
+        let boxes = || owner.as_ref().and_then(|page| self.pages.of(page));
         match serde_json::from_str(answer) {
             Ok(OfWindows::Attached {
                 session_id,
                 target_info,
                 waiting_for_debugger,
             }) => {
-                self.sessions.insert(session_id.clone());
-                // Dropped, and so released, with nobody left to receive it.
+                // Each session hears only its immediate children. Subscribe
+                // before releasing the document, including on a frame that
+                // may itself hold a frame in another process.
+                let page = owner.as_ref().unwrap_or(&target_info.target_id);
+                self.sessions.insert(session_id.clone(), Some(page.clone()));
+                let _ = self.control.send(json!({
+                    "id": 1, "sessionId": session_id, "method": "Target.setAutoAttach",
+                    "params": { "autoAttach": true, "waitForDebuggerOnStart": true,
+                        "flatten": true, "filter": [{ "type": "iframe" }] },
+                }));
                 let held = waiting_for_debugger.then(|| Held {
-                    session: session_id,
-                    release: self.release.clone(),
+                    session: session_id.clone(),
+                    control: self.control.clone(),
                 });
+                // Only the browser session attaches to pages. The client
+                // already hears those pages' contexts, but not a frame's.
+                if owner.is_some() {
+                    let _ = self.control.send(json!({
+                        "id": 2, "sessionId": session_id, "method": "Runtime.enable",
+                    }));
+                    return false;
+                }
                 if let Some((opener, opened)) = target_info.opener_id.zip(self.opened.as_ref()) {
                     // Remember whose site decision applies before letting
                     // even a window that runs apart make its first request.
@@ -162,7 +192,26 @@ impl Windows {
                 }
             }
             Ok(OfWindows::Detached { session_id }) => {
-                self.sessions.remove(&session_id);
+                if let Some(Some(page)) = self.sessions.remove(&session_id)
+                    && let Some(boxes) = self.pages.of(&page)
+                {
+                    boxes.forget_contexts(&session_id, None);
+                }
+            }
+            Ok(OfWindows::Created(event)) => {
+                if let Some(boxes) = boxes() {
+                    boxes.created_context(&event, Some(&session));
+                }
+            }
+            Ok(OfWindows::Destroyed(event)) => {
+                if let Some(boxes) = boxes() {
+                    boxes.forget_contexts(&session, Some(&event.execution_context_unique_id));
+                }
+            }
+            Ok(OfWindows::Cleared {}) => {
+                if let Some(boxes) = boxes() {
+                    boxes.forget_contexts(&session, None);
+                }
             }
             // The answer to one of the pipe's own commands.
             Err(_) => {}
@@ -196,15 +245,15 @@ impl DevToolsPipe {
                 Ok(())
             });
         }
-        let (release, released) = mpsc::unbounded_channel();
+        let (control, commands_to_send) = mpsc::unbounded_channel();
         Ok(Self {
             windows: Windows {
-                sessions: HashSet::new(),
+                sessions: HashMap::new(),
                 pages: ListenedPages::default(),
                 opened: None,
-                release,
+                control,
             },
-            released,
+            control: commands_to_send,
             commands: pipe::Sender::from_owned_fd(commands.into())?,
             answers: BufReader::new(pipe::Receiver::from_owned_fd(answers.into())?),
         })
@@ -258,7 +307,7 @@ impl DevToolsPipe {
             },
         });
         send(&mut self.commands, hold.to_string().as_bytes()).await?;
-        self.windows.sessions.insert(session);
+        self.windows.sessions.insert(session, None);
         let (tell, opened) = mpsc::unbounded_channel();
         self.windows.opened = Some(tell);
         Ok(opened)
@@ -319,13 +368,8 @@ impl DevToolsPipe {
                         }
                         None => return Ok(()),
                     },
-                    Some(session) = self.released.recv() => {
-                        let run = json!({
-                            "id": 0,
-                            "sessionId": session,
-                            "method": "Runtime.runIfWaitingForDebugger",
-                        });
-                        send(&mut self.commands, run.to_string().as_bytes()).await?;
+                    Some(command) = self.control.recv() => {
+                        send(&mut self.commands, command.to_string().as_bytes()).await?;
                     }
                 }
             }
@@ -457,7 +501,7 @@ mod tests {
 
     fn opened(windows: &mut Windows) -> mpsc::UnboundedReceiver<OpenedWindow> {
         let (tell, opened) = mpsc::unbounded_channel();
-        windows.sessions.insert("own".to_owned());
+        windows.sessions.insert("own".to_owned(), None);
         windows.opened = Some(tell);
         opened
     }
@@ -479,6 +523,12 @@ mod tests {
         .to_string()
     }
 
+    fn check_frame_subscription(pipe: &mut DevToolsPipe) {
+        let command = pipe.control.try_recv().unwrap();
+        assert_eq!(command["method"], "Target.setAutoAttach");
+        assert_eq!(command["params"]["filter"], json!([{ "type": "iframe" }]));
+    }
+
     #[tokio::test]
     async fn a_window_is_held_until_it_is_let_go_and_the_client_hears_nothing_of_it() {
         let mut command = tokio::process::Command::new("true");
@@ -488,24 +538,27 @@ mod tests {
         assert!(!pipe.windows.passes_on(&attached("s1", Some("page"), true)));
         let window = opened.try_recv().unwrap();
         assert_eq!(window.opener, TargetId::new("page"));
-        assert!(pipe.released.try_recv().is_err(), "still held");
+        check_frame_subscription(&mut pipe);
+        assert!(pipe.control.try_recv().is_err(), "still held");
         assert!(
             !pipe
                 .windows
                 .passes_on(r#"{"id":0,"result":{},"sessionId":"s1"}"#)
         );
         drop(window);
-        assert_eq!(pipe.released.try_recv().unwrap(), "s1");
+        assert_eq!(pipe.control.try_recv().unwrap()["sessionId"], "s1");
 
         // A page the gateway opened itself waits for nobody.
         assert!(!pipe.windows.passes_on(&attached("s2", None, false)));
         assert!(opened.try_recv().is_err());
-        assert_eq!(pipe.released.try_recv().unwrap(), "s2");
+        check_frame_subscription(&mut pipe);
+        assert_eq!(pipe.control.try_recv().unwrap()["sessionId"], "s2");
 
         // Nor does a window apart from its opener, which is told of.
         let apart = attached("s4", Some("page"), false);
         assert!(!pipe.windows.passes_on(&apart));
-        assert_eq!(pipe.released.try_recv().unwrap(), "s4");
+        check_frame_subscription(&mut pipe);
+        assert_eq!(pipe.control.try_recv().unwrap()["sessionId"], "s4");
         assert_eq!(opened.try_recv().unwrap().opener, TargetId::new("page"));
 
         for client in [
@@ -517,12 +570,13 @@ mod tests {
 
         let gone = r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"s1"},"sessionId":"own"}"#;
         assert!(!pipe.windows.passes_on(gone));
-        assert!(!pipe.windows.sessions.contains("s1"));
+        assert!(!pipe.windows.sessions.contains_key("s1"));
 
         drop(opened);
         assert!(!pipe.windows.passes_on(&attached("s3", Some("page"), true)));
+        check_frame_subscription(&mut pipe);
         assert_eq!(
-            pipe.released.try_recv().unwrap(),
+            pipe.control.try_recv().unwrap()["sessionId"],
             "s3",
             "nobody was left to hold it"
         );

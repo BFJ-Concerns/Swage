@@ -264,7 +264,7 @@ impl PersonPage {
         // A page that takes no commands is told as such by the first view.
         person.take_up(&person.page).await;
         if let Some(open) = person.boxes.now() {
-            person.now().site = site_of(&open.url);
+            person.now().site = open.url.as_deref().and_then(site_of);
         } else if let Ok(Some(address)) = person.page.url().await {
             person.now().site = site_of(&address);
         }
@@ -461,7 +461,10 @@ impl PersonPage {
             ),
         };
         let open = self.boxes.now();
-        let address = open.as_ref().map(|open| open.url.clone()).or(address);
+        let address = open
+            .as_ref()
+            .map(|open| open.url.clone().unwrap_or_default())
+            .or(address);
         let dialog = open.map(|open| {
             let mut shown = open.shown.clone();
             if let Some((number, reply)) = &self.reply

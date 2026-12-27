@@ -4571,52 +4571,131 @@ async fn an_inline_question_has_a_site_to_hand_over() {
     let Some(binary) = browser_binary_or_skip() else {
         return;
     };
+    for (path, host) in [
+        ("/asks-inline", Some("127.0.0.1")),
+        ("/nested-question", Some("localhost")),
+        ("/nested-question?asks-empty", Some("localhost")),
+        ("/asks-without-site", None),
+    ] {
+        check_inline_question(&binary, path, host).await;
+    }
+}
+
+async fn check_inline_question(binary: &str, path: &str, asking_host: Option<&str>) {
     let temp = TempDir::new().unwrap();
     let site = SignInSite::spawn().await;
-    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let mut browser = browser_config(binary, temp.path(), "127.0.0.1".into());
+    browser.allow_hosts.push("localhost".into());
+    let expected = asking_host.map(|name| format!("http://{name}:{}", site.addr.port()));
     let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
     let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
-    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let (finish, finish_round) = tokio::sync::mpsc::channel(4);
     let provider = ChannelProvider::new(
         "browser-channel-model",
         vec![navigate_round, hand_over_round, finish_round],
     );
-    let (router, addr, host) = start_browser_tool_server(
-        temp.path(),
-        provider,
-        browser.clone(),
-        Arc::new(SqliteStorage::in_memory().unwrap()),
-    )
-    .await;
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let (router, addr, host) =
+        start_browser_tool_server(temp.path(), provider, browser.clone(), storage.clone()).await;
     let (session, _kept_up, mut ws_read) =
-        agent_asks_for_a_sign_in(&router, addr, site.url("/asks-inline"), navigate, hand_over)
-            .await;
+        agent_asks_for_a_sign_in(&router, addr, site.url(path), navigate, hand_over).await;
     let question = ws_recv_until(&mut ws_read, |event| {
         event["type"] == "approval_required"
             || (event["type"] == "tool_end" && event["call_id"] == "ask-person")
     })
     .await;
-    assert_eq!(question["subject"]["site"], site.url(""), "{question}");
     let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
-    let shown = agent.snapshot().await.unwrap();
-    assert!(shown.output.contains("Framed?"), "{}", shown.output);
-    assert_eq!(shown.url, site.url(""));
-    // A site to display does not turn an inline frame into a web
-    // address that a saved login can be sent to.
-    let field = box_field(&shown.output);
-    assert!(
-        agent
-            .type_secret(&field, "private-word", &site.url(""), true, false)
-            .await
-            .is_err()
-    );
+    if let Some(origin) = &expected {
+        assert_eq!(question["subject"]["site"], *origin, "{question}");
+        let shown = agent.snapshot().await.unwrap();
+        assert!(shown.output.contains("Framed?"), "{}", shown.output);
+        assert_eq!(shown.url, *origin);
+        // Inheriting a site does not make the frame a destination for a login.
+        let field = box_field(&shown.output);
+        assert!(
+            agent
+                .type_secret(&field, "private-word", origin, true, false)
+                .await
+                .is_err()
+        );
+        if asking_host == Some("localhost") {
+            let mut settings = browser.clone();
+            settings.allow_hosts.retain(|name| name != "localhost");
+            let restricted = BrowserTurn::new(host.clone(), session.clone(), &settings);
+            let (asker, asked) = answer_sites(Err("refused here".into()));
+            let _hold = host.hold_sites(&session, asker, true, unrestricted());
+            let error = restricted.snapshot().await.expect_err("reading is refused");
+            assert!(error.to_string().contains("refused here"), "{error}");
+            assert_eq!(
+                asked.lock().unwrap().pop(),
+                Some(("localhost".into(), origin.clone()))
+            );
+            let ok = extract_ref_for_name(&shown.output, "OK").unwrap();
+            let error = restricted
+                .click(&ok)
+                .await
+                .expect_err("answering is refused");
+            assert!(error.to_string().contains("refused here"), "{error}");
+        }
+    } else {
+        assert_eq!(question["subject"]["site"], site.url(""), "{question}");
+        assert!(
+            question["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("could not identify"),
+            "{question}"
+        );
+        for error in [
+            agent.snapshot().await.unwrap_err(),
+            agent.navigate(&site.url("/")).await.unwrap_err(),
+            agent.click("e1").await.unwrap_err(),
+        ] {
+            let message = error.to_string();
+            assert!(message.contains("could not be identified"), "{message}");
+            assert!(
+                !message.contains("Framed?") && !message.contains("`browser_act`"),
+                "{message}"
+            );
+        }
+    }
     let (_, taken) = send_json(&router, "/api/browser-pages", json!({"session_id":session})).await;
-    assert_eq!(taken["site"], site.url(""), "{taken}");
+    assert_eq!(taken["site"], json!(expected), "{taken}");
     let page = taken["id"].as_str().unwrap();
     let view = view_until(&router, page, |v| v["dialog"].is_object()).await;
-    assert_eq!(view["address"], site.url(""));
+    assert_eq!(view["address"], expected.as_deref().unwrap_or_default());
+    assert_eq!(view["dialog"]["message"], "Framed?");
+    let (_, listed) = http(&router, "GET", "/api/browser-pages").await;
+    assert_eq!(listed["pages"][0]["site"], json!(expected));
     act(&router, page, answer_box(&view)).await;
-    close_page(&router, page, true).await;
+    assert_eq!(
+        close_page(&router, page, true).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let handed_back = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(handed_back["status"], "success", "{handed_back}");
+    finish
+        .send(StreamChunk::Delta {
+            content: "Done.".into(),
+        })
+        .await
+        .unwrap();
+    finish
+        .send(StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        })
+        .await
+        .unwrap();
+    ws_recv_until(&mut ws_read, |event| event["type"] == "turn_complete").await;
+    let audits = storage.list_audit_events().await.unwrap();
+    let taken = audits
+        .iter()
+        .find(|event| event.entity_id == page && event.event_kind == "browser_page_taken")
+        .unwrap();
+    assert_eq!(taken.metadata, json!({"site": expected}));
     host.shutdown().await;
 }
 
@@ -7298,6 +7377,15 @@ impl SignInSite {
             .route("/closes-itself", get(closes_itself_page))
             .route("/holds-the-button", get(holds_the_button_page))
             .route("/opens-windows", get(opens_windows_page))
+            .route("/nested-question", get(|| async {
+                Html(r#"<iframe></iframe><script>frames[0].location = 'http://localhost:' + location.port + (location.search || '/asks-inline').replace('?', '/')</script>"#)
+            }))
+            .route("/asks-without-site", get(|| async {
+                Html(r#"<iframe src="data:text/html,%3Cscript%3EsetTimeout(()=>prompt('Framed%3F'),300)%3C/script%3E"></iframe>"#)
+            }))
+            .route("/asks-empty", get(|| async {
+                Html(r#"<iframe></iframe><script>setTimeout(() => frames[0].prompt('Framed?'), 300)</script>"#)
+            }))
             .route("/asks-inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => prompt('Framed?'), 300)</script>"></iframe>"#)
             }))

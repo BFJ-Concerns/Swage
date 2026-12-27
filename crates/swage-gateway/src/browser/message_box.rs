@@ -40,7 +40,7 @@ pub(super) struct MessageBox {
     pub(super) number: u32,
     pub(super) shown: BrowserPageDialog,
     /// Its own address, or the site it inherits for an inline document.
-    pub(super) url: String,
+    pub(super) url: Option<String>,
     /// Only an actual web address is a destination for a stored login.
     pub(super) document_url: String,
     /// The page's document when it opened, where that was seen to load.
@@ -69,6 +69,14 @@ struct Seen {
     /// Chromium tells the origin when it creates a context. A dialog can
     /// block any attempt to ask the frame for it afterwards.
     sites: HashMap<FrameId, String>,
+    /// Sites reported by the separate processes of embedded frames.
+    embedded: HashMap<FrameId, EmbeddedSite>,
+}
+
+struct EmbeddedSite {
+    session: String,
+    context: String,
+    site: Option<String>,
 }
 
 struct Listened {
@@ -125,7 +133,7 @@ impl MessageBoxes {
                         Happened::Detached(event) => {
                             boxes.seen().sites.remove(&event.frame_id);
                         }
-                        Happened::Context(event) => boxes.created_context(&event),
+                        Happened::Context(event) => boxes.created_context(&event, None),
                         Happened::Opened(event) => boxes.show(&window, &event),
                         Happened::Closed => {
                             boxes.close_on(&window);
@@ -174,20 +182,43 @@ impl MessageBoxes {
 
     // An empty window need never navigate. Chromium reports its inherited
     // origin on the context even when its creator runs in a separate process.
-    fn created_context(&self, event: &EventExecutionContextCreated) {
+    pub(super) fn created_context(
+        &self,
+        event: &EventExecutionContextCreated,
+        embedded_session: Option<&str>,
+    ) {
         let context = &event.context;
         let Some(aux) = &context.aux_data else { return };
         if aux["isDefault"] != true && context.name != WINDOW_WORLD {
             return;
         }
-        if let Some(id) = aux["frameId"].as_str() {
-            let mut seen = self.seen();
-            if let Some(origin) = super::destination_of(&context.origin) {
-                seen.sites.insert(FrameId::new(id), origin.site);
-            } else {
-                seen.sites.remove(id);
-            }
+        let Some(id) = aux["frameId"].as_str() else {
+            return;
+        };
+        let mut seen = self.seen();
+        let site = super::destination_of(&context.origin).map(|origin| origin.site);
+        if let Some(session) = embedded_session {
+            // A frame can move to another process. Keep even an unknown
+            // origin here so an earlier site cannot stand in for it.
+            seen.embedded.insert(
+                FrameId::new(id),
+                EmbeddedSite {
+                    session: session.to_owned(),
+                    context: context.unique_id.clone(),
+                    site,
+                },
+            );
+        } else if let Some(site) = site {
+            seen.sites.insert(FrameId::new(id), site);
+        } else {
+            seen.sites.remove(id);
         }
+    }
+
+    pub(super) fn forget_contexts(&self, session: &str, context: Option<&str>) {
+        self.seen().embedded.retain(|_, entry| {
+            entry.session != session || context.is_some_and(|id| id != entry.context)
+        });
     }
 
     fn show(&self, window: &TargetId, event: &EventJavascriptDialogOpening) {
@@ -195,14 +226,18 @@ impl MessageBoxes {
             let mut seen = self.seen();
             seen.boxes += 1;
             let site = if inherits_site(&event.url) || event.url.starts_with("blob:") {
-                seen.sites.get(&event.frame_id)
+                seen.embedded.get(&event.frame_id).map_or_else(
+                    || seen.sites.get(&event.frame_id),
+                    |entry| entry.site.as_ref(),
+                )
             } else {
                 None
             };
             (
                 seen.boxes,
                 seen.document.clone(),
-                site.unwrap_or(&event.url).clone(),
+                site.cloned()
+                    .or_else(|| super::destination_of(&event.url).map(|_| event.url.clone())),
             )
         };
         let opened = Arc::new(MessageBox {
@@ -360,7 +395,7 @@ impl ListenedPages {
         (boxes.page.as_ref() != frame).then(|| boxes.page.clone())
     }
 
-    fn of(&self, page: &TargetId) -> Option<Arc<MessageBoxes>> {
+    pub(super) fn of(&self, page: &TargetId) -> Option<Arc<MessageBoxes>> {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -588,7 +623,7 @@ mod tests {
                 message: message.into(),
                 suggestion: None,
             },
-            url: "https://example.test/".into(),
+            url: Some("https://example.test/".into()),
             document_url: "https://example.test/".into(),
             document: None,
             window: TargetId::new("page"),

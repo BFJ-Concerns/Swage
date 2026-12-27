@@ -195,6 +195,13 @@ describe("a page as controls", () => {
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "answer_dialog", id: 4, accept: true, text: null }]));
   });
 
+  it("warns when the site asking the question is unknown", async () => {
+    await open(showing({ address: "", picture: null, dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
+    const asked = document.querySelector<HTMLElement>("[role=alertdialog]")!;
+    expect(asked.textContent).toContain("Message from an unknown site");
+    expect(asked.textContent).not.toContain("example.org");
+  });
+
   it("asks a second question afresh, and keeps an answer that did not arrive", async () => {
     const answer = () => document.querySelector<HTMLInputElement>("[aria-label='Your answer']")!;
     const asks = (id: number, message: string, suggestion: string | null) =>

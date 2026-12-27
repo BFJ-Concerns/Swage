@@ -1113,7 +1113,7 @@ impl BrowserTurn {
                                             page.page.execute(GetFrameTreeParams::default()),
                                         )
                                         .await
-                                        .ok_or_else(|| answer_first(tool))?
+                                        .ok_or_else(|| answer_first(tool, &page.boxes))?
                                         .map_err(browser_error(
                                             tool,
                                             "failed to read the page's frames",
@@ -1180,7 +1180,7 @@ impl BrowserTurn {
                     ),
                 };
                 if page.boxes.now().is_some() {
-                    return Err(answer_first("browser_navigate"));
+                    return Err(answer_first("browser_navigate", &page.boxes));
                 }
                 page.release_unfinished_navigation().await;
                 self.refresh_site_settings(page);
@@ -1194,7 +1194,7 @@ impl BrowserTurn {
                     .boxes
                     .unless_open(page.page.execute(GetFrameTreeParams::default()))
                     .await
-                    .ok_or_else(|| answer_first("browser_navigate"))?
+                    .ok_or_else(|| answer_first("browser_navigate", &page.boxes))?
                     .ok()
                     .map(|tree| tree.result.frame_tree.frame);
                 let is_fragment_move = parsed.fragment().is_some()
@@ -1745,12 +1745,12 @@ impl BrowserTurn {
                         .and_then(|told| told.part(reference))
                         .filter(|(part, _)| *part == BoxPart::Reply)
                         .map(|_| open.document_url.clone())
-                        .ok_or_else(|| answer_first(tool_name))?,
+                        .ok_or_else(|| answer_first(tool_name, &page.boxes))?,
                     None => page
                         .boxes
                         .unless_open(field_address(page, tool_name, reference))
                         .await
-                        .ok_or_else(|| answer_first(tool_name))??,
+                        .ok_or_else(|| answer_first(tool_name, &page.boxes))??,
                 };
                 let mut destination = destination_of(&url).ok_or_else(|| {
                     refused("a secret is entered only in a document that has a web address")
@@ -1828,7 +1828,7 @@ impl BrowserTurn {
                 tool_name,
             ))
             .await
-            .ok_or_else(|| answer_first(tool_name))??;
+            .ok_or_else(|| answer_first(tool_name, &page.boxes))??;
         self.dispatch_action(page, Some(target), receipt, mask_target_after_action, None, async |page| {
             let called = page
                 .execute(build_call(object_id))
@@ -1893,7 +1893,7 @@ impl BrowserTurn {
             .filter(|told| told.number == open.number)
             .zip(reference)
             .and_then(|(told, reference)| told.part(reference))
-            .ok_or_else(|| answer_first(tool_name))?;
+            .ok_or_else(|| answer_first(tool_name, &page.boxes))?;
         self.check_box_site(page, open, tool_name)
             .await
             .map_err(ToolError::before_execution)?;
@@ -1923,12 +1923,12 @@ impl BrowserTurn {
                 }
                 submit.then_some(true)
             }
-            _ => return Err(answer_first(tool_name)),
+            _ => return Err(answer_first(tool_name, &page.boxes)),
         };
         let Some(accept) = accept else {
             // The text stands in the box until a button is clicked.
             let url_before = current_url(&page.page).await.ok();
-            receipt.start(Some(&open.url), Some(&target), &self.page_secrets(page));
+            receipt.start(open.url.as_deref(), Some(&target), &self.page_secrets(page));
             receipt.acknowledged = true;
             return self.observe_action(page, url_before, receipt, false).await;
         };
@@ -1980,9 +1980,7 @@ impl BrowserTurn {
         let events = page.page.event_listener().await.ok();
         let url_before = current_url(&page.page).await.ok();
         receipt.start(
-            answering
-                .map(|open| open.url.as_str())
-                .or(url_before.as_deref()),
+            answering.map_or(url_before.as_deref(), |open| open.url.as_deref()),
             target.as_ref(),
             &self.page_secrets(page),
         );
@@ -2089,24 +2087,19 @@ impl BrowserTurn {
 
     // A box may have opened between calls, in a frame, or while the
     // person had the page. Decide its own address at the point of use.
-    async fn check_box_site(
+    async fn check_box_site<'a>(
         &self,
         page: &PageSession,
-        open: &MessageBox,
+        open: &'a MessageBox,
         tool: &str,
-    ) -> Result<(), ToolError> {
+    ) -> Result<&'a str, ToolError> {
         // Site decisions only apply to web addresses. A box whose site
         // Chromium could not identify must never pass unchecked.
-        if destination_of(&open.url).is_none() {
-            return Err(ToolError::ExecutionFailed {
-                name: tool.to_owned(),
-                message: "the site that opened the message box could not be identified".into(),
-            });
-        }
-        if let Some(stopped) = self.site_hop(page).decide(&open.url).await {
+        let url = open.url.as_deref().ok_or_else(|| unknown_box_site(tool))?;
+        if let Some(stopped) = self.site_hop(page).decide(url).await {
             return Err(stopped.into_error(tool, PagePlace::Stayed, &self.page_secrets(page)));
         }
-        Ok(())
+        Ok(url)
     }
 
     /// The message box `open` in place of the page, which can be neither read
@@ -2116,11 +2109,13 @@ impl BrowserTurn {
         page: &mut PageSession,
         open: &MessageBox,
     ) -> Result<(BrowserObservation, String), ToolError> {
-        self.check_box_site(page, open, "browser_snapshot").await?;
+        let mut url = self
+            .check_box_site(page, open, "browser_snapshot")
+            .await?
+            .to_owned();
         let actual_url = current_url(&page.page).await?;
         let registered_values = self.registered_values();
         let secrets = combined_secrets(&page.sites, &registered_values);
-        let mut url = open.url.clone();
         mask_record_text(&mut url, &secrets);
         let mut shown = open.shown.clone();
         mask_record_text(&mut shown.message, &secrets);
@@ -2812,8 +2807,18 @@ enum BoxInput<'a> {
     Other,
 }
 
+fn unknown_box_site(tool_name: &str) -> ToolError {
+    ToolError::ExecutionFailed {
+        name: tool_name.to_owned(),
+        message: "the site that opened the message box could not be identified".into(),
+    }
+}
+
 /// The error of a call the page cannot take while it shows a message box.
-fn answer_first(tool_name: &str) -> ToolError {
+fn answer_first(tool_name: &str, boxes: &MessageBoxes) -> ToolError {
+    if boxes.now().is_some_and(|open| open.url.is_none()) {
+        return unknown_box_site(tool_name).before_execution();
+    }
     ToolError::ExecutionFailed {
         name: tool_name.to_owned(),
         message: message_box_definition::ANSWER_FIRST.to_owned(),
