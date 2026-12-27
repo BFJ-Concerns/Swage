@@ -70,6 +70,68 @@ parameters = {{ type = "object", properties = {{ text = {{ type = "string" }} }}
     "plugin.js": f'''swage.provide.tool("{PLUGIN_TOOL}", async (given) => "Plugin: " + given.text);
 ''',
 }
+# Stand-ins for the programs that keep a conversation themselves. Each answers
+# in the conversation it is told to go on with or in one it begins, and notes
+# which beside itself.
+PROGRAMS = {
+    "claude": ("claude-subscription", """#!/usr/bin/env python3
+import json, sys, uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[-1] == "status":
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai",
+                      "apiProvider": "firstParty"}))
+    sys.exit()
+sys.stdin.read()
+began = "--resume" not in args
+conversation = str(uuid.uuid4()) if began else args[args.index("--resume") + 1]
+with Path(__file__).with_suffix(".ran").open("a") as ran:
+    print(conversation, file=ran)
+for said in (
+    {"type": "system", "subtype": "init", "session_id": conversation,
+     "mcp_servers": [{"name": "session", "status": "connected"}]},
+    {"type": "stream_event", "event": {"type": "message_start", "message": {
+        "id": "m1", "model": "stand-in"}}},
+    {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+     "delta": {"type": "text_delta", "text": "@ANSWER@"}}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": ""},
+):
+    print(json.dumps(said), flush=True)
+"""),
+    "agy": ("antigravity", """#!/usr/bin/env python3
+import json, sys, uuid
+from pathlib import Path
+
+if "acp" not in sys.argv:
+    print("Signed in as someone@example.com (Google OAuth).")
+    sys.exit()
+
+
+def say(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+
+for line in sys.stdin:
+    asked = json.loads(line)
+    result = {}
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": 1}
+    elif asked["method"] in ("session/new", "session/resume"):
+        conversation = asked["params"].get("sessionId") or str(uuid.uuid4())
+        with Path(__file__).with_suffix(".ran").open("a") as ran:
+            print(conversation, file=ran)
+        result = {"sessionId": conversation}
+    elif asked["method"] == "session/set_config_option":
+        result = {"configOptions": [{"id": "model", "currentValue": "stand-in"}]}
+    elif asked["method"] == "session/prompt":
+        say({"method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": "m1",
+            "content": {"type": "text", "text": "@ANSWER@"}}}})
+        result = {"stopReason": "end_turn"}
+    say({"id": asked["id"], "result": result})
+"""),
+}
 SECONDS_FOR_SHELL = 45
 # A skill every release ships switched on, for a person to have switched off.
 # Every other skill is left as the release has it.
@@ -317,9 +379,11 @@ def save_settings(gateway):
     gateway.call("PUT", "/api/settings", save)
 
 
-def take_turn(gateway, conversation, question=QUESTION):
-    turn = gateway.call("POST", "/api/turns",
-                        {"conversation_id": conversation, "message": question})["turn_id"]
+def take_turn(gateway, conversation, question=QUESTION, model=None):
+    asked = {"conversation_id": conversation, "message": question}
+    if model:
+        asked["model"] = model
+    turn = gateway.call("POST", "/api/turns", asked)["turn_id"]
 
     def settled():
         polled = gateway.call("GET", f"/api/turns/{turn}")
@@ -484,6 +548,59 @@ def upgrade(work, old, new):
             raise Failed("the upgrade lost what is named above")
 
 
+def upgrade_all(work, old, new):
+    for step in (upgrade, upgrade_programs):
+        (work / step.__name__).mkdir()
+        try:
+            step(work / step.__name__, old, new)
+        finally:
+            log = work / step.__name__ / "gateway.log"
+            if log.exists():
+                shutil.copyfile(log, work / "gateway.log")
+
+
+def install_programs(work):
+    """A data root whose providers are the stand-ins alone."""
+    root = work / "root"
+    root.mkdir(parents=True)
+    config = ['[providers]\ndefault = "claude"\n[models]\ndefault = "claude/stand-in"\n']
+    for name, (protocol, program) in PROGRAMS.items():
+        path = work / name
+        path.write_text(program.replace("@ANSWER@", ANSWER))
+        path.chmod(0o755)
+        config.append(f'[providers.entries.{name}]\nprotocol = "{protocol}"\n'
+                      f'command = "{path}"\n[models.entries."{name}/stand-in"]\n'
+                      f'provider_id = "{name}"\nmodel_id = "stand-in"\n')
+    (root / "config.toml").write_text("".join(config))
+
+
+def upgrade_programs(work, old, new):
+    """Whether each program that keeps a conversation itself goes on in it.
+    Nothing can bring one back that was begun again."""
+    install_programs(work)
+    conversations = {}
+    with Gateway(old, work) as gateway:
+        for name in PROGRAMS:
+            topic = gateway.call("POST", "/api/topics", {"name": name})["id"]
+            conversations[name] = gateway.call(
+                "POST", f"/api/topics/{topic}/sessions", {})["id"]
+            for _ in range(2):
+                take_turn(gateway, conversations[name], model=f"{name}/stand-in")
+    with Gateway(new, work) as gateway:
+        for name, conversation in conversations.items():
+            take_turn(gateway, conversation, model=f"{name}/stand-in")
+    lost = []
+    for name in PROGRAMS:
+        first, second, after = (work / f"{name}.ran").read_text().split()
+        if first != second:
+            raise Failed(f"the earlier release itself began {name}'s conversation again")
+        print(f"  {'found' if after == first else 'LOST '}  the conversation {name} keeps")
+        if after != first:
+            lost.append(name)
+    if lost:
+        raise Failed("the upgrade began a program's own conversation again")
+
+
 def record(work, swage, directory):
     with stub_model(RECORDED_PORT) as base_url:
         configure(work, base_url)
@@ -497,7 +614,7 @@ def record(work, swage, directory):
 
 
 def main():
-    commands = {"upgrade": upgrade, "record": record}
+    commands = {"upgrade": upgrade_all, "record": record}
     if len(sys.argv) != 4 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     work = Path(tempfile.mkdtemp(prefix="swage-data-root."))

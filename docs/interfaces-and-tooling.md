@@ -1794,9 +1794,10 @@ agent works from there, and its reply becomes the turn's reply.
   program finished the turn before, the provider, its command and the
   session's folders are the same, and the conversation has not [opened
   afresh](agents-and-permissions.md#what-a-conversation-opens-with). A change
-  of model or an added tool opens it afresh too, but there the program still
-  goes on where its instructions are the same and it was told of no change to
-  them. Codex also starts a new one when the session's tools or permissions
+  of model or of the tools, as when a new version of Swage brings some, opens
+  it afresh too, but there the program still goes on, unless it was told of
+  an earlier change to its instructions and they have changed again. Codex
+  also starts a new one when the session's tools or permissions
   change and after Swage restarts. A program
   with no conversation to go on with is handed the whole of yours, with the
   tools that were called and what they returned, as Antigravity and Claude

@@ -1870,7 +1870,11 @@ settles it for ordinary and delegated turns alike.
   secret's value: `SentOpening::held_a_secret` says so of an opening whose
   record is masked. Such a turn also clears the thread's kept
   program conversation, so a program that holds the conversation itself is
-  handed it anew.
+  handed it anew. So does any other turn that opens afresh, but for one that
+  does so for `model` or `tools`: there the program goes on, and
+  `SentOpening::still_held` keeps the notes and texts sent before, which it
+  still holds, to be checked for secrets as the rest is. It does not go on
+  where it was told of a change and what it was last told no longer holds.
 - A withdrawn tool keeps its definition in the request, is told as withdrawn,
   and is refused by the dispatcher as any tool not offered is.
 - A turn opens afresh, for the reason in the report's `opening.opened_for`:

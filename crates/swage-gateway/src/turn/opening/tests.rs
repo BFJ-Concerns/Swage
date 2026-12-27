@@ -1111,6 +1111,53 @@ async fn a_program_goes_on_through_a_change_of_model_or_tools_while_its_opening_
     assert!(!claude.handed(4).contains(TOKEN));
 }
 
+/// A new version of Swage alters some of its tools, which opens every
+/// conversation afresh. A program is given its tools anew each turn, so it
+/// goes on, with a note it was told among what it holds: once a value in that
+/// is stored as a secret it starts another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_goes_on_where_an_upgrade_altered_the_tools() {
+    let conversation = Conversation::new(Vec::new()).await;
+    let claude = Claude::installed();
+    conversation.configure(|config| claude.serve(config, "a-model"));
+    conversation.turn("First").await;
+    let guidance = conversation.root().join("AGENTS.md");
+    std::fs::write(&guidance, format!("Release with {TOKEN}.")).unwrap();
+    conversation.turn("Second").await;
+    let alter_a_tool = async || {
+        let mut db = conversation.storage.db.lock().await;
+        for record in db.turn_openings.values_mut() {
+            if let Some(opening) = &mut record.opening {
+                opening["tools"]["shout"] = "as it was before".into();
+            }
+        }
+    };
+    std::fs::write(&guidance, "Release with the stored token.").unwrap();
+    conversation.turn("Third").await;
+    alter_a_tool().await;
+    conversation.turn("Fourth").await;
+    alter_a_tool().await;
+    conversation.turn("Fifth").await;
+    conversation.store_secret(TOKEN).await;
+    conversation.turn("Sixth").await;
+
+    let opened_for: Vec<_> = conversation
+        .accounts()
+        .await
+        .iter()
+        .map(|account| account["opened_for"].clone())
+        .collect();
+    assert_eq!(
+        opened_for,
+        ["first", "first", "first", "tools", "tools", "secret"]
+    );
+    for run in 2..=5 {
+        assert_eq!(claude.resumed(run).as_deref(), Some("conversation-1"));
+    }
+    assert_eq!(claude.resumed(6), None);
+    assert!(!claude.handed(6).contains(TOKEN));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_starts_another_conversation_once_reference_material_is_archived() {
     let conversation = Conversation::new(Vec::new()).await;
