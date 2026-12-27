@@ -2026,13 +2026,15 @@ async fn coordinate_turn(
     let output = match opening.assemble(&mut context_program).await {
         Ok(output) => output,
         Err(reason) => {
+            let error = AgentError::RequiredStepFailed(reason);
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
             return heap_future::build(|| {
                 end_before_runtime(
                     state,
                     session_id,
                     prepared_turn_id,
-                    &reason,
+                    &config,
+                    &error,
                     &ws_tx,
                     !reuse_persisted_input,
                     prepared_turn_slot,
@@ -2081,6 +2083,7 @@ async fn coordinate_turn(
                     state,
                     session_id,
                     prepared_turn_id,
+                    &config,
                     &reason,
                     &ws_tx,
                     !reuse_persisted_input,
@@ -2587,7 +2590,8 @@ async fn end_before_runtime(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    reason: &str,
+    config: &swage_config::ResolvedConfig,
+    error: &AgentError,
     events: &mpsc::UnboundedSender<ServerEvent>,
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
@@ -2595,7 +2599,8 @@ async fn end_before_runtime(
     turn_end_hooks: &mut TurnEnd,
 ) -> Result<(), GatewayError> {
     let final_state =
-        turn_release::end_on_required_step(state, session_id, turn_id, reason, events).await?;
+        turn_release::end_on_preparation_failure(state, session_id, turn_id, config, error, events)
+            .await?;
     finish_ended_turn(
         state,
         session_id,

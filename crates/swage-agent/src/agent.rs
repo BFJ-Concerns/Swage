@@ -2145,9 +2145,18 @@ impl Agent {
                 context
             }
             Some(Err(error)) => {
-                let failed = AgentEvent::Error {
-                    message: error.to_string(),
-                    provider_failure: false,
+                let failed = match error.key_failure(
+                    self.config
+                        .model_id
+                        .as_deref()
+                        .unwrap_or_else(|| self.provider.model_id()),
+                    self.provider.configured_provider_id(),
+                ) {
+                    Some(failure) => AgentEvent::ProviderFailure(failure),
+                    None => AgentEvent::Error {
+                        message: error.to_string(),
+                        provider_failure: false,
+                    },
                 };
                 self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
                     .await;

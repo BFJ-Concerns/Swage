@@ -769,8 +769,7 @@ impl GatewayDelegatedContextAssembler {
             output,
             &mut context_program,
         ))
-        .await
-        .map_err(AgentError::RequiredStepFailed)?;
+        .await?;
         let mut assembly_report = output.report;
         let opened = settled
             .record(

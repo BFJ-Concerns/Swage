@@ -65,7 +65,7 @@ impl TurnFailureWording {
 
     /// A runtime's error: a provider failure names the model and the route
     /// it went by.
-    fn error(&self, message: String, provider_failure: bool) -> String {
+    pub(super) fn error(&self, message: String, provider_failure: bool) -> String {
         let model_name = &self.model_name;
         if !provider_failure || model_name.is_empty() {
             return message;

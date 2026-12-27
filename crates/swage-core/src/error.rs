@@ -178,6 +178,11 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// Another request with the same credentials cannot fix this failure.
+    pub fn is_key_failure(&self) -> bool {
+        matches!(self, Self::Auth { .. } | Self::KeyUnavailable { .. })
+    }
+
     /// Returns true if the error represents a transient failure that may
     /// succeed on retry.
     pub fn is_retriable(&self) -> bool {

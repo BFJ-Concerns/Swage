@@ -572,24 +572,60 @@ async fn spawn_fixed_body_endpoint(
 /// the stored conversation and names the same provider as the live one.
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::http::StatusCode;
+    use swage_config::Protocol;
     use swage_protocol::client::context::{AssemblyReport, ProviderAttemptOutcome};
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = calls.clone();
-    let app = axum::Router::new().fallback(move || async move {
-        seen.fetch_add(1, Ordering::SeqCst);
-        (
-            axum::http::StatusCode::UNAUTHORIZED,
-            "private response body",
-        )
-    });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    use swage_protocol::client::settings::CompactionThresholdConfig;
+
     let provider = "office: backup";
-    for missing in [true, false] {
+    for (protocol, missing, status, body) in [
+        (
+            Protocol::OpenAiResponses,
+            true,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAiResponses,
+            false,
+            StatusCode::OK,
+            "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"private response body\"}}}\n\n",
+        ),
+        (
+            Protocol::Google,
+            false,
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}],"message":"private response body"}}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+    ] {
+        let counting = protocol == Protocol::Anthropic;
+        let (seen, mut paths) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+            seen.send(uri.path().to_owned()).unwrap();
+            let content = if status.is_success() {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            (status, [(axum::http::header::CONTENT_TYPE, content)], body)
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
         let session = storage.create_session(new_session(topic.id)).await.unwrap();
@@ -603,10 +639,15 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
         .await
         .unwrap();
         let mut config = swage_config::ResolvedConfig::default();
+        if counting {
+            // Force a native count before preparing the messages request.
+            config.runtime.context.compaction_threshold =
+                Some(CompactionThresholdConfig::Tokens(1));
+        }
         config.providers.entries.insert(
             provider.into(),
             swage_config::ProviderEndpointConfig {
-                protocol: swage_config::Protocol::OpenAiResponses,
+                protocol,
                 base_url: Some(url.clone()),
                 api_key_env: missing.then(|| "SWAGE_ABSENT_PROVIDER_KEY_TEST".to_owned()),
                 ..Default::default()
@@ -667,18 +708,25 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             .unwrap()
             .remove(0);
         assert_eq!(turn.state, TurnState::Failed);
-        let report: AssemblyReport =
-            serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap()).unwrap();
-        assert_eq!(report.provider_attempts.len(), 1);
-        assert_eq!(
-            report.provider_attempts[0].outcome,
-            if missing {
-                ProviderAttemptOutcome::NotSent
-            } else {
-                ProviderAttemptOutcome::Failed
-            }
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!missing));
+        let paths: Vec<_> = std::iter::from_fn(|| paths.try_recv().ok()).collect();
+        if counting {
+            assert_eq!(paths, ["/v1/messages/count_tokens"]);
+        } else {
+            assert_eq!(paths.len(), usize::from(!missing));
+            let report: AssemblyReport =
+                serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap())
+                    .unwrap();
+            assert_eq!(report.provider_attempts.len(), 1);
+            assert_eq!(
+                report.provider_attempts[0].outcome,
+                if missing {
+                    ProviderAttemptOutcome::NotSent
+                } else {
+                    ProviderAttemptOutcome::Failed
+                }
+            );
+        }
+        server.abort();
         let live = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
                 ServerEvent::TurnFailed {
@@ -703,7 +751,6 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
         assert_eq!(last.provider_failure.as_ref(), Some(&live));
         assert_eq!(last.failure_message, turn.failure_message);
     }
-    server.abort();
 }
 
 /// Runs one turn against a single configured provider and returns the
