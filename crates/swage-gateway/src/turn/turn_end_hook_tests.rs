@@ -1359,3 +1359,36 @@ async fn a_turn_the_gateway_stopped_under_keeps_its_known_cost() {
     assert_eq!(turn.known_cost_microcents, Some(11));
     assert_eq!(settle().await.unwrap(), 0, "it is settled once");
 }
+
+/// A turn that ended before anything held its cost, as a message refused from
+/// the queue does, is charged for what the hooks told of its end ask a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_refused_before_it_ran_is_charged_for_its_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = priced_gateway(root.path(), StallsMidReply::new(1)).await;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let turn_id = crate::automated_turn::create_placeholder_turn(
+        &state,
+        session_id,
+        &session.agent_id,
+        "Refused",
+    )
+    .await
+    .unwrap();
+    state
+        .storage
+        .update_turn_state(turn_id, TurnState::Failed)
+        .await
+        .unwrap();
+
+    tell_turn_end(&state, session_id, turn_id, None, None).await;
+
+    let turn = settled(&state, turn_id).await;
+    assert_eq!(turn.known_cost_microcents, Some(2));
+    assert_eq!(turn.cost_microcents, Some(2));
+}

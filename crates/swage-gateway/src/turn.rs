@@ -531,6 +531,9 @@ async fn resolve_and_tell_turn_end(
     .await
     {
         Ok(Some((hooks, final_state))) => {
+            // A turn refused before it ran has no account of its own, and
+            // is charged for what its hooks do all the same.
+            let _costs = (!hooks.is_empty()).then(|| TurnCosts::watch(state, turn_id));
             observe_turn_end(&hooks, session_id, turn_id, final_state).await;
         }
         Ok(None) => {}
