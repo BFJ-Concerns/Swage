@@ -3127,6 +3127,8 @@ pub struct UpdateSchedule {
     pub script: Option<Option<ScheduleScript>>,
     pub next_run_at: Option<Option<DateTime<Utc>>>,
     pub last_run_at: Option<Option<DateTime<Utc>>>,
+    /// An event written with the update, and only where it is made.
+    pub beside: Option<NewAuditEvent>,
 }
 
 /// Input for recording a schedule run.

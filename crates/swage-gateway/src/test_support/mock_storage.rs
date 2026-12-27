@@ -2265,7 +2265,12 @@ impl ScheduleStore for MockStorage {
             schedule.last_run_at = last_run_at;
         }
         schedule.updated_at = chrono::Utc::now();
-        Ok(schedule.clone())
+        let updated = schedule.clone();
+        drop(db);
+        if let Some(event) = update.beside {
+            swage_storage::AuditStore::create_audit_event(self, event).await?;
+        }
+        Ok(updated)
     }
 
     async fn delete_schedule(&self, id: Uuid) -> Result<bool, StorageError> {
