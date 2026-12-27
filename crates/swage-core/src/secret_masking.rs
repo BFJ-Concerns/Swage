@@ -469,13 +469,16 @@ impl<'a> Matcher<'a> {
             false
         });
         if depth < MAX_LAYERS
-            && let Some(layer) = recognise::JsonLayer::read(text)
-            && layer.changed()
+            && let Some(json) = recognise::JsonLayer::read(text)
         {
-            let mut nested = Vec::new();
-            let result = self.matches(&layer.text, &mut nested, depth + 1);
-            spans.extend(nested.into_iter().map(|span| layer.source(span)));
-            return result;
+            for layer in json.decodings(text) {
+                let mut nested = Vec::new();
+                let result = self.matches(&layer.text, &mut nested, depth + 1);
+                if result != RecordMask::Unchanged {
+                    return result;
+                }
+                spans.extend(nested.into_iter().filter_map(|span| layer.source(span)));
+            }
         }
         RecordMask::Unchanged
     }
@@ -802,19 +805,21 @@ fn decoded_layer_matches(
     // beside other quoted text. Only matches touching a changed byte
     // justify withholding the whole field.
     if depth < MAX_LAYERS
-        && let Some(layer) = recognise::JsonLayer::read(text)
-        && layer.changed()
+        && let Some(json) = recognise::JsonLayer::read(text)
     {
-        let mut spans = Vec::new();
-        let found = matcher.matches(&layer.text, &mut spans, depth + 1);
-        if found != RecordMask::Unchanged {
-            return found;
-        }
-        if spans
-            .into_iter()
-            .any(|span| touches_change(changed, layer.source(span)))
-        {
-            return RecordMask::Secret;
+        for layer in json.decodings(text) {
+            let mut spans = Vec::new();
+            let found = matcher.matches(&layer.text, &mut spans, depth + 1);
+            if found != RecordMask::Unchanged {
+                return found;
+            }
+            if spans
+                .into_iter()
+                .filter_map(|span| layer.source(span))
+                .any(|span| touches_change(changed, span))
+            {
+                return RecordMask::Secret;
+            }
         }
     }
     // Only a new quote can activate an escape outside the bytes

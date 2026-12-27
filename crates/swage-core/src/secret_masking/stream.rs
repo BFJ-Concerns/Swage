@@ -183,11 +183,11 @@ impl Matcher<'_> {
         } else {
             recognise::unfinished_document(text)
         };
-        if let Some(layer) = layer
-            && layer.changed()
-        {
-            let start = self.prefix_start(&layer.text, depth + 1);
-            held = held.min(layer.offset(start));
+        if let Some(json) = layer {
+            for decoded in json.decodings(text) {
+                let start = self.prefix_start(&decoded.text, depth + 1);
+                held = held.min(decoded.offset(start));
+            }
         }
         for (decoded, changed) in decoded_layers(text) {
             let start = self.prefix_start(&decoded, depth + 1);

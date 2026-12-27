@@ -503,3 +503,50 @@ fn a_stream_uses_the_current_registration_even_with_a_pending_prefix() {
         assert_eq!(stream.push("blue sea.", &["blue sky".into()]), "blue sea.");
     }
 }
+
+#[test]
+fn shell_quoted_json_keeps_its_public_surroundings() {
+    // The payloads use JSON Unicode escapes before the shell quotes them.
+    for (secret, body) in [
+        ("Say \"café\"", r#"Say\ \\\"caf\\u00e9\\\""#),
+        ("Autumn's \"café\"", r#"Autumn\'s\ \\\"caf\\u00e9\\\""#),
+        ("Say \"&\"", r#"Say\ \\\"\\u0026\\\""#),
+        ("a\\path \"b\"", r#"a\\\\path\ \\\"b\\\""#),
+        ("a\n$\"é\"", r#"a\\n\$\\\"\\u00e9\\\""#),
+        ("a😀 \"b\"", r#"a\\ud83d\\ude00\ \\\"b\\\""#),
+        ("foo=~hi \"café\"", r#"foo=\~hi\ \\\"caf\\u00e9\\\""#),
+        ("a & b", r#"a\ \\u0026\ b"#),
+        ("a<\"b\">", r#"a\\u003C\\\"b\\\"\\u003E"#),
+        ("line\nwith spaces", r#"line\\nwith\ spaces"#),
+        ("a\\b \\\"c\"", r#"a\\\\b\ \\\\\\\"c\\\""#),
+    ] {
+        let values = [secret.to_owned()];
+        let line = |word: &str| format!(r#"result=\{{\"key\":\ \"{word}\"\}} done"#);
+        let input = line(body);
+        let expected = line(REDACTED_SECRET);
+        let wrap = |text: &str| serde_json::json!({"output":text,"other":42});
+        let mut answer = wrap(&input);
+        assert!(
+            mask_answer(&mut answer, &values, &HashSet::new()),
+            "{input}"
+        );
+        assert_eq!(answer, wrap(&expected));
+        for (source, masked) in [
+            (input.clone(), expected.clone()),
+            (wrap(&input).to_string(), wrap(&expected).to_string()),
+        ] {
+            let mut record = source.clone();
+            assert!(mask_record_text(&mut record, &values), "{source}");
+            assert_eq!(record, masked);
+            check_splits(&source, &values, &masked);
+        }
+    }
+}
+
+#[test]
+fn shell_quoted_json_does_not_change_similar_public_text() {
+    let values = ["Say \"café\"".to_owned(), "blue sky now".to_owned()];
+    let public = r#"blue\ sky now; result=\{\"key\":\ \"Say\ \\\"caf\\u00e8\\\"\"\}"#;
+    assert!(!mask_record_text(&mut public.to_string(), &values));
+    check_splits(public, &values, public);
+}

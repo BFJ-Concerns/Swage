@@ -21,11 +21,7 @@ pub(super) fn spellings(value: &str, mut add: impl FnMut(String)) {
     for (index, ch) in value.char_indices() {
         // Bash printf %q uses a backslash for shell metacharacters in
         // printable words. Tilde and comment expansion depend on position.
-        if " !\"$&'()*,;<>?[\\]^".contains(ch)
-            || matches!(ch, '{' | '|' | '}' | '`')
-            || (ch == '#' && index == 0)
-            || (ch == '~' && (index == 0 || after_assignment))
-        {
+        if word_escape(ch, after_assignment) || (index == 0 && matches!(ch, '#' | '~')) {
             word.push('\\');
         }
         word.push(ch);
@@ -127,4 +123,11 @@ fn control(out: &mut String, ch: char, bash: bool) {
 fn octal(out: &mut String, byte: u8) {
     use std::fmt::Write;
     write!(out, "\\{byte:03o}").expect("write to string");
+}
+
+/// Backslash quoting within a printable Bash word.
+pub(super) fn word_escape(ch: char, after_assignment: bool) -> bool {
+    " !\"$&'()*,;<>?[\\]^".contains(ch)
+        || matches!(ch, '{' | '|' | '}' | '`')
+        || (ch == '~' && after_assignment)
 }

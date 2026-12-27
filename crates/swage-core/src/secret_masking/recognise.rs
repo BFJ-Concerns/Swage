@@ -109,6 +109,7 @@ pub(super) fn unfinished_literal(text: &str, forms: &[Cow<'_, str>]) -> usize {
 pub(super) struct JsonLayer {
     pub text: String,
     pub incomplete: Option<usize>,
+    shell_quoted: bool,
     // Decoded end offset and cumulative bytes removed, one per escape.
     ends: Vec<(usize, usize)>,
 }
@@ -161,16 +162,60 @@ impl JsonLayer {
         Some(Self {
             text,
             incomplete,
+            shell_quoted: false,
             ends,
         })
     }
 
-    pub fn changed(&self) -> bool {
-        !self.ends.is_empty()
+    /// Bash %q can quote a JSON string before a command prints it.
+    /// Keep this interpretation separate from ordinary JSON decoding:
+    /// shell escapes for spaces and punctuation must come off together
+    /// with the extra backslashes around the inner JSON escapes.
+    pub fn decodings(self, input: &str) -> impl Iterator<Item = Self> {
+        let changed = !self.ends.is_empty();
+        changed
+            .then_some(self)
+            .into_iter()
+            .chain(Self::shell_quoted_json(input))
     }
 
-    pub fn source(&self, span: Range<usize>) -> Range<usize> {
-        self.offset(span.start)..self.offset(span.end)
+    fn shell_quoted_json(input: &str) -> Option<Self> {
+        // An inner JSON escape always has a doubled backslash. With
+        // only escaped quotes and backslashes, serde already does this.
+        if !input.contains(r"\\") {
+            return None;
+        }
+        let mut chars = input.char_indices().peekable();
+        let mut text = String::with_capacity(input.len());
+        let mut ends = Vec::new();
+        let mut shell_only = false;
+        while let Some((_, ch)) = chars.next() {
+            if ch == '\\'
+                && let Some((at, escaped)) = chars
+                    .next_if(|&(_, c)| super::shell::word_escape(c, text.ends_with(['=', ':'])))
+            {
+                shell_only |= !matches!(escaped, '\\' | '"');
+                text.push(escaped);
+                ends.push((text.len(), at + escaped.len_utf8() - text.len()));
+            } else {
+                text.push(ch);
+            }
+        }
+        shell_only.then_some(Self {
+            text,
+            incomplete: None,
+            shell_quoted: true,
+            ends,
+        })
+    }
+
+    pub fn source(&self, span: Range<usize>) -> Option<Range<usize>> {
+        // An unrelated escape elsewhere on the line is no reason to
+        // reinterpret public prose as a shell-quoted JSON value.
+        if self.shell_quoted && !self.text[span.clone()].contains('\\') {
+            return None;
+        }
+        Some(self.offset(span.start)..self.offset(span.end))
     }
 
     pub fn offset(&self, at: usize) -> usize {
