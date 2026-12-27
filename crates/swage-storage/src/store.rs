@@ -2052,6 +2052,10 @@ pub trait ScheduleStore: Send + Sync {
     /// other state is left alone.
     async fn complete_delivered_run(&self, id: Uuid) -> Result<(), StorageError>;
 
+    /// A topic definition this schedule used was deleted. A global
+    /// namesake cannot stand in for it.
+    async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
+
     /// The trouble whoever the schedule delivers to was last sent word of,
     /// while it lasts.
     async fn schedule_trouble_told(
@@ -2059,12 +2063,15 @@ pub trait ScheduleStore: Send + Sync {
         id: Uuid,
     ) -> Result<Option<ScheduleTrouble>, StorageError>;
 
-    /// Record that word of `trouble` was sent.
-    async fn record_schedule_trouble_told(
+    /// Associate a notice with its run before attempting delivery.
+    async fn begin_schedule_notice(
         &self,
-        id: Uuid,
+        run_id: Uuid,
         trouble: ScheduleTrouble,
     ) -> Result<(), StorageError>;
+
+    /// Count delivery or retry only for a notice whose trouble persists.
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError>;
 
     /// Record that `trouble` is over, so that word is sent if it begins
     /// again. Another trouble told since is left.
@@ -4488,13 +4495,19 @@ mod tests {
         async fn complete_delivered_run(&self, _: Uuid) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
         async fn schedule_trouble_told(
             &self,
             _: Uuid,
         ) -> Result<Option<ScheduleTrouble>, StorageError> {
             unimplemented!()
         }
-        async fn record_schedule_trouble_told(
+        async fn record_schedule_notice_sent(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn begin_schedule_notice(
             &self,
             _: Uuid,
             _: ScheduleTrouble,

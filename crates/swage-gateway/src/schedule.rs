@@ -338,7 +338,7 @@ pub(crate) async fn resolve_create_schedule(
     let parsed = ParsedSpec::parse(&request.spec)?;
     let session_policy = resolve_session_policy(state, request.session).await?;
     validate_session_policy(state, &session_policy).await?;
-    if let Some(agent_id) = missing_agent(state, &session_policy).await? {
+    if let Some((agent_id, _)) = missing_agent(state, None, &session_policy).await? {
         return Err(GatewayError::ValidationError(format!(
             "There is no agent “{agent_id}” in this topic, so the schedule was not made. Name one \
              that exists."
@@ -979,6 +979,7 @@ pub(crate) async fn send_run_again(
         format!("{} sent a schedule's output again", caller.author()),
     )
     .await;
+    let mut reached = false;
     let mut still_unsent = Vec::new();
     for (target, attempt) in unsent {
         let sent = deliver_to_targets(
@@ -991,13 +992,18 @@ pub(crate) async fn send_run_again(
                 }),
                 turn_id: attempt.turn_id,
             },
-            &[target],
+            std::slice::from_ref(&target),
             &attempt.content,
         )
         .await;
         if let Err(error) = sent {
             still_unsent.push(reason_words(&error));
+        } else if target != DeliveryTarget::LocalStorage {
+            reached = true;
         }
+    }
+    if reached || still_unsent.is_empty() {
+        state.storage.record_schedule_notice_sent(run_id).await?;
     }
     if still_unsent.is_empty() && only_its_delivery_failed(&run) {
         state.storage.complete_delivered_run(run_id).await?;
@@ -1045,8 +1051,9 @@ fn validate_schedule_agent(agent_id: &str) -> Result<(), GatewayError> {
 /// A session or a topic that is gone is another matter, refused for itself.
 async fn missing_agent(
     state: &AppState,
+    schedule_id: Option<Uuid>,
     policy: &SessionPolicy,
-) -> Result<Option<String>, GatewayError> {
+) -> Result<Option<(String, Option<Uuid>)>, GatewayError> {
     let (agent_id, topic_id) = match policy {
         SessionPolicy::Fresh { topic_id, agent_id } => (
             agent_id.clone(),
@@ -1065,15 +1072,26 @@ async fn missing_agent(
         topic_id,
     )
     .await?;
-    Ok(found.is_none().then_some(agent_id))
+    if found
+        .as_ref()
+        .is_some_and(|agent| agent.is_builtin || agent.definition.topic_id.is_some())
+    {
+        return Ok(None);
+    }
+    if let Some(id) = schedule_id
+        && state.storage.requires_topic_agent(id).await?
+    {
+        return Ok(Some((agent_id, Some(topic_id))));
+    }
+    Ok(found.is_none().then_some((agent_id, None)))
 }
 
 /// That a schedule's agent is gone, and what whoever reads it can do. `then`
 /// ends the first sentence, saying what came of it.
 fn agent_missing_words(agent_id: &str, then: &str) -> String {
     format!(
-        "The agent this schedule runs as, “{agent_id}”, has been deleted{then}. Make an agent \
-         with that id again, or delete this schedule and make one that runs as another agent."
+        "The agent this schedule runs as, “{agent_id}”, has been deleted{then}. Restore the agent \
+         where it was deleted, or delete this schedule and make one that runs as another agent."
     )
 }
 
@@ -1082,13 +1100,14 @@ fn agent_missing_words(agent_id: &str, then: &str) -> String {
 pub(crate) async fn schedules_without_agent(
     state: &AppState,
     agent_id: &str,
+    topic_id: Option<Uuid>,
 ) -> Result<Vec<Schedule>, GatewayError> {
     let mut left = Vec::new();
     for schedule in state.storage.list_schedules().await? {
         if schedule.status != ScheduleStatus::Completed
-            && missing_agent(state, &schedule.session_policy)
+            && missing_agent(state, Some(schedule.id), &schedule.session_policy)
                 .await?
-                .is_some_and(|missing| missing == agent_id)
+                .is_some_and(|(missing, scope)| missing == agent_id && scope == topic_id)
         {
             left.push(schedule);
         }
@@ -1215,7 +1234,9 @@ pub(crate) async fn validate_resolved_schedule(
 ) -> Result<(), GatewayError> {
     ParsedSpec::parse_stored(schedule.kind, &schedule.expression)?;
     validate_session_policy(state, &schedule.session_policy).await?;
-    if let Some(agent_id) = missing_agent(state, &schedule.session_policy).await? {
+    if let Some((agent_id, _)) =
+        missing_agent(state, Some(schedule.id), &schedule.session_policy).await?
+    {
         return Err(GatewayError::ValidationError(agent_missing_words(
             &agent_id, "",
         )));
@@ -2062,7 +2083,9 @@ async fn refuse_missing_agent(
     schedule: &Schedule,
     run_id: Uuid,
 ) -> Result<(), RunFailure> {
-    let Some(agent_id) = missing_agent(state, &schedule.session_policy).await? else {
+    let Some((agent_id, _)) =
+        missing_agent(state, Some(schedule.id), &schedule.session_policy).await?
+    else {
         state
             .storage
             .clear_schedule_trouble_told(schedule.id, ScheduleTrouble::AgentMissing)
@@ -2122,6 +2145,7 @@ async fn tell_of_trouble(
     if state.storage.schedule_trouble_told(schedule.id).await? == Some(trouble) {
         return Ok(false);
     }
+    state.storage.begin_schedule_notice(run_id, trouble).await?;
     let reached = match script::deliver(state, schedule, run_id, notice).await {
         Ok(()) => true,
         Err(error) => {
@@ -2135,10 +2159,7 @@ async fn tell_of_trouble(
         }
     };
     if reached {
-        state
-            .storage
-            .record_schedule_trouble_told(schedule.id, trouble)
-            .await?;
+        state.storage.record_schedule_notice_sent(run_id).await?;
     }
     Ok(true)
 }
@@ -3277,24 +3298,24 @@ async fn map_schedule(
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
     let agent_missing = schedule.status != ScheduleStatus::Completed
-        && missing_agent(state, &schedule.session_policy)
+        && missing_agent(state, Some(schedule.id), &schedule.session_policy)
             .await?
             .is_some();
     let undelivered = undelivered_run(state, &schedule).await?;
     let session = project_session_policy(state, schedule.session_policy).await?;
-    let last_script_run = match &schedule.script {
-        Some(current) => state
-            .storage
-            .latest_script_run(schedule.id)
-            .await?
-            .map(|run| ScriptRun {
-                script: as_the_schedule_holds_it(state, run.script, current),
-                output: excerpt(&run.output, SCRIPT_EXCERPT_CHARS),
-                errors: excerpt(&run.errors, SCRIPT_EXCERPT_CHARS),
-                ..run
-            }),
-        None => None,
-    };
+    let last_script_run = state
+        .storage
+        .latest_script_run(schedule.id)
+        .await?
+        .filter(|run| schedule.script.is_some() || run.result.is_none())
+        .map(|mut run| {
+            if let Some(current) = &schedule.script {
+                run.script = as_the_schedule_holds_it(state, run.script, current);
+            }
+            run.output = excerpt(&run.output, SCRIPT_EXCERPT_CHARS);
+            run.errors = excerpt(&run.errors, SCRIPT_EXCERPT_CHARS);
+            run
+        });
     Ok(wire::Schedule {
         id: schedule.id,
         message: schedule.message,

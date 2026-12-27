@@ -653,6 +653,7 @@ pub(crate) struct InMemoryDb {
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
     pub(crate) schedules: HashMap<Uuid, Schedule>,
     pub(crate) schedule_runs: HashMap<Uuid, ScheduleRun>,
+    schedule_notices: HashMap<Uuid, swage_storage::ScheduleTrouble>,
     pub(crate) schedule_troubles_told: HashMap<Uuid, swage_storage::ScheduleTrouble>,
     pub(crate) attachments: HashMap<Uuid, Attachment>,
     pub(crate) background_jobs: HashMap<Uuid, BackgroundJob>,
@@ -2303,6 +2304,11 @@ impl ScheduleStore for MockStorage {
         Ok(())
     }
 
+    async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+        // This store does not support deleting agent definitions.
+        Ok(false)
+    }
+
     async fn schedule_trouble_told(
         &self,
         id: Uuid,
@@ -2316,16 +2322,23 @@ impl ScheduleStore for MockStorage {
             .copied())
     }
 
-    async fn record_schedule_trouble_told(
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(&trouble) = db.schedule_notices.get(&run_id)
+            && let Some(run) = db.schedule_runs.get(&run_id)
+        {
+            let id = run.schedule_id;
+            db.schedule_troubles_told.insert(id, trouble);
+        }
+        Ok(())
+    }
+
+    async fn begin_schedule_notice(
         &self,
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
     ) -> Result<(), StorageError> {
-        self.db
-            .lock()
-            .await
-            .schedule_troubles_told
-            .insert(id, trouble);
+        self.db.lock().await.schedule_notices.insert(id, trouble);
         Ok(())
     }
 
@@ -2334,7 +2347,16 @@ impl ScheduleStore for MockStorage {
         id: Uuid,
         trouble: swage_storage::ScheduleTrouble,
     ) -> Result<(), StorageError> {
-        let told = &mut self.db.lock().await.schedule_troubles_told;
+        let mut db = self.db.lock().await;
+        let db = &mut *db;
+        db.schedule_notices.retain(|run_id, kind| {
+            *kind != trouble
+                || db
+                    .schedule_runs
+                    .get(run_id)
+                    .is_some_and(|run| run.schedule_id != id)
+        });
+        let told = &mut db.schedule_troubles_told;
         if told.get(&id) == Some(&trouble) {
             told.remove(&id);
         }

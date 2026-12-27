@@ -163,6 +163,8 @@ CREATE TABLE schedules (
     gate_observations TEXT,
     -- The script each run starts with, as JSON, and NULL where there is none.
     script_json    TEXT,
+    -- A deleted topic agent may not be replaced by a global namesake.
+    requires_topic_agent INTEGER NOT NULL DEFAULT 0 CHECK (requires_topic_agent IN (0, 1)),
     -- The trouble whoever this delivers to was last sent word of, 'script_failed'
     -- or 'agent_missing', and NULL once it is over or where none was sent.
     trouble_told   TEXT CHECK (trouble_told IN ('script_failed', 'agent_missing')),
@@ -190,6 +192,9 @@ CREATE TABLE schedule_runs (
     gate_model     TEXT,
     gate_verdict   TEXT,
     gate_reasoning TEXT,
+    -- Which unresolved problem this run tried to report. Cleared when
+    -- it ends, so retrying an old notice cannot silence a new incident.
+    active_notice  TEXT CHECK (active_notice IN ('script_failed', 'agent_missing')),
     -- The script as this run ran it and what came of it, as JSON.
     script_json    TEXT,
     output_text    TEXT,

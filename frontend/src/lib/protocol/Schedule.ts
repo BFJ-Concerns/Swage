@@ -25,8 +25,8 @@ creator: ScheduleCreator, routing: DeliveryRoutingRequest, gate?: GateConfig | n
 gate_warnings?: Array<GateWarning>, script?: ScheduleScript | null,
 /**
  * The latest run of this schedule's script: when it ran, whether it
- * failed, and the opening of what it wrote. The run itself keeps the
- * whole.
+ * failed, and the opening of what it wrote. A running script stays visible
+ * even after removal. The run keeps the whole output.
  */
 last_script_run?: ScriptRun | null,
 /**
@@ -35,6 +35,6 @@ last_script_run?: ScriptRun | null,
  */
 agent_missing?: boolean,
 /**
- * Set while what the latest run sent has not reached every destination.
+ * Failed deliveries to current destinations on the latest run that tried to send.
  */
 undelivered?: UndeliveredRun | null, next_run_at?: string | null, last_run_at?: string | null, created_at: string, updated_at: string, };

@@ -44,6 +44,7 @@ pub(crate) struct MockProvider {
     /// When set, plain completions (the summarising calls compaction and
     /// succession make) fail; streaming turns are unaffected.
     completion_fails: bool,
+    completion_text: String,
 }
 
 impl MockProvider {
@@ -51,14 +52,20 @@ impl MockProvider {
         Self {
             chunks: std::sync::Mutex::new(chunks),
             completion_fails: false,
+            completion_text: "Compacted history".into(),
         }
     }
 
     pub(crate) fn with_failing_completions(chunks: Vec<StreamChunk>) -> Self {
         Self {
-            chunks: std::sync::Mutex::new(chunks),
             completion_fails: true,
+            ..Self::new(chunks)
         }
+    }
+
+    pub(crate) fn with_completion_text(mut self, text: &str) -> Self {
+        text.clone_into(&mut self.completion_text);
+        self
     }
 }
 
@@ -79,7 +86,7 @@ impl LlmProvider for MockProvider {
             });
         }
         Ok(CompletionResponse {
-            content: "Compacted history".to_string(),
+            content: self.completion_text.clone(),
             input_tokens: 1,
             output_tokens: 1,
             usage_reported: true,

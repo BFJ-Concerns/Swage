@@ -234,10 +234,27 @@ impl AgentDefinitionStore for SqliteStorage {
     ) -> Result<bool, StorageError> {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
-            let affected = conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let affected = tx.execute(
                 "DELETE FROM agent_definitions WHERE id = ?1 AND topic_id IS ?2",
                 params![agent_id, topic_id.map(|id| id.to_string())],
             )?;
+            // Ordinary lookup falls back to a global definition. Existing
+            // schedules must wait for their topic agent to be restored,
+            // even if the global namesake is created after this deletion.
+            if affected > 0
+                && let Some(topic) = topic_id
+            {
+                tx.execute(
+                    "UPDATE schedules SET requires_topic_agent = 1
+                     WHERE (agent_id = ?1 AND topic_id = ?2)
+                        OR session_id IN (
+                            SELECT id FROM sessions WHERE agent_id = ?1 AND topic_id = ?2
+                        )",
+                    params![agent_id, topic.to_string()],
+                )?;
+            }
+            tx.commit()?;
             Ok(affected > 0)
         })
         .await

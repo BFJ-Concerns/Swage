@@ -190,7 +190,7 @@ pub enum ScheduleScriptUpdate {
 pub enum ScriptResult {
     /// It said there was nothing to do, so no agent was woken.
     NothingToDo,
-    /// It ended well and left the rest to the agent.
+    /// It finished successfully. A subsequent check can still skip the agent turn.
     WakeAgent,
     /// It ended well and was the whole job.
     Done,
@@ -469,15 +469,15 @@ pub struct Schedule {
     pub gate_warnings: Vec<GateWarning>,
     pub script: Option<ScheduleScript>,
     /// The latest run of this schedule's script: when it ran, whether it
-    /// failed, and the opening of what it wrote. The run itself keeps the
-    /// whole.
+    /// failed, and the opening of what it wrote. A running script stays visible
+    /// even after removal. The run keeps the whole output.
     pub last_script_run: Option<ScriptRun>,
     /// Whether the agent this schedule runs as no longer exists, so that no
     /// run of it can start. Never set on a schedule that has finished.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub agent_missing: bool,
-    /// Set while what the latest run sent has not reached every destination.
+    /// Failed deliveries to current destinations on the latest run that tried to send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undelivered: Option<UndeliveredRun>,
     pub next_run_at: Option<DateTime<Utc>>,

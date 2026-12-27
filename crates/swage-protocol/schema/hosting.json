@@ -3427,7 +3427,7 @@
               "type": "null"
             }
           ],
-          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. The run itself keeps the\nwhole."
+          "description": "The latest run of this schedule's script: when it ran, whether it\nfailed, and the opening of what it wrote. A running script stays visible\neven after removal. The run keeps the whole output."
         },
         "message": {
           "type": "string"
@@ -3470,7 +3470,7 @@
               "type": "null"
             }
           ],
-          "description": "Set while what the latest run sent has not reached every destination."
+          "description": "Failed deliveries to current destinations on the latest run that tried to send."
         },
         "updated_at": {
           "format": "date-time",
@@ -3787,7 +3787,7 @@
         },
         {
           "const": "wake_agent",
-          "description": "It ended well and left the rest to the agent.",
+          "description": "It finished successfully. A subsequent check can still skip the agent turn.",
           "type": "string"
         },
         {

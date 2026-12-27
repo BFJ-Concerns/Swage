@@ -265,8 +265,9 @@ pub(super) async fn run_script(
         ScriptResult::WakeAgent => ScriptOutcome::Wake {
             output: read_wake_line(&record.output).1.to_owned(),
         },
+        // Only the false signal suppresses delivery, handled above.
         ScriptResult::Done => ScriptOutcome::Done {
-            output: read_wake_line(&record.output).1.to_owned(),
+            output: record.output,
         },
         ScriptResult::Failed => {
             let told = super::tell_of_trouble(
@@ -480,7 +481,7 @@ async fn record_ending(
     let took = record.ended_at.map(|ended| ended - record.started_at);
     let summary = match record.result {
         Some(ScriptResult::NothingToDo) => "schedule script found nothing to do",
-        Some(ScriptResult::WakeAgent) => "schedule script left the work to the agent",
+        Some(ScriptResult::WakeAgent) => "schedule script finished successfully",
         Some(ScriptResult::Done) => "schedule script did the whole job",
         Some(ScriptResult::Stopped) => "schedule script was stopped",
         Some(ScriptResult::Failed) | None => "schedule script failed",

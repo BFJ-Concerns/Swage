@@ -723,6 +723,19 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
+    async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT requires_topic_agent FROM schedules WHERE id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+        })
+        .await
+    }
+
     async fn schedule_trouble_told(
         &self,
         id: Uuid,
@@ -741,14 +754,27 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
-    async fn record_schedule_trouble_told(
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE schedules SET trouble_told = r.active_notice
+                 FROM schedule_runs AS r
+                 WHERE r.id = ?1 AND r.schedule_id = schedules.id AND r.active_notice IS NOT NULL",
+                params![run_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn begin_schedule_notice(
         &self,
         id: Uuid,
         trouble: ScheduleTrouble,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE schedules SET trouble_told = ?2 WHERE id = ?1",
+                "UPDATE schedule_runs SET active_notice = ?2 WHERE id = ?1",
                 params![id.to_string(), trouble.to_string()],
             )?;
             Ok(())
@@ -762,11 +788,18 @@ impl ScheduleStore for SqliteStorage {
         trouble: ScheduleTrouble,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            let args = params![id.to_string(), trouble.to_string()];
+            tx.execute(
                 "UPDATE schedules SET trouble_told = NULL WHERE id = ?1 AND trouble_told = ?2",
-                params![id.to_string(), trouble.to_string()],
+                args,
             )?;
-            Ok(())
+            tx.execute(
+                "UPDATE schedule_runs SET active_notice = NULL
+                 WHERE schedule_id = ?1 AND active_notice = ?2",
+                args,
+            )?;
+            tx.commit()
         })
         .await
     }
@@ -1131,10 +1164,19 @@ mod tests {
             .id;
         assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
 
-        storage
-            .record_schedule_trouble_told(id, ScriptFailed)
+        let run = storage
+            .create_schedule_run(NewScheduleRun::pending(
+                id,
+                ScheduleRunTrigger::Manual,
+                None,
+            ))
             .await
             .unwrap();
+        storage
+            .begin_schedule_notice(run.id, ScriptFailed)
+            .await
+            .unwrap();
+        storage.record_schedule_notice_sent(run.id).await.unwrap();
         storage
             .clear_schedule_trouble_told(id, AgentMissing)
             .await
@@ -1147,6 +1189,7 @@ mod tests {
             .clear_schedule_trouble_told(id, ScriptFailed)
             .await
             .unwrap();
+        storage.record_schedule_notice_sent(run.id).await.unwrap();
         assert_eq!(storage.schedule_trouble_told(id).await.unwrap(), None);
     }
 

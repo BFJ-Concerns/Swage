@@ -382,7 +382,8 @@ pub async fn delete_agent_definition(
         .broadcast
         .send(swage_protocol::client::websocket::ServerEvent::AgentDefinitionsChanged);
     recorded?;
-    let schedules_without_agent = crate::schedule::schedules_without_agent(state, agent_id).await?;
+    let schedules_without_agent =
+        crate::schedule::schedules_without_agent(state, agent_id, topic_id).await?;
 
     Ok(AgentDefinitionChange {
         agent_id: agent_id.to_owned(),
