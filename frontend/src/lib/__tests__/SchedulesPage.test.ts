@@ -1017,6 +1017,30 @@ describe("SchedulesPage", () => {
     });
   });
 
+  it("sends to a second web address once one is added", async () => {
+    const first = { kind: "webhook", url: "https://hooks.example/one" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first], store_local_output: false };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.activeElement).toBe(fieldLabelled("Web address 2"));
+    // The empty field is the one to fill, however often it is asked for.
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Web address 3");
+    setFieldValue(fieldLabelled("Web address 2"), "https://hooks.example/two");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
+      routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
+    });
+  });
+
   it.each(["add", "remove", "replace"])("keeps concurrent destination changes on save (%s)", async (change) => {
     const old = { kind: "webhook", url: "https://hooks.example/old" } as const;
     const other = { kind: "webhook", url: "https://hooks.example/other" } as const;
@@ -1184,7 +1208,7 @@ describe("SchedulesPage", () => {
     }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
       { ...RUN, id: "gap", state: "failed", deliveries: [
-        { target: removed, status: "missing_receipt", at: RUN.created_at }, failed,
+        { target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
       ] },
       { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
         { target: removed, status: "sent", at: RUN.created_at }, failed,
@@ -1201,7 +1225,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("Web address 2 refused the message.");
     expect(run.textContent).toContain("Sent to hooks.example (web address 1)");
     expect(run.textContent).not.toContain("Send again will still send here");
-    expect(gap.textContent).toContain("hooks.example (web address 1) accepted the message");
+    expect(gap.textContent).toContain("May have reached hooks.example (web address 1): it did not answer in time.");
     for (const row of [run, gap]) {
       expect(row.textContent).toContain("Removed from this schedule.");
       expect(row.textContent).toContain("Could not be sent to hooks.example (web address 2)");
