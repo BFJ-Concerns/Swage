@@ -437,6 +437,8 @@ pub enum TurnChangeMaker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnChangePart {
+    /// A message the turn was started with.
+    Message,
     /// The context the turn was assembled from.
     Context,
     /// What was asked of the model summarising earlier messages.

@@ -253,6 +253,7 @@
   });
 
   const changedParts: Record<TurnChangePart, string> = {
+    message: "an incoming message",
     context: "the context",
     summary_request: "what the summary was written from",
     summary: "the summary",

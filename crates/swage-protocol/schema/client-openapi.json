@@ -15994,6 +15994,11 @@
             "type": "string"
           },
           {
+            "const": "message",
+            "description": "A message the turn was started with.",
+            "type": "string"
+          },
+          {
             "const": "context",
             "description": "The context the turn was assembled from.",
             "type": "string"

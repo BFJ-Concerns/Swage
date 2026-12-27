@@ -92,6 +92,14 @@ async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
                     "to": { "name": "shell", "arguments": { "command": "ls -a", "cwd": "/" } },
                 }),
             ),
+            event(
+                InboundRewrite::EVENT_KIND,
+                "tidier",
+                json!({
+                    "turn_id": turn_id, "location": "hooks.message_inbound.tidy",
+                    "from": " hi", "to": "hi",
+                }),
+            ),
             step("after", "plugin house", turn_id, tidied.clone()),
             step("after", "plugin house-two", turn_id, tidied.clone()),
             // Handed back as it was, and another turn's.
@@ -119,6 +127,9 @@ async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
     let variant = TurnChangeMaker::Location {
         location: "slot.tidy".into(),
     };
+    let tidy = TurnChangeMaker::Location {
+        location: "hooks.message_inbound.tidy".into(),
+    };
     let (raw, clean) = (json!({ "content": "raw" }), json!({ "content": "tidied" }));
     assert_eq!(
         shown,
@@ -129,11 +140,62 @@ async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
                 &json!({ "arguments": { "command": "ls" } }),
                 &json!({ "arguments": { "command": "ls -a" } }),
             ),
+            (&tidy, Part::Message, &json!(" hi"), &json!("hi")),
             (&house, Part::ToolResult, &raw, &clean),
             (&variant, Part::ToolResult, &raw, &clean),
         ]
     );
-    assert!(changes.iter().all(|c| c.call_id.as_deref() == Some("c1")));
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.changed == Part::Message || c.call_id.as_deref() == Some("c1"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_around_the_curator_changes_its_message_and_its_reply() {
+    let turn_id = Uuid::new_v4();
+    let step = |position: &str, input: Value, result: Value| {
+        event(
+            "turn_graph_step",
+            "frame",
+            json!({
+                "turn_id": turn_id, "site": "curator", "outcome": "completed",
+                "step": {
+                    "id": "frame", "slot": "curator", "position": position,
+                    "filler": { "kind": "plugin", "name": "house" },
+                },
+                "implementation": "plugin house", "input": input, "result": result,
+            }),
+        )
+    };
+    let changes = changes_of(
+        turn_id,
+        vec![
+            step(
+                "before",
+                json!({ "brief": "Read." }),
+                json!({ "brief": "Read closely." }),
+            ),
+            step(
+                "after",
+                json!({ "reply": "Done." }),
+                json!({ "reply": "Done, signed." }),
+            ),
+        ],
+    )
+    .await;
+    let shown: Vec<_> = changes
+        .iter()
+        .map(|change| (change.changed, &change.after))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (Part::Message, &json!({ "brief": "Read closely." })),
+            (Part::Reply, &json!({ "reply": "Done, signed." })),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

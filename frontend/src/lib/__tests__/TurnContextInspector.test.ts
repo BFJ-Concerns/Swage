@@ -602,6 +602,7 @@ it("names the plugin behind the context, each added step and each change, with t
     },
     running: false, isolation: null,
     changes: [
+      { by: { kind: "plugin", name: "tidier" }, changed: "message", before: " hello ", after: "hello" },
       {
         by: { kind: "plugin", name: "guard" }, changed: "tool_call", step: "guard_calls", call_id: "c1", tool: "shell",
         before: { arguments: { command: "ls" } }, after: { arguments: { command: "ls -a" } },
@@ -615,7 +616,9 @@ it("names the plugin behind the context, each added step and each change, with t
   expect(document.querySelector(".summary")?.textContent).toContain("Composed by plugin house-note");
   expect(document.querySelector(".turn-graph")?.textContent).toMatch(
     /step guard_calls, before tool_dispatch: plugin guard, placed by plugin guard/);
-  const [call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  const [message, call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  expect(message.textContent).toContain("Plugin tidier changed an incoming message");
+  expect([...message.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual([" hello ", "hello"]);
   expect(call.textContent).toContain("Plugin guard changed the call to shell · step guard_calls");
   expect([...call.querySelectorAll("pre")].map((shown) => JSON.parse(shown.textContent!))).toEqual([
     { arguments: { command: "ls" } }, { arguments: { command: "ls -a" } },

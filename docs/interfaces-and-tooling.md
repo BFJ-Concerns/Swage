@@ -511,9 +511,10 @@ it are listed there too, each with why (see [Tools a definition names but does
 not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
 Around them, these sections appear when there is something to show:
 
-- **Changed by plugins** — each change a plugin or saved workflow made to the
-  context, a request, a reply, a tool call or its result, in the order they
-  were made, with who made it and the parts that differ before and after.
+- **Changed by plugins** — each change a plugin or saved workflow made to an
+  incoming message, the context, a request, a reply, a tool call or its result,
+  in the order they were made, with who made it and the parts that differ
+  before and after.
   Where variants can stand in for one another, the location is named in place
   of the plugin, and the audit trail says which served. A string longer than
   16,000 characters is cut here and kept whole in the audit trail.
@@ -4345,7 +4346,9 @@ still runs.
 A hook's handler receives the event and answers with what to do:
 `{ action: "continue" }` (or nothing), `{ action: "veto", reason }`, or
 `{ action: "rewrite", event }`, where `event` has the shape the handler
-received. At `message_inbound` that is `{ content }`, the message's text; at
+received. At `message_inbound` that is `{ content }`, the message's text, and
+a rewrite is recorded as an `inbound_message_rewritten` audit event under the
+plugin, with the text before and after; at
 `tool_call` it is `{ name, arguments }`, the call with every registered
 secret value masked, and each part of a rewritten event left as it was
 handed over goes on to the tool as the model wrote it. An answer of another

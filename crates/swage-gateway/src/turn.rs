@@ -1421,6 +1421,7 @@ async fn coordinate_turn(
     let mut admitted = Vec::with_capacity(awaiting_admission.len());
     let mut refused = Vec::new();
     let mut modified_by_hooks = Vec::new();
+    let mut plugin_rewrites = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
         let schedule_run = accounts
@@ -1448,6 +1449,7 @@ async fn coordinate_turn(
                     );
                 }
                 modified_by_hooks.extend(result.modified_by_hooks);
+                plugin_rewrites.extend(result.plugin_rewrites);
                 admitted.push((message.id, result.canonical_content));
             }
             Err(refusal) => refused.push((message, refusal)),
@@ -1479,6 +1481,7 @@ async fn coordinate_turn(
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 modified_by_hooks,
+                plugin_rewrites,
             },
             admitted,
         )),
@@ -1572,6 +1575,16 @@ async fn coordinate_turn(
     } else {
         None
     };
+    if !before_inbound.plugin_rewrites.is_empty() {
+        let rewrites = before_inbound
+            .plugin_rewrites
+            .iter()
+            .cloned()
+            .map(|rewrite| rewrite.into_audit_event(session_id, prepared_turn_id))
+            .collect();
+        inbound_hooks::admission_write(&cancel_token, state.storage.create_audit_events(rewrites))
+            .await?;
+    }
     if retry_of.is_some() || !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
             submitted_inputs

@@ -1415,12 +1415,44 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
     })
 }
 
-/// What the `message_inbound` hooks left: the content, and the plugins
-/// whose rewrite changed it, in order.
+/// What the `message_inbound` hooks left: the content, and each rewrite
+/// that changed it, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundOutcome {
     pub content: String,
-    pub rewritten_by: Vec<String>,
+    pub rewrites: Vec<InboundRewrite>,
+}
+
+/// One `message_inbound` hook's change to a message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboundRewrite {
+    pub plugin: String,
+    /// Where the hook is attached: [`PluginSlot::hook_label`].
+    pub location: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl InboundRewrite {
+    pub const EVENT_KIND: &str = "inbound_message_rewritten";
+
+    /// The rewrite in the audit trail, under the plugin whose hook made it.
+    pub fn into_audit_event(self, session_id: Uuid, turn_id: Uuid) -> NewAuditEvent {
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: Some(session_id),
+            entity_kind: "plugin".to_owned(),
+            event_kind: Self::EVENT_KIND.to_owned(),
+            summary: format!("Plugin {} rewrote an incoming message", self.plugin),
+            metadata: json!({
+                "turn_id": turn_id,
+                "location": self.location,
+                "from": self.from,
+                "to": self.to,
+            }),
+            entity_id: self.plugin,
+        }
+    }
 }
 
 /// The plugin hooks attached at `message_inbound` over the raw content, in
@@ -1431,7 +1463,7 @@ pub async fn inbound_hooks(
     content: String,
 ) -> Result<InboundOutcome, String> {
     let mut content = content;
-    let mut rewritten_by = Vec::new();
+    let mut rewrites = Vec::new();
     for (mode, slot) in hooks {
         match slot
             .hook("message_inbound", *mode, json!({ "content": content }))
@@ -1442,8 +1474,13 @@ pub async fn inbound_hooks(
                 if let Some(rewritten) = event.get("content").and_then(Value::as_str)
                     && rewritten != content
                 {
-                    content = rewritten.to_owned();
-                    rewritten_by.push(slot.plugin.clone());
+                    let from = std::mem::replace(&mut content, rewritten.to_owned());
+                    rewrites.push(InboundRewrite {
+                        plugin: slot.plugin.clone(),
+                        location: slot.hook_label("message_inbound").to_owned(),
+                        from,
+                        to: content.clone(),
+                    });
                 }
             }
             HookAction::Veto(reason) => {
@@ -1455,10 +1492,7 @@ pub async fn inbound_hooks(
             }
         }
     }
-    Ok(InboundOutcome {
-        content,
-        rewritten_by,
-    })
+    Ok(InboundOutcome { content, rewrites })
 }
 
 /// The plugin hooks at an observe-only point (`turn_start`, `turn_end`):
@@ -2997,15 +3031,20 @@ mod tests {
         .expect("continues");
         assert_eq!(outcome.content, "hello");
         assert_eq!(
-            outcome.rewritten_by,
-            vec!["tidier".to_owned()],
+            outcome.rewrites,
+            [InboundRewrite {
+                plugin: "tidier".into(),
+                location: "message_inbound".into(),
+                from: "  hello  ".into(),
+                to: "hello".into(),
+            }],
             "the observer could not rewrite and the failed handler did not"
         );
         let unchanged = inbound_hooks(&[(HookMode::Rewrite, tidier)], "hello".into())
             .await
             .expect("continues");
         assert!(
-            unchanged.rewritten_by.is_empty(),
+            unchanged.rewrites.is_empty(),
             "a rewrite to the same content is no rewrite"
         );
     }

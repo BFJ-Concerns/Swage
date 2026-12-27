@@ -564,7 +564,9 @@ The inspector panel displays:
 | Warnings | `warnings` is non-empty | Each warning string |
 
 `changes` is read from the audit trail each time (`turn::changes`): completed
-`turn_graph_step` events at added steps, `tool_call_rewritten`,
+`turn_graph_step` events at added steps, `inbound_message_rewritten` (one for
+each hook that changed a message: `turn_id`, `location`, and the text `from`
+and `to`), `tool_call_rewritten`,
 `provider_call_rewritten` (its `change`) and `provider_call_reply_rewritten`,
 found by `metadata.turn_id` (`AuditEventFilter::turn_id`). One wrapper's
 rewrites of one streamed reply are one change. `by` is a `plugin`, a

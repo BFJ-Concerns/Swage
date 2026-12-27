@@ -9,12 +9,16 @@
 
 use tokio_util::sync::CancellationToken;
 
+use crate::plugin::slot::InboundRewrite;
+
 use super::{Arc, GatewayError, HookEvent, HookOutcome, HookRegistry};
 
 #[derive(Debug, Clone)]
 pub(crate) struct BeforeInboundDispatchResult {
     pub canonical_content: String,
     pub modified_by_hooks: Vec<String>,
+    /// What each plugin's hook changed, in order.
+    pub plugin_rewrites: Vec<InboundRewrite>,
 }
 
 fn map_hook_block(reason: String) -> GatewayError {
@@ -31,6 +35,7 @@ pub(crate) async fn dispatch_before_inbound(
         return Ok(BeforeInboundDispatchResult {
             canonical_content: raw_content.to_string(),
             modified_by_hooks: Vec::new(),
+            plugin_rewrites: Vec::new(),
         });
     };
 
@@ -44,15 +49,18 @@ pub(crate) async fn dispatch_before_inbound(
         HookOutcome::Continue => Ok(BeforeInboundDispatchResult {
             canonical_content: raw_content.to_string(),
             modified_by_hooks: traced.modified_by_hooks,
+            plugin_rewrites: Vec::new(),
         }),
         HookOutcome::ContinueModified(modified) => match *modified {
             HookEvent::BeforeInbound { content } => Ok(BeforeInboundDispatchResult {
                 canonical_content: content,
                 modified_by_hooks: traced.modified_by_hooks,
+                plugin_rewrites: Vec::new(),
             }),
             _ => Ok(BeforeInboundDispatchResult {
                 canonical_content: raw_content.to_string(),
                 modified_by_hooks: traced.modified_by_hooks,
+                plugin_rewrites: Vec::new(),
             }),
         },
         HookOutcome::Block(reason) => Err(map_hook_block(reason)),
@@ -102,7 +110,13 @@ pub(crate) async fn pass_inbound_hooks(
             )))
         })?;
         result.canonical_content = outcome.content;
-        result.modified_by_hooks.extend(outcome.rewritten_by);
+        result.modified_by_hooks.extend(
+            outcome
+                .rewrites
+                .iter()
+                .map(|rewrite| rewrite.plugin.clone()),
+        );
+        result.plugin_rewrites = outcome.rewrites;
     }
     if stop.is_cancelled() {
         return Err(InboundRefusal::Refused(admission_cancelled()));
@@ -163,3 +177,5 @@ pub(crate) async fn admit_queued_message(
 
 #[cfg(test)]
 mod refusal_tests;
+#[cfg(test)]
+mod rewrite_tests;

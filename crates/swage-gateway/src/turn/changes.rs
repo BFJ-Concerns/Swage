@@ -15,6 +15,7 @@ use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
 
 use crate::plugin::provider_wrapper::{REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT};
+use crate::plugin::slot::InboundRewrite;
 use crate::state::AppState;
 
 /// The most of one string a change shows. The audit trail keeps it whole.
@@ -29,6 +30,7 @@ pub(crate) async fn turn_changes(
 ) -> Result<Vec<TurnChange>, GatewayError> {
     let mut events = Vec::new();
     for kind in [
+        InboundRewrite::EVENT_KIND,
         "turn_graph_step",
         "tool_call_rewritten",
         REWRITTEN_EVENT,
@@ -73,7 +75,12 @@ pub(crate) async fn turn_changes(
             .and_then(|attempt| rounds.get(attempt).copied());
         match event.event_kind.as_str() {
             "turn_graph_step" => changes.extend(step_change(event)),
-            "tool_call_rewritten" => changes.extend(hook_change(event)),
+            InboundRewrite::EVENT_KIND => {
+                changes.extend(hook_change(event, "message_inbound", Part::Message));
+            }
+            "tool_call_rewritten" => {
+                changes.extend(hook_change(event, "tool_call", Part::ToolCall));
+            }
             REWRITTEN_EVENT => changes.extend(request_change(event, round)),
             // A streamed reply is recorded as it is passed on, piece by
             // piece: its pieces are one change.
@@ -131,6 +138,9 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         ("model_call", false) => Part::Reply,
         ("tool_dispatch", true) => Part::ToolCall,
         ("tool_dispatch", false) => Part::ToolResult,
+        // The curator's brief is the message its turn starts with.
+        ("curator", true) => Part::Message,
+        ("curator", false) => Part::Reply,
         (_, true) => Part::SummaryRequest,
         (_, false) => Part::Summary,
     };
@@ -161,11 +171,12 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
     })
 }
 
-fn hook_change(event: &AuditEvent) -> Option<TurnChange> {
+/// What a hook at `point` changed in the `changed` part it was handed.
+fn hook_change(event: &AuditEvent, point: &str, changed: Part) -> Option<TurnChange> {
     let metadata = &event.metadata;
     let (before, after) = what_changed(&metadata["from"], &metadata["to"])?;
     let by = match metadata["location"].as_str() {
-        Some(location) if location != "tool_call" => TurnChangeMaker::Location {
+        Some(location) if location != point => TurnChangeMaker::Location {
             location: location.to_owned(),
         },
         _ => TurnChangeMaker::Plugin {
@@ -174,7 +185,7 @@ fn hook_change(event: &AuditEvent) -> Option<TurnChange> {
     };
     Some(TurnChange {
         by,
-        changed: Part::ToolCall,
+        changed,
         step: None,
         round: None,
         call_id: metadata["call_id"].as_str().map(str::to_owned),
