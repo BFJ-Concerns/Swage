@@ -2785,6 +2785,62 @@
         ],
         "type": "object"
       },
+      "ConversationMatch": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "excerpt": {
+            "type": "string"
+          },
+          "message_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "session_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "speaker": {
+            "$ref": "#/components/schemas/MessageOrigin"
+          },
+          "thread_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "archived",
+          "thread_id",
+          "message_id",
+          "timestamp",
+          "speaker",
+          "agent_id",
+          "excerpt"
+        ],
+        "type": "object"
+      },
       "ConversationModelCatalogue": {
         "description": "The model choices and default available to a conversation in this scope.",
         "properties": {
@@ -2898,6 +2954,43 @@
           "permission_preset",
           "created_at",
           "last_activity"
+        ],
+        "type": "object"
+      },
+      "ConversationSearchQuery": {
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "ConversationSearchResponse": {
+        "properties": {
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/ConversationMatch"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "matches"
         ],
         "type": "object"
       },
@@ -15206,6 +15299,18 @@
         ],
         "type": "string"
       },
+      "ThreadQuery": {
+        "properties": {
+          "around_message_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TokenCount": {
         "description": "An independently reported token count within one provider call.",
         "enum": [
@@ -21072,6 +21177,45 @@
         "summary": "Create a conversation without a topic: a general assistant in the general scope."
       }
     },
+    "/api/conversations/search": {
+      "get": {
+        "operationId": "search_conversations",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "text",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationSearchResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Find `query.text` (required, literal, case-insensitive) in messages from people and agents and in tool results across all topics and general conversations, including archived conversations and branches. Each match shows a masked excerpt, conversation, time and speaker. Open a match with `get_thread`. For the next page, pass `next_cursor` as `query.cursor`."
+      }
+    },
     "/api/conversations/{id}": {
       "delete": {
         "operationId": "delete_conversation",
@@ -24061,6 +24205,15 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "around_message_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -24078,7 +24231,7 @@
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read one thread with its messages and, for a branch, its lineage."
+        "summary": "Read the whole thread and its branch lineage with `thread_id` as `path.id`. To read just a search match and nearby messages, also pass its `message_id` as `query.around_message_id`."
       }
     },
     "/api/threads/{id}/abandon": {
