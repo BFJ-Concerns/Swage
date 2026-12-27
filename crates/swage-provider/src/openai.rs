@@ -515,7 +515,7 @@ struct ChatCompletionsResponse {
     provider: Option<String>,
 }
 
-fn upstream_name<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn upstream_name<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(deserializer)? {
@@ -735,6 +735,8 @@ impl Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    #[serde(default, deserialize_with = "upstream_name")]
+    provider: Option<String>,
     /// Absent from an error frame, which carries `error` alone.
     #[serde(default)]
     choices: Vec<StreamingChoice>,
@@ -1479,7 +1481,11 @@ impl OpenAiProvider {
         if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
             return error_frame_chunks(error, chunk.usage.as_ref());
         }
-        let mut chunks = Vec::new();
+        let mut chunks: Vec<_> = chunk
+            .provider
+            .map(StreamChunk::Upstream)
+            .into_iter()
+            .collect();
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
             if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
@@ -1529,6 +1535,11 @@ impl OpenAiProvider {
         // final chunk from OpenAI when stream_options.include_usage is set), or
         // alongside the terminal choice.
         let usage = chunk.usage.as_ref().map(stream_usage);
+        let mut chunks: Vec<_> = chunk
+            .provider
+            .map(StreamChunk::Upstream)
+            .into_iter()
+            .collect();
 
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
@@ -1542,7 +1553,7 @@ impl OpenAiProvider {
                 });
             *refused |= refusal.is_some();
 
-            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
+            chunks.extend(Self::parse_reply_delta(&choice.delta, inline));
             if refusal.is_some() {
                 // A refusal's words follow any held reply text or reasoning.
                 chunks.extend(reply_pieces(inline.finish()));
@@ -1594,11 +1605,8 @@ impl OpenAiProvider {
 
         // Usage information (sent in some streaming responses, often with
         // empty choices array).
-        if let Some(usage) = usage {
-            return vec![usage];
-        }
-
-        Vec::new()
+        chunks.extend(usage);
+        chunks
     }
 
     /// One delta's reasoning and reply text, the text read through

@@ -220,6 +220,8 @@ enum ResponseContentPart {
 /// whole parse.
 #[derive(Deserialize, Debug)]
 struct ResponsesResponse {
+    #[serde(default, deserialize_with = "crate::openai::upstream_name")]
+    provider: Option<String>,
     model: Option<String>,
     #[serde(default)]
     status: Option<String>,
@@ -1005,7 +1007,7 @@ impl LlmProvider for ResponsesProvider {
             provider_stop_reason: None,
             cost: None,
             model: response.model,
-            upstream: None,
+            upstream: response.provider,
         })
     }
 
@@ -1049,7 +1051,7 @@ impl LlmProvider for ResponsesProvider {
             content: output.text,
             tool_calls: output.calls,
             model: response.model,
-            upstream: None,
+            upstream: response.provider,
         })
     }
 
@@ -1148,7 +1150,7 @@ async fn forward_responses_stream(
                 event
             }
         };
-        if witness.observe(&event) {
+        if witness.observe(&event, &tx) {
             let snapshot = witness.snapshot();
             if snapshot != latest {
                 latest = snapshot;
@@ -1243,7 +1245,11 @@ impl ResponsesStreamWitness {
         })
     }
 
-    fn observe(&mut self, event: &SseEvent) -> bool {
+    fn observe(
+        &mut self,
+        event: &SseEvent,
+        tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    ) -> bool {
         let Some(kind) = event.event_type.as_deref() else {
             return false;
         };
@@ -1251,6 +1257,17 @@ impl ResponsesStreamWitness {
         let Ok(payload) = serde_json::from_str::<Value>(&event.data) else {
             return true;
         };
+        for name in [
+            payload.get("provider"),
+            payload.pointer("/response/provider"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        {
+            let _ = tx.send(StreamChunk::Upstream(name.to_owned()));
+        }
         let item_type = |item: &Value| {
             item.get("type")
                 .and_then(Value::as_str)

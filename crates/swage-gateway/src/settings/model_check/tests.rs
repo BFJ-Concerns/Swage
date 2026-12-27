@@ -36,6 +36,7 @@ struct Endpoint {
     tools: Tools,
     /// The upstream providers it names in its replies, by turns.
     upstreams: Vec<&'static str>,
+    stream_provider: Option<&'static str>,
     /// The status it answers everything with, where it only fails.
     fails: Option<u16>,
 }
@@ -69,6 +70,7 @@ const CARRIES: Endpoint = Endpoint {
     reads_images: Images::Reads,
     tools: Tools::Several,
     upstreams: Vec::new(),
+    stream_provider: None,
     fails: None,
 };
 
@@ -188,8 +190,9 @@ impl Endpoint {
             prompt += 85;
         }
         let usage = self.counts.then_some(prompt);
-        let upstream =
-            (!self.upstreams.is_empty()).then(|| self.upstreams[before % self.upstreams.len()]);
+        let upstream = (!self.upstreams.is_empty())
+            .then(|| self.upstreams[before % self.upstreams.len()])
+            .filter(|name| !name.is_empty());
 
         if body["stream"] == json!(true) {
             let word = word_in(&said).unwrap_or_default();
@@ -201,7 +204,7 @@ impl Endpoint {
                      with OK and nothing else."
                 )
             };
-            return streamed(api, &reasoning, usage);
+            return streamed(api, &reasoning, usage, self.stream_provider.or(upstream));
         }
         let asks_for_word =
             said.contains("What was the code word") || said.contains("What is today's code word");
@@ -302,7 +305,7 @@ fn whole(
                     "arguments": arguments(city),
                 })
             }));
-            let mut body = json!({ "status": "completed", "output": output });
+            let mut body = json!({ "status": "completed", "output": output, "provider": upstream });
             if let Some(prompt) = prompt {
                 body["usage"] = json!({ "input_tokens": prompt, "output_tokens": 2 });
             }
@@ -312,11 +315,16 @@ fn whole(
     axum::Json(body).into_response()
 }
 
-fn streamed(api: OpenAiApi, reasoning: &str, prompt: Option<usize>) -> Response {
+fn streamed(
+    api: OpenAiApi,
+    reasoning: &str,
+    prompt: Option<usize>,
+    upstream: Option<&str>,
+) -> Response {
     let wrote = reasoning.len() / 3 + 2;
     let events: Vec<String> = match api {
         OpenAiApi::ChatCompletions => vec![
-            json!({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]})
+            json!({"provider": upstream, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]})
                 .to_string(),
             json!({"choices": [{"index": 0, "delta": {"content": "OK"}}]}).to_string(),
             json!({
@@ -342,6 +350,7 @@ fn streamed(api: OpenAiApi, reasoning: &str, prompt: Option<usize>) -> Response 
                 json!({
                     "type": "response.completed",
                     "response": {
+                        "provider": upstream,
                         "status": "completed",
                         "output": [item],
                         "usage": prompt.map(|prompt| {
@@ -1088,4 +1097,116 @@ async fn a_relay_on_chat_does_not_hide_the_endpoints_responses_findings() {
     gateway.use_model().await;
     gateway.state.model_checks.drained().await;
     assert_eq!(endpoint.asked(), asked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_compares_only_replies_from_the_same_upstream() {
+    for (protocol, api) in [
+        ("openrouter", OpenAiApi::ChatCompletions),
+        ("openai-responses", OpenAiApi::Responses),
+    ] {
+        for upstreams in [
+            vec!["", "A", "B", "A", "B", "A"],
+            vec!["A", "", "", "", "", ""],
+            vec!["A", "A", "B", "A", "B", "A", "B"],
+        ] {
+            let endpoint = running(Endpoint {
+                only: Some(api),
+                upstreams,
+                carries_reasoning: false,
+                reads_images: Images::Ignores,
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+            assert!(gateway.check_again().await.failed.is_none());
+            let checked = gateway.row().await.checked;
+            assert_eq!(found(checked.drops_earlier_reasoning), None, "{checked:?}");
+            assert_eq!(
+                found(checked.accepts_supplied_reasoning),
+                None,
+                "{checked:?}"
+            );
+            assert_eq!(found(checked.reads_images), None, "{checked:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reasoning_stream_has_to_match_the_greeting_before_replay() {
+    for (protocol, api) in [
+        ("openrouter", OpenAiApi::ChatCompletions),
+        ("openai-responses", OpenAiApi::Responses),
+    ] {
+        for (stream, expected) in [("A", Some(false)), ("B", None), ("", None)] {
+            let endpoint = running(Endpoint {
+                only: Some(api),
+                upstreams: vec!["A"],
+                stream_provider: Some(stream),
+                ..CARRIES
+            })
+            .await;
+            let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+            assert!(gateway.check_again().await.failed.is_none());
+            let checked = gateway.row().await.checked;
+            assert_eq!(
+                found(checked.drops_earlier_reasoning),
+                expected,
+                "{checked:?}"
+            );
+            let replayed = endpoint
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body.to_string().contains("What was the code word"));
+            assert_eq!(replayed, expected.is_some());
+            assert_eq!(found(checked.supports_tools), Some(true));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_back_to_a_checked_api_sends_no_new_requests() {
+    for upstreams in [vec![], vec!["Same"]] {
+        let endpoint = running(Endpoint {
+            only: None,
+            upstreams,
+            ..CARRIES
+        })
+        .await;
+        let gateway = Gateway::on(&endpoint, "openai", json!({})).await;
+        let mut document = serde_json::to_value(crate::settings::saved_document(
+            &crate::settings::load_settings(&gateway.state)
+                .await
+                .unwrap(),
+        ))
+        .unwrap();
+        gateway.state.model_checks.start();
+        for api in [
+            "chat_completions",
+            "responses",
+            "chat_completions",
+            "responses",
+        ] {
+            let before = endpoint.asked();
+            let seen = endpoint.paths().iter().any(|path| {
+                path.ends_with(if api == "responses" {
+                    "/responses"
+                } else {
+                    "/chat/completions"
+                })
+            });
+            document["providers"]["local"]["api"] = json!(api);
+            gateway.save(document.clone()).await;
+            gateway.use_model().await;
+            gateway.state.model_checks.drained().await;
+            assert_eq!(found(gateway.row().await.checked.reads_images), Some(true));
+            if seen {
+                assert_eq!(endpoint.asked(), before, "{api}");
+            } else {
+                assert!(endpoint.asked() > before, "{api}");
+            }
+        }
+    }
 }

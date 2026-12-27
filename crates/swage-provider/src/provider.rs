@@ -25,6 +25,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::ProviderResponseWitness(_)
         | StreamChunk::Done { .. }
@@ -107,6 +108,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         // takes its reasoning with it, so none is sent back for output the
         // caller never received.
         StreamChunk::NativeReasoning(_)
+        | StreamChunk::Upstream(_)
         | StreamChunk::Usage(_)
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }

@@ -546,10 +546,7 @@ impl<'a> Examination<'a> {
     /// Whether `reply` came from the upstream provider this check is about.
     /// A relay is only asked to try it first.
     fn is_from_this_upstream(&self, reply: &Reply) -> bool {
-        match (&self.upstream, &reply.upstream) {
-            (Some(asked), Some(answered)) => asked == answered,
-            _ => true,
-        }
+        self.upstream == reply.upstream
     }
 
     async fn ask(
@@ -606,8 +603,16 @@ impl<'a> Examination<'a> {
             .timed(REQUEST_TIMEOUT, async {
                 let mut kept = Vec::new();
                 let mut wrote = None;
+                // Relays may send their name on just one frame. All names
+                // they give must match, including the greeting's.
+                let mut named = false;
+                let mut same = true;
                 while let Some(chunk) = chunks.next().await {
                     match chunk {
+                        StreamChunk::Upstream(name) => {
+                            named = true;
+                            same &= self.upstream.as_ref() == Some(&name);
+                        }
                         StreamChunk::NativeReasoning(reasoning) => kept.push(reasoning),
                         StreamChunk::Usage(usage) => wrote = Some(usage.output_tokens),
                         StreamChunk::Error { message }
@@ -618,6 +623,10 @@ impl<'a> Examination<'a> {
                         }
                         _ => {}
                     }
+                }
+                if !same || named != self.upstream.is_some() {
+                    // Do not replay reasoning to another upstream.
+                    return Ok((Vec::new(), None));
                 }
                 Ok((kept, wrote))
             })
@@ -733,6 +742,8 @@ impl<'a> Examination<'a> {
             Ok(reply) if !self.is_from_this_upstream(&reply) => return Reached::CannotTell,
             Ok(reply) if word.is_in(&reply.text) => return Reached::Yes,
             Ok(reply) => Some(reply),
+            // An HTTP refusal identifies no upstream.
+            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Reached::CannotTell,
             Err(Miss::Refused { .. }) => None,
             Err(_) => return Reached::Failed,
         };
@@ -784,6 +795,7 @@ impl<'a> Examination<'a> {
                 }
                 Some(reply)
             }
+            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Finding::CannotTell,
             Err(Miss::Refused { .. }) => None,
             Err(_) => return Finding::Failed,
         };
@@ -839,6 +851,9 @@ impl<'a> Examination<'a> {
                     1 => (Finding::Found(true), Finding::CannotTell),
                     _ => both(Finding::Found(true)),
                 };
+            }
+            Err(Miss::Refused { .. }) if self.upstream.is_some() => {
+                return both(Finding::CannotTell);
             }
             Err(Miss::Refused { .. }) => {}
             Err(_) => return both(Finding::Failed),

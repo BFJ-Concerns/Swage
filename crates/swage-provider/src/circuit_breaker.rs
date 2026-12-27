@@ -451,6 +451,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                 | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
+                                | StreamChunk::Upstream(_)
                                 | StreamChunk::Usage(_)
                                 | StreamChunk::ProviderResponseWitness(_)
                                 | StreamChunk::ProviderRetryStarted { .. }
