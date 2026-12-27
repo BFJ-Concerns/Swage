@@ -266,6 +266,18 @@ pub struct ConversationSummary {
     pub latest_turn_state: Option<TurnState>,
 }
 
+/// The model a helper keeps until a message explicitly chooses one from
+/// its own catalogue. Its key may mean something else in that catalogue.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct InheritedModel {
+    pub key: String,
+    pub name: String,
+    pub effort_choices: super::settings::EffortChoices,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationDetail {
@@ -280,6 +292,8 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<InheritedModel>,
     /// A previous release's model choice that could not be matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmatched_model_choice: Option<String>,

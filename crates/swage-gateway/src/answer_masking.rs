@@ -54,6 +54,10 @@ pub(crate) fn mask_conversation_created(response: &mut ConversationResponse, sec
 
 pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secrets: &[String]) {
     mask_record_text(&mut response.agent_display_name, secrets);
+    if let Some(model) = response.inherited_model.as_mut() {
+        mask_record_text(&mut model.name, secrets);
+        mask_record_text(&mut model.key, secrets);
+    }
     if let Some(choice) = response.unmatched_model_choice.as_mut() {
         mask_record_text(choice, secrets);
     }

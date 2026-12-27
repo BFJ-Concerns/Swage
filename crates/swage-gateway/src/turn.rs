@@ -88,9 +88,9 @@ use context_selection::{AssemblySettings, ContextProgram, select_context_assembl
 pub(crate) use delegated_model::ModelStanding;
 pub(crate) use delegated_model::{
     ChildModelRequest, MODEL_CATALOGUE_SCOPE_METADATA_KEY, ModelFrom, WORKER_MODEL_METADATA_KEY,
-    agent_model_choice, conversation_model, delegated_selection, own_provider_scope,
-    recorded_catalogue_scope, recorded_worker_model, restore_conversation_model,
-    settle_child_model,
+    agent_model_choice, conversation_model, delegated_selection, inherited_selection,
+    own_provider_scope, recorded_catalogue_scope, recorded_worker_model, restore_child_model,
+    restore_session_model, selected_model_at, settle_child_model,
 };
 pub(crate) use delegation::*;
 pub(crate) use detached_delivery::ThreadDeliveries;
@@ -554,6 +554,9 @@ async fn resolve_turn_end(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
+    if model_from == ModelFrom::Session {
+        restore_session_model(state, &mut config, &session).await?;
+    }
     model_from
         .put_in_place(state, &mut config, &mut session)
         .await?;
@@ -571,7 +574,7 @@ async fn resolve_turn_end(
         &state.config_root,
         &workspace_policy,
         &scope,
-        session.id,
+        &session,
         worker_placement_path(session.metadata.as_ref()),
     );
     let slot_context = swage_plugin::InvocationContext {
@@ -584,7 +587,11 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = offered_completion_provider(state, &mut config, &session, turn_id).await;
+    // A stopped turn must not rejoin the API greeting while resolving its
+    // end hooks. A pass already captured its route before its first step.
+    let discover = turn.state != TurnState::Cancelled && !matches!(model_from, ModelFrom::Pass(_));
+    let provider =
+        offered_completion_provider(state, &mut config, &session, turn_id, discover).await;
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -611,6 +618,7 @@ pub(crate) async fn offered_completion_provider(
     config: &mut swage_config::ResolvedConfig,
     session: &swage_storage::Session,
     turn_id: Uuid,
+    discover: bool,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     if let Err(error) = ensure_any_model_offered(
         &config.models,
@@ -636,7 +644,7 @@ pub(crate) async fn offered_completion_provider(
             &config.models.default,
         ))
     } else {
-        crate::startup::turn_provider(state, config, session.id, turn_id).await
+        crate::startup::turn_provider(state, config, session.id, turn_id, discover).await
     }
 }
 
@@ -933,6 +941,7 @@ async fn coordinate_turn(
             .await?;
         }
         let pin_default_model = model_from == ModelFrom::Session
+            && inherited_selection(&session).is_none()
             && session.unmatched_model_choice.is_none()
             && requested_model.is_none()
             && session
@@ -1086,20 +1095,13 @@ async fn coordinate_turn(
 
     // What the model has to be asked before it is first used is asked while
     // the turn holds the session, so a Stop reaches the wait.
-    let model_key = config.models.default.clone();
-    let found = tokio::select! {
-        () = provider_withdrawal.cancelled() => None,
-        found = heap_future::build(|| {
-            crate::settings::model_check::before_use(
-                state,
-                &config,
-                &model_key,
-                Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()),
-            )
-        }) => found,
-    };
-    if let Some(found) = found {
-        config = found;
+    if !matches!(model_from, ModelFrom::Pass(_)) {
+        tokio::select! {
+            () = provider_withdrawal.cancelled() => {}
+            () = heap_future::build(|| {
+                crate::settings::model_check::prepare_selected_model(state, &mut config, Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()))
+            }) => {}
+        }
     }
 
     // A session settles its preset at its first turn, which this one is
@@ -1276,7 +1278,7 @@ async fn coordinate_turn(
         &state.config_root,
         &workspace_policy,
         &scope,
-        session.id,
+        &session,
         worker_placement,
     );
 
@@ -1306,13 +1308,8 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider = heap_future::build(|| {
-        crate::model_calls::checking_for(
-            std::iter::once(session_id).chain(behind.sessions.iter().copied()),
-            crate::startup::conversation_completion_provider(state, &config),
-        )
-    })
-    .await;
+    let hook_provider =
+        heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await;
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),

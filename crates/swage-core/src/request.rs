@@ -241,6 +241,9 @@ pub enum StreamChunk {
     /// failover wrapper holds them until its attempt commits, so a caller
     /// that stops reading early may not have every count reported.
     Usage(TokenUsage),
+    /// The relay named this provider as answering the current attempt.
+    /// It may repeat the name on several frames of a single response.
+    Upstream(String),
     /// Redacted response metadata retained for audit and diagnosis.
     ProviderResponseWitness(ProviderResponseWitness),
     /// Stream complete — no more chunks will follow.
@@ -359,6 +362,7 @@ impl ReportedHeldText {
             StreamChunk::Reasoning { .. }
             | StreamChunk::NativeReasoning(_)
             | StreamChunk::Usage(_)
+            | StreamChunk::Upstream(_)
             | StreamChunk::ProviderResponseWitness(_)
             | StreamChunk::Done { .. }
             | StreamChunk::ProviderAttempt(_)

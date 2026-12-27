@@ -36,6 +36,7 @@
     listingReadOnItsOwn: boolean;
     /** Whether a saved model here can be asked what it does: not one a program or a plugin sends its requests for. */
     canBeChecked: boolean;
+    checkEndpoint: string | null;
     supportsReasoningReplay: boolean;
     /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
     acceptsSuppliedReasoning: ProtocolDefault | null;
@@ -62,7 +63,7 @@
     nameRefusal: (modelKey: string, name: string) => string | null;
   }
 
-  let { context, protocol, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
+  let { context, protocol, providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, missingSignIn, listingReadOnItsOwn, canBeChecked, checkEndpoint, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, effortChangeCostsCache, carriesImages, readsImages, supportsTools, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onrefresh, nameRefusal }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name, catalogue key or a name the person gave. */
   let query = $state("");
@@ -285,17 +286,24 @@
 
   // How the last check asked for here went, by row. What it found comes with
   // the settings and is stated beside each answer.
-  let checks = $state<Record<string, { checking: true } | { checking: false; said: string; failed: boolean }>>({});
+  type Check = { checking: true } | { checking: false; said: string; failed: boolean };
+  // An answer arriving after a change belongs only to the endpoint asked.
+  let checks = $state<Record<string, Check>>({});
+  function checkKey(modelKey: string, modelId: string): string {
+    return JSON.stringify([checkEndpoint, modelKey, modelId]);
+  }
   async function checkAgain(modelKey: string, modelId: string): Promise<void> {
-    checks[modelKey] = { checking: true };
+    if (!checkEndpoint || isPersisting) return;
+    const key = checkKey(modelKey, modelId);
+    checks[key] = { checking: true };
     try {
       const { failed, through, requests } = await checkProviderModel(providerId, modelId);
       const sent = `${requests} ${requests === 1 ? "request" : "requests"} sent.`;
-      checks[modelKey] = failed
+      checks[key] = failed
         ? { checking: false, failed: true, said: `The model could not be checked: ${failed}. ${sent} What was known before still stands.` }
         : { checking: false, failed: false, said: `Checked${through ? ` through ${through}` : ""}. ${sent}` };
     } catch (err) {
-      checks[modelKey] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
+      checks[key] = { checking: false, failed: true, said: `The model could not be checked: ${err instanceof Error ? err.message : "Swage did not answer"}` };
     }
   }
 
@@ -479,15 +487,16 @@
               </div>
             {/if}
             {#if canBeChecked && model.answers}
-              {@const check = checks[modelKey]}
+              {@const check = checks[checkKey(modelKey, model.model_id)]}
               {@const { api } = model.answers}
               <div class="found">
                 {#if api}<p>Uses OpenAI's {apiWords[api.answer]} API. {api.why}</p>{/if}
                 {#if model.checked?.through?.length}<p>Checked through {model.checked.through.join(", ")}.</p>{/if}
                 <div class="check-line">
-                  <button type="button" class="btn small" disabled={check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
+                  <button type="button" class="btn small" disabled={!checkEndpoint || isPersisting || check?.checking} aria-label={`Check ${modelKey} again`} onclick={() => void checkAgain(modelKey, model.model_id)}><Icon name="retry" /><span>{check?.checking ? "Checking…" : "Check again"}</span></button>
                   <small>Sends the model a few small requests to find out what it does here. They are listed with your other model calls. What you set below still wins.</small>
                 </div>
+                {#if !checkEndpoint}<p role="status">Save the provider changes before checking this model.</p>{/if}
                 {#if check && !check.checking}<p class:check-failed={check.failed} role="status">{check.said}</p>{/if}
               </div>
             {/if}

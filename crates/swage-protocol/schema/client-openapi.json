@@ -2622,6 +2622,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "inherited_model": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InheritedModel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_activity": {
             "format": "date-time",
             "type": "string"
@@ -5256,6 +5266,32 @@
         "required": [
           "sandbox_enabled",
           "allow_degraded_execution"
+        ],
+        "type": "object"
+      },
+      "InheritedModel": {
+        "description": "The model a helper keeps until a message explicitly chooses one from\nits own catalogue. Its key may mean something else in that catalogue.",
+        "properties": {
+          "effort_choices": {
+            "$ref": "#/components/schemas/EffortChoices"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "effort_choices"
         ],
         "type": "object"
       },

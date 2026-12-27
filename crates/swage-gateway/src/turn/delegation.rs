@@ -417,11 +417,7 @@ impl GatewayDelegatedContextAssembler {
                     "task prompt variant record unavailable; serving the definition default");
             }
         }
-        let provider = crate::model_calls::checking_for(
-            std::iter::once(session.id).chain(self.work.sessions.iter().copied()),
-            crate::startup::conversation_completion_provider(&self.state, &self.config),
-        )
-        .await;
+        let provider = crate::startup::selected_model_provider(&self.state, &self.config).await;
         let plugin_stop = crate::plugin::invocation::TurnStop::current(cancel_token);
         let hook_turn = crate::plugin::slot::HookTurn {
             topic_id: Some(session.topic_id),
@@ -1812,7 +1808,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut conversation_effort = None;
         let mut selection = match fixed_selection {
             Some(selection) => {
-                super::restore_conversation_model(&self.state, &mut target_resolved, &selection)
+                super::restore_child_model(&self.state, &mut target_resolved, &selection)
                     .await
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !selection.model_key.is_empty() {
@@ -1823,16 +1819,6 @@ impl DelegationHandler for GatewayDelegationHandler {
                         "Start a new child under a different name with an offered model.",
                     )
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                    let offered = &target_resolved.models.entries[&selection.model_key];
-                    if selection.model.as_ref().is_some_and(|pinned| {
-                        pinned.provider_id != offered.provider_id
-                            || pinned.model_id != offered.model_id
-                    }) {
-                        return Err(AgentError::InvalidConfig(format!(
-                            "The named child's model '{}' now points to a different model. Start a new child under a different name.",
-                            selection.model_key
-                        )));
-                    }
                 }
                 selection
             }
@@ -1887,36 +1873,14 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
         };
         target_resolved.models.default = selection.model_key.clone();
-        if let Some(model) = &selection.model {
-            target_resolved
-                .models
-                .entries
-                .insert(selection.model_key.clone(), model.as_ref().clone());
-            if let Some(id) = &model.generation_preset {
-                target_resolved.generation.presets.remove(id);
-                if let Some(preset) = &selection.preset {
-                    target_resolved
-                        .generation
-                        .presets
-                        .insert(id.clone(), preset.clone());
-                }
-            }
+        tokio::select! {
+            () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            () = crate::settings::model_check::prepare_selected_model(
+                &self.state, &mut target_resolved, Some(work.sessions.clone()),
+            ) => {}
         }
-        if let Some(found) = crate::settings::model_check::before_use(
-            &self.state,
-            &target_resolved,
-            &selection.model_key,
-            Some(work.sessions.clone()),
-        )
-        .await
-        {
-            target_resolved = found;
-        }
-        let child_provider = crate::model_calls::checking_for(
-            work.sessions.iter().copied(),
-            crate::startup::conversation_completion_provider(&self.state, &target_resolved),
-        )
-        .await;
+        let child_provider =
+            crate::startup::selected_model_provider(&self.state, &target_resolved).await;
         if !retain_effort {
             // A child on its conversation's model starts at the effort the
             // conversation chose for it, where it chose one.

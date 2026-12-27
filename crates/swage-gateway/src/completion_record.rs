@@ -416,6 +416,7 @@ impl CompletionAccount {
             }
             // A one-off completion has no later request to send it back on.
             StreamChunk::NativeReasoning(_)
+            | StreamChunk::Upstream(_)
             | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. } => {}

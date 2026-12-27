@@ -19,13 +19,13 @@ use swage_storage::{
     store::{Storage, TopicStore},
 };
 
-use swage_protocol::client::conversation::TurnState as WireTurnState;
 pub use swage_protocol::client::conversation::{
     ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
     ConversationResponse, ConversationSummary, ConversationThreadDetail,
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
+use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -822,6 +822,55 @@ impl ConversationService {
         self.list_conversation_summaries(topic.id).await
     }
 
+    /// A helper can keep a model its own agent does not offer. Return only
+    /// what the composer needs, leaving the provider and its settings here.
+    async fn inherited_model(&self, session: &swage_storage::Session) -> Option<InheritedModel> {
+        use crate::turn::{
+            ModelStanding, inherited_selection, own_provider_scope, selected_model_at,
+        };
+
+        let selection = inherited_selection(session)?;
+        let (active, root) = self.config.as_ref()?;
+        let scope = selection
+            .provider_scope
+            .clone()
+            .unwrap_or_else(|| own_provider_scope(session));
+        let key = &selection.model_key;
+        let mut model = InheritedModel {
+            key: key.clone(),
+            name: key.clone(),
+            effort_choices: Default::default(),
+            unavailable_reason: None,
+        };
+        match selected_model_at(
+            self.topic_store.as_ref(),
+            root,
+            active.clone(),
+            &scope,
+            selection,
+        )
+        .await
+        {
+            Ok(ModelStanding::Offered {
+                entry, provider, ..
+            }) => {
+                model.name = entry.shown_name().unwrap_or(key).to_owned();
+                if let Some(provider) = provider {
+                    model.effort_choices = entry.effort_choices(&provider.protocol);
+                }
+            }
+            Ok(other) => model.unavailable_reason = other.unavailable_reason().map(str::to_owned),
+            // A broken source configuration must not hide the transcript or
+            // prevent a person choosing a model from the helper's catalogue.
+            Err(error) => {
+                tracing::warn!(%error, session_id = %session.id, "could not read the helper's model");
+                model.unavailable_reason =
+                    Some("unavailable because its settings could not be read".into());
+            }
+        }
+        Some(model)
+    }
+
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
         let session = self
@@ -882,6 +931,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            inherited_model: self.inherited_model(&session).await,
             selected_model_id: session.selected_model_id,
             unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,

@@ -2983,6 +2983,7 @@ impl Agent {
                                 tokens_dirty = true;
                             }
                         }
+                        Some(StreamChunk::Upstream(_)) => {}
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
                             latest_witness = Some(witness);

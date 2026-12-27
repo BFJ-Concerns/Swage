@@ -13,6 +13,7 @@
   import type { TurnPrompt } from "../types";
   import type { RefusedSend, SendSource, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
+  import type { InheritedModel } from "../protocol/InheritedModel";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
@@ -37,6 +38,7 @@
     store?: StreamingStore;
     actions?: WebActions;
     selectedModelId?: string | null;
+    inheritedModel?: InheritedModel | null;
     modelOptions?: string[];
     /** What each model is called in place of its catalogue key: the person's own name for it, else its listing's. A model without one is shown by its key. */
     modelNames?: Record<string, string>;
@@ -73,6 +75,7 @@
     store,
     actions = unscopedWebActions,
     selectedModelId = null,
+    inheritedModel = null,
     modelOptions = [],
     modelNames = {},
     unavailableModel = null,
@@ -97,9 +100,13 @@
   }: Props = $props();
 
   let modelOverride = $state("");
-  const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
+  // An empty menu value sends no override. A helper keeps the model it
+  // started on, even if its own catalogue has a different one at that key.
+  const inherited = $derived(inheritedModel?.unavailable_reason ? null : inheritedModel);
+  const hasNoConfiguredModels = $derived(modelCatalogueReady && !inherited && modelOptions.length === 0);
   const offeredOverride = $derived(modelOptions.includes(modelOverride) ? modelOverride : "");
-  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride) : unavailableModel);
+  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride)
+    : inheritedModel?.unavailable_reason ? inheritedModel.key : unavailableModel);
   const modelChoiceNeeded = $derived(missingModel !== null);
   const modelSwitchedOff = $derived(missingModel !== null && switchedOffModels.includes(missingModel));
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
@@ -130,10 +137,13 @@
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
-  const modelFallback = $derived(modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
+  const modelFallback = $derived(inheritedModel || modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
-  const selectedModel = $derived(offeredOverride || (followDefault ? "" : modelFallback));
+  // If a draft override disappears, keep its placeholder distinct from
+  // the inherited choice so the person can still return to that choice.
+  const placeholder = $derived(inherited && modelChoiceNeeded ? modelOverride : "");
+  const selectedModel = $derived(placeholder || offeredOverride || (followDefault ? "" : modelFallback));
   let modelSessionId = $state<string | null | undefined>(undefined);
   let modelAgentId = $state<string | undefined>(undefined);
   // The model the open conversation itself is on. When it changes from
@@ -534,9 +544,12 @@
   // The model the next turn runs on, whose effort control the menu offers.
   const effortModel = $derived(selectedModel || modelFallback);
   // What that model offers; unknown where no catalogue describes it.
-  const choices = $derived<EffortChoices | undefined>(effortChoices?.[effortModel]);
+  function choicesFor(model: string): EffortChoices | undefined {
+    return model === "" ? inherited?.effort_choices : effortChoices?.[model];
+  }
+  const choices = $derived(choicesFor(effortModel));
   function servedBy(model: string, level: Effort): boolean {
-    const offered = effortChoices?.[model];
+    const offered = choicesFor(model);
     return Boolean(offered) && (Boolean(offered!.switch_on) || offered!.levels.includes(level));
   }
   const switchOn = $derived(choices?.switch_on ?? null);
@@ -618,10 +631,13 @@
     // still on its own model: a model chosen in the composer becomes the
     // session's only when the message goes. So the session's model's cache
     // is at stake too, and where no catalogue says, a change may cost it.
-    const costsCache = (model: string) => !effortChoices?.[model] || effortChoices[model].change_costs_cache;
+    const costsCache = (model: string) => {
+      const offered = choicesFor(model);
+      return !offered || offered.change_costs_cache;
+    };
     const cacheModel = costsCache(effortModel)
       ? effortModel
-      : modelFallback && modelFallback !== effortModel && costsCache(modelFallback)
+      : (inherited || modelFallback) && modelFallback !== effortModel && costsCache(modelFallback)
         ? modelFallback
         : null;
     if (cacheModel !== null) {
@@ -910,9 +926,9 @@
       <div class="feedback effort-confirmation">
         <p role="alert">
           {#if pendingEffort.cacheModel !== effortModel}
-            This conversation stays on {modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
+            This conversation stays on {pendingEffort.cacheModel === "" ? inherited?.name : modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
             your message goes, and changing to {effortName(pendingEffort.value)} now
-            {effortChoices?.[pendingEffort.cacheModel] ? "loses" : "may lose"} its prompt cache, so a reply on it
+            {choicesFor(pendingEffort.cacheModel) ? "loses" : "may lose"} its prompt cache, so a reply on it
             would pay for the whole conversation again.
           {:else if choices}
             Changing to {effortName(pendingEffort.value)} loses this model's prompt cache, so the next reply
@@ -959,7 +975,9 @@
       {#if onRefreshModels}<button type="button" class="text-btn feedback" onclick={onRefreshModels}>Refresh models</button>{/if}
     {:else if modelChoiceNeeded}
       <p class="feedback bad model-guidance configuration-error" role="alert">
-        {#if missingModel === unmatchedModel}
+        {#if !modelOverride && inheritedModel?.unavailable_reason}
+          The model {missingModel} is {inheritedModel.unavailable_reason}.
+        {:else if missingModel === unmatchedModel}
           This session's model, {missingModel}, could not be matched to a model in Settings after an upgrade.
         {:else}
           The model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
@@ -1004,7 +1022,7 @@
           </select>
         </label>
       {/if}
-      {#if modelOptions.length > 0}
+      {#if inherited || modelOptions.length > 0}
         <label class="choice">
           <span class="choice-name" aria-hidden="true">Model</span>
           <select
@@ -1015,8 +1033,11 @@
             disabled={!store}
           >
             {#if modelChoiceNeeded}
-              <option value="" disabled>Choose a model</option>
-            {:else if followDefault}
+              <option value={placeholder} disabled>Choose a model</option>
+            {/if}
+            {#if inherited}
+              <option value="" title={inherited.key}>Current · {inherited.name}</option>
+            {:else if followDefault && !modelChoiceNeeded && !inheritedModel}
               <option value="">Default · {modelLabels[modelFallback] ?? modelFallback}</option>
             {/if}
             {#each modelOptions as modelId (modelId)}
