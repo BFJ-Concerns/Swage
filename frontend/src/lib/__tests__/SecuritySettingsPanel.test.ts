@@ -71,7 +71,7 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  expect(save).toHaveBeenLastCalledWith({ require_approval: [] });
+  expect(save).toHaveBeenLastCalledWith({ require_approval: [], list_baseline: { require_approval: ["file_write"] } });
 });
 
 it("sends explicit null only for controls changed to inherit", async () => {
@@ -89,7 +89,7 @@ it("sends explicit null only for controls changed to inherit", async () => {
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
-    sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
+    list_baseline: { require_approval: [], local_sockets: [] }, sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
     permission_preset: null, local_sockets: null,
   });
 });
@@ -139,7 +139,7 @@ it.each([false, true])("saves the sockets and hosts a sandboxed command may reac
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  const sent = { local_sockets: ["/run/docker.sock", "~/db/"], egress_hosts: ["*.example.org"] };
+  const sent = { list_baseline: { local_sockets: ["/run/docker.sock"], egress_hosts: [] }, local_sockets: ["/run/docker.sock", "~/db/"], egress_hosts: ["*.example.org"] };
   if (topic) expect(api.saveTopicSecuritySettings).toHaveBeenCalledWith("topic-1", sent);
   else expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith(sent);
 });
@@ -424,6 +424,33 @@ it("names no other topic on a topic's own page", async () => {
   expect(document.querySelector('[aria-label="Relaxed checks"]')!.textContent?.trim()).toBe("Every shipped check is in force for this topic.");
 });
 
+it("keeps a timeout being typed through an install refresh and saves from its original rules", async () => {
+  const reading: SecuritySettingsResponse = {
+    available_tools: ["shell", "file_write"], scope: { kind: "install" },
+    effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace",
+      questions_skipped: false, sandbox_enabled: true, sandbox_network: "open", access_gate: "warn", require_approval: ["shell"] },
+    overrides: { require_approval: ["shell"] }, relaxed: [],
+  };
+  vi.mocked(api.fetchInstallSecuritySettings).mockResolvedValue(reading);
+  vi.mocked(api.saveInstallSecuritySettings).mockResolvedValue(reading);
+  component = mount(SecuritySettingsPanel, { target: document.body });
+  await settle();
+  const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+  timeout.focus();
+  timeout.value = "27";
+  timeout.dispatchEvent(new Event("input", { bubbles: true }));
+  savedElsewhere({ ...reading, overrides: { require_approval: [{ tool: "shell", timeout: 48 }, "file_write"] } });
+  await settle();
+  expect(timeout.value).toBe("27");
+  timeout.dispatchEvent(new Event("change", { bubbles: true }));
+  document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
+    list_baseline: { require_approval: ["shell"] },
+    require_approval: [{ tool: "shell", timeout: 27, timeout_policy: null }],
+  });
+});
+
 it("lets a removed approval bundle be added back alongside newly installed tools", async () => {
   const reading: SecuritySettingsResponse = {
     available_tools: ["old"],
@@ -453,5 +480,5 @@ it("lets a removed approval bundle be added back alongside newly installed tools
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({ require_approval: ["review"] });
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({ require_approval: ["review"], list_baseline: { require_approval: ["review"] } });
 });

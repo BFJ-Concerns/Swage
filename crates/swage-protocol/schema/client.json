@@ -10388,7 +10388,7 @@
     },
     "SaveSecuritySettingsRequest": {
       "additionalProperties": false,
-      "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. A supplied list replaces the scope's stored one.",
+      "description": "Changes to a scope's security overrides. Absent fields leave stored\noverrides unchanged; explicit null clears an override so the scope\nbeneath decides again. Without a baseline a supplied list replaces the scope's stored one.",
       "properties": {
         "access_gate": {
           "anyOf": [
@@ -10409,6 +10409,17 @@
             "array",
             "null"
           ]
+        },
+        "list_baseline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecurityOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Original approval rules, sockets or hosts for lists edited on the page.\nOnly differences from the supplied lists are applied."
         },
         "local_sockets": {
           "items": {

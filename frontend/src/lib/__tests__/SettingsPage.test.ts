@@ -2866,6 +2866,7 @@ describe("SettingsPage", () => {
     await flushUi(); buttonNamed("Save security settings").click(); await flushUi();
     expect(settingsApi.saveInstallSecuritySettings).toHaveBeenLastCalledWith({
       sandbox_enabled: false, access_gate: "warn",
+      list_baseline: { require_approval: [] },
       require_approval: [{ tool: "shell", timeout: 42, timeout_policy: null }],
     });
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();

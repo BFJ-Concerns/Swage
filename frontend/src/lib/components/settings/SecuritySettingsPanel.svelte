@@ -33,6 +33,9 @@
   let network = $state("inherit");
   let approvalMode = $state("inherit");
   let approvals = $state<RequireApprovalEntry[]>([]);
+  // Keep the reading behind each draft even when another control refreshes.
+  let approvalBaseline: RequireApprovalEntry[] = [];
+  const reachBaseline: Record<ReachList, string[]> = { local_sockets: [], egress_hosts: [] };
   let access = $state("inherit");
   let presetDefault = $state("inherit");
   // Each list names what a sandboxed command may reach, one entry to a line;
@@ -84,12 +87,14 @@
     if (!edited.has("sandbox_network")) network = own.sandbox_network ?? "inherit";
     if (!edited.has("require_approval")) {
       approvalMode = own.require_approval == null ? "inherit" : "own";
-      approvals = own.require_approval ?? value.effective.require_approval;
+      approvalBaseline = own.require_approval ?? value.effective.require_approval;
+      approvals = approvalBaseline;
     }
     for (const field of ["local_sockets", "egress_hosts"] as const) {
       if (edited.has(field)) continue;
       reachMode[field] = own[field] == null ? "inherit" : "own";
-      reachLines[field] = (own[field] ?? value.effective[field]).join("\n");
+      reachBaseline[field] = own[field] ?? value.effective[field];
+      reachLines[field] = reachBaseline[field].join("\n");
     }
     if (!edited.has("access_gate")) access = own.access_gate ?? "inherit";
     if (!edited.has("permission_preset")) presetDefault = own.permission_preset ?? "inherit";
@@ -166,9 +171,14 @@
     const overrides: SaveSecuritySettingsRequest = {};
     if (edited.has("sandbox_enabled")) overrides.sandbox_enabled = sandbox === "inherit" ? null : sandbox === "on";
     if (edited.has("sandbox_network")) overrides.sandbox_network = network === "inherit" ? null : network as SandboxNetwork;
-    if (edited.has("require_approval")) overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+    if (edited.has("require_approval")) {
+      overrides.require_approval = approvalMode === "inherit" ? null : approvals;
+      overrides.list_baseline = { require_approval: approvalBaseline };
+    }
     for (const field of ["local_sockets", "egress_hosts"] as const) {
-      if (edited.has(field)) overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
+      if (!edited.has(field)) continue;
+      (overrides.list_baseline ??= {})[field] = reachBaseline[field];
+      overrides[field] = reachMode[field] === "inherit" ? null : reachLines[field].split("\n").map((line) => line.trim()).filter(Boolean);
     }
     if (edited.has("permission_preset")) overrides.permission_preset = presetDefault === "inherit" ? null : presetDefault as PermissionPreset;
     if (!topicId && edited.has("access_gate")) overrides.access_gate = access === "inherit" ? null : access as AccessGateMode;
@@ -295,7 +305,7 @@
               <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
             </select>
             {#if approvalMode === "own"}
-              <ApprovalToolPicker tools={offeredTools ?? security.available_tools} bundles={Object.keys(bundles ?? {})} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
+              <ApprovalToolPicker tools={offeredTools ?? security.available_tools} bundles={Object.keys(bundles ?? {})} entries={approvals} onTyping={() => edited.add("require_approval")} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
             {/if}
           </div>
         </div>

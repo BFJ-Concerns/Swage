@@ -529,14 +529,27 @@ describe("TopicSettingsPage", () => {
     } });
     await flushUi();
     const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+    timeout.focus();
     timeout.value = "27";
-    timeout.dispatchEvent(new Event("change", { bubbles: true }));
-    vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue({ ...reading, available_tools: ["shell", "plugin_tool", "review_bundle"] });
+    timeout.dispatchEvent(new Event("input", { bubbles: true }));
+    const refreshed: SecuritySettingsResponse = { ...reading,
+      overrides: { require_approval: [{ tool: "shell", timeout: 48, timeout_policy: "interrupt" }, "file_write"] },
+      available_tools: ["shell", "plugin_tool", "review_bundle"] };
+    vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue(refreshed);
     revision.set(1);
     await flushUi();
     const options = document.querySelectorAll<HTMLOptionElement>('[aria-label="Tool to require approval"] option');
     expect([...options].map(option => option.value)).toEqual(["", "plugin_tool", "review_bundle"]);
     expect(timeout.value).toBe("27");
+    expect(document.activeElement).toBe(timeout);
+    timeout.dispatchEvent(new Event("change", { bubbles: true }));
+    vi.mocked(settingsApi.saveTopicSecuritySettings).mockResolvedValue(refreshed);
+    document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushUi();
+    expect(settingsApi.saveTopicSecuritySettings).toHaveBeenCalledWith(topic.id, {
+      list_baseline: { require_approval: reading.overrides.require_approval },
+      require_approval: [{ tool: "shell", timeout: 27, timeout_policy: "interrupt" }],
+    });
   });
 
   it("edits a topic approval timeout while preserving policy, and removes a tool", async () => {
@@ -564,6 +577,7 @@ describe("TopicSettingsPage", () => {
     document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
     expect(settingsApi.saveTopicSecuritySettings).toHaveBeenLastCalledWith(topic.id, {
+      list_baseline: { require_approval: [{ tool: "shell", timeout: 12, timeout_policy: "interrupt" }] },
       sandbox_enabled: undefined, require_approval: [{ tool: "shell", timeout: 27, timeout_policy: "interrupt" }],
     });
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Tool to require approval"]')!;

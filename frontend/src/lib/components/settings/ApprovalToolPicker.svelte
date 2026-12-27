@@ -5,9 +5,10 @@
     tools: string[];
     bundles?: string[];
     entries: RequireApprovalEntry[];
+    onTyping?: () => void;
     onChange: (entries: RequireApprovalEntry[]) => void;
   }
-  let { tools, bundles = [], entries, onChange }: Props = $props();
+  let { tools, bundles = [], entries, onChange, onTyping }: Props = $props();
   let selectedTool = $state("");
   const name = (entry: RequireApprovalEntry) => typeof entry === "string" ? entry : entry.tool;
   const available = $derived([...new Set([...tools, ...bundles])].filter((tool) => !entries.some((entry) => name(entry) === tool)));
@@ -27,6 +28,7 @@
       <label>Timeout (seconds)
         <input class="input" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" aria-label={`Timeout for ${name(entry)}`}
           use:showNumber={typeof entry === "string" ? undefined : entry.timeout} placeholder="Use default"
+          oninput={() => onTyping?.()}
           onchange={(event) => { if (!event.currentTarget.validity.badInput) timeout(entry, event.currentTarget.value); }} />
       </label>
       <button type="button" class="btn small" aria-label={`Remove ${name(entry)} approval`} onclick={() => onChange(entries.filter((item) => item !== entry))}>Remove</button>
