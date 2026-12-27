@@ -11,6 +11,14 @@
 //! alone, and cannot change the `[logins]` settings, which are marked as
 //! reaching the host.
 //!
+//! An entry goes by the id in `SWAGE_LOGIN_ID`, which every save has its own
+//! of, so a save can fail and leave the login it was to replace as it was. A
+//! person's commands may go by the name instead, or by anything else, and a
+//! save would then write over what is there. So the place a login is about to
+//! be saved in is read first, and a save that would write over something is
+//! refused. An entry is removed after a replacement only where it is known to
+//! be another than the one in use.
+//!
 //! A login is read when it is used, and otherwise only as the gateway starts
 //! and as a revoked one is restored, so that it is blanked from what Swage
 //! records from then on. The value last read is kept in memory for that. A
@@ -56,7 +64,12 @@ pub(super) fn saved(record: &SecretRecord) -> bool {
 
 /// The first save uses the login id. Every replacement gets a fresh address
 /// so an interrupted save can never change what the current owner can read.
-pub(super) fn note_keeping(store: &LoginsConfig, metadata: &mut Value, entry: Uuid) -> Uuid {
+pub(super) fn note_keeping(
+    store: &LoginsConfig,
+    metadata: &mut Value,
+    entry: Uuid,
+    name: &str,
+) -> Uuid {
     let notice = Uuid::new_v4();
     if !metadata.is_object() {
         *metadata = json!({});
@@ -65,6 +78,7 @@ pub(super) fn note_keeping(store: &LoginsConfig, metadata: &mut Value, entry: Uu
         "save_command": store.save_command,
         "remove_command": store.remove_command,
         "entry_id": entry,
+        "entry_name": name,
         "notice_id": notice,
     });
     notice
@@ -82,6 +96,26 @@ fn entry_id(record: &SecretRecord) -> Uuid {
         .as_str()
         .and_then(|value| value.parse().ok())
         .unwrap_or(record.id)
+}
+
+/// The name the entry was saved under, which a command that goes by the name
+/// still needs once the login has been given another.
+fn entry_name(record: &SecretRecord) -> &str {
+    record.metadata[KEPT_WITH]["entry_name"]
+        .as_str()
+        .unwrap_or(&record.name)
+}
+
+/// Whether each command says for itself that it goes by the entry's id. One
+/// that does not may still, in a script of the person's own.
+fn go_by_the_id(store: &LoginsConfig) -> bool {
+    [
+        &store.save_command,
+        &store.read_command,
+        &store.remove_command,
+    ]
+    .iter()
+    .all(|command| command.contains("SWAGE_LOGIN_ID"))
 }
 
 /// Only the same three commands can be assumed to reach the saved entry.
@@ -108,7 +142,7 @@ pub(super) async fn read(record: &SecretRecord) -> Result<String, GatewayError> 
                 record.name
             ))
         })?;
-    let value = run(command, entry_id(record), &record.name, None, "read").await?;
+    let value = run(command, entry_id(record), entry_name(record), None, "read").await?;
     let value = value.trim_end_matches(['\r', '\n']);
     if value.trim().is_empty() {
         return Err(GatewayError::ValidationError(format!(
@@ -146,12 +180,23 @@ impl SecretManager {
         entry: Uuid,
         notice: Uuid,
         value: &str,
+        replaces: bool,
         publish: impl Future<Output = Result<SecretRecord, GatewayError>>,
     ) -> Result<SecretRecord, GatewayError> {
         if self.stopping.is_cancelled() {
             return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
         }
+        if self.holds_something(entry, name).await? {
+            return Err(GatewayError::ValidationError(format!(
+                "Your password store already has something where \"{name}\" would be saved, so \
+                 nothing was changed. The commands under Logins in Settings go by the login's \
+                 name, and not by SWAGE_LOGIN_ID, which every save has its own of. Change the \
+                 login in your password store itself, and Swage reads what is there. Or give the \
+                 commands SWAGE_LOGIN_ID to go by, which later logins are then saved with."
+            )));
+        }
         let command = command_for(&self.store.read_command, entry);
+        let by_the_id = go_by_the_id(&self.store);
         self.storage
             .record_password_store_notice(
                 login,
@@ -161,8 +206,15 @@ impl SecretManager {
                     kind: SecretProblemKind::LeftInOwnStore,
                     detail: format!(
                         "Swage does not use this entry. It may still be in your password store. \
-                         Check entry {entry} and remove it there if present. Removing it here \
-                         clears only this notice. Its read command is {command}"
+                         Check entry {entry} and remove it there if present. {}Clearing \
+                         this notice leaves your password store as it is. The entry's read \
+                         command is {command}",
+                        if by_the_id {
+                            ""
+                        } else {
+                            "Leave it if your commands go by the login's name, since it is then \
+                             the one in use. "
+                        }
                     ),
                 },
             )
@@ -193,32 +245,100 @@ impl SecretManager {
                 // without first establishing that nothing points to it.
                 let detached = self.storage.password_store_notices().await;
                 if detached.is_ok_and(|all| all.iter().any(|(_, n)| n.secret_id == notice))
+                    && (by_the_id || !replaces)
                     && self.discard_entry(entry, name, notice).await
                 {
                     return Err(error);
                 }
                 self.storage.registered_secret_values().keep_given(value);
                 Err(GatewayError::RuntimeError(format!(
-                    "{error}. Check Logins for the current login and any unused entry in your password store."
+                    "{}. Check Logins for the current login and any unused entry in your password store.",
+                    error.to_string().trim_end_matches('.')
                 )))
             }
         }
     }
 
-    /// Called only after the switch or deletion has committed.
-    pub(super) async fn discard_previous(&self, record: &SecretRecord) -> bool {
+    /// Whether the store has a value where the entry `entry` called `name`
+    /// goes. A command that fails says that it has none. One that never ended
+    /// says nothing, and the store may be waiting to be unlocked.
+    async fn holds_something(&self, entry: Uuid, name: &str) -> Result<bool, GatewayError> {
+        let read = self
+            .until_stopping(Box::pin(output_of(
+                &self.store.read_command,
+                entry,
+                name,
+                None,
+                "read",
+            )))
+            .await?;
+        Ok(read.status.success() && !read.stdout.trim_ascii().is_empty())
+    }
+
+    /// `command`, given up when the gateway stops: a store that waits to be
+    /// unlocked holds up no shutdown.
+    async fn until_stopping<T>(
+        &self,
+        command: impl Future<Output = Result<T, GatewayError>>,
+    ) -> Result<T, GatewayError> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => {
+                Err(GatewayError::RuntimeError("Swage is stopping.".into()))
+            }
+            ended = command => ended,
+        }
+    }
+
+    /// Called only once `record` is deleted here.
+    pub(super) async fn discard_removed(&self, record: &SecretRecord) -> bool {
         let Some(notice) = notice_id(record) else {
             return false;
         };
-        self.discard_entry(entry_id(record), &record.name, notice)
+        self.discard_entry(entry_id(record), entry_name(record), notice)
             .await
     }
 
-    async fn discard_entry(&self, entry: Uuid, name: &str, notice: Uuid) -> bool {
-        if self.stopping.is_cancelled() {
-            return false;
+    /// Called only once `current` has taken the place of `previous` here.
+    pub(super) async fn discard_replaced(&self, previous: &SecretRecord, current: &SecretRecord) {
+        let Some(notice) = notice_id(previous) else {
+            return;
+        };
+        let apart = if go_by_the_id(&self.store) {
+            Some(true)
+        } else {
+            self.keeps_entries_apart(current).await
+        };
+        match apart {
+            Some(true) => {
+                self.discard_entry(entry_id(previous), entry_name(previous), notice)
+                    .await;
+            }
+            // The entry was written over, so there is no other to remove.
+            Some(false) => {
+                if let Err(error) = self.storage.clear_password_store_notice(notice).await {
+                    tracing::warn!(%error, "a notice about a password store entry in use remains");
+                }
+            }
+            None => {}
         }
-        if let Err(error) = run(&self.store.remove_command, entry, name, None, "remove").await {
+    }
+
+    /// Whether two entries of one name are two in the store. It can be asked
+    /// only while the store is open, which reading `current` shows.
+    async fn keeps_entries_apart(&self, current: &SecretRecord) -> Option<bool> {
+        self.until_stopping(read(current)).await.ok()?;
+        self.holds_something(Uuid::new_v4(), entry_name(current))
+            .await
+            .ok()
+            .map(|holds| !holds)
+    }
+
+    async fn discard_entry(&self, entry: Uuid, name: &str, notice: Uuid) -> bool {
+        let removed = self
+            .until_stopping(run(&self.store.remove_command, entry, name, None, "remove"))
+            .await;
+        if let Err(error) = removed {
             tracing::warn!(%entry, %error, "could not confirm removal from the password store");
             return false;
         }
@@ -243,6 +363,13 @@ impl Drop for CommandGroup {
     }
 }
 
+fn failed(doing: &str, name: &str, why: String) -> GatewayError {
+    GatewayError::RuntimeError(format!(
+        "Your password store did not {doing} the login \"{name}\": {why}. Run the command \
+         yourself on the machine Swage runs on to see what it says."
+    ))
+}
+
 /// Run one of the person's commands for the login `id`, with `input` on its
 /// standard input, and return what it prints. A failure says how the command
 /// ended and leaves out what it printed, which could hold the value.
@@ -253,12 +380,26 @@ async fn run(
     input: Option<&str>,
     doing: &str,
 ) -> Result<String, GatewayError> {
-    let failed = |why: String| {
-        GatewayError::RuntimeError(format!(
-            "Your password store did not {doing} the login \"{name}\": {why}. Run the command \
-             yourself on the machine Swage runs on to see what it says."
-        ))
-    };
+    let output = Box::pin(output_of(command, id, name, input, doing)).await?;
+    if !output.status.success() {
+        let why = format!("its command ended with {}", output.status);
+        return Err(failed(doing, name, why));
+    }
+    String::from_utf8(output.stdout).map_err(|_| {
+        let why = "its command printed something that is not text".to_owned();
+        failed(doing, name, why)
+    })
+}
+
+/// How one of the person's commands ended, where it was seen to end.
+async fn output_of(
+    command: &str,
+    id: Uuid,
+    name: &str,
+    input: Option<&str>,
+    doing: &str,
+) -> Result<std::process::Output, GatewayError> {
+    let failed = |why: String| failed(doing, name, why);
     let mut process = tokio::process::Command::new("sh");
     process.arg("-c").arg(command);
     // A group of its own, so that what the command started goes with it.
@@ -306,9 +447,5 @@ async fn run(
         })?
         .map_err(|error| failed(format!("its command could not be followed ({error})")))?;
     group.0 = None;
-    if !output.status.success() {
-        return Err(failed(format!("its command ended with {}", output.status)));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|_| failed("its command printed something that is not text".into()))
+    Ok(output)
 }

@@ -157,11 +157,11 @@ async fn fetch(run: &Weak<TurnAccess>, request: &LoginFetchRequest) -> Result<St
     // read: it ends, and closes this with it, though a password store is still
     // waiting to be unlocked.
     let fetch = run.upgrade().ok_or(RUN_ENDED)?.admit_fetch(request).await?;
-    let value = fetch.read().await?;
+    let fetched = fetch.read().await?;
     let value = run
         .upgrade()
         .ok_or(RUN_ENDED)?
-        .finish_fetch(request, &fetch, value)
+        .finish_fetch(request, &fetch, fetched)
         .await?;
     // The last check may itself have been the last holder of the turn.
     run.upgrade().ok_or(RUN_ENDED)?;

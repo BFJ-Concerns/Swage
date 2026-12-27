@@ -704,8 +704,12 @@ async fn secret_refs_stay_out_of_snapshots_and_persisted_tool_arguments() {
         })
         .await
         .unwrap();
+    // One that asks first would wait for somebody to say yes.
+    let mut config = state.active_config();
+    config.permission_preset =
+        swage_protocol::client::permission::PermissionPreset::TakesWhatItNeeds;
     state.replace_runtime(
-        state.active_config(),
+        config,
         Arc::new(MultiRoundMockProvider::new(vec![
             vec![
                 StreamChunk::ToolUse {

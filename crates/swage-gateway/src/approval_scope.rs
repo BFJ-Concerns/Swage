@@ -157,11 +157,33 @@ pub(crate) async fn decide_approval(
         ApprovalDecisionValue::Approved => ApprovalState::Approved,
         ApprovalDecisionValue::Rejected => ApprovalState::Rejected,
     };
-    let settled = match state
-        .storage
-        .update_approval_state(approval.id, outcome, decision.reason.as_deref())
-        .await
-    {
+    // An answer that cannot be kept still settles the question it was given
+    // to, for the one call that waits.
+    let (keep, unkept) = if decision.is_approved() {
+        match crate::question::answer_to_keep(state, approval, decision.scope, leaves_out).await {
+            Ok(keep) => (keep, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let keeping = keep.is_some();
+    // The answer and the scope it was given with are one write, so that a
+    // gateway stopping here never leaves a yes with its scope forgotten.
+    let written = match keep {
+        Some(answer) => {
+            state
+                .storage
+                .approve_and_remember(approval.id, decision.reason.as_deref(), answer, login)
+                .await
+        }
+        None => state
+            .storage
+            .update_approval_state(approval.id, outcome, decision.reason.as_deref())
+            .await
+            .map(|settled| settled.then_some(false)),
+    };
+    let settled = match written {
         Ok(settled) => settled,
         Err(error) => {
             // Keep the receiver open after a failed write. A competing client
@@ -170,7 +192,7 @@ pub(crate) async fn decide_approval(
             return Err(ApiError::internal(error.to_string()));
         }
     };
-    if !settled {
+    let Some(kept) = settled else {
         let current = state
             .storage
             .get_approval(approval.id)
@@ -181,7 +203,7 @@ pub(crate) async fn decide_approval(
             "approval request is {}; retry the operation",
             current.state
         )));
-    }
+    };
     if let Some((_, marks)) = login
         && let Some(waiter) = state
             .approval_channels
@@ -191,19 +213,24 @@ pub(crate) async fn decide_approval(
     {
         let _ = waiter.login_marks.set(marks);
     }
-    // An answer to be remembered is kept before the gate hears it, so that
-    // the call it allows already runs under the turn's sandbox policy with
-    // it (`SandboxGrants::changed` in `remember_answer`). An answer that
-    // cannot be kept still settles the question it was given to.
-    let remembered = if decision.decision == ApprovalDecisionValue::Approved {
-        crate::question::remember_answer(state, approval, decision.scope, leaves_out, login).await
-    } else {
-        Ok(())
-    };
+    // A remembered location is a grant the turn's sandbox is derived from.
+    // The sandbox hears of it before the gate does, so that the call it
+    // allows already runs under it.
+    if kept {
+        state.sandbox_grants.changed();
+    }
     sender.send(decision).map_err(|_| {
         ApiError::conflict("approval request expired; retry the operation".to_string())
     })?;
-    remembered
+    if let Some(error) = unkept {
+        return Err(error);
+    }
+    if keeping && !kept {
+        return Err(ApiError::conflict(
+            "The login changed. The answer was not kept.".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn login_at_answer(

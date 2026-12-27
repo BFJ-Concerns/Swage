@@ -104,6 +104,16 @@ async fn turn(
     preset: PermissionPreset,
     answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
 ) -> Option<Turn> {
+    turn_for(preset, answer, false).await
+}
+
+/// As [`turn`]. A turn delegated to a helper is built before it is told which
+/// conversation it is in, which its first call says.
+async fn turn_for(
+    preset: PermissionPreset,
+    answer: Option<fn() -> Result<AnswerScope, QuestionError>>,
+    delegated: bool,
+) -> Option<Turn> {
     if let Err(problem) = swage_sandbox::probe_host() {
         eprintln!("not run: this machine has no sandbox: {problem}");
         return None;
@@ -163,7 +173,7 @@ async fn turn(
             topic_id: Some(topic.id),
             active_workspace_attachment_id: None,
             ws_tx: tokio::sync::mpsc::unbounded_channel().0,
-            session_id: Some(session.id),
+            session_id: (!delegated).then_some(session.id),
             turn_id: Some(turn_id),
             call_hook: None,
             conversation_position: None,
@@ -760,7 +770,13 @@ async fn a_browser_yes_names_the_page_and_opens_only_that_login_on_that_site() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_login_revoked_during_unlock_is_never_entered_on_the_page() {
+async fn a_login_revoked_marked_or_ended_during_unlock_is_never_entered_on_the_page() {
+    for change in ["revoke", "mark", "expire"] {
+        check_entry_after_unlock(change).await;
+    }
+}
+
+async fn check_entry_after_unlock(change: &str) {
     use tokio::io::AsyncWriteExt;
 
     let Some(turn) = turn(PermissionPreset::TakesWhatItNeeds, None).await else {
@@ -785,7 +801,12 @@ async fn a_login_revoked_during_unlock_is_never_entered_on_the_page() {
             )),
             metadata: json!({}),
             value: None,
-            details: Default::default(),
+            details: LoginDetails {
+                kept_until: Some(swage_storage::KeptUntil::Date {
+                    at: chrono::Utc::now() + chrono::Duration::hours(1),
+                }),
+                ..Default::default()
+            },
         })
         .await
         .unwrap();
@@ -795,21 +816,121 @@ async fn a_login_revoked_during_unlock_is_never_entered_on_the_page() {
         &turn.ctx,
         "gateway",
     );
-    let revoke = async {
+    let changed = async {
         let (mut unlock, _) = listener.accept().await.unwrap();
-        turn.state
-            .secret_manager
-            .revoke_secret(login.id)
-            .await
-            .unwrap();
+        if change == "revoke" {
+            turn.state
+                .secret_manager
+                .revoke_secret(login.id)
+                .await
+                .unwrap();
+        } else if change == "mark" {
+            turn.state
+                .secret_manager
+                .change_secret(
+                    login.id,
+                    crate::secret::ChangeSecretRequest {
+                        name: "mail".into(),
+                        details: LoginDetails {
+                            waits_for_yes: true,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            // Its date comes, with nothing about the login edited.
+            let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+            let store = turn.state.config_root.join(crate::startup::STORE_FILE);
+            rusqlite::Connection::open(store)
+                .unwrap()
+                .execute("UPDATE secrets SET kept_until = ?1", [past.to_rfc3339()])
+                .unwrap();
+        }
         unlock.write_all(b"mail-password").await.unwrap();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(enter, revoke)
+        tokio::join!(enter, changed)
     })
     .await
     .unwrap();
-    assert!(result.is_err(), "the page received the revoked login");
+    let refused = result.expect_err(&format!("{change}: the page received the login"));
+    let ToolError::ResourceRefused { refusal, .. } = &refused else {
+        panic!("{change}: {refused}");
+    };
+    let standing = if change == "mark" {
+        Standing::MustAsk
+    } else {
+        Standing::CannotHave
+    };
+    assert_eq!(refusal.lacks[0].standing, standing, "{change}");
+    let events = turn.state.storage.list_audit_events().await.unwrap();
+    assert!(
+        !events.iter().any(|event| event.event_kind == "accessed"),
+        "{change}: the record says the page was given what it was refused"
+    );
+    turn.end().await;
+}
+
+/// A helper is built with no conversation of its own, and learns with its
+/// first command which one it works in. What the person remembered there is
+/// open to that command, and asked about by none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helpers_first_command_has_what_was_remembered_in_its_conversation() {
+    use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+
+    let _env = crate::secret::tests::with_secret_env().await;
+    let Some(turn) = turn_for(
+        PermissionPreset::Workspace,
+        Some(|| Ok(AnswerScope::Once)),
+        true,
+    )
+    .await
+    else {
+        return;
+    };
+    let person = turn.ctx.person.clone().unwrap();
+    let id = turn
+        .store_login("bank", "a-bank-password", None, true)
+        .await;
+    let folder = QuestionSubject::Location {
+        path: turn.notes.display().to_string(),
+        access: swage_protocol::client::question::LocationAccess::Write,
+    };
+    let login = QuestionSubject::Resource {
+        resource: turn.login(id).await,
+    };
+    for subject in [folder, login] {
+        turn.state
+            .storage
+            .remember_answer(
+                RememberedAnswer {
+                    subject,
+                    remembered_for: RememberedFor::Session {
+                        session_id: person.session_id,
+                    },
+                    leaves_out: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let command = format!(
+        "echo written > '{}' && {ASK_FOR_LOGIN} bank username",
+        turn.notes.join("first").display()
+    );
+    let result = turn
+        .shell(&command, &[&turn.notes_name(), "login:bank"])
+        .await
+        .unwrap();
+    assert_eq!(result["success"], true, "{result}");
+    assert!(turn.notes.join("first").exists());
+    assert!(
+        person.asked.lock().unwrap().is_empty(),
+        "the person had answered already"
+    );
     turn.end().await;
 }
 

@@ -366,6 +366,22 @@ pub(super) fn keep_ends_reached(conn: &Connection, now: DateTime<Utc>) -> rusqli
     Ok(())
 }
 
+fn has_ended(conn: &Connection, id: Uuid) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT ended_at IS NOT NULL FROM secrets WHERE id = ?1",
+        params![id.to_string()],
+        |row| row.get(0),
+    )
+}
+
+/// A write the store will not make, in words for the person.
+fn refused(why: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+        Some(why.to_owned()),
+    )
+}
+
 /// Each remembered yes to using the secret `id`, for a call or on a website.
 fn answers_about(
     conn: &Connection,
@@ -780,6 +796,11 @@ impl SecretStore for SqliteStorage {
                 }
             }
             let record = create_secret_record(&tx, secret)?;
+            // Its end can come while the person's own store is unlocked.
+            keep_ends_reached(&tx, Utc::now())?;
+            if has_ended(&tx, record.id)? {
+                return Ok(None);
+            }
             if let LoginAnswer::Requested(id) = request
                 && answer(&tx, id, Some(&record), None)?.is_none()
             {
@@ -842,6 +863,14 @@ impl SecretStore for SqliteStorage {
             if transaction.changes() == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            // Its end can come while the person's own store is unlocked.
+            keep_ends_reached(&transaction, now)?;
+            if has_ended(&transaction, id)? {
+                return Err(refused(
+                    "The login reached its end before the new value was saved, so nothing was \
+                     replaced. Give it a later end first.",
+                ));
+            }
             if let Some(value) = rotation.value.as_deref() {
                 store_managed_secret_value(&transaction, id, value, &now_str)?;
             }
@@ -901,12 +930,13 @@ impl SecretStore for SqliteStorage {
         .await
     }
 
-    async fn set_secret_details(
+    async fn set_secret_details_if_current(
         &self,
         id: Uuid,
         name: String,
         details: LoginDetails,
         maker: SecretChangeMaker<'_>,
+        version: Option<DateTime<Utc>>,
     ) -> Result<SecretRecord, StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -919,6 +949,12 @@ impl SecretStore for SqliteStorage {
                 )
             };
             let before = secret(&transaction)?;
+            if version.is_some_and(|version| version != before.updated_at) {
+                return Err(refused(
+                    "This login changed while you were editing it. Check the latest details and \
+                     try again.",
+                ));
+            }
             store_details(&transaction, id, &name, &details, Utc::now())?;
             let after = secret(&transaction)?;
             if after.times_marked != before.times_marked {
@@ -992,7 +1028,7 @@ impl SecretStore for SqliteStorage {
         &self,
         request: NewLoginRequest,
         replaces: Option<Uuid>,
-    ) -> Result<LoginRequest, StorageError> {
+    ) -> Result<(LoginRequest, bool), StorageError> {
         let id = Uuid::new_v4();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -1006,6 +1042,24 @@ impl SecretStore for SqliteStorage {
                         request.agent_id
                     ],
                 )?;
+            }
+            // Two calls can ask at once, and the person is to have one box.
+            let asked_already = {
+                let mut waiting = tx.prepare(&format!(
+                    "SELECT {LOGIN_REQUEST_COLUMNS} FROM login_requests
+                     WHERE state = 'waiting' AND session_id = ?1 AND agent_id = ?2"
+                ))?;
+                waiting
+                    .query_map(
+                        params![request.session_id.to_string(), request.agent_id],
+                        row_to_login_request,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .find(|waiting| waiting.asks_for(&request.name))
+            };
+            if let Some(waiting) = asked_already {
+                return Ok((waiting, false));
             }
             let schedule_ids = serde_json::to_string(&request.schedule_ids)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -1030,7 +1084,7 @@ impl SecretStore for SqliteStorage {
             )?;
             let saved = login_request(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
-            Ok(saved)
+            Ok((saved, true))
         })
         .await
     }
@@ -1155,6 +1209,13 @@ mod tests {
     use crate::store::SecretStore;
     use serde_json::json;
     use tokio::sync::{Mutex, MutexGuard};
+
+    /// The person, changing a login in Settings.
+    const PERSON: SecretChangeMaker = SecretChangeMaker {
+        source: "operator_http",
+        session_id: None,
+        by_agent: false,
+    };
 
     // These tests mutate process-wide environment variables. The guard is
     // intentionally held across awaits so concurrent secret tests cannot race
@@ -1392,25 +1453,20 @@ mod tests {
         let used = storage.get_secret(stored.id).await.unwrap().unwrap();
         assert_eq!(used.last_used_at, Some(noon), "the latest use is kept");
 
-        let person = SecretChangeMaker {
-            source: "operator_http",
-            session_id: None,
-            by_agent: false,
-        };
         // No agent at all is not the same as any agent.
         let nobodys = LoginDetails {
             agents: Some(Vec::new()),
             ..LoginDetails::default()
         };
         let changed = storage
-            .set_secret_details(stored.id, "post".into(), nobodys.clone(), person)
+            .set_secret_details(stored.id, "post".into(), nobodys.clone(), PERSON)
             .await
             .unwrap();
         assert_eq!(changed.name, "post");
         assert_eq!(changed.details, nobodys);
         assert_eq!(changed.last_used_at, Some(noon));
 
-        storage.remove_secret(stored.id, person).await.unwrap();
+        storage.remove_secret(stored.id, PERSON).await.unwrap();
         assert!(storage.get_secret(stored.id).await.unwrap().is_none());
         assert_eq!(
             storage.get_managed_secret_value(stored.id).await.unwrap(),
@@ -1448,14 +1504,18 @@ mod tests {
                 }),
             ),
         ] {
+            // One that has ended already is not stored, so each is given its
+            // end afterwards.
+            let stored = storage
+                .create_secret(login(name, LoginDetails::default()))
+                .await
+                .unwrap();
+            let details = LoginDetails {
+                kept_until,
+                ..LoginDetails::default()
+            };
             storage
-                .create_secret(login(
-                    name,
-                    LoginDetails {
-                        kept_until,
-                        ..LoginDetails::default()
-                    },
-                ))
+                .set_secret_details(stored.id, name.into(), details, PERSON)
                 .await
                 .unwrap();
         }
@@ -1640,6 +1700,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_past_its_end_takes_no_value() {
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let until = |at: DateTime<Utc>| LoginDetails {
+            kept_until: Some(KeptUntil::Date { at }),
+            ..LoginDetails::default()
+        };
+        let over = Utc::now() - chrono::Duration::seconds(1);
+        let late = login("late", until(over));
+        let id = late.id;
+        let kept = storage
+            .create_secret_answering(late, LoginAnswer::Separate)
+            .await
+            .unwrap();
+        assert!(kept.is_none(), "it ended while its value was being kept");
+        assert!(storage.get_secret(id).await.unwrap().is_none());
+
+        let stored = storage
+            .create_secret(login("mail", LoginDetails::default()))
+            .await
+            .unwrap();
+        storage
+            .set_secret_details(stored.id, "mail".into(), until(over), PERSON)
+            .await
+            .unwrap();
+        let refused = storage
+            .rotate_secret(
+                stored.id,
+                SecretRotation {
+                    value: Some("another-password".into()),
+                    value_replaced_elsewhere: false,
+                    external_reference: None,
+                    metadata: json!({}),
+                },
+                PERSON,
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("reached its end"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_made_before_the_login_was_revoked_or_restored_is_refused() {
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let mut read = storage
+            .create_secret(login("mail", LoginDetails::default()))
+            .await
+            .unwrap();
+        for revoke in [true, false] {
+            let status = if revoke {
+                storage.revoke_secret(read.id).await
+            } else {
+                storage.restore_secret(read.id).await
+            };
+            let now = status.unwrap();
+            let edit = async |version| {
+                storage
+                    .set_secret_details_if_current(
+                        read.id,
+                        "post".into(),
+                        LoginDetails::default(),
+                        PERSON,
+                        Some(version),
+                    )
+                    .await
+            };
+            let refused = edit(read.updated_at).await.unwrap_err();
+            assert!(refused.to_string().contains("changed while"), "{refused}");
+            read = edit(now.updated_at).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_login_asked_for_waits_until_it_is_settled_once() {
         use crate::store::{SessionStore, TopicStore};
 
@@ -1661,11 +1795,20 @@ mod tests {
             site: None,
             schedule_ids: Vec::new(),
         };
-        let mail = storage
+        let (mail, new) = storage
             .create_login_request(ask("mail"), None)
             .await
             .unwrap();
-        let bank = storage
+        assert!(new);
+        // Two calls that ask at once are one box and one answer.
+        assert_eq!(
+            storage
+                .create_login_request(ask(" Mail "), None)
+                .await
+                .unwrap(),
+            (mail.clone(), false)
+        );
+        let (bank, _) = storage
             .create_login_request(ask("bank"), None)
             .await
             .unwrap();

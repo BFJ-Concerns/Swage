@@ -1270,6 +1270,39 @@ mod tests {
         assert_eq!(manager.list_secrets().await.unwrap().problems.len(), 1);
     }
 
+    /// A turn runs on its own copy of the providers it began with, which may
+    /// send a key that no provider in use now does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_a_key_no_provider_uses_now_reaches_the_turns_running_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _home) = gateway();
+        let key = file_secret(&state.secret_manager, &dir.path().join("key"), Some("sk-k")).await;
+        let before = state.provider_key_changes();
+        crate::login::remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(state.provider_key_changes(), before);
+        state
+            .storage
+            .set_secret_details(
+                key.id,
+                key.name.clone(),
+                swage_protocol::hosting::LoginDetails {
+                    kept_until: Some(swage_storage::KeptUntil::Date {
+                        at: chrono::Utc::now() - chrono::Duration::hours(1),
+                    }),
+                    ..Default::default()
+                },
+                crate::config_change::ConfigChangeCaller::OPERATOR_HTTP.secret_change_maker(),
+            )
+            .await
+            .unwrap();
+        crate::login::remove_ended(state.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(state.provider_key_changes() > before);
+    }
+
     /// A change that commits and then fails, as one whose audit write fails
     /// after the secret is written, still reaches the running providers.
     #[tokio::test(flavor = "multi_thread")]

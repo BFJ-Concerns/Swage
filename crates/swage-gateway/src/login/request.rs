@@ -111,12 +111,18 @@ pub(crate) async fn ask(
     }
     wanted.schedule_ids =
         crate::resumption::schedules_of(state, wanted.session_id, wanted.turn_id).await?;
-    let request = state.storage.create_login_request(wanted, replaces).await?;
+    let (request, new) = state.storage.create_login_request(wanted, replaces).await?;
+    if !new {
+        return Ok(request);
+    }
     state
         .storage
         .create_audit_event(NewAuditEvent::login_request(&request, None))
         .await?;
     announce_session_updated(&state.broadcast, request.session_id);
+    // The person can have added the login since it was looked for above, and
+    // whatever settled the requests it met came too early for this one.
+    settle_met(state).await?;
     Ok(request)
 }
 

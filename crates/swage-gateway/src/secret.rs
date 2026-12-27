@@ -151,6 +151,13 @@ pub struct SecretManager {
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
 
+/// What of a secret something was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Given {
+    Value,
+    Username,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedSecret {
     pub record: SecretRecord,
@@ -433,18 +440,19 @@ impl SecretManager {
     ) -> Result<SecretRecord, GatewayError> {
         let (id, name) = (login.id, login.name.clone());
         let _turn = self.retention.take_turn(id).await;
-        let notice = other_store::note_keeping(&self.store, &mut login.metadata, id);
+        let notice = other_store::note_keeping(&self.store, &mut login.metadata, id, &name);
         self.store_value(
             id,
             Some(value.to_owned()),
-            self.publish_entry(
+            Box::pin(self.publish_entry(
                 id,
                 &name,
                 id,
                 notice,
                 value,
+                false,
                 self.save_record(login, request),
-            ),
+            )),
         )
         .await
     }
@@ -602,12 +610,6 @@ impl SecretManager {
     ) -> Result<SecretResponse, GatewayError> {
         let _turn = self.retention.take_turn(id).await;
         let existing = self.required_secret(id).await?;
-        if version.is_some_and(|version| version != existing.updated_at) {
-            return Err(GatewayError::ValidationError(
-                "This login changed while you were editing it. Check the latest details and try again."
-                    .into(),
-            ));
-        }
         let name = request.name.trim().to_owned();
         if name.is_empty() {
             return Err(GatewayError::ValidationError(
@@ -642,14 +644,15 @@ impl SecretManager {
         }
         let changed = self
             .storage
-            .set_secret_details(
+            .set_secret_details_if_current(
                 id,
                 name,
                 details,
                 self.caller.caller().secret_change_maker(),
+                version,
             )
             .await
-            .map_err(GatewayError::Storage)?;
+            .map_err(refused_or_failed)?;
         let mut event = self.management_event(
             SecretAuditSubject::from(&changed),
             "changed",
@@ -827,7 +830,7 @@ impl SecretManager {
             .create_audit_event(event)
             .await
             .map_err(GatewayError::Storage)?;
-        if other_store::keeps(&self.store, record) && self.discard_previous(record).await {
+        if other_store::keeps(&self.store, record) && self.discard_removed(record).await {
             return Ok(None);
         }
         Ok(self.outlives_removal(record))
@@ -914,11 +917,11 @@ impl SecretManager {
                 continue;
             };
             // The save might have committed between the query and our turn.
-            if !self
+            if self
                 .storage
                 .get_secret(login)
                 .await?
-                .is_some_and(|record| other_store::notice_id(&record) == Some(notice.secret_id))
+                .is_none_or(|record| other_store::notice_id(&record) != Some(notice.secret_id))
             {
                 problems.push(notice);
             }
@@ -987,7 +990,8 @@ impl SecretManager {
             })?;
             validate_resolved_material(&existing.material_kind, value)?;
             let entry = Uuid::new_v4();
-            let notice = other_store::note_keeping(&self.store, &mut metadata, entry);
+            let notice =
+                other_store::note_keeping(&self.store, &mut metadata, entry, &existing.name);
             Some((entry, notice, value))
         } else {
             if existing.backend_kind == COMMAND_BACKEND {
@@ -1008,14 +1012,22 @@ impl SecretManager {
             self.storage
                 .rotate_secret(id, rotation, self.caller.caller().secret_change_maker())
                 .await
-                .map_err(GatewayError::Storage)
+                .map_err(refused_or_failed)
         };
         let rotated = self
             .store_value(id, request.value.clone(), async {
                 match proposed {
                     Some((entry, notice, value)) => {
-                        self.publish_entry(id, &existing.name, entry, notice, value, publish)
-                            .await
+                        Box::pin(self.publish_entry(
+                            id,
+                            &existing.name,
+                            entry,
+                            notice,
+                            value,
+                            true,
+                            publish,
+                        ))
+                        .await
                     }
                     None => publish.await,
                 }
@@ -1031,7 +1043,7 @@ impl SecretManager {
             .map_err(GatewayError::Storage)?;
         self.refresh_registered_values().await;
         if elsewhere {
-            self.discard_previous(&existing).await;
+            self.discard_replaced(&existing, &rotated).await;
         }
         Ok(self.answer_with(rotated, request.value))
     }
@@ -1147,8 +1159,9 @@ impl SecretManager {
     }
 
     /// Resolve the secret a tool call names by reference to hand its value
-    /// to `site`, under the checks of [`Self::secret_for_site`]. The access
-    /// event names the site.
+    /// to `site`, under the checks of [`Self::secret_for_site`]. The caller
+    /// records the access ([`Self::record_given`]) once the last check has let
+    /// the value go.
     pub async fn resolve_for_site(
         &self,
         reference: &str,
@@ -1156,39 +1169,44 @@ impl SecretManager {
         site: &str,
     ) -> Result<ResolvedSecret, GatewayError> {
         let record = self.secret_for_site(reference, session_id, site).await?;
-        self.access(record, session_id, json!({"site": site}))
+        self.value_of(record)
             .await?
             .given_out(&self.storage.registered_secret_values())
     }
 
     /// The value of a login as whatever signs in with it takes it, for a
-    /// program of the run `used` describes. Whether the run may have it is
-    /// settled before this is called (`crate::login`).
+    /// program of a run. Whether the run may have it is settled before this
+    /// is called and again after it (`crate::login`), and the access is
+    /// recorded then ([`Self::record_given`]).
     pub(crate) async fn login_value(
         &self,
         id: Uuid,
         session_id: Option<Uuid>,
-        used: Value,
     ) -> Result<ResolvedSecret, GatewayError> {
         let reference = self.required_secret(id).await?.reference;
         let record = self.active_secret(&reference, session_id).await?;
-        self.access(record, session_id, used)
+        self.value_of(record)
             .await?
             .given_out(&self.storage.registered_secret_values())
     }
 
-    /// Record that the user name kept with a login was given to a program of
-    /// the run `used` describes.
-    pub(crate) async fn record_username_given(
+    /// Record that `what` of a secret is given to whatever `used` describes,
+    /// and keep it as the secret's last use.
+    pub(crate) async fn record_given(
         &self,
-        login: &SecretRecord,
+        secret: &SecretRecord,
         session_id: Option<Uuid>,
+        what: Given,
         used: Value,
     ) -> Result<(), GatewayError> {
-        self.audit_secret_event_for_session(login, session_id, "accessed", "user name read", used)
+        let summary = match what {
+            Given::Value => "secret accessed",
+            Given::Username => "user name read",
+        };
+        self.audit_secret_event_for_session(secret, session_id, "accessed", summary, used)
             .await?;
         self.storage
-            .record_secret_use(login.id, Utc::now())
+            .record_secret_use(secret.id, Utc::now())
             .await
             .map_err(GatewayError::Storage)?;
         Ok(())
@@ -1279,6 +1297,22 @@ impl SecretManager {
         session_id: Option<Uuid>,
         mut used: Value,
     ) -> Result<ResolvedSecret, GatewayError> {
+        let resolved = Box::pin(self.value_of(record)).await?;
+        used["observed_at"] = json!(resolved.observed_at);
+        self.audit_secret_event_for_session(
+            &resolved.record,
+            session_id,
+            "accessed",
+            "secret accessed",
+            used,
+        )
+        .await?;
+        Ok(resolved)
+    }
+
+    /// Read an active secret's value, with no record that anything was given
+    /// it.
+    async fn value_of(&self, record: SecretRecord) -> Result<ResolvedSecret, GatewayError> {
         let BackendValue { value, observed_at } = self.read_backend_value(&record).await?;
         validate_resolved_material(&record.material_kind, &value)?;
         // It is masked before anything is given it. What the last reading of
@@ -1287,15 +1321,6 @@ impl SecretManager {
         self.storage
             .registered_secret_values()
             .keep_read(record.id, &value);
-        used["observed_at"] = json!(observed_at);
-        self.audit_secret_event_for_session(
-            &record,
-            session_id,
-            "accessed",
-            "secret accessed",
-            used,
-        )
-        .await?;
         Ok(ResolvedSecret {
             record,
             value,
@@ -1726,6 +1751,15 @@ fn one_time_codes(setup: &str) -> Result<OneTimeCodes, GatewayError> {
 
 /// Whether two names are one login's: a name is compared without regard to
 /// case, as a person says it.
+/// What the store would not do in the words it gives for it, and any other
+/// failure of the store as one.
+fn refused_or_failed(error: StorageError) -> GatewayError {
+    match error {
+        StorageError::ConstraintViolation(why) => GatewayError::ValidationError(why),
+        error => GatewayError::Storage(error),
+    }
+}
+
 pub(crate) fn same_login_name(one: &str, other: &str) -> bool {
     name_as_compared(one) == name_as_compared(other)
 }
@@ -2603,7 +2637,7 @@ pub(crate) mod tests {
         manager.known_values().await.unwrap();
         std::fs::write(file.path(), "a-second-value").unwrap();
 
-        let given = manager.login_value(mail.id, None, json!({})).await.unwrap();
+        let given = manager.login_value(mail.id, None).await.unwrap();
         assert_eq!(given.value, "a-second-value");
         let mut printed = "it printed a-second-value".to_string();
         assert!(storage.registered_secret_values().mask(&mut printed));
@@ -2741,16 +2775,13 @@ pub(crate) mod tests {
                 .find(|event| {
                     event.entity_id == secret.id.to_string()
                         && event.event_kind.starts_with("access")
-                })
-                .expect("the use is on record");
-            let detail = &event.metadata["detail"];
-            assert_eq!(detail["site"], site, "{name}: {event:?}");
+                });
             match refusal {
-                None => {
-                    assert_eq!(resolved.unwrap().value, "the-value", "{name}");
-                    assert_eq!(event.event_kind, "accessed", "{name}");
-                }
+                None => assert_eq!(resolved.unwrap().value, "the-value", "{name}"),
                 Some(reason) => {
+                    let event = event.expect("the refusal is on record");
+                    let detail = &event.metadata["detail"];
+                    assert_eq!(detail["site"], site, "{name}: {event:?}");
                     let Err(error) = resolved else {
                         panic!("{name} does not cover {site}");
                     };
@@ -2969,11 +3000,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .value,
-            manager
-                .login_value(codes.id, None, json!({}))
-                .await
-                .unwrap()
-                .value,
+            manager.login_value(codes.id, None).await.unwrap().value,
         ] {
             assert!(
                 given.len() == 6 && given.bytes().all(|digit| digit.is_ascii_digit()),
@@ -3274,7 +3301,8 @@ pub(crate) mod tests {
                 .count()
         };
         assert!(before.list_secrets().await.unwrap().problems.is_empty());
-        assert_eq!(reads(), 0);
+        // Each was looked for once, before it was saved.
+        assert_eq!(reads(), 2);
 
         let stopping = CancellationToken::new();
         stopping.cancel();
@@ -3283,7 +3311,8 @@ pub(crate) mod tests {
             .stopping_on(stopping)
             .read_other_stores()
             .await;
-        assert_eq!(reads(), 0, "shutdown starts no unlocks");
+        assert_eq!(reads(), 2, "shutdown starts no unlocks");
+        std::fs::remove_file(root.path().join("reads")).unwrap();
 
         // A gateway starting knows no value yet.
         let masked = storage.registered_secret_values();
@@ -3421,7 +3450,7 @@ pub(crate) mod tests {
         let store = LoginsConfig {
             save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID && test ! -e '{at}/fail'"),
             read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
-            remove_command: format!("echo attempt >> '{at}/attempts'; exit 1"),
+            remove_command: format!("echo $SWAGE_LOGIN_ID >> '{at}/attempts'; exit 1"),
         };
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone()).storing_in(&store);
@@ -3555,6 +3584,153 @@ pub(crate) mod tests {
         let removed = second.remove_secret(mail.id).await.unwrap();
         assert!(root.path().join(mail.id.to_string()).exists());
         assert!(removed.value_left_in.is_some(), "the person is told");
+    }
+
+    /// Commands that go by the login's name have one place for a login and
+    /// its replacement.
+    fn named_store(root: &std::path::Path) -> LoginsConfig {
+        let file = format!("'{}/'\"$SWAGE_LOGIN_NAME\"", root.display());
+        LoginsConfig {
+            save_command: format!("cat > {file}"),
+            read_command: format!("cat {file}"),
+            remove_command: format!("rm {file}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_that_would_write_over_what_the_persons_store_has_is_refused() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone()).storing_in(&named_store(root.path()));
+        std::fs::write(root.path().join("bank"), "the-persons-own").unwrap();
+        let refused = manager.create_secret(login("bank")).await.unwrap_err();
+        assert!(refused.to_string().contains("SWAGE_LOGIN_ID"), "{refused}");
+        let bank = std::fs::read_to_string(root.path().join("bank")).unwrap();
+        assert_eq!(bank, "the-persons-own");
+
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        let replacement = RotateSecretRequest {
+            value: Some("another-value".into()),
+            external_reference: None,
+            metadata: None,
+        };
+        let refused = manager
+            .rotate_secret(mail.id, replacement)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("nothing was changed"),
+            "{refused}"
+        );
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "the-value"
+        );
+        assert!(manager.list_secrets().await.unwrap().problems.is_empty());
+
+        // A login called something else here is still found, and removed, by
+        // the name it was saved under.
+        manager
+            .change_secret(
+                mail.id,
+                ChangeSecretRequest {
+                    name: "post".into(),
+                    details: LoginDetails::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "the-value"
+        );
+        let removed = manager.remove_secret(mail.id).await.unwrap();
+        assert_eq!(removed.value_left_in, None);
+        assert!(!root.path().join("mail").exists());
+    }
+
+    /// A person's own script may go by the id with nothing in the settings to
+    /// say so, or may go by the name. Neither has the login in use removed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replacement_through_the_persons_script_removes_only_the_old_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("store.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfile='{}/'$SWAGE_LOGIN_ID\ncase $1 in\n\
+                 save) cat > \"$file\";;\nread) cat \"$file\";;\nremove) rm \"$file\";;\nesac\n",
+                root.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = |doing: &str| format!("sh '{}' {doing}", script.display());
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage).storing_in(&LoginsConfig {
+            save_command: command("save"),
+            read_command: command("read"),
+            remove_command: command("remove"),
+        });
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        manager
+            .rotate_secret(
+                mail.id,
+                RotateSecretRequest {
+                    value: Some("another-value".into()),
+                    external_reference: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "another-value"
+        );
+        assert!(!root.path().join(mail.id.to_string()).exists());
+        assert!(manager.list_secrets().await.unwrap().problems.is_empty());
+    }
+
+    /// The login has gone from Swage by then, so what the store may still hold
+    /// is on the page.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_that_waits_to_be_unlocked_ends_with_the_gateway() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let stopping = CancellationToken::new();
+        let manager = SecretManager::new(storage.clone())
+            .storing_in(&LoginsConfig {
+                save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+                read_command: format!("cat '{at}/'$SWAGE_LOGIN_ID"),
+                remove_command: format!("touch '{at}/asked'; : $SWAGE_LOGIN_ID; exec sleep 600"),
+            })
+            .stopping_on(stopping.clone());
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        let stop = async {
+            crate::test_support::observe_until(async || {
+                root.path().join("asked").exists().then_some(())
+            })
+            .await
+            .expect("the store is asked");
+            stopping.cancel();
+        };
+        let (removed, ()) = tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+            tokio::join!(manager.remove_secret(mail.id), stop)
+        })
+        .await
+        .expect("the removal is given up");
+        assert!(removed.unwrap().value_left_in.is_some());
+        assert!(storage.list_secrets().await.unwrap().is_empty());
+        let problems = manager.list_secrets().await.unwrap().problems;
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].kind, SecretProblemKind::LeftInOwnStore);
     }
 
     /// As when it runs out of time.

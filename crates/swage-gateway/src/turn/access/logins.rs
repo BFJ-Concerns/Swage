@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Decision, NamedBy, NamingCall, Taken, TurnAccess, lacked};
 use crate::login::{CALL_ENV, LoginServer, PROGRAM, add_to, name_asked_for, named, resource};
-use crate::secret::{GLOBAL_SCOPE, SITE_SCOPE, SecretManager, is_login};
+use crate::secret::{GLOBAL_SCOPE, Given, SITE_SCOPE, SecretManager, is_login};
 use crate::turn::Uuid;
 
 /// What a turn keeps for its programs' logins until it ends.
@@ -88,7 +88,7 @@ impl AdmittedFetch {
         format!("the command allowed {} has ended", resource(&self.login))
     }
 
-    pub(crate) async fn read(&self) -> Result<String, String> {
+    pub(crate) async fn read(&self) -> Result<Fetched, String> {
         let Some(ended) = &self.call_ended else {
             return self.read_part().await;
         };
@@ -99,27 +99,52 @@ impl AdmittedFetch {
         }
     }
 
-    async fn read_part(&self) -> Result<String, String> {
-        let (login, used) = (&self.login, self.used.clone());
+    async fn read_part(&self) -> Result<Fetched, String> {
+        let login = &self.login;
         match self.part {
             LoginPart::Value => self
                 .secrets
-                .login_value(login.id, self.run.session_id, used)
+                .login_value(login.id, self.run.session_id)
                 .await
-                .map(|resolved| resolved.value)
+                .map(|resolved| Fetched {
+                    value: resolved.value,
+                    observed_at: resolved.observed_at,
+                })
                 .map_err(in_words),
-            LoginPart::Username => {
-                let username = login.details.username.clone().ok_or_else(|| {
-                    format!("no user name is kept with the login \"{}\"", login.name)
-                })?;
-                self.secrets
-                    .record_username_given(login, self.run.session_id, used)
-                    .await
-                    .map_err(in_words)?;
-                Ok(username)
-            }
+            LoginPart::Username => login
+                .details
+                .username
+                .clone()
+                .map(|value| Fetched {
+                    value,
+                    observed_at: None,
+                })
+                .ok_or_else(|| format!("no user name is kept with the login \"{}\"", login.name)),
         }
     }
+
+    /// Record that the program is given what was read, once nothing is left
+    /// that could refuse it.
+    async fn record_given(&self, fetched: &Fetched) -> Result<(), String> {
+        let mut used = self.used.clone();
+        let what = match self.part {
+            LoginPart::Value => {
+                used["observed_at"] = json!(fetched.observed_at);
+                Given::Value
+            }
+            LoginPart::Username => Given::Username,
+        };
+        self.secrets
+            .record_given(&self.login, self.run.session_id, what, used)
+            .await
+            .map_err(in_words)
+    }
+}
+
+/// What a fetch read, before anything is given it.
+pub(crate) struct Fetched {
+    value: String,
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// The logins the person allowed once to one call. A program that has
@@ -172,6 +197,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the date `login` is kept until has come. Asked at the last step
+/// before a value is handed over: the date can pass while the rest of the
+/// turn's permissions are loaded after the list of unexpired logins.
+fn past_its_date(login: &SecretRecord) -> bool {
+    matches!(
+        &login.details.kept_until,
+        Some(swage_storage::KeptUntil::Date { at }) if *at <= chrono::Utc::now()
+    )
+}
+
 /// The logins among `had` that no mark has ended the hold on since.
 fn still_had(had: &[Taken], logins: &StoredLogins) -> Vec<Resource> {
     had.iter()
@@ -191,13 +226,19 @@ fn in_words(error: GatewayError) -> String {
 }
 
 impl TurnAccess {
-    /// Take note of whose call is about to run, before a program of it can
-    /// ask for a login.
+    /// Take note of whose call is about to run, before anything it needs is
+    /// settled and before a program of it can ask for a login. A delegated
+    /// turn learns here which conversation it is in, and its commands reach
+    /// from then on what the person's remembered answers there opened.
     pub(crate) fn running_in(&self, ctx: &dyn ToolContext) {
+        let known = self.answer_session();
         *lock(&self.logins.run) = Some(RunningIn {
             session_id: ctx.session_id().parse().ok(),
             turn_id: ctx.turn_id(),
         });
+        if known.is_none() && self.answer_session().is_some() {
+            self.state.sandbox_grants.changed();
+        }
     }
 
     fn login_server(self: &Arc<Self>) -> Result<Arc<LoginServer>, SandboxError> {
@@ -318,7 +359,7 @@ impl TurnAccess {
         &self,
         asked: &LoginFetchRequest,
         fetch: &AdmittedFetch,
-        value: String,
+        fetched: Fetched,
     ) -> Result<String, String> {
         self.check_fetch(asked, fetch.run, Some(&fetch.login))
             .await?;
@@ -329,11 +370,7 @@ impl TurnAccess {
         {
             return Err(fetch.command_ended());
         }
-        // The deadline can pass while the rest of the turn's permissions
-        // are loaded after the list of unexpired logins.
-        if let Some(swage_storage::KeptUntil::Date { at }) = &fetch.login.details.kept_until
-            && *at <= chrono::Utc::now()
-        {
+        if past_its_date(&fetch.login) {
             let wanted = resource(&fetch.login);
             self.refuse_a_fetch(
                 &wanted,
@@ -346,8 +383,9 @@ impl TurnAccess {
                 "the login expired while it was being read: {wanted}"
             ));
         }
-        self.keep_masked(&fetch.login, &value);
-        Ok(value)
+        fetch.record_given(&fetched).await?;
+        self.keep_masked(&fetch.login, &fetched.value);
+        Ok(fetched.value)
     }
 
     async fn check_fetch(
@@ -510,22 +548,24 @@ impl TurnAccess {
         let wanted = resource(read);
         let (access, logins) = self.now_with_logins().await;
         let standing = access.standing(&wanted);
-        let current = logins.record(&wanted).is_some_and(|login| {
+        let remembered = standing == Standing::MustAsk
+            && allowed.is_none()
+            && self.remembered_entry(entry, call).await;
+        let login = logins.record(&wanted).filter(|login| !past_its_date(login));
+        let current = login.is_some_and(|login| {
             login.updated_at == read.updated_at
                 && login.times_marked == allowed.unwrap_or(read.times_marked)
         });
         if current
             && standing != Standing::CannotHave
-            && (standing != Standing::MustAsk
-                || allowed.is_some()
-                || self.remembered_entry(entry, call).await)
+            && (standing != Standing::MustAsk || allowed.is_some() || remembered)
         {
             return Ok(());
         }
-        let standing = if current {
-            standing
-        } else {
-            Standing::CannotHave
+        // One marked since can still be had, by asking again.
+        let standing = match login {
+            Some(_) if current || standing == Standing::MustAsk => standing,
+            _ => Standing::CannotHave,
         };
         self.record(&wanted, standing, &Decision::Refused(None), call)
             .await?;
@@ -763,6 +803,13 @@ mod tests {
             if change == "mark" {
                 assert!(why.contains("waits for the person's yes"), "{why}");
             }
+            let events = turn.state.storage.list_audit_events().await.unwrap();
+            assert!(
+                !events.iter().any(|event| event.event_kind == "accessed"),
+                "{change}: the record says a program was given what it was refused"
+            );
+            let kept = turn.state.storage.get_secret(login.id).await.unwrap();
+            assert_eq!(kept.unwrap().last_used_at, None, "{change}");
         }
     }
 

@@ -1027,13 +1027,13 @@ impl swage_hook::Hook for ReviewEveryCall {
 /// is refused with no question.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hooks_question_names_the_secret_and_none_is_asked_out_of_scope() {
-    answer_browser_review(AnswerScope::Once, false).await;
+    Box::pin(answer_browser_review(AnswerScope::Once, false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mark_while_the_browser_answer_is_being_written_ends_even_a_one_off_yes() {
     for scope in [AnswerScope::Once, AnswerScope::Session] {
-        answer_browser_review(scope, true).await;
+        Box::pin(answer_browser_review(scope, true)).await;
     }
 }
 
@@ -1148,7 +1148,7 @@ async fn answer_browser_review(scope: AnswerScope, mark_during_write: bool) {
             }
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(answer, mark)
+            tokio::join!(Box::pin(answer), mark)
         })
         .await
         .unwrap();

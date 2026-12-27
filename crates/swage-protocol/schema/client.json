@@ -6036,11 +6036,11 @@
     },
     "LoginsConfig": {
       "additionalProperties": false,
-      "description": "A password store of the person's own that keeps the logins they store\nfrom then on, in place of Swage's. The gateway runs these commands on\nits host as the person, each with the login's id in `SWAGE_LOGIN_ID`\nand its name in `SWAGE_LOGIN_NAME`.",
+      "description": "A password store of the person's own that keeps the logins they store\nfrom then on, in place of Swage's. The gateway runs these commands on\nits host as the person, each with the id of the store's entry in\n`SWAGE_LOGIN_ID` and the login's name in `SWAGE_LOGIN_NAME`. A login\nthat is replaced gets a new entry, with an id of its own.",
       "properties": {
         "read_command": {
           "default": "",
-          "description": "A shell command that prints a login your own password store keeps. It runs each time the login is used.",
+          "description": "A shell command that prints a login your own password store keeps, from the entry SWAGE_LOGIN_ID identifies. It runs each time the login is used, and before one is saved, to check that nothing would be written over. It must fail or print nothing where there is no such entry.",
           "title": "Command that reads a login",
           "type": "string",
           "x-input-label": "Read a login with",
@@ -6051,7 +6051,7 @@
         },
         "remove_command": {
           "default": "",
-          "description": "A shell command that removes a login from your own password store.",
+          "description": "A shell command that removes the entry SWAGE_LOGIN_ID identifies from your own password store.",
           "title": "Command that removes a login",
           "type": "string",
           "x-input-label": "Remove a login with",
@@ -6062,7 +6062,7 @@
         },
         "save_command": {
           "default": "",
-          "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID saying which it is and SWAGE_LOGIN_NAME what it is called. File each login under its id: its name can be changed. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
+          "description": "A shell command that saves a login in your own password store. It runs on the machine Swage runs on, outside the sandbox, and is given the login on its standard input, with SWAGE_LOGIN_ID identifying the entry to save it in and SWAGE_LOGIN_NAME saying what it is called. File it under SWAGE_LOGIN_ID, in all three commands. Replacing a login saves it in a new entry, with a new id, and then removes the old one, so a failed save never costs you the login you had. If your commands file a login under its name instead, Swage cannot replace it there. Leave all three commands empty to have Swage keep logins itself. Logins you have already stored stay where they are.",
           "title": "Command that saves a login",
           "type": "string",
           "x-input-label": "Save a login with",
@@ -13277,7 +13277,7 @@
           "type": "object"
         },
         {
-          "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, or that a stop returned to the queue. The\nviews showing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
+          "description": "Messages the conversation no longer holds: queued input that a plugin\nrefused, which is not kept, that a stop returned to the queue, or, by\nits queued ID, that was to go on with work since stopped. The views\nshowing them drop them. `message_refused` follows for a refused\none, and `queue_restored` for those returned.",
           "properties": {
             "message_ids": {
               "items": {

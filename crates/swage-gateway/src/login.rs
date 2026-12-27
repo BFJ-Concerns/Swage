@@ -68,7 +68,8 @@ pub(crate) fn spawn_removal_loop_until_cancelled(
 }
 
 /// Remove each secret that has reached its end. A key a running provider was
-/// built with goes from the provider too.
+/// built with goes from the provider too, and from every turn under way,
+/// which may hold one that no provider set up now sends.
 pub(crate) async fn remove_ended(
     state: AppState,
     stopping: CancellationToken,
@@ -85,13 +86,23 @@ pub(crate) async fn remove_ended(
     // interval while a succession of unlocks holds this sweep up.
     let mut check = ended;
     let mut finished = false;
+    let mut followed = std::collections::HashSet::new();
     loop {
-        if check
+        let ended_keys: Vec<_> = check
             .iter()
-            .any(|record| record.material_kind == "provider_key")
-        {
+            .filter(|record| record.material_kind == "provider_key")
+            .map(|record| record.id)
+            .collect();
+        if !ended_keys.is_empty() {
             let keys = crate::provider_keys::ProviderKeys::new(&secrets);
             crate::provider_keys::follow_key_changes(&state, &keys, &stopping).await;
+        }
+        let mut newly_ended = false;
+        for id in ended_keys {
+            newly_ended |= followed.insert(id);
+        }
+        if newly_ended {
+            state.note_provider_keys_changed();
         }
         if finished {
             return Ok(());

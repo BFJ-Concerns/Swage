@@ -695,6 +695,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             .map_err(ToolError::before_execution)?;
         let mut of_this_call = None;
         if let Some(access) = &self.access {
+            access.running_in(ctx);
             let call = crate::turn::NamingCall {
                 tool,
                 arguments: &arguments,
@@ -717,7 +718,6 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
                 && tool.effect(&params) == swage_tool::session_policy::CallEffect::Run
         });
         if let Some(access) = runs_programs {
-            access.running_in(ctx);
             gateway_ctx.program_environment = access.login_environment();
             let own = of_this_call
                 .as_ref()
@@ -874,6 +874,18 @@ impl GatewayExecutionStrategy {
                     .await?;
                 access.keep_masked(&resolved.record, &value);
             }
+            self.secret_manager
+                .record_given(
+                    &resolved.record,
+                    ctx.session_id().parse().ok(),
+                    crate::secret::Given::Value,
+                    serde_json::json!({
+                        "site": secret.destination.site,
+                        "observed_at": resolved.observed_at,
+                    }),
+                )
+                .await
+                .map_err(secret_refusal)?;
             resolved_params[secret.key.as_str()] = Value::String(value.clone());
             gateway_ctx.resolved_secret = Some(SecretForSite {
                 value,

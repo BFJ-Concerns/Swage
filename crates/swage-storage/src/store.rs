@@ -877,6 +877,21 @@ pub trait SecretStore: AuditStore + Send + Sync {
         name: String,
         details: LoginDetails,
         maker: SecretChangeMaker<'_>,
+    ) -> Result<SecretRecord, StorageError> {
+        self.set_secret_details_if_current(id, name, details, maker, None)
+            .await
+    }
+
+    /// [`Self::set_secret_details`], refused where the secret has changed
+    /// since it stood at `version`: revoked, restored, given another value or
+    /// changed in another window.
+    async fn set_secret_details_if_current(
+        &self,
+        id: Uuid,
+        name: String,
+        details: LoginDetails,
+        maker: SecretChangeMaker<'_>,
+        version: Option<DateTime<Utc>>,
     ) -> Result<SecretRecord, StorageError>;
     /// Delete a secret and its value, taking back every grant of it to a
     /// plugin, forgetting every remembered yes to it, and recording each.
@@ -894,11 +909,14 @@ pub trait SecretStore: AuditStore + Send + Sync {
     async fn is_over(&self, end: KeptUntil, now: DateTime<Utc>) -> Result<bool, StorageError>;
     /// Keep `at` as when the secret was last used, unless a later use is kept.
     async fn record_secret_use(&self, id: Uuid, at: DateTime<Utc>) -> Result<(), StorageError>;
+    /// Record that an agent asks for a login, in place of the request
+    /// `replaces`. An agent that already waits for one of that name in the
+    /// same conversation has that request back, with `false`.
     async fn create_login_request(
         &self,
         request: NewLoginRequest,
         replaces: Option<Uuid>,
-    ) -> Result<LoginRequest, StorageError>;
+    ) -> Result<(LoginRequest, bool), StorageError>;
     async fn get_login_request(&self, id: Uuid) -> Result<Option<LoginRequest>, StorageError>;
     /// The schedules whose run made the request.
     async fn login_request_schedules(&self, id: Uuid) -> Result<Vec<Uuid>, StorageError>;
@@ -2070,6 +2088,18 @@ pub trait ApprovalStore: Send + Sync {
         approval_id: Option<Uuid>,
         login: Option<(Uuid, u32)>,
     ) -> Result<StoredRememberedAnswer, StorageError>;
+
+    /// Approve the question `id` where it still waits, and keep its answer,
+    /// in one write. `None` says that it no longer waited. `Some(false)`
+    /// says that it is approved and nothing is kept, since the login it is
+    /// about was marked or stopped being usable after the answer was given.
+    async fn approve_and_remember(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+    ) -> Result<Option<bool>, StorageError>;
 
     /// Every answer remembered for a question asked at `place`: those
     /// remembered for its session, for its topic, and for every session,
@@ -3728,12 +3758,13 @@ mod tests {
         async fn restore_secret(&self, _: Uuid) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
-        async fn set_secret_details(
+        async fn set_secret_details_if_current(
             &self,
             _: Uuid,
             _: String,
             _: LoginDetails,
             _: SecretChangeMaker<'_>,
+            _: Option<DateTime<Utc>>,
         ) -> Result<SecretRecord, StorageError> {
             unimplemented!()
         }
@@ -3757,7 +3788,7 @@ mod tests {
             &self,
             _: NewLoginRequest,
             _: Option<Uuid>,
-        ) -> Result<LoginRequest, StorageError> {
+        ) -> Result<(LoginRequest, bool), StorageError> {
             unimplemented!()
         }
         async fn get_login_request(&self, _: Uuid) -> Result<Option<LoginRequest>, StorageError> {
@@ -4706,6 +4737,15 @@ mod tests {
             _: Option<Uuid>,
             _: Option<(Uuid, u32)>,
         ) -> Result<StoredRememberedAnswer, StorageError> {
+            unimplemented!()
+        }
+        async fn approve_and_remember(
+            &self,
+            _: Uuid,
+            _: Option<&str>,
+            _: RememberedAnswer,
+            _: Option<(Uuid, u32)>,
+        ) -> Result<Option<bool>, StorageError> {
             unimplemented!()
         }
         async fn remembered_answers(

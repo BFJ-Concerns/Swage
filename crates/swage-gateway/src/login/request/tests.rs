@@ -499,6 +499,43 @@ async fn a_turn_the_person_stopped_is_not_started_again_by_their_answer() {
     assert!(waiting.is_empty(), "the request is settled all the same");
 }
 
+/// Two of a conversation's helpers can want one login at the same moment, and
+/// the person may be adding it in Settings just then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_asked_for_twice_at_once_is_asked_and_answered_once() {
+    let _env = crate::secret::tests::with_secret_env().await;
+    for _ in 0..20 {
+        let (state, session_id) = conversation().await;
+        state
+            .occupy_session(session_id, CancellationToken::new())
+            .await;
+        let asking = || {
+            let state = state.clone();
+            tokio::spawn(async move { ask(&state, mail(session_id)).await })
+        };
+        let (first, second) = tokio::join!(asking(), asking());
+        let (first, second) = (first.unwrap().unwrap(), second.unwrap().unwrap());
+        assert_eq!(first.id, second.id);
+        let waiting = state.storage.waiting_login_requests(None).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        decline(&state, first.id).await.unwrap();
+        assert_eq!(told(&state, session_id).await.len(), 1);
+
+        // One that is added as it is asked for is either refused as stored
+        // already, or asked for and answered by it.
+        let adding = tokio::spawn({
+            let state = state.clone();
+            async move { stored(&state, "mail", json!({})).await }
+        });
+        let (asked, added) = tokio::join!(asking(), adding);
+        added.unwrap();
+        let waiting = state.storage.waiting_login_requests(None).await.unwrap();
+        assert!(waiting.is_empty(), "{waiting:?}");
+        let heard = told(&state, session_id).await.len();
+        assert_eq!(heard, 1 + usize::from(asked.unwrap().is_ok()));
+    }
+}
+
 /// A schedule can go on in a conversation a person opened.
 #[tokio::test(flavor = "multi_thread")]
 async fn work_that_nobody_attended_goes_on_with_nobody_there() {

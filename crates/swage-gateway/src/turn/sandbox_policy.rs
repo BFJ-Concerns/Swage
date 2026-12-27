@@ -1125,9 +1125,16 @@ mod tests {
             })
             .await
             .unwrap();
-        crate::question::remember_answer(&state, &approval, AnswerScope::Session, &[], None)
+        let answer = crate::question::answer_to_keep(&state, &approval, AnswerScope::Session, &[])
+            .await
+            .unwrap()
+            .expect("an answer for the session is kept");
+        state
+            .storage
+            .approve_and_remember(approval.id, None, answer, None)
             .await
             .unwrap();
+        state.sandbox_grants.changed();
         let allowed = sandbox.policy().await.unwrap().unwrap();
         assert!(reaches(&allowed), "{:?}", allowed.reach());
         assert!(!allowed.reach().write_paths.contains(&reference));

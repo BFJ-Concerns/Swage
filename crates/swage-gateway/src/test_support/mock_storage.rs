@@ -4964,6 +4964,29 @@ impl ApprovalStore for MockStorage {
         Ok(count)
     }
 
+    async fn approve_and_remember(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: swage_protocol::client::question::RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+    ) -> Result<Option<bool>, StorageError> {
+        if !self
+            .update_approval_state(id, ApprovalState::Approved, reason)
+            .await?
+        {
+            return Ok(None);
+        }
+        match self
+            .remember_answer_if_current(answer, Some(id), login)
+            .await
+        {
+            Ok(_) => Ok(Some(true)),
+            Err(StorageError::ConstraintViolation(_)) => Ok(Some(false)),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn remember_answer_if_current(
         &self,
         answer: swage_protocol::client::question::RememberedAnswer,
@@ -6326,12 +6349,13 @@ impl swage_storage::store::SecretStore for MockStorage {
         Ok(record.clone())
     }
 
-    async fn set_secret_details(
+    async fn set_secret_details_if_current(
         &self,
         id: Uuid,
         name: String,
         details: swage_storage::LoginDetails,
         _: swage_storage::model::SecretChangeMaker<'_>,
+        version: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<swage_storage::SecretRecord, StorageError> {
         let mut db = self.db.lock().await;
         let record = db
@@ -6341,6 +6365,11 @@ impl swage_storage::store::SecretStore for MockStorage {
                 entity: "secret".into(),
                 id: id.to_string(),
             })?;
+        if version.is_some_and(|version| version != record.updated_at) {
+            return Err(StorageError::ConstraintViolation(
+                "This login changed while you were editing it.".into(),
+            ));
+        }
         record.name = name;
         record.times_marked += u32::from(details.waits_for_yes && !record.details.waits_for_yes);
         record.details = details;
@@ -6406,7 +6435,7 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         request: swage_storage::NewLoginRequest,
         replaces: Option<Uuid>,
-    ) -> Result<swage_storage::LoginRequest, StorageError> {
+    ) -> Result<(swage_storage::LoginRequest, bool), StorageError> {
         let schedule_ids = request.schedule_ids;
         let request = swage_storage::LoginRequest {
             id: Uuid::new_v4(),
@@ -6430,9 +6459,17 @@ impl swage_storage::store::SecretStore for MockStorage {
             });
             db.login_request_schedules.remove(&previous);
         }
+        if let Some(waiting) = db.login_requests.iter().find(|waiting| {
+            waiting.state == swage_storage::LoginRequestState::Waiting
+                && waiting.session_id == request.session_id
+                && waiting.agent_id == request.agent_id
+                && waiting.asks_for(&request.name)
+        }) {
+            return Ok((waiting.clone(), false));
+        }
         db.login_request_schedules.insert(request.id, schedule_ids);
         db.login_requests.push(request.clone());
-        Ok(request)
+        Ok((request, true))
     }
 
     async fn get_login_request(

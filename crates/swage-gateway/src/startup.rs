@@ -293,7 +293,8 @@ async fn run_admitted(
     let startup_secret_manager = crate::secret::SecretManager::new(
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
     )
-    .stopping_on(background_shutdown.clone());
+    .stopping_on(background_shutdown.clone())
+    .storing_in(&config.runtime.logins);
     startup_secret_manager
         .read_registered_values_at_start()
         .await

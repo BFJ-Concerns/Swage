@@ -104,7 +104,7 @@ impl std::fmt::Debug for Admission {
             .debug_struct("Admission")
             .field("admitted", &self.admitted())
             .field("review", &self.review())
-            .field("allowed_login", &self.allowed_login())
+            .field("login_marks", &self.login_marks)
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()

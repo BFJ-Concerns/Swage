@@ -291,6 +291,39 @@ pub(super) fn forget_remembered_answer(
     Ok(())
 }
 
+/// Settle the question `id`, where it still waits. A question somebody else
+/// settled first keeps their answer.
+fn settle(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    state: ApprovalState,
+    reason: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let settled = conn.execute(
+        "UPDATE approval_requests
+         SET state = ?1, decision_reason = ?2, decided_at = ?3
+         WHERE id = ?4 AND state = 'pending'",
+        params![
+            state.to_string(),
+            reason,
+            Utc::now().to_rfc3339(),
+            id.to_string()
+        ],
+    )?;
+    Ok(settled > 0)
+}
+
+/// Whether the login `id` can be used and has been marked `marks` times, as
+/// it had when a question about it was answered.
+fn login_stands(conn: &rusqlite::Connection, id: Uuid, marks: u32) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND times_marked = ?2
+         AND status = 'active' AND ended_at IS NULL)",
+        params![id.to_string(), marks],
+        |row| row.get(0),
+    )
+}
+
 #[async_trait]
 impl ApprovalStore for SqliteStorage {
     async fn create_approval_as(
@@ -512,21 +545,9 @@ impl ApprovalStore for SqliteStorage {
         state: ApprovalState,
         reason: Option<&str>,
     ) -> Result<bool, StorageError> {
-        let state_str = state.to_string();
         let reason = reason.map(|s| s.to_owned());
-        self.with_conn(move |conn| {
-            let now_str = Utc::now().to_rfc3339();
-            // Only update rows that are still Pending — the WHERE clause on
-            // state='pending' implements optimistic concurrency control.
-            let rows_changed = conn.execute(
-                "UPDATE approval_requests
-                 SET state = ?1, decision_reason = ?2, decided_at = ?3
-                 WHERE id = ?4 AND state = 'pending'",
-                params![&state_str, &reason, &now_str, id.to_string()],
-            )?;
-            Ok(rows_changed > 0)
-        })
-        .await
+        self.with_conn(move |conn| settle(conn, id, state, reason.as_deref()))
+            .await
     }
 
     async fn set_approval_deadline(
@@ -613,13 +634,7 @@ impl ApprovalStore for SqliteStorage {
             };
             let transaction = conn.unchecked_transaction()?;
             let kept = store_remembered_answer(&transaction, answer, approval_id)?;
-            let current: bool = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM secrets WHERE id = ?1 AND times_marked = ?2
-                 AND status = 'active' AND ended_at IS NULL)",
-                params![id.to_string(), marks],
-                |row| row.get(0),
-            )?;
-            if !current {
+            if !login_stands(&transaction, id, marks)? {
                 return Ok(None);
             }
             transaction.commit()?;
@@ -627,6 +642,32 @@ impl ApprovalStore for SqliteStorage {
         })
         .await?
         .ok_or_else(|| StorageError::ConstraintViolation("The login changed.".into()))
+    }
+
+    async fn approve_and_remember(
+        &self,
+        id: Uuid,
+        reason: Option<&str>,
+        answer: RememberedAnswer,
+        login: Option<(Uuid, u32)>,
+    ) -> Result<Option<bool>, StorageError> {
+        let reason = reason.map(str::to_owned);
+        self.with_conn(move |conn| {
+            let transaction = conn.unchecked_transaction()?;
+            if !settle(&transaction, id, ApprovalState::Approved, reason.as_deref())? {
+                return Ok(None);
+            }
+            let stands = match login {
+                Some((login, marks)) => login_stands(&transaction, login, marks)?,
+                None => true,
+            };
+            if stands {
+                store_remembered_answer(&transaction, answer, Some(id))?;
+            }
+            transaction.commit()?;
+            Ok(Some(stands))
+        })
+        .await
     }
 
     async fn remembered_answers(
@@ -1194,6 +1235,48 @@ mod tests {
             path: path.to_string(),
             access: LocationAccess::Read,
         }
+    }
+
+    /// A gateway that stops between the two would otherwise have allowed a
+    /// call and lost how long the person allowed it for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_is_approved_and_its_answer_kept_in_one_write() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let (topic_id, session_id) = make_session(&storage, "answers").await;
+        let place = QuestionPlace {
+            session_id,
+            topic_id: Some(topic_id),
+        };
+        let answer =
+            |path| RememberedAnswer::given(read_of(path), AnswerScope::Session, &place).unwrap();
+        let question = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let approve = async |id, path, login| {
+            storage
+                .approve_and_remember(id, Some("yes"), answer(path), login)
+                .await
+                .unwrap()
+        };
+        assert_eq!(approve(question.id, "/srv/data", None).await, Some(true));
+        assert_eq!(approve(question.id, "/srv/late", None).await, None);
+        let settled = storage.get_approval(question.id).await.unwrap().unwrap();
+        assert_eq!(settled.state, ApprovalState::Approved);
+
+        // The login it was about can no longer be used: this once stands.
+        let gone = storage
+            .create_approval(tool_request(turn_id))
+            .await
+            .unwrap();
+        let login = Some((Uuid::new_v4(), 0));
+        assert_eq!(approve(gone.id, "/srv/gone", login).await, Some(false));
+        let settled = storage.get_approval(gone.id).await.unwrap().unwrap();
+        assert_eq!(settled.state, ApprovalState::Approved);
+        let kept = storage.every_remembered_answer().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].answer, answer("/srv/data"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
