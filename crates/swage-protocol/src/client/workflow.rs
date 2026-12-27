@@ -200,6 +200,9 @@ pub struct WorkflowRunHold {
     pub state: WorkflowRunHoldState,
     /// The accepted verdict, once one has been given.
     pub verdict: Option<String>,
+    /// What the answerer said beside the verdict, where they said anything.
+    /// The script receives it with the verdict.
+    pub note: Option<String>,
     /// Who answered. Derived from the answering session, never a parameter.
     pub answered_by: Option<WorkflowRunEventSource>,
     pub raised_at: DateTime<Utc>,
@@ -234,6 +237,11 @@ pub struct WorkflowRunHoldRejection {
 pub struct AnswerWorkflowRunHoldRequest {
     pub hold_id: Uuid,
     pub verdict: String,
+    /// Anything the answerer wants the script to read beside the verdict.
+    /// It plays no part in whether the answer is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -255,8 +263,25 @@ pub struct WorkflowDecisionEventPayload {
     #[ts(optional, as = "Option<_>")]
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "unknown[] | null")]
-    pub dispositions: Option<Vec<Value>>,
+    pub dispositions: Option<Vec<WorkflowFindingDisposition>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowFindingDisposition {
+    /// Zero-based position in the decision's findings.
+    pub finding: u32,
+    pub disposition: WorkflowFindingAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowFindingAction {
+    Fix,
+    ContractQuestion,
+    AcceptWithNote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -817,6 +842,10 @@ pub struct WorkflowAgentCallDetail {
     /// The resolved state of the isolated worktree after the worker settled.
     pub worktree: Option<WorkflowWorktreeCompletion>,
     pub served_model: Option<String>,
+    /// The vendor family of the model that answered, as the call recorded it
+    /// when it settled. Absent where that model's name says no family and
+    /// for a call recorded before the family was kept.
+    pub served_family: Option<String>,
     pub provider_route: Option<String>,
     /// What the call spent, or why that is not known. A call the provider
     /// reported no usage for reads as unavailable with a reason, so budget
@@ -895,6 +924,9 @@ pub enum WorkflowJournalResult {
         usage: WorkflowCallUsage,
         working_directory: Option<String>,
         served_model: Option<String>,
+        /// The vendor family of the model that answered, where its name says
+        /// one.
+        served_family: Option<String>,
         provider_route: Option<String>,
         session_id: Option<Uuid>,
         thread_id: Option<Uuid>,
@@ -988,6 +1020,10 @@ pub enum WorkflowJournalResult {
         hold_id: Uuid,
         content: String,
         verdict: Option<String>,
+        /// What the answerer said beside the verdict. Absent from a hold
+        /// answered before notes were kept.
+        #[serde(default)]
+        note: Option<String>,
         answered_by: WorkflowRunEventSource,
     },
     CapturedSources {
@@ -1022,6 +1058,13 @@ pub struct WorkflowJournalEntry {
     pub effect: Option<WorkflowEffectDetail>,
     pub started_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct WorkflowRunStanding {
+    pub state: WorkflowRunState,
+    pub open_decisions: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -1153,6 +1196,17 @@ pub struct WorkflowRunEndingNotice {
 #[serde(deny_unknown_fields)]
 #[ts(optional_fields = nullable)]
 pub struct WorkflowRunStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub event_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub before_event_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub before_worker_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

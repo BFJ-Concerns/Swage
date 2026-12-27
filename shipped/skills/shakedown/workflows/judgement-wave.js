@@ -19,10 +19,15 @@ export const defaults = {
 
 // INPUT (workflow args):
 // {
-//   "driverFamily"?: "gpt"|"claude"|…,  // the family that drove, so the
-//                                       // result can say whether each judge
-//                                       // was of another; name judge models
-//                                       // of another family in sweep and deep
+//   "driverFamily"?: "gpt"|"claude"|…,  // the family that drove, as the
+//                                       // driver wave's result gives it
+//                                       // (driver_family), so the result can
+//                                       // say whether each judge was of
+//                                       // another; name judge models of
+//                                       // another family in sweep and deep.
+//                                       // A word that is not a family's name
+//                                       // is no family: it leaves every
+//                                       // cross_family null
 //   "findingsRef": "…",                 // this skill's references/findings.md
 //                                       // text, inline — judges read
 //                                       // severity vocabulary and
@@ -61,7 +66,10 @@ export const defaults = {
 // OUTPUT: { staffing, sessions: [{ id, sweep, deep, combined }] } — each leg the
 // judge's validated JSON or null for an operational failure (the slot is
 // named, never dropped; a null leg is a judgement to re-run, never a clean
-// pass).
+// pass). staffing gives, for each judge role, the model and family that
+// answered its legs (null where more than one did, where none answered, or
+// where the family is not known), how many legs it was given and how many
+// answered, and cross_family.
 
 const cfg = args || {};
 const driverFamily = cfg.driverFamily;
@@ -88,7 +96,8 @@ for (const s of sessions) {
 }
 
 const judgeOpts = (s, staffing, leg) => ({
-  model: workerModel(leg === "deep" ? "deep" : "sweep"),
+  // Named as its role's work, so the result can say which model answered.
+  role: leg === "deep" ? "deep" : "sweep",
   ...(staffing && staffing.effort ? { effort: staffing.effort } : {}),
   cwd: s.evidenceDir,
   timeoutMs: Number.isInteger(s.timeoutMs) ? s.timeoutMs : 3600000,
@@ -182,14 +191,25 @@ for (const s of sessions) {
 }
 const outputs = await parallel(legs.map((l) => l.thunk));
 
-// What each judge ran on. cross_family is null where the driver's family or
-// the judge's is not known.
+// The driver's side of the comparison is the family the caller says drove,
+// and only where that word is a family's name: any other word, "unknown"
+// among them, would otherwise count as a family unlike every judge's.
+const drove = isModelFamily(driverFamily) ? { model: null, family: driverFamily } : null;
+if (driverFamily && !drove)
+  log(`[staffing] driverFamily "${driverFamily}" is not the name of a model family, so no judge is called cross-family; pass the driver wave's driver_family`);
+
+// What answered each judge role's legs. cross_family is true only where the
+// role's legs came back from models of known families, none of them the
+// driver's; false where a model of the driver's family answered one; and
+// null where that cannot be told: no driver family, no leg answered, or a
+// leg answered by a model whose family is not known.
 const judgeStaffing = (role) => {
-  const family = workerFamily(role);
+  const work = roleWork(role);
   return {
-    model: workerModel(role),
-    family,
-    cross_family: driverFamily && family ? family !== driverFamily : null,
+    ...work,
+    cross_family: familiesDiffer(role, drove)
+      ? true
+      : (drove && work.families.includes(drove.family) ? false : null),
   };
 };
 

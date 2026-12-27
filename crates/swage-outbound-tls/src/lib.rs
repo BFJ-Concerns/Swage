@@ -30,9 +30,13 @@
 //! that a current mainstream operating system would connect to by default is
 //! connected to with nothing said. Any other is refused with [`TooOld`],
 //! unless a person has allowed it ([`allow_old_servers`]).
+//!
+//! A connection that fails, by any of the three, says why in words for a
+//! person ([`ConnectFailure`]).
 
 mod allowed;
 mod connector;
+mod failure;
 mod http;
 mod old_ways;
 mod peer_trust;
@@ -50,7 +54,8 @@ use rustls::client::Resumption;
 use rustls::{ClientConfig, RootCertStore};
 
 pub use allowed::allow_old_servers;
-pub use connector::{ConnectError, Connection, Connector, TooOld};
+pub use connector::{ConnectError, Connection, Connector, TooOld, WrongCertificate};
+pub use failure::{ConnectFailure, in_words as connect_failure_in_words};
 pub use http::http_client_builder;
 pub use old_ways::{OldStream, Session, Version};
 pub use peer_trust::PeerTrust;

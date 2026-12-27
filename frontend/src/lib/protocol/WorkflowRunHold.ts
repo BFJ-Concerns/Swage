@@ -25,6 +25,11 @@ verdicts: Array<string>, state: WorkflowRunHoldState,
  */
 verdict?: string | null,
 /**
+ * What the answerer said beside the verdict, where they said anything.
+ * The script receives it with the verdict.
+ */
+note?: string | null,
+/**
  * Who answered. Derived from the answering session, never a parameter.
  */
 answered_by?: WorkflowRunEventSource | null, raised_at: string, answered_at?: string | null,

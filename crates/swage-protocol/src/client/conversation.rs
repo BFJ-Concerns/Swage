@@ -266,6 +266,18 @@ pub struct ConversationSummary {
     pub latest_turn_state: Option<TurnState>,
 }
 
+/// The model a helper keeps until a message explicitly chooses one from
+/// its own catalogue. Its key may mean something else in that catalogue.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct InheritedModel {
+    pub key: String,
+    pub name: String,
+    pub effort_choices: super::settings::EffortChoices,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ConversationDetail {
@@ -280,6 +292,8 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_model: Option<InheritedModel>,
     /// A previous release's model choice that could not be matched.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unmatched_model_choice: Option<String>,
@@ -306,6 +320,17 @@ pub struct ConversationDetail {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub queued: Vec<QueuedMessageView>,
+    /// The client ids of messages sent on a socket that the gateway had read
+    /// and not finished taking in as this was read: one that neither
+    /// `messages` nor `queued` shows yet may still come to be there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub arriving: Vec<Uuid>,
+    /// The view that held the conversation's socket as this was read, by the
+    /// name it gave itself. What it has sent may not have been read yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub view: Option<Uuid>,
 }
 
 /// A message held behind a running turn: not yet a message of the
@@ -368,6 +393,10 @@ pub struct ConversationThreadDetail {
     pub agent_id: String,
     pub state: String,
     pub messages: Vec<MessageView>,
+    /// The session queue at the same instant as this thread's messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub queued: Vec<QueuedMessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<ConversationBranchResponse>,
 }
@@ -508,6 +537,9 @@ impl std::str::FromStr for MessageOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
+    /// The run a workflow notice links to, even if its starting call never returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<Uuid>,
     /// The message's own identity — what a branch is taken from.
     pub id: Uuid,
     /// The recorded message number within its thread.

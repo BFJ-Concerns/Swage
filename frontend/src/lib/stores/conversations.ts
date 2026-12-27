@@ -20,6 +20,7 @@ import * as api from "../api/conversations";
 import { askSessionEffort, forgetSessionEffort } from "./session-effort";
 import { isPersonsMessage } from "../message-authorship";
 import { textThenCalls, type MessagePart, type RunEntry } from "../message-parts";
+import type { SendsLookedFor } from "./kept-sends";
 
 type RecordRefresh = {
   /** A newer event can retire the read while it is in flight. */
@@ -193,8 +194,8 @@ function sortByRecency(list: ConversationSummary[]): ConversationSummary[] {
 const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "awaiting_approval", "delegating"]);
 
 export function createConversationStore(
-  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: ReadonlySet<string>) => void,
-  waitingSendsToCheck?: (id: string, threadId: string | null) => ReadonlySet<string>,
+  onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: SendsLookedFor) => void,
+  waitingSendsToCheck?: (id: string, threadId?: string | null) => SendsLookedFor,
   onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
 ): Omit<ConversationStore, "deleteConversation"> & {
   /** Deletes the conversation and gives the gateway's account of what went with it. */
@@ -292,7 +293,10 @@ export function createConversationStore(
     onSelected?: (record: ConversationDetail) => void,
     thread?: string | null,
   ): Promise<void> {
-    const checkMissing = waitingSendsToCheck?.(id, null);
+    // The root read supplies arrivals and the sending socket for every
+    // thread. Capture the sends before that read, even though we don't yet
+    // know which branch will open. A later takeover needs a fresher read.
+    const checkMissing = waitingSendsToCheck?.(id);
     const [detail, branches] = await Promise.all([
       readConversation(id),
       api.listBranches(id),
@@ -300,15 +304,16 @@ export function createConversationStore(
     if (!shouldInstall()) return;
     rememberRoot(detail);
     const branchId = branchToOpenOn(detail, branches, thread);
-    const checkMissingOnBranch = branchId === null ? undefined : waitingSendsToCheck?.(id, branchId);
     // A branch that cannot be read is still the one shown, empty and with
     // the offer to read it again, as when a switch to it fails.
     const branch = branchId === null ? undefined : await api.getThread(branchId).catch(() => null);
     if (!shouldInstall()) return;
     threadSelection += 1;
-    activeConversationStore.set(
-      branch === undefined ? detail : { ...detail, messages: branch?.messages ?? [] },
-    );
+    // Stop may have put a message back after the root was read. Always
+    // pair a transcript with the queue from its own snapshot.
+    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued }
+      : branch === null ? { ...detail, messages: [] } : detail;
+    activeConversationStore.set(selected);
     activeThreadIdStore.set(branchId);
     branchesStore.set(branches);
     markIncomplete(conversationViewKey(id, null), false);
@@ -318,8 +323,8 @@ export function createConversationStore(
       // A send is reported missing only by the record of an idle thread.
       if (branch) {
         onRecordRead?.(
-          { ...detail, messages: branch.messages }, branchId,
-          branch.state === "processing" ? undefined : checkMissingOnBranch,
+          selected, branchId,
+          branch.state === "processing" ? undefined : checkMissing,
         );
       }
     }
@@ -454,8 +459,8 @@ export function createConversationStore(
     try {
       const [root, thread] = await Promise.all([
         knownConversation ?? readConversation(id),
-        // For a missing-send check, read the queue first. A send drained
-        // between the reads can then appear in the queue or in the transcript.
+        // Check arrivals and the sending socket before reading the branch
+        // snapshot, so a message entering storage cannot fall between reads.
         !checkingMissing && branchId !== null && (knownConversation || rootThreads.has(id))
           ? api.getThread(branchId) : undefined,
       ]);
@@ -466,7 +471,7 @@ export function createConversationStore(
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
       threadProcessing = branch?.state === "processing";
-      record = branch ? { ...root, messages: branch.messages } : root;
+      record = branch ? { ...root, messages: branch.messages, queued: branch.queued } : root;
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -545,6 +550,7 @@ export function createConversationStore(
       client_id?: string;
       role: MessageView["role"];
       origin?: MessageView["origin"];
+      workflow_run_id?: MessageView["workflow_run_id"];
       content: string;
       submitted_content?: MessageView["submitted_content"];
       timestamp: string;
@@ -585,6 +591,7 @@ export function createConversationStore(
       ...(message.position === undefined ? {} : { position: message.position }),
       ...(message.client_id === undefined ? {} : { client_id: message.client_id }),
       ...(message.origin === undefined ? {} : { origin: message.origin }),
+      ...(message.workflow_run_id == null ? {} : { workflow_run_id: message.workflow_run_id }),
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
       ...(message.parts === undefined ? {} : { parts: message.parts }),
@@ -641,6 +648,7 @@ export function createConversationStore(
       ...(message.client_id == null ? {} : { client_id: message.client_id }),
       role: message.role === "assistant" ? "assistant" : "user",
       origin: message.origin,
+      workflow_run_id: message.workflow_run_id,
       content: message.content,
       ...(message.submitted_content == null ? {} : { submitted_content: message.submitted_content }),
       timestamp: message.timestamp,

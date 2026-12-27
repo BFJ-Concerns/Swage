@@ -179,14 +179,20 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             .iter()
             .map(|delivery| delivery.delivered_at)
             .max();
-        let status =
-            if integration == ExternalChannelIntegration::Telegram && state.telegram.is_some() {
-                "polling"
-            } else if route_count > 0 || delivery_count > 0 {
-                "active"
-            } else {
-                "idle"
-            };
+        let telegram = state
+            .telegram
+            .as_ref()
+            .filter(|_| integration == ExternalChannelIntegration::Telegram);
+        let problem = telegram.and_then(|telegram| telegram.problem());
+        let status = if problem.is_some() {
+            "degraded"
+        } else if telegram.is_some() {
+            "polling"
+        } else if route_count > 0 || delivery_count > 0 {
+            "active"
+        } else {
+            "idle"
+        };
 
         ChannelStatusResponse {
             integration: integration.as_metadata_value().to_string(),
@@ -194,6 +200,7 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             route_count,
             delivery_count,
             last_delivery_at,
+            problem,
         }
     })
     .collect();
@@ -958,10 +965,8 @@ async fn deliver_to_target(
                     "Telegram is not set up on this gateway, which has no bot token".into(),
                 )
             })?;
-            telegram
-                .send_message(conversation, content)
-                .await
-                .map(|()| DeliveryOutcome::Sent)
+            telegram.send_message(conversation, content).await?;
+            Ok(DeliveryOutcome::Sent)
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {

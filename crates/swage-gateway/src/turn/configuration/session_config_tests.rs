@@ -1110,7 +1110,9 @@ async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {
         let state = state.clone();
         async move {
             let mut transition = state.session_authority.transition(session_id).await;
-            transition.stop_and_drain().await;
+            transition
+                .stop_and_drain(crate::session_authority::AuthorityChange::Permissions)
+                .await;
         }
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1120,4 +1122,19 @@ async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {
     switch.await.unwrap();
     let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
     assert_eq!(turns[0].state, swage_storage::TurnState::Cancelled);
+    assert_eq!(
+        turns[0].failure_message.as_deref(),
+        Some(crate::permission_preset::STOPPED_BY_SWITCH)
+    );
+    let messages =
+        swage_storage::MessageStore::list_messages_by_thread(storage.as_ref(), thread.id)
+            .await
+            .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "hello");
+    assert_eq!(
+        messages[0].history,
+        swage_storage::MessageHistory::TranscriptOnly
+    );
+    assert_eq!(messages[0].turn_id, Some(turns[0].id));
 }

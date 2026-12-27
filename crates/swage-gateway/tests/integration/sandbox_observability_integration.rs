@@ -49,9 +49,7 @@ impl LlmProvider for StubProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         Ok(CompletionResponse {
             content: String::new(),
-            input_tokens: 0,
-            output_tokens: 0,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(0, 0)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

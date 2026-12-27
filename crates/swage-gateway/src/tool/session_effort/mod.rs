@@ -50,12 +50,15 @@ async fn standing(state: &AppState, session_id: Uuid) -> Result<Value, ApiError>
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .ok_or_else(|| ApiError::internal(format!("topic {} was not found", session.topic_id)))?;
-    let config = crate::turn::effective_session_config(
+    let mut config = crate::turn::effective_session_config(
         crate::turn::load_agent_config(state, &topic.location(), &session.agent_id, topic.id, None)
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?,
         session.selected_model_id.as_deref(),
     );
+    crate::turn::restore_session_model(state, &mut config, &session)
+        .await
+        .map_err(ApiError::from)?;
     let key = &config.models.default;
     let described = config.models.entries.get(key).and_then(|entry| {
         config

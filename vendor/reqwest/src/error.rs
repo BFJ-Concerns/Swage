@@ -304,6 +304,10 @@ impl fmt::Display for Error {
         #[cfg(feature = "__rustls")]
         if let Some(refused) = crate::secure_connect::Explained::beneath(self) {
             write!(f, ": {refused}")?;
+            return Ok(());
+        }
+        if self.is_timeout() {
+            write!(f, ": {TimedOut}")?;
         }
 
         Ok(())

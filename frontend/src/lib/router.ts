@@ -53,6 +53,10 @@ export interface Route {
   surfaceId: string | null;
   // Set when the URL is the shared surface library's catalogue.
   library: boolean;
+  // Set with `library` when the URL's `?session=` names the session the
+  // library was opened from: where an entry is added, and where the way
+  // back leads, on a page that was reloaded and has no session open.
+  librarySessionId: string | null;
   // Set when the URL names a place that spans every session.
   place: Place | null;
   // Set with the activity place when the URL's `?calls=` asks for model
@@ -91,6 +95,7 @@ function rootRoute(pathname = "/", notFound = false, deleted = false): Route {
     branchId: null,
     surfaceId: null,
     library: false,
+    librarySessionId: null,
     place: null,
     modelCalls: null,
     workflowRunId: null,
@@ -189,6 +194,7 @@ export interface BrowserAddress {
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
  *                                         (also accepts ?branch=)
  *   /library                            → the shared surface library's catalogue
+ *   /library?session=:id                → the same, opened from that session
  *   /activity                           → what is running and waiting across every session
  *   /activity?calls=:id                 → the model calls that session caused (`none`: those of no session)
  *   /schedules                          → the schedules, and their runs
@@ -217,7 +223,7 @@ export function parseRoute(location: string): Route {
     };
   }
   if (pathname === "/library") {
-    return { ...rootRoute(pathname), library: true };
+    return { ...rootRoute(pathname), library: true, librarySessionId: query.get("session") };
   }
   if (pathname === "/activity") {
     return { ...rootRoute(pathname), place: "activity", modelCalls: modelCallsAddress(query) };
@@ -350,6 +356,11 @@ export function shownThreadPath(
 export function conversationPath(conversationId: string, surfaceId?: string | null): string {
   const base = `/conversations/${encodeURIComponent(conversationId)}`;
   return surfaceId ? `${base}/surfaces/${encodeURIComponent(surfaceId)}` : base;
+}
+
+/** The address of the surface library, opened from a session where one is given. */
+export function libraryPath(sessionId?: string | null): string {
+  return sessionId ? `/library?session=${encodeURIComponent(sessionId)}` : "/library";
 }
 
 /** The address of the model calls a session caused, or of those that belong to no session. */

@@ -4,8 +4,7 @@
   runs did.
 -->
 <script lang="ts">
-  import DOMPurify from "dompurify";
-  import { Marked } from "marked";
+  import RenderedMarkdown from "./RenderedMarkdown.svelte";
   import { onMount, tick } from "svelte";
   import "./settings/controls.css";
   import Icon from "./Icon.svelte";
@@ -281,13 +280,6 @@
     const targets = scheduleDestinations(schedule);
     const addresses = webAddresses(targets);
     return targets.map((target) => destinationWords(target, addresses)).join(", ") || "Nowhere; it is kept with its runs";
-  }
-
-  // An agent writes its reply in Markdown. The reply may quote anything, so
-  // what it renders to is sanitised.
-  const replyMarkdown = new Marked({ async: false });
-  function renderReply(text: string): string {
-    return DOMPurify.sanitize(replyMarkdown.parse(text) as string);
   }
 
   function gateWords(gate: GateConfig): string {
@@ -1096,8 +1088,7 @@
                   {#if reply && run.script?.script.then === "deliver_output"}
                     <p class="run-outcome">{reply}</p>
                   {:else if reply}
-                    <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-                    <div class="run-reply prose-tables">{@html renderReply(reply)}</div>
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} /></div>
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}
@@ -1404,6 +1395,8 @@
     overflow-wrap: anywhere;
   }
 
+  .run-outcome.reply { white-space: normal; }
+
   .run-outcome.failed {
     color: var(--error);
   }
@@ -1415,30 +1408,5 @@
 
   .run-check.failed {
     color: var(--error);
-  }
-
-  .run-reply {
-    max-width: var(--measure);
-    color: var(--ink-soft);
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-  }
-
-  .run-reply :global(> * + *) {
-    margin-top: var(--space-2);
-  }
-
-  .run-reply :global(:is(h1, h2, h3, h4)) {
-    color: var(--ink);
-    font-size: var(--font-body-md);
-    font-weight: 600;
-  }
-
-  .run-reply :global(:is(ul, ol)) {
-    padding-left: var(--space-5);
-  }
-
-  .run-reply :global(code) {
-    font-family: var(--font-mono);
   }
 </style>

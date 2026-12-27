@@ -256,6 +256,10 @@ fn api_routes() -> Router<AppState> {
             get(workflow::list_runs).post(workflow::start_inline_run),
         )
         .route(
+            swage_protocol::client::routes::WORKFLOW_RUN_STANDING_PATH,
+            get(workflow::get_run_standing),
+        )
+        .route(
             swage_protocol::client::routes::WORKFLOW_RUN_PATH,
             get(workflow::get_run),
         )

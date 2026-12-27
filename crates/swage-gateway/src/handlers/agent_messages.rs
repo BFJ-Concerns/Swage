@@ -282,6 +282,7 @@ async fn execute_external_delegate_message(
         &state.tool_names(),
     );
     let delegation_handler = crate::turn::GatewayDelegationHandler::new(state.clone());
+    let cause = delegation_handler.cause.clone();
 
     let active_workspace_attachment_id = sender_session
         .as_ref()
@@ -348,7 +349,11 @@ async fn execute_external_delegate_message(
     // Served by the provider the target agent's catalogue entry names, as a
     // delegation from a conversation is: two entries may share an upstream
     // model id on two providers.
-    let provider = crate::startup::conversation_completion_provider(&state, &target_resolved).await;
+    let provider = crate::model_calls::checking_for(
+        work.sessions.iter().copied(),
+        crate::startup::conversation_completion_provider(&state, &target_resolved),
+    )
+    .await;
     let effort = match settled.effort {
         Some(requested) => Some(crate::turn::resolve_turn_effort(
             &target_resolved,
@@ -372,7 +377,11 @@ async fn execute_external_delegate_message(
 
     let stopped = tokio_util::sync::CancellationToken::new();
     let executor = DelegationExecutor {
-        admission: Some(crate::turn::admit_delegation(state.clone(), work.clone())),
+        admission: Some(crate::turn::admit_delegation(
+            state.clone(),
+            work.clone(),
+            cause.clone(),
+        )),
         execution_isolation: Some(crate::turn::turn_isolation(&dispatcher_build.isolation)),
         storage: state.storage.clone(),
         provider,
@@ -447,6 +456,7 @@ async fn execute_external_delegate_message(
         cancel,
         withdrawal,
         stopped,
+        cause,
         child_events_rx,
         started_rx,
         None,

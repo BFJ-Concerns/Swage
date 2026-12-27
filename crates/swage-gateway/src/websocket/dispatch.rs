@@ -130,8 +130,12 @@ async fn submit_person_turn(
         Ok((turn, owner)) => {
             // How the turn ends reaches the views open on the session
             // as the turn hands the session on.
+            // It is not in the conversation yet: the turn records it once
+            // its hooks have passed it, and records nothing if they do not.
+            let arrival = client_id.map(|client_id| state.arrivals.take_in(session_id, client_id));
             let state = state.clone();
             tokio::spawn(async move {
+                let _arrival = arrival;
                 let _ = turn::run_person_turn(&state, session_id, turn, owner, input).await;
             });
             return;

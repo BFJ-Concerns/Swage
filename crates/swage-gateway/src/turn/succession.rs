@@ -2110,9 +2110,7 @@ mod tests {
                 } else {
                     "The read of notes/missing.md kept failing.".to_string()
                 },
-                input_tokens: 11,
-                output_tokens: 7,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(11, 7)),
                 finish_reason: if (self.truncated_synthesis && index == READER_COUNT)
                     || self.truncated_reader == Some(index)
                     || (is_summary && self.summary_mode == Some("truncated"))

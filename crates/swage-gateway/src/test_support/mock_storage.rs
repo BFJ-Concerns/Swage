@@ -309,11 +309,29 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<Vec<swage_storage::WorkflowScriptRecord>, StorageError> {
         unimplemented!()
     }
-    async fn create_workflow_run(
+    async fn create_workflow_run_for_turn(
         &self,
         _: swage_storage::NewWorkflowRun,
+        _: Option<Uuid>,
     ) -> Result<swage_storage::WorkflowRunRecord, StorageError> {
         unimplemented!()
+    }
+    async fn pending_workflow_notices(
+        &self,
+        _: Option<Uuid>,
+        _: Option<Uuid>,
+    ) -> Result<Vec<swage_storage::model::WorkflowNotice>, StorageError> {
+        Ok(Vec::new())
+    }
+    async fn append_workflow_notice(
+        &self,
+        _: Uuid,
+        _: swage_storage::model::AppendMessage,
+    ) -> Result<swage_storage::model::Message, StorageError> {
+        unimplemented!()
+    }
+    async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
+        Ok(None)
     }
     async fn get_workflow_run(
         &self,
@@ -682,6 +700,39 @@ struct BranchedTurn {
 }
 
 impl InMemoryDb {
+    fn thread_turns(&self, thread_id: Uuid) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = self
+            .turns
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .cloned()
+            .collect();
+        turns.sort_by_key(|t| t.created_at);
+        turns
+    }
+
+    fn thread_messages(&self, thread_id: Uuid) -> Vec<Message> {
+        let mut msgs: Vec<Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.thread_id == thread_id)
+            .cloned()
+            .collect();
+        msgs.sort_by_key(|m| m.position);
+        msgs
+    }
+
+    fn session_queue(&self, session_id: Uuid) -> Vec<swage_storage::QueuedTurnInput> {
+        let mut queued: Vec<_> = self
+            .turn_queue
+            .iter()
+            .filter(|queued| queued.session_id == session_id)
+            .cloned()
+            .collect();
+        queued.sort_by_key(|queued| queued.seq);
+        queued
+    }
+
     /// Copy a turn whose reply or recorded request survives the cut. The
     /// anchor turn can retain its ending account and call settlements.
     /// A turn still held by the conversation can only become a prefix.
@@ -988,6 +1039,15 @@ impl InMemoryDb {
 }
 
 impl MockStorage {
+    fn check_message_lists(&self) -> Result<(), StorageError> {
+        if self.fail_message_lists.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected message list failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             db: Mutex::new(InMemoryDb::default()),
@@ -3122,6 +3182,7 @@ impl ThreadStore for MockStorage {
         }
         for message in messages_to_copy {
             db.messages.push(swage_storage::Message {
+                workflow_run_id: message.workflow_run_id,
                 id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
                 turn_id: message
@@ -3472,17 +3533,7 @@ impl TurnStore for MockStorage {
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
-        let mut turns: Vec<Turn> = self
-            .db
-            .lock()
-            .await
-            .turns
-            .values()
-            .filter(|t| t.thread_id == thread_id)
-            .cloned()
-            .collect();
-        turns.sort_by_key(|t| t.created_at);
-        Ok(turns)
+        Ok(self.db.lock().await.thread_turns(thread_id))
     }
 
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
@@ -3667,11 +3718,16 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.input_tokens = Some(input);
-            t.output_tokens = Some(output);
+            t.input_tokens = input;
+            t.output_tokens = output;
         }
         Ok(())
     }
@@ -3991,26 +4047,32 @@ impl MessageStore for MockStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<swage_storage::VetoedMessage>, StorageError> {
         let Some(turn) = self.get_turn(turn_id).await? else {
             return Ok(Vec::new());
         };
         if turn.state.is_terminal() {
             return Ok(Vec::new());
         }
-        let removed = self
-            .db
-            .lock()
-            .await
-            .turn_input_accounts
-            .iter()
-            .filter(|(batch, account)| {
-                *batch == turn_id
-                    && account.outcome
-                        == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
-            })
-            .map(|(_, account)| account.message_id)
-            .collect();
+        let removed = {
+            let db = self.db.lock().await;
+            db.turn_input_accounts
+                .iter()
+                .filter(|(batch, account)| {
+                    *batch == turn_id
+                        && account.outcome
+                            == swage_storage::turn_input_account::InputOutcome::AwaitingAdmission
+                })
+                .map(|(_, account)| swage_storage::VetoedMessage {
+                    id: account.message_id,
+                    client_id: db
+                        .messages
+                        .iter()
+                        .find(|message| message.id == account.message_id)
+                        .and_then(|message| message.client_id),
+                })
+                .collect()
+        };
         self.fail_turn(turn_id, reason).await?;
         self.settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Discarded)
             .await?;
@@ -4125,6 +4187,7 @@ impl MessageStore for MockStorage {
             .max()
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
+            workflow_run_id: None,
             client_id: message.client_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
@@ -4144,20 +4207,22 @@ impl MessageStore for MockStorage {
     }
 
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError> {
-        if self.fail_message_lists.load(Ordering::SeqCst) {
-            return Err(StorageError::QueryFailed(
-                "injected message list failure".into(),
-            ));
-        }
+        self.check_message_lists()?;
+        Ok(self.db.lock().await.thread_messages(thread_id))
+    }
+
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<swage_storage::model::ThreadSnapshot, StorageError> {
+        self.check_message_lists()?;
         let db = self.db.lock().await;
-        let mut msgs: Vec<Message> = db
-            .messages
-            .iter()
-            .filter(|m| m.thread_id == thread_id)
-            .cloned()
-            .collect();
-        msgs.sort_by_key(|m| m.position);
-        Ok(msgs)
+        Ok(swage_storage::model::ThreadSnapshot {
+            messages: db.thread_messages(thread_id),
+            turns: db.thread_turns(thread_id),
+            queued: db.session_queue(session_id),
+        })
     }
 
     async fn get_latest_for_session(
@@ -5230,21 +5295,50 @@ impl swage_storage::store::AuditStore for MockStorage {
         &self,
         filter: swage_storage::ModelCallFilter,
     ) -> Result<swage_storage::ModelCallPage, StorageError> {
-        let mut calls: Vec<swage_storage::ModelCallRecord> = self
-            .db
-            .lock()
-            .await
+        let db = self.db.lock().await;
+        let mut calls: Vec<swage_storage::ModelCallRecord> = db
             .model_calls
             .iter()
             .filter(|call| match (&filter.sessions, call.session_id) {
-                (Some(sessions), Some(session)) => sessions.contains(&session),
+                (Some(sessions), Some(session)) => {
+                    sessions.contains(&session)
+                        || db
+                            .audit_events
+                            .iter()
+                            .any(|event| match event.event_kind.as_str() {
+                                swage_storage::model::MODEL_CALL_CAUSE_EVENT => {
+                                    event.entity_id == call.id
+                                        && event.session_id.is_some_and(|id| sessions.contains(&id))
+                                }
+                                crate::work_behind::EVENT_KIND
+                                    if event.entity_kind == crate::work_behind::TURN =>
+                                {
+                                    event.session_id == Some(session)
+                                        && call
+                                            .call
+                                            .turn_id
+                                            .is_some_and(|id| id.to_string() == event.entity_id)
+                                        && event.metadata["sessions"].as_array().is_some_and(
+                                            |parents| {
+                                                sessions.iter().any(|id| {
+                                                    parents.contains(&serde_json::json!(id))
+                                                })
+                                            },
+                                        )
+                                }
+                                _ => false,
+                            })
+                }
                 (None, None) => true,
                 _ => false,
             })
             .cloned()
             .collect();
-        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> u64 {
-            calls.iter().filter_map(|recorded| of(&recorded.call)).sum()
+        let sum = |of: fn(&swage_storage::NewModelCall) -> Option<u64>| -> Option<u64> {
+            calls
+                .iter()
+                .filter_map(|recorded| of(&recorded.call))
+                .reduce(|acc, value| acc + value)
         };
         let totals = swage_storage::ModelCallTotals {
             calls: calls.len() as u64,
@@ -5538,15 +5632,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
-        let db = self.db.lock().await;
-        let mut queued: Vec<_> = db
-            .turn_queue
-            .iter()
-            .filter(|queued| queued.session_id == session_id)
-            .cloned()
-            .collect();
-        queued.sort_by_key(|queued| queued.seq);
-        Ok(queued)
+        Ok(self.db.lock().await.session_queue(session_id))
     }
 
     async fn turn_input_accounts(

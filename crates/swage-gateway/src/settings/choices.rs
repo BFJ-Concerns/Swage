@@ -6,7 +6,7 @@
 //! a plugin has just begun to serve, or a model just switched on, is offered
 //! at the next read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use swage_config::ResolvedConfig;
@@ -38,7 +38,27 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
         };
         catalogues.push(OfferedCatalogue { catalogue, choices });
     }
-    Ok(SettingsChoicesResponse { catalogues })
+    let mut response = SettingsChoicesResponse {
+        catalogues,
+        ..Default::default()
+    };
+    // Failed loads, upgrades and removals can all leave a tool out of
+    // today's offer. Read just the declared names from saved manifests,
+    // including revisions whose other fields the current loader may reject.
+    let mut unavailable = BTreeSet::new();
+    for revision in state.storage.list_plugin_revisions().await? {
+        if let Some(tools) = revision.manifest["provides"]["tools"].as_array() {
+            for name in tools.iter().filter_map(|tool| tool["name"].as_str()) {
+                if !response.offers(SettingsCatalogue::Tool, name) {
+                    unavailable.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    if !unavailable.is_empty() {
+        response.unavailable_tool_names = Some(unavailable.into_iter().collect());
+    }
+    Ok(response)
 }
 
 /// The first sentence of a description written for a model, which by this

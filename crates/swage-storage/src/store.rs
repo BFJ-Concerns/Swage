@@ -29,10 +29,10 @@ use crate::model::{
     SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
     SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
     ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
-    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
-    WorkspaceAttachment,
+    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, VetoedMessage,
+    WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion, WorkspaceAttachment,
 };
 use crate::model::{
     ModelCallFilter, ModelCallPage, NewModelCall, NewQueuedTurnInput, ProgramTurnCalls,
@@ -232,7 +232,8 @@ pub trait SessionStore: Send + Sync {
     -> Result<Vec<Session>, StorageError>;
     /// A session with every session its work set going, itself first and
     /// the rest oldest first: the sessions a turn of it delegated to, the
-    /// memory passes attending it, the workers of each workflow run it
+    /// memory passes attending it, fresh sessions its schedules started,
+    /// the workers of each workflow run it
     /// dispatched and of each run composed from one, and whatever those
     /// sessions set going in turn. Empty where the session is not stored.
     async fn list_sessions_set_going_by(
@@ -1020,7 +1021,17 @@ pub trait TurnStore: Send + Sync {
     /// When to call it is the caller's: the agent loop calls it each time a
     /// provider round reports usage, so its turns keep their counts however
     /// they end.
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError>;
+    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        self.update_reported_tokens(id, Some(input), Some(output))
+            .await
+    }
+    /// Preserve a provider's independently missing counts during a stream.
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError>;
     /// Fold a completed delegated child's spend (the child's own tokens plus
     /// its own delegated aggregate, so roll-up is transitive) into this
     /// turn's delegated billing aggregate. Accumulating: NULL columns start
@@ -1111,11 +1122,12 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    /// Returns the messages it removed.
     async fn fail_inbound_veto(
         &self,
         _turn_id: Uuid,
         _reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         Err(StorageError::QueryFailed(
             "atomic inbound veto is unsupported".into(),
         ))
@@ -1136,6 +1148,14 @@ pub trait MessageStore: Send + Sync {
         refusal: QueuedMessageRefusal,
         explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
+
+    /// Read a thread and its session queue in one snapshot. A Stop can move
+    /// a message back to the queue just as a new turn can take it out.
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2222,7 +2242,31 @@ pub trait WorkflowStore: Send + Sync {
     async fn create_workflow_run(
         &self,
         run: NewWorkflowRun,
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.create_workflow_run_for_turn(run, None).await
+    }
+
+    async fn create_workflow_run_for_turn(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
     ) -> Result<WorkflowRunRecord, StorageError>;
+
+    /// Undelivered notices for a thread at a turn boundary, a single run
+    /// on arrival, or all threads on recovery.
+    async fn pending_workflow_notices(
+        &self,
+        thread_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError>;
+
+    async fn append_workflow_notice(
+        &self,
+        run_id: Uuid,
+        message: crate::model::AppendMessage,
+    ) -> Result<crate::model::Message, StorageError>;
+    /// What a conversation card needs, without loading worker instructions or results.
+    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -3960,11 +4004,11 @@ mod tests {
         async fn update_response(&self, _id: Uuid, _response: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn update_tokens(
+        async fn update_reported_tokens(
             &self,
             _id: Uuid,
-            _input: i64,
-            _output: i64,
+            _input: Option<i64>,
+            _output: Option<i64>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -4074,6 +4118,14 @@ mod tests {
         ) -> Result<Message, StorageError> {
             unimplemented!()
         }
+        async fn thread_snapshot(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::ThreadSnapshot, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {
             unimplemented!()
         }
@@ -4652,11 +4704,32 @@ mod tests {
         ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
             unimplemented!()
         }
-        async fn create_workflow_run(
+        async fn create_workflow_run_for_turn(
             &self,
             _: NewWorkflowRun,
+            _: Option<Uuid>,
         ) -> Result<WorkflowRunRecord, StorageError> {
             unimplemented!()
+        }
+        async fn pending_workflow_notices(
+            &self,
+            _: Option<Uuid>,
+            _: Option<Uuid>,
+        ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn append_workflow_notice(
+            &self,
+            _: Uuid,
+            _: crate::model::AppendMessage,
+        ) -> Result<crate::model::Message, StorageError> {
+            unimplemented!()
+        }
+        async fn workflow_run_standing(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<(String, u32)>, StorageError> {
+            Ok(None)
         }
         async fn get_workflow_run(
             &self,
