@@ -80,6 +80,7 @@ impl TurnFailureWording {
 impl swage_agent::FailureExplanation for TurnFailureWording {
     fn explain(&self, failure: &AgentEvent) -> Option<String> {
         match failure {
+            AgentEvent::ProviderFailure(failure) => Some(self.error(failure.cause.clone(), true)),
             AgentEvent::Error {
                 message,
                 provider_failure,
@@ -633,10 +634,17 @@ pub(super) async fn project_agent_events<T>(
                             .to_owned(),
                 });
             }
-            AgentEvent::Error {
-                message,
-                provider_failure,
-            } => {
+            event @ (AgentEvent::Error { .. } | AgentEvent::ProviderFailure(_)) => {
+                let (message, provider_failure, notice) = match event {
+                    AgentEvent::Error {
+                        message,
+                        provider_failure,
+                    } => (message, provider_failure, None),
+                    AgentEvent::ProviderFailure(failure) => {
+                        (failure.cause.clone(), true, Some(failure))
+                    }
+                    _ => unreachable!(),
+                };
                 flush_pending_snapshot(
                     state,
                     session_id,
@@ -660,9 +668,15 @@ pub(super) async fn project_agent_events<T>(
                 )
                 .await
                 {
-                    let _ = ws_tx.send(ServerEvent::Error {
-                        code: "agent_error".to_string(),
-                        message,
+                    let code = "agent_error".to_owned();
+                    let _ = ws_tx.send(match notice {
+                        Some(failure) => ServerEvent::TurnFailed {
+                            turn_id: turn_id.unwrap_or(prepared_turn_id),
+                            provider_failure: Some(failure),
+                            code,
+                            message,
+                        },
+                        None => ServerEvent::Error { code, message },
                     });
                 }
             }

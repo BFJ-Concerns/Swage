@@ -1379,9 +1379,7 @@ impl LlmProvider for GoogleProvider {
                     }
                 };
                 let err = crate::http::map_http_error(&provider_id, status, body_text, None);
-                let _ = tx.send(StreamChunk::Error {
-                    message: err.to_string(),
-                });
+                let _ = tx.send(crate::http::failure_chunk(err));
                 return;
             }
 

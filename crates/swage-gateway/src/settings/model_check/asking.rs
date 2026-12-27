@@ -619,6 +619,7 @@ impl<'a> Examination<'a> {
                         }
                         StreamChunk::NativeReasoning(reasoning) => kept.push(reasoning),
                         StreamChunk::Usage(usage) => wrote = usage.output_tokens.or(wrote),
+                        StreamChunk::ProviderFailure(error) => return Err(error),
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderClientUnavailable { message }
                         | StreamChunk::ProviderRedirected { message }

@@ -238,14 +238,17 @@ async fn release_recorded(
     }
     forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
+        let mut provider_failure = None;
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
             && let Some(reason) = turn.failure_message
         {
             message = reason;
+            provider_failure = turn.provider_failure;
         }
         let event = match recorded {
             TurnState::Failed => Some(ServerEvent::TurnFailed {
+                provider_failure,
                 turn_id,
                 code,
                 message,
@@ -497,6 +500,7 @@ pub(super) async fn end_on_required_step(
             message: crate::shutdown::TURN_SHUTDOWN_REASON.into(),
         },
         _ => ServerEvent::TurnFailed {
+            provider_failure: None,
             turn_id,
             code: "required_step_failed".into(),
             message: reason.into(),

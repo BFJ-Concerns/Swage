@@ -70,6 +70,7 @@ fn message_view_of_parts(
         turn_state,
         parts,
         failure_message: None,
+        provider_failure: None,
         step_failure_notices: Vec::new(),
     })
 }
@@ -331,6 +332,11 @@ fn place_tool_calls(
     }
 }
 
+struct TurnFailure {
+    message: String,
+    provider: Option<swage_protocol::client::conversation::ProviderFailure>,
+}
+
 /// The state and notices for each turn, the text each of its tool rounds
 /// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
@@ -339,7 +345,7 @@ struct TurnAccounts {
     tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
     loaded_skills: HashMap<Uuid, Vec<String>>,
     round_text: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
-    failure_message: HashMap<Uuid, String>,
+    failures: HashMap<Uuid, TurnFailure>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
     submitted_content: HashMap<Uuid, String>,
@@ -396,7 +402,13 @@ impl TurnAccounts {
                 );
             }
             if let Some(message) = turn.failure_message {
-                accounts.failure_message.insert(turn_id, message);
+                accounts.failures.insert(
+                    turn_id,
+                    TurnFailure {
+                        message,
+                        provider: turn.provider_failure,
+                    },
+                );
             }
             if !turn.step_failure_notices.is_empty() {
                 accounts
@@ -474,11 +486,14 @@ impl TurnAccounts {
                 },
             );
         }
-        let failure_message = turn_id
-            .filter(|_| is_last)
-            .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
         let mut view = message_view_of_parts(message, turn_state, parts)?;
-        view.failure_message = failure_message;
+        if let Some(failure) = turn_id
+            .filter(|_| is_last)
+            .and_then(|id| self.failures.get(&id))
+        {
+            view.failure_message = Some(failure.message.clone());
+            view.provider_failure.clone_from(&failure.provider);
+        }
         if let Some(turn_id) = turn_id
             && self
                 .last_reply

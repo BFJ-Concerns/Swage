@@ -410,25 +410,23 @@
 
   // The settings link opens Providers with the provider the failure names
   // in view.
-  function providerSettingsLink(detail: string): string {
-    const { provider } = failureDiagnostic(detail);
+  function providerSettingsLink(detail: string, failure?: MessageView["provider_failure"]): string {
+    const provider = failure ? failure.provider_id : failureDiagnostic(detail).provider;
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
-  // The causes whose own words say what to do next: no connection was made,
-  // the provider refused the key, or a plugin stopped the call. The gateway
-  // writes each for a person (`ProviderError` in swage-core).
-  function plainCause(detail: string): string | undefined {
-    return detail.match(/(?:^|: )((?:the connection (?:to \S+ )?(?:could not be \w+|was not made)|provider \S+ refused the key|the call to provider \S+ was stopped)\b.*?)(?: for url \(\S+\))?$/s)?.[1];
-  }
-
-  function errorSummary(detail: string, model?: string | null, interrupted = false): string {
+  function errorSummary(detail: string, model?: string | null, interrupted = false, failure?: MessageView["provider_failure"]): string {
     if (interrupted) return detail;
+    if (failure) {
+      const route = failure.provider_id ? ` to provider ${failure.provider_id}` : "";
+      const selection = failure.model ? ` using model ${failure.model}` : "";
+      return `Request${route}${selection} failed: ${failure.cause}`;
+    }
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause = plainCause(detail);
+    let reportedCause: string | undefined;
     const jsonStart = detail.indexOf("{");
-    if (!reportedCause && jsonStart >= 0) {
+    if (jsonStart >= 0) {
       try {
         const body = JSON.parse(detail.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;
@@ -748,7 +746,7 @@
       : awaitingApproval
         ? "Waiting for your answer"
         : turnError
-          ? errorSummary(turnError.message, undefined, liveInterruption)
+          ? errorSummary(turnError.message, undefined, liveInterruption, turnError.provider_failure)
           : providerRetry
             ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : requestNotYetSent
@@ -920,7 +918,7 @@
           {/if}
         {/each}
         {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
-          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
+          {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted", message.provider_failure)}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
           <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
@@ -1053,7 +1051,7 @@
 
     <!-- ---- A failure of the running turn, after whatever it wrote ---- -->
     {#if turnError && !recordedFailure}
-      {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
+      {@render failureNotice(turnError.message, undefined, null, liveInterruption, turnError.provider_failure)}
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
@@ -1158,17 +1156,17 @@
   {/each}
 {/snippet}
 
-{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false)}
+{#snippet failureNotice(detail: string, model: string | null | undefined, request: Resubmission | null, interrupted = false, failure?: MessageView["provider_failure"])}
   <div class="turn-error" role="alert">
     <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
-      <p>{errorSummary(detail, model, interrupted)}</p>
+      <p>{errorSummary(detail, model, interrupted, failure)}</p>
       <div class="error-actions">
         {#if request !== null}
           <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
         {#if !interrupted}
-          <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
+          <a class="text-btn" href={providerSettingsLink(detail, failure)}>Provider settings</a>
         {/if}
       </div>
       <details><summary>Full error</summary><pre>{detail}</pre></details>

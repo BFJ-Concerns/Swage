@@ -1312,12 +1312,7 @@ impl LlmProvider for ResponsesProvider {
                         }
                     }
                     let mut failure = crate::http::failure_chunk(error);
-                    if let StreamChunk::Error { message } = &mut failure {
-                        *message = crate::provider::without_key(
-                            message,
-                            provider.config.api_key.as_deref(),
-                        );
-                    }
+                    crate::provider::mask_failure(&mut failure, provider.config.api_key.as_deref());
                     return departure.fail(&tx, failure);
                 }
             };

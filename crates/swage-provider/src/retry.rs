@@ -15,9 +15,7 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse,
 };
 
-use swage_core::{
-    KEY_REFUSED, ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord,
-};
+use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
 use crate::attribution::{AttemptId, opening_attempt};
 use crate::provider::{
@@ -84,10 +82,7 @@ pub(crate) async fn resend_stream(
     while let Some(chunk) = stream.next().await {
         output_started |= contains_user_visible_content(&chunk);
         if !output_started
-            && matches!(
-                chunk,
-                StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }
-            )
+            && can_replace_refusal(&chunk)
             && let Some(first) = first_refusal
         {
             let _ = tx.send(first);
@@ -219,28 +214,26 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
     inner.output_limit(model.unwrap_or_else(|| inner.model_id()))
 }
 
-/// Classify only the envelopes written by `ProviderError`'s Display impl.
-/// Streaming adapters expose rendered errors here, so only the leading status
-/// token is authoritative. Provider body text must never supply a status or
-/// override the envelope.
-pub(crate) fn is_permanent_stream_error(message: &str) -> bool {
-    if message.starts_with("provider ") && message.ends_with(KEY_REFUSED) && !message.contains(": ")
-    {
-        return true;
-    }
-    let Some(rest) = message.strip_prefix("HTTP error ") else {
-        return false;
-    };
-    let Some((status, _body)) = rest.split_once(": ") else {
-        return false;
-    };
-    if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(status) = status.parse::<u16>() else {
-        return false;
-    };
-    (400..500).contains(&status) && !matches!(status, 408 | 409 | 429)
+/// A different request can correct a validation failure. It cannot
+/// repair a credential, or get round a call stopped by a wrapper.
+fn can_correct(error: &ProviderError) -> bool {
+    !matches!(
+        error,
+        ProviderError::Auth { .. }
+            | ProviderError::KeyUnavailable { .. }
+            | ProviderError::ClientUnavailable { .. }
+            | ProviderError::CallStopped { .. }
+            | ProviderError::Redirect { .. }
+    )
+}
+
+fn can_replace_refusal(chunk: &StreamChunk) -> bool {
+    matches!(
+        chunk,
+        StreamChunk::Error { .. }
+            | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -324,12 +317,8 @@ impl LlmProvider for RetryProvider {
             {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(
-                        error,
-                        ProviderError::ClientUnavailable { .. }
-                            | ProviderError::CallStopped { .. }
-                            | ProviderError::Redirect { .. }
-                    ) && !resent_at_learned_limit
+                    if can_correct(&error)
+                        && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -375,12 +364,8 @@ impl LlmProvider for RetryProvider {
             {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(
-                        error,
-                        ProviderError::ClientUnavailable { .. }
-                            | ProviderError::CallStopped { .. }
-                            | ProviderError::Redirect { .. }
-                    ) && !resent_at_learned_limit
+                    if can_correct(&error)
+                        && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -519,6 +504,9 @@ impl LlmProvider for RetryProvider {
                                 return;
                             }
                         }
+                        StreamChunk::ProviderFailure(error) => {
+                            settle_attempt(&tx, &mut attempt_record, left, Some(error.to_string()));
+                        }
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
@@ -577,7 +565,9 @@ impl LlmProvider for RetryProvider {
                                 }
                             }
                         }
-                        StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }
+                        StreamChunk::Error { .. }
+                        | StreamChunk::ProviderAnomaly { .. }
+                        | StreamChunk::ProviderFailure(_)
                             if !output_started =>
                         {
                             failure = Some(chunk);
@@ -591,16 +581,10 @@ impl LlmProvider for RetryProvider {
                         }
                         // Folded into the attempt's record.
                         StreamChunk::ProviderRequestNotSent => {}
-                        StreamChunk::ProviderAnomaly { message } => {
-                            if tx.send(StreamChunk::ProviderAnomaly { message }).is_err() {
-                                return;
-                            }
-                            return;
-                        }
-                        StreamChunk::Error { message } => {
-                            if tx.send(StreamChunk::Error { message }).is_err() {
-                                return;
-                            }
+                        StreamChunk::ProviderAnomaly { .. }
+                        | StreamChunk::Error { .. }
+                        | StreamChunk::ProviderFailure(_) => {
+                            let _ = tx.send(chunk);
                             return;
                         }
                         chunk => {
@@ -679,8 +663,11 @@ impl LlmProvider for RetryProvider {
                     return;
                 }
 
-                if matches!(terminal, StreamChunk::Error { .. })
-                    && !resent_after_refusal
+                if matches!(
+                    terminal,
+                    StreamChunk::Error { .. }
+                        | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
+                ) && !resent_after_refusal
                     && (corrected.get().is_some()
                         || (request.max_tokens.is_none()
                             && provider_output_limit(inner.as_ref(), request.model.as_deref())
@@ -695,14 +682,13 @@ impl LlmProvider for RetryProvider {
 
                 // Both attempts keep their actual errors in the record.
                 // Only the first decides normal retries and what is shown.
-                let terminal = match terminal {
-                    StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } => {
-                        first_refusal.take().unwrap_or(terminal)
-                    }
-                    other => other,
+                let terminal = if can_replace_refusal(&terminal) {
+                    first_refusal.take().unwrap_or(terminal)
+                } else {
+                    terminal
                 };
                 let permanent = match &terminal {
-                    StreamChunk::Error { message } => is_permanent_stream_error(message),
+                    StreamChunk::ProviderFailure(error) => !error.is_retriable(),
                     StreamChunk::ProviderClientUnavailable { .. }
                     | StreamChunk::ProviderRedirected { .. }
                     | StreamChunk::ProviderCallStopped { .. } => true,
@@ -960,7 +946,7 @@ mod tests {
 
     fn http_provider(adapter: &str, base_url: &str) -> Box<dyn LlmProvider> {
         let config = crate::ProviderConfig::new("test-key", "unserved-model", base_url)
-            .with_provider_id(format!("{adapter}-test-route"));
+            .with_provider_id(format!("office: backup {adapter}"));
         match adapter {
             "openai" => Box::new(crate::openai::OpenAiProvider::from_config(config)),
             "responses" => Box::new(crate::responses::ResponsesProvider::from_config(config)),
@@ -1007,9 +993,10 @@ mod tests {
             );
             assert_eq!(
                 chunks,
-                vec![StreamChunk::Error {
-                    message: format!("HTTP error {status}: {body}"),
-                }],
+                vec![StreamChunk::ProviderFailure(ProviderError::HttpError {
+                    status,
+                    body: body.into(),
+                })],
                 "{adapter}: permanent rejection must preserve the error without retry events"
             );
         }
@@ -1174,25 +1161,29 @@ mod tests {
 
     #[tokio::test]
     async fn stream_authentication_rejection_is_permanent() {
-        let body = r#"{"error":{"message":"HTTP error 503: try again"}}"#;
-        for adapter in ["openai", "responses", "anthropic", "google"] {
-            let endpoint = ErrorEndpoint::start(vec![401], body).await;
-            let chunks = http_error_chunks(adapter, &endpoint).await;
-            assert_eq!(
-                endpoint.calls.load(Ordering::SeqCst),
-                1,
-                "{adapter}: authentication failure must stop after one request: {chunks:?}"
-            );
-            assert_eq!(
-                chunks,
-                vec![StreamChunk::Error {
-                    message: ProviderError::Auth {
-                        provider: format!("{adapter}-test-route"),
-                    }
-                    .to_string(),
-                }],
-                "the error names the configured route, not the response body"
-            );
+        for (status, body) in [
+            (401, r#"{"error":{"message":"HTTP error 503: try again"}}"#),
+            (
+                400,
+                r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#,
+            ),
+        ] {
+            for adapter in ["openai", "responses", "anthropic", "google"] {
+                let endpoint = ErrorEndpoint::start(vec![status], body).await;
+                let chunks = http_error_chunks(adapter, &endpoint).await;
+                assert_eq!(
+                    endpoint.calls.load(Ordering::SeqCst),
+                    1,
+                    "{adapter}: authentication failure must stop after one request: {chunks:?}"
+                );
+                assert_eq!(
+                    chunks,
+                    vec![StreamChunk::ProviderFailure(ProviderError::Auth {
+                        provider: format!("office: backup {adapter}"),
+                    })],
+                    "the error names the configured route, not the response body"
+                );
+            }
         }
     }
 
@@ -1201,6 +1192,8 @@ mod tests {
         for message in [
             "connection reset by peer",
             "body mentions HTTP error 400: unknown model",
+            "HTTP error 400: unknown model",
+            "provider example refused the key it was sent, or wants one and was sent none",
             "HTTP error 4000: malformed status",
             "HTTP error 400 : malformed separator",
             "HTTP error xyz: malformed status",
@@ -1262,11 +1255,11 @@ mod tests {
                 match status {
                     429 => assert_eq!(
                         message,
-                        &format!("rate limited by provider {adapter}-test-route")
+                        &format!("rate limited by provider office: backup {adapter}")
                     ),
                     529 => assert_eq!(
                         message,
-                        &format!("provider {adapter}-test-route overloaded: {body}")
+                        &format!("provider office: backup {adapter} overloaded: {body}")
                     ),
                     _ => {}
                 }
@@ -1289,8 +1282,8 @@ mod tests {
                 matches!(chunks.as_slice(), [
                 StreamChunk::ProviderRetryStarted { attempt: 1, .. },
                 StreamChunk::ProviderRetrySettled { attempt: 1, success: false, .. },
-                StreamChunk::Error { message },
-            ] if message == &format!("HTTP error 400: {body}")),
+                StreamChunk::ProviderFailure(ProviderError::HttpError { status: 400, body: actual }),
+            ] if actual == body),
                 "{adapter}: settle the active retry before forwarding its terminal error: {chunks:?}"
             );
         }

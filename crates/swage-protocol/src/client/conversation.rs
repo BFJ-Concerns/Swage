@@ -534,6 +534,27 @@ impl std::str::FromStr for MessageOrigin {
     }
 }
 
+/// The cause to show in the conversation and the route to open in
+/// Settings. The full diagnostic remains in the failure message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ProviderFailure {
+    pub provider_id: Option<String>,
+    pub model: String,
+    pub cause: String,
+}
+
+impl ProviderFailure {
+    /// Apply the same masking as the full diagnostic to each displayed field.
+    pub fn mask(&mut self, mut mask: impl FnMut(&mut String)) {
+        if let Some(id) = &mut self.provider_id {
+            mask(id);
+        }
+        mask(&mut self.model);
+        mask(&mut self.cause);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct MessageView {
@@ -575,6 +596,8 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub failure_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<ProviderFailure>,
     /// The reasons of failed steps whose caller asked for them to be
     /// reported. Each site falls back as it does for any failure; where that
     /// fallback is to fail, the turn fails too.

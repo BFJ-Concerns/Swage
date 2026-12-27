@@ -375,6 +375,7 @@ impl CompletionAccount {
                     self.error = Some(message.clone());
                 }
             }
+            StreamChunk::ProviderFailure(error) => self.error = Some(error.to_string()),
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
             | StreamChunk::ProviderRedirected { message } => {

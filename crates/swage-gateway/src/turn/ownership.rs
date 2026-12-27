@@ -782,6 +782,7 @@ mod tests {
             TurnState::Failed => {
                 let (code, message) = crate::websocket::classify_gateway_error(&refusal);
                 ServerEvent::TurnFailed {
+                    provider_failure: None,
                     turn_id: second.id,
                     code,
                     message,

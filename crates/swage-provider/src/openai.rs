@@ -986,6 +986,7 @@ impl OpenAiProvider {
             }
             Err(
                 error @ (ProviderError::CallStopped { .. }
+                | ProviderError::Auth { .. }
                 | ProviderError::Redirect { .. }
                 | ProviderError::ClientUnavailable { .. }),
             ) => Err(error),
@@ -2172,11 +2173,9 @@ impl LlmProvider for OpenAiProvider {
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
         let model_key = api_key.clone();
-        let without_key = move |chunk: StreamChunk| match chunk {
-            StreamChunk::Error { message } => StreamChunk::Error {
-                message: crate::provider::without_key(&message, api_key.as_deref()),
-            },
-            chunk => chunk,
+        let without_key = move |mut chunk: StreamChunk| {
+            crate::provider::mask_failure(&mut chunk, api_key.as_deref());
+            chunk
         };
 
         let provider = self.clone();
@@ -3768,10 +3767,11 @@ mod tests {
         let original = provider.provider_request_snapshot(&request, stream);
         let error = if stream {
             let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
-            let Some(StreamChunk::Error { message }) = chunks.last() else {
-                panic!("{chunks:?}")
-            };
-            message.clone()
+            match chunks.last() {
+                Some(StreamChunk::Error { message }) => message.clone(),
+                Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
+                _ => panic!("{chunks:?}"),
+            }
         } else {
             caller
                 .complete(request.clone())

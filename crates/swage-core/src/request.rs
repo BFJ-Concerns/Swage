@@ -235,7 +235,7 @@ pub enum StreamChunk {
     /// several. Apply each with [`TokenUsage::add`] in order so a retracted
     /// count starts afresh while other counts continue to accumulate.
     /// They come before the terminal chunk (`Done`, `Error` or
-    /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
+    /// `ProviderFailure`, `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
     /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or
     /// failover wrapper holds them until its attempt commits, so a caller
@@ -296,7 +296,10 @@ pub enum StreamChunk {
         /// Whether a later attempt produced a usable stream.
         success: bool,
     },
-    /// A provider-side error terminated the stream.
+    /// A failure whose cause the adapter knows. Keep the same decision
+    /// about retries as for a whole reply, even through stream wrappers.
+    ProviderFailure(crate::ProviderError),
+    /// A provider-side error terminated the stream without a known cause.
     Error { message: String },
     /// This machine could not construct the client. No request was sent.
     ProviderClientUnavailable { message: String },
@@ -372,6 +375,7 @@ impl ReportedHeldText {
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. }
             | StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
             | StreamChunk::ProviderClientUnavailable { .. }
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderRedirected { .. }

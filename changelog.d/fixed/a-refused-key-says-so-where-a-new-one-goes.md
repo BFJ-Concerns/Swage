@@ -1,6 +1,7 @@
-- A provider that refuses its key says so at the key's field in
-  **Settings → Providers**, where a new key goes, in place of a stored mark
-  beside an error about model discovery. That holds for Google, which
-  answers a key it does not know differently from the rest, and for
-  OpenRouter, which lists its models whatever the key. An address that wants a key before
-  one has been entered says that a key is the next step and raises no error.
+- When Swage cannot read an API key on this machine, the key field in
+  **Settings → Providers**, the startup log and the conversation say why
+  and that no request went out. A provider that refuses a key is tried
+  once. The key field shows the refusal in place of the stored mark.
+  This includes Google, which gives a different answer for an unknown
+  key, and OpenRouter, which lists its models whatever the key. An address
+  that needs a key before one has been entered asks for one.

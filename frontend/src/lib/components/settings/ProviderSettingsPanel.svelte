@@ -58,6 +58,7 @@
     count?: number;
     note?: string;
     refused?: boolean;
+    keyUnavailable?: string;
     error?: string;
   }
   let listings = $state<Record<string, Listing>>({});
@@ -336,7 +337,9 @@
     } catch (err) {
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
-      if (err instanceof ApiError && err.is("provider_refused_key")) {
+      if (err instanceof ApiError && err.is("provider_key_unavailable")) {
+        listings[id].keyUnavailable = reason;
+      } else if (err instanceof ApiError && err.is("provider_refused_key")) {
         if (hasKey(provider)) listings[id].refused = true;
         else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
       } else if (hasKey(provider)) listings[id].error = reason;
@@ -608,6 +611,7 @@
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         {deviceCode} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}

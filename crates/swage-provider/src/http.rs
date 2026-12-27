@@ -125,13 +125,20 @@ pub fn build_client_for(
     })
 }
 
-/// The chunk a stream ends on for `error`: the terminal kinds that no retry
-/// repeats and no failover routes round — a client this machine could not
-/// make, a call stopped by what stands around it — and otherwise an error
-/// of the stream.
+/// Keep known causes through the stream. A free-form stream error
+/// carries no status, whatever the endpoint wrote in its message.
 pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
     let message = error.to_string();
     match error {
+        ProviderError::Auth { .. }
+        | ProviderError::KeyUnavailable { .. }
+        | ProviderError::NotConnected(_)
+        | ProviderError::AfterRedirect(_) => StreamChunk::ProviderFailure(error),
+        // Streaming can retry timeouts and conflicts before any output.
+        ProviderError::HttpError {
+            status: status @ 400..=499,
+            ..
+        } if !matches!(status, 408 | 409 | 429) => StreamChunk::ProviderFailure(error),
         ProviderError::ClientUnavailable { .. } => {
             StreamChunk::ProviderClientUnavailable { message }
         }
@@ -787,6 +794,38 @@ pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
     }
 }
 
+/// Whether a reply that refused a request as malformed says the key is what
+/// is wrong with it. Most endpoints answer a key they do not know with HTTP
+/// 401; Google's answer HTTP 400, as an error in Google's form whose reason
+/// is `API_KEY_INVALID`, or, at the address where it speaks OpenAI's
+/// protocol, as an invalid argument whose message speaks of the API key.
+fn says_the_key_is_not_valid(reply: &str) -> bool {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(reply) else {
+        return false;
+    };
+    // That address wraps its error in a list of one.
+    let error = &reply.get(0).unwrap_or(&reply)["error"];
+    let reason_says_so = error["details"].as_array().is_some_and(|details| {
+        details
+            .iter()
+            .any(|detail| detail["reason"] == "API_KEY_INVALID")
+    });
+    let message_says_so = error["status"] == "INVALID_ARGUMENT"
+        && error["message"]
+            .as_str()
+            .is_some_and(|message| message.to_ascii_lowercase().contains("api key"));
+    reason_says_so || message_says_so
+}
+
+/// A key refusal can be reported as a malformed request by Google.
+/// A forbidden listing also needs authorisation. On a completion 403
+/// can instead refuse a particular feature, such as reasoning summaries.
+pub fn key_refused(status: u16, body: &str, listing: bool) -> bool {
+    status == 401
+        || (listing && status == 403)
+        || (status == 400 && says_the_key_is_not_valid(body))
+}
+
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.
 ///
 /// Server errors (500, 502, 503, 504) are classified as `Network` — transient
@@ -799,7 +838,7 @@ pub(crate) fn map_http_error(
     retry_after: Option<u64>,
 ) -> ProviderError {
     match status {
-        401 => ProviderError::Auth {
+        _ if key_refused(status, &body, false) => ProviderError::Auth {
             provider: provider_id.to_owned(),
         },
         // Rate limiting and upstream overload have different causes.
