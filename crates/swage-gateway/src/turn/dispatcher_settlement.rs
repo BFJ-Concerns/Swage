@@ -4,7 +4,7 @@
 //! Placed here because it has one responsibility a reader can hold without
 //! the coordinator: the turn runs at a known isolation or not at all. The
 //! dispatcher is built sandboxed when the configuration asks for it; when
-//! the sandbox cannot be built, an attended Workspace turn can ask the
+//! the sandbox cannot be built, an attended turn that needs one asks the
 //! person (turn/sandbox_approval.rs) about running unsandboxed. An
 //! unattended turn fails without asking. Every degradation is audited
 //! before the dispatcher is handed back, and a failed audit fails the turn.
@@ -19,7 +19,6 @@ use super::{
     record_turn_isolation, request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
-use swage_protocol::client::permission::PermissionPreset;
 
 /// What the coordinator resolved for building the turn's dispatcher.
 pub(super) struct DispatcherSettlement<'a> {
@@ -48,7 +47,7 @@ pub(super) enum SettledDispatcher {
 }
 
 /// Build the turn's tool dispatcher at an isolation the turn may run at.
-/// An attended Workspace turn can ask to run unsandboxed after a failed
+/// An attended turn with any limits asks to run unsandboxed after a failed
 /// sandbox build. Other failed builds block the turn.
 /// Every degradation is audited before the dispatcher is handed back.
 pub(super) async fn settle_turn_dispatcher(
@@ -100,9 +99,8 @@ pub(super) async fn settle_turn_dispatcher(
     {
         Ok(build) => build,
         Err(error)
-            if config.sandbox.enabled
-                && attendance == TurnAttendance::Attended
-                && config.permission_preset == PermissionPreset::Workspace =>
+            if attendance == TurnAttendance::Attended
+                && super::session_policy(config).requests_sandbox() =>
         {
             if let Err(audit_error) = record_sandbox_setup_failure(
                 state,

@@ -383,9 +383,25 @@ async fn attended_sandbox_failure_records_interactive_attendance() {
     );
 }
 
+/// Every way of running with limits needs the sandbox for them, so each asks.
 #[tokio::test]
 async fn declined_unsandboxed_start_records_its_failure_without_claiming_execution() {
-    let (state, session_id) = make_state_with_config(vec![], sandboxed_turn_config()).await;
+    use swage_protocol::client::permission::PermissionPreset;
+    for preset in [
+        PermissionPreset::Workspace,
+        PermissionPreset::TakesWhatItNeeds,
+        PermissionPreset::UnrestrictedButAsks,
+    ] {
+        check_a_declined_unsandboxed_start(preset).await;
+    }
+}
+
+async fn check_a_declined_unsandboxed_start(
+    preset: swage_protocol::client::permission::PermissionPreset,
+) {
+    let mut config = sandboxed_turn_config();
+    config.permission_preset = preset;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
     state.fail_next_dispatcher_builds(1);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
