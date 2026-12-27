@@ -214,8 +214,9 @@ export interface KeptSendsLedger {
   /** Every send that only its conversation's record can settle: one adrift,
    *  or held by the gateway. */
   adrift(conversationId?: string): AdriftSend[];
-  /** The adrift sends of one thread, for a read of its record that begins now. */
-  lookedFor(conversationId: string, threadId: string | null): SendsLookedFor;
+  /** Snapshot the adrift sends before a read. Omit the thread to cover
+   *  the whole conversation, or pass null for just the main thread. */
+  lookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
   /** Whether the gateway may still be taking `send` in, by a record without it. */
   stillComing(send: TrackedSend, record: OnTheWay | undefined): boolean;
   /** How many changes this ledger has seen, for `takeUp`. */
@@ -490,7 +491,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
 
     lookedFor(conversationId, threadId) {
       const sends = (get(byConversation).get(conversationId) ?? [])
-        .filter((send) => isAdrift(send) && send.thread_id === threadId);
+        .filter((send) => isAdrift(send) && (threadId === undefined || send.thread_id === threadId));
       return Object.assign(new Set(sends.map((send) => send.client_id)), { asOf: changes });
     },
 

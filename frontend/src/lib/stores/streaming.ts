@@ -384,8 +384,8 @@ export function createStreamingStore(
   forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
   /** Every send that only its conversation's record can settle. */
   adriftSends(conversationId?: string): AdriftSend[];
-  /** Those of one thread, for a read of its record that begins now. */
-  sendsLookedFor(conversationId: string, threadId: string | null): SendsLookedFor;
+  /** Snapshot the sends to check, across all threads when opening a conversation. */
+  sendsLookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
   /** Whether the gateway may still be taking in the message that began the
    *  turn here, by a record that lacks it. */
   requestStillComing(conversationId: string, onTheWay: OnTheWay): boolean;

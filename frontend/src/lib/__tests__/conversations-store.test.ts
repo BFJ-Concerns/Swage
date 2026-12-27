@@ -275,6 +275,78 @@ describe("the thread a conversation opens on", () => {
     return detail;
   }
 
+  function conversationWithSends() {
+    const streaming = createStreamingStore({ page: "successor" });
+    const store = createConversationStore(
+      (record, thread, sends) => streaming.reconcileWaitingSends(
+        record.id, thread, record.messages, record.queued, sends, record,
+      ),
+      (id, thread) => streaming.sendsLookedFor(id, thread),
+    );
+    return { store, streaming };
+  }
+
+  const waiting = {
+    client_id: "sent", conversation_id: "conv-1", thread_id: "branch-1", page: "sender",
+    timestamp: "2026-01-02T00:00:00Z", content: "Wait for me", state: "waiting" as const,
+  };
+
+  it.each([
+    { opening: "the most recent branch", thread: undefined, inFlight: { arriving: ["sent"] } },
+    { opening: "a named branch", thread: "branch-1", inFlight: { view: "sender" } },
+    { opening: "the main thread", thread: null, inFlight: { arriving: ["sent"] } },
+  ])("does not give back a message taken up while opening $opening", async ({ thread, inFlight }) => {
+    const branch = makeBranch("branch-1");
+    const root = Promise.resolve(withBranches(thread === undefined ? "branch-1" : "thread-1", [branch]));
+    const listing = Promise.withResolvers<typeof branch[]>();
+    vi.mocked(api.getConversation).mockReturnValueOnce(root);
+    vi.mocked(api.listBranches).mockReturnValueOnce(listing.promise);
+    const { store, streaming } = conversationWithSends();
+    const opening = store.selectConversation("conv-1", undefined, undefined, thread);
+    await root;
+
+    // The opening read already has its view and arrivals. A newer read
+    // finds the message still on the way while the branch list is delayed.
+    const target = thread === null ? null : "branch-1";
+    streaming.takeUpKeptSends([{ ...waiting, thread_id: target }]);
+    const check = () => streaming.reconcileWaitingSends(
+      "conv-1", target, [], [], streaming.sendsLookedFor("conv-1", target), inFlight,
+    );
+    expect(check()).toBe(true);
+    listing.resolve([branch]);
+    await opening;
+    expect(store.activeThreadId).toBe(target);
+    expect(streaming.givenBackIn).toEqual([]);
+    expect(check()).toBe(true);
+
+    // A fresh idle read can still settle the same send.
+    await store.refreshConversationRecord("conv-1", target);
+    expect(streaming.streamFor("conv-1").refusedSends).toMatchObject([{ client_id: "sent" }]);
+  });
+
+  it.each(["switch", "refresh"])("keeps a takeover during a branch %s until a fresh read", async (action) => {
+    withBranches("branch-1", [makeBranch("branch-1")]);
+    const { store, streaming } = conversationWithSends();
+    await store.selectConversation("conv-1", undefined, undefined, action === "switch" ? null : "branch-1");
+
+    const delayed = Promise.withResolvers<ReturnType<typeof makeThread>>();
+    vi.mocked(api.getThread).mockReturnValueOnce(delayed.promise);
+    const reading = action === "switch" ? store.selectThread!("branch-1") : store.refreshActiveConversation!();
+    streaming.takeUpKeptSends([waiting]);
+    delayed.resolve(makeThread("branch-1"));
+    await reading;
+    expect(streaming.givenBackIn).toEqual([]);
+    expect(streaming.hasKeptSend("conv-1", "sent")).toBe(true);
+
+    vi.mocked(api.getThread).mockResolvedValueOnce({
+      ...makeThread("branch-1"),
+      messages: [{ ...said(waiting.content, "branch-1"), client_id: "sent", turn_state: "completed" }],
+    });
+    await store.refreshActiveConversation!();
+    expect(streaming.hasKeptSend("conv-1", "sent")).toBe(false);
+    expect(streaming.givenBackIn).toEqual([]);
+  });
+
   it("checks a branch against the queue read with it when Stop has returned a message", async () => {
     withBranches("branch-1", [makeBranch("branch-1")]);
     const queued = [{
@@ -423,22 +495,22 @@ describe("the thread a conversation opens on", () => {
     expect(store.activeThreadId).toBeNull();
   });
 
-  it("looks in each thread it reads for a message whose sending was never answered for", async () => {
-    withBranches("branch-1", [makeBranch("branch-1")]);
-    const onRecordRead = vi.fn();
-    const sendsToCheck = vi.fn((_id: string, threadId: string | null) => new Set([threadId ?? "main"]));
-    const store = createConversationStore(onRecordRead, sendsToCheck);
+  it("checks messages already kept on the main thread and the opening branch only", async () => {
+    withBranches("branch-1", [makeBranch("branch-1"), makeBranch("branch-2")]);
+    const { store, streaming } = conversationWithSends();
+    streaming.takeUpKeptSends([
+      { ...waiting, client_id: "main", thread_id: null },
+      { ...waiting, client_id: "first" },
+      { ...waiting, client_id: "second", thread_id: "branch-2" },
+    ]);
 
     await store.selectConversation("conv-1");
 
-    expect(onRecordRead).toHaveBeenCalledWith(
-      expect.objectContaining({ messages: [expect.objectContaining({ content: "said on the main thread" })] }),
-      null, new Set(["main"]),
-    );
-    expect(onRecordRead).toHaveBeenCalledWith(
-      expect.objectContaining({ messages: [expect.objectContaining({ content: "said on the branch" })] }),
-      "branch-1", new Set(["branch-1"]),
-    );
+    expect(streaming.givenBackIn).toMatchObject([
+      { clientId: "main", threadId: null },
+      { clientId: "first", threadId: "branch-1" },
+    ]);
+    expect(streaming.adriftSends()).toMatchObject([{ clientId: "second", threadId: "branch-2" }]);
   });
 
   it("reports no message missing from a branch that is still at work", async () => {

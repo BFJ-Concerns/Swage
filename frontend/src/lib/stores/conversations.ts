@@ -195,7 +195,7 @@ const liveTurnStates: ReadonlySet<string> = new Set(["pending", "processing", "a
 
 export function createConversationStore(
   onRecordRead?: (record: ConversationDetail, threadId: string | null, checkMissing?: SendsLookedFor) => void,
-  waitingSendsToCheck?: (id: string, threadId: string | null) => SendsLookedFor,
+  waitingSendsToCheck?: (id: string, threadId?: string | null) => SendsLookedFor,
   onThreadSwitch?: (conversationId: string, threadId: string | null) => void,
 ): Omit<ConversationStore, "deleteConversation"> & {
   /** Deletes the conversation and gives the gateway's account of what went with it. */
@@ -293,7 +293,10 @@ export function createConversationStore(
     onSelected?: (record: ConversationDetail) => void,
     thread?: string | null,
   ): Promise<void> {
-    const checkMissing = waitingSendsToCheck?.(id, null);
+    // The root read supplies arrivals and the sending socket for every
+    // thread. Capture the sends before that read, even though we don't yet
+    // know which branch will open. A later takeover needs a fresher read.
+    const checkMissing = waitingSendsToCheck?.(id);
     const [detail, branches] = await Promise.all([
       readConversation(id),
       api.listBranches(id),
@@ -301,7 +304,6 @@ export function createConversationStore(
     if (!shouldInstall()) return;
     rememberRoot(detail);
     const branchId = branchToOpenOn(detail, branches, thread);
-    const checkMissingOnBranch = branchId === null ? undefined : waitingSendsToCheck?.(id, branchId);
     // A branch that cannot be read is still the one shown, empty and with
     // the offer to read it again, as when a switch to it fails.
     const branch = branchId === null ? undefined : await api.getThread(branchId).catch(() => null);
@@ -322,7 +324,7 @@ export function createConversationStore(
       if (branch) {
         onRecordRead?.(
           selected, branchId,
-          branch.state === "processing" ? undefined : checkMissingOnBranch,
+          branch.state === "processing" ? undefined : checkMissing,
         );
       }
     }
