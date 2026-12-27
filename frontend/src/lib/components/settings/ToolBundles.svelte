@@ -13,7 +13,8 @@
     labelledBy: string;
     bundles: Record<string, string[]>;
     /** A failed or pending save still owns the names in the last reading. */
-    savedBundles?: Record<string, string[]>;
+    savedName: (name: string) => string | undefined;
+    savedBundles: Record<string, string[]>;
     tools: readonly SettingsChoice[];
     /** Names protected during a rename, including unavailable plugin tools. */
     toolNames: ReadonlySet<string>;
@@ -31,7 +32,7 @@
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, savedBundles = {}, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
+  let { id, labelledBy, bundles, savedName, savedBundles, tools, toolNames, known, waitingForYes = [], rules = { allow: [], deny: [] }, onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -50,10 +51,10 @@
     return Object.hasOwn(savedBundles, name) && !Object.hasOwn(bundles, name);
   }
 
-  // A rename also moves the allow and deny entries. Putting a copy
-  // back under the old name would leave those entries on the new one.
+  // Restore a removal only once the bundle is no longer in the draft,
+  // even under another name. Unrelated additions can stay in place.
   function canRestore(name: string): boolean {
-    return stillSaved(name) && names.every(key => Object.hasOwn(savedBundles, key));
+    return stillSaved(name) && !names.some(key => savedName(key) === name);
   }
 
   function restore(name: string): void {
@@ -69,7 +70,7 @@
     if (stillSaved(name)) {
       // Returning the original tools to their name undoes the rename.
       // Anything else would turn it into a membership edit in the draft.
-      const undo = renaming && !Object.hasOwn(savedBundles, renaming)
+      const undo = renaming && savedName(renaming) === name
         && bundles[renaming].length === savedBundles[name].length
         && savedBundles[name].every(tool => bundles[renaming].includes(tool));
       if (!undo) return `${name} is still a saved bundle. Save its rename or removal before reusing the name.`;
@@ -86,9 +87,11 @@
           return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
         }
       }
-      if (waitingForYes.includes(name)) {
-        return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
-      }
+    }
+    // An approval arriving during a rename already protects the saved
+    // bundle. The exact undo checked above returns it to that rule.
+    if (waitingForYes.includes(name) && !stillSaved(name)) {
+      return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
@@ -106,7 +109,7 @@
 
   function rename(from: string, field: HTMLInputElement): void {
     const to = field.value.trim();
-    if (to === from || waitingForYes.includes(from)) {
+    if (to === from || keptByApproval(from)) {
       field.value = from;
       attempted = null;
       return;
@@ -121,8 +124,14 @@
     onchange(Object.fromEntries(Object.entries(bundles).map(([name, held]) => [name === from ? to : name, held])), { from, to });
   }
 
+  // A rule learned on refresh can prevent saving a draft name, but
+  // must still let the person discard it.
+  function keptByApproval(name: string): boolean {
+    return waitingForYes.includes(name) && Object.hasOwn(savedBundles, name);
+  }
+
   function remove(name: string): void {
-    if (waitingForYes.includes(name)) return;
+    if (keptByApproval(name)) return;
     attempted = null;
     onchange(Object.fromEntries(Object.entries(bundles).filter(([other]) => other !== name)));
   }
@@ -130,7 +139,7 @@
 
 <div class="bundles" role="group" aria-labelledby={labelledBy}>
   {#each names as name, index (name)}
-    {@const kept = waitingForYes.includes(name)}
+    {@const kept = keptByApproval(name)}
     <div class="bundle" role="group" aria-label={`Bundle ${name}`}>
       <div class="head">
         <input
