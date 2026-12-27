@@ -136,6 +136,18 @@ async fn finish_handoff(
 ) -> Option<DrainPermission> {
     let session_id = owner.session_id();
     let settlement = owner.take_settlement();
+    // Whatever ended while this turn held the conversation was left to it.
+    await_ending(
+        session_id,
+        owner.id(),
+        "delivering what waited for the turn",
+        super::detached_delivery::deliver_as_turn_lets_go(
+            state,
+            session_id,
+            recorded.as_ref().map(|turn| turn.thread_id),
+        ),
+    )
+    .await;
     let final_state = recorded.as_ref().map(|turn| turn.state.clone());
     let ending = match &final_state {
         Some(ending) => ending.clone(),
@@ -771,6 +783,8 @@ async fn announce_ending_rows(
                     message,
                 }
             }
+            // A notice about a workflow run is announced as it is recorded.
+            "user" if message.workflow_run_id.is_some() => continue,
             // A brief no person typed was shown as it was admitted, if it
             // was, and still reads as running where no reply followed it.
             "user"

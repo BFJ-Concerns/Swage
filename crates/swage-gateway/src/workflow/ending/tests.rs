@@ -491,6 +491,130 @@ async fn cancelling_a_run_reads_its_in_flight_worker_as_cut_short_not_failed() {
     );
 }
 
+/// A run nothing can relaunch keeps the state it was found in, so the
+/// conversation that started it is told by its account that it is over. A
+/// store that could not be read says nothing about the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_the_gateway_could_not_resume_tells_its_conversation_once() {
+    use swage_storage::MessageStore;
+    use swage_storage::{NewThread, NewTurn, SessionStore, ThreadStore, TurnState, TurnStore};
+    for reply in [TurnState::Completed, TurnState::Cancelled] {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .expect("session");
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .expect("thread");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("Research".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("turn");
+        let (_, version) = storage
+            .create_workflow_script(swage_storage::NewWorkflowScript {
+                topic_id: topic.id,
+                name: "research".into(),
+                description: String::new(),
+                source: "export default () => 1".into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+            })
+            .await
+            .expect("script");
+        let run = storage
+            .create_workflow_run_for_turn(
+                NewWorkflowRun {
+                    source: None,
+                    script_version_id: Some(version.id),
+                    dispatching_session_id: Some(session.id),
+                    ..swage_storage::fixtures::new_workflow_run(topic.id)
+                },
+                Some(turn.id),
+            )
+            .await
+            .expect("run");
+        storage
+            .update_turn_state(turn.id, reply.clone())
+            .await
+            .expect("end the reply");
+        storage
+            .update_workflow_run_state(run.id, "interrupted", None, None, None)
+            .await
+            .expect("interrupt the run");
+        let (state, _provider) = scripted_state(&storage, vec![]);
+        let endings = async || {
+            storage
+                .list_messages_by_thread(thread.id)
+                .await
+                .expect("messages")
+                .into_iter()
+                .filter(|message| {
+                    message.workflow_run_id == Some(run.id) && message.turn_id.is_none()
+                })
+                .map(|message| message.content)
+                .collect::<Vec<_>>()
+        };
+
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE workflow_script_versions RENAME COLUMN source TO out_of_reach",
+                )
+            })
+            .await
+            .expect("put the scripts out of reach");
+        assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+        assert!(endings().await.is_empty(), "a read that failed ends no run");
+        assert!(
+            storage
+                .get_workflow_run(run.id)
+                .await
+                .expect("run")
+                .expect("present")
+                .terminal_account
+                .is_none()
+        );
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE workflow_script_versions RENAME COLUMN out_of_reach TO source;
+                     PRAGMA foreign_keys = OFF;
+                     DELETE FROM workflow_script_versions;
+                     PRAGMA foreign_keys = ON;",
+                )
+            })
+            .await
+            .expect("lose the script");
+
+        for _ in 0..2 {
+            assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+        }
+        crate::turn::deliver_workflow_arrivals(&state, None).await;
+        let endings = endings().await;
+        assert_eq!(endings.len(), 1, "{reply:?}: {endings:?}");
+        assert!(
+            endings[0].contains("could not be resumed"),
+            "{}",
+            endings[0]
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_the_gateway_could_not_resume_accounts_for_itself_without_settling_anything() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));

@@ -753,6 +753,19 @@ describe("a run's decisions", () => {
     expect(findings[1].querySelector(".answered")?.textContent).toBe("Fix");
   });
 
+  it("shows no choice the run never received once it ends with the question open", () => {
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "Never sent");
+    flushSync(() => { updates.set({ ...parked, run: { ...parked.run, state: "cancelled" } }); });
+    const closed = document.querySelector(".decision")!;
+    expect(closed.textContent).toContain("The run ended before this was answered.");
+    expect(closed.querySelector("select")).toBeNull();
+    expect(closed.textContent).not.toContain("Never sent");
+    expect(closed.querySelector(".finding .answered")).toBeNull();
+  });
+
   it("answers a question a script posted as an event by echoing its nonce", async () => {
     const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetch);

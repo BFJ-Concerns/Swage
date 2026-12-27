@@ -64,10 +64,12 @@ result of the usual shape. Before running a move, check that `model_list`
 offers models of two families, and name one of each. After it, read
 `cross_family` in the result, with the model and family behind each side in
 `readers` (`blind-rederivation` gives a `family` on each comparison too,
-and `cross_family: null` when it compared nothing). It is `true` only where
-both sides' work came back and the models that answered it were of known,
-different families, so a model whose name shows no family never makes it
-true. A `false` means you have a second independent reading
+and `cross_family: null` when it compared nothing, as `grounding` does when
+nothing went to a verifier). It is `true` only where
+both sides' work came back for every piece they both owed and the models that
+answered it were of known, different families, so a model whose name shows no
+family never makes it true. A `false` means part of the work has only one
+reading, or a second independent reading
 that may share the first one's blind spots, and the move has not run as
 designed: name two families and run it again, or treat the second family as
 unreachable. `grounding` enforces the property itself, returning `keep` for

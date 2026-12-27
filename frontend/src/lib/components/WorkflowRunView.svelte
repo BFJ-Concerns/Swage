@@ -468,7 +468,7 @@
   {@const error = answerErrors[key]}
   {@const triage = triageQuestion(decision)}
   {@const editing = decision.state === "open" && !awaited && takesAnswers}
-  {@const selected = decision.state === "answered" ? decision.dispositions : choices[key] ?? []}
+  {@const selected = decision.state === "open" ? choices[key] ?? [] : decision.dispositions}
   {@const repair = selected.some((item) => item.disposition === "fix")}
   {@const question = selected.some((item) => item.disposition === "contract-question")}
   {@const missingReason = selected.some((item) => item.disposition === "accept-with-note" && !item.note?.trim())}
