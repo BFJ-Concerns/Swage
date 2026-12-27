@@ -23,8 +23,9 @@ pub(crate) struct LiveTurn {
     storage: Arc<dyn Storage>,
     /// The model the turn asked for, which a wait on its provider names.
     model_name: String,
-    /// The calls the model is writing, each holding back what could be the
-    /// start of a secret.
+    /// Hold possible matches before either the view or its replay sees them.
+    reply: StreamMasking,
+    reasoning: StreamMasking,
     previews: HashMap<u32, StreamMasking>,
     preview_bytes_left: usize,
 }
@@ -41,6 +42,8 @@ impl LiveTurn {
             events,
             storage,
             model_name: model_name.to_owned(),
+            reply: StreamMasking::default(),
+            reasoning: StreamMasking::default(),
             previews: HashMap::new(),
             preview_bytes_left: DEFAULT_MAX_REPLAY_TOOL_BYTES,
         }
@@ -50,6 +53,15 @@ impl LiveTurn {
     /// is something to record or settle rather than to show.
     pub(crate) fn show(&mut self, turn_id: Uuid, event: AgentEvent) -> Option<AgentEvent> {
         self.end_discarded_previews(&event);
+        if matches!(
+            event,
+            AgentEvent::ProviderRoundSettled { .. }
+                | AgentEvent::ProviderRetryStarted { .. }
+                | AgentEvent::TurnCompleted { .. }
+                | AgentEvent::Error { .. }
+        ) {
+            self.flush_words();
+        }
         let shown = match event {
             AgentEvent::ToolPreparing {
                 index,
@@ -59,8 +71,22 @@ impl LiveTurn {
                 self.show_preparation(index, name, &arguments);
                 return None;
             }
-            AgentEvent::Reasoning { content } => ServerEvent::Reasoning { content },
-            AgentEvent::Token { content } => ServerEvent::Token { content },
+            AgentEvent::Reasoning { content } => {
+                let values = self.storage.registered_secret_values().current();
+                let content = self.reasoning.push(&content, &values);
+                if content.is_empty() {
+                    return None;
+                }
+                ServerEvent::Reasoning { content }
+            }
+            AgentEvent::Token { content } => {
+                let values = self.storage.registered_secret_values().current();
+                let content = self.reply.push(&content, &values);
+                if content.is_empty() {
+                    return None;
+                }
+                ServerEvent::Token { content }
+            }
             AgentEvent::ToolStart {
                 call_id,
                 tool_name,
@@ -200,6 +226,20 @@ impl LiveTurn {
         };
         let _ = self.events.send(shown);
         None
+    }
+
+    // Keep each stream together across intervening provider notices.
+    // Release its last harmless prefix when the round has ended.
+    fn flush_words(&mut self) {
+        let values = self.storage.registered_secret_values().current();
+        let content = self.reasoning.finish(&values);
+        if !content.is_empty() {
+            let _ = self.events.send(ServerEvent::Reasoning { content });
+        }
+        let content = self.reply.finish(&values);
+        if !content.is_empty() {
+            let _ = self.events.send(ServerEvent::Token { content });
+        }
     }
 
     /// A discarded attempt must never leave a call showing as in progress.

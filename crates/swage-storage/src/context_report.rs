@@ -1,7 +1,7 @@
 use serde_json::Value;
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_protocol::client::{
-    context::{AssemblyReport, ElementReport},
+    context::{AssemblyReport, CompactionRecord, ElementReport},
     settings::RequireApprovalEntry,
     turn_graph::{StepFiller, SuccessionAccount},
 };
@@ -75,26 +75,8 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
         text(&mut omission.element);
         text(&mut omission.reason);
     }
-    for record in compaction_applied {
-        text(&mut record.element);
-        text(&mut record.requested_strategy);
-        text(&mut record.actual_strategy);
-        optional(&mut record.failure_reason);
-        optional(&mut record.focus);
-        for call in &mut record.calls {
-            text(&mut call.model);
-            optional(&mut call.report);
-            optional(&mut call.failure_reason);
-            call.request.iter_mut().for_each(&document);
-            optional(&mut call.response);
-            optional(&mut call.provider_stop_reason);
-        }
-        if let Some(diagnosis) = &mut record.diagnosis {
-            text(&mut diagnosis.signal);
-            diagnosis.walls.iter_mut().for_each(&text);
-            optional(&mut diagnosis.synthesis);
-            optional(&mut diagnosis.notes);
-        }
+    if mask_succession(compaction_applied, Some(secrets)) {
+        changed.set(true);
     }
     if let Some(permissions) = effective_tool_permissions {
         permissions.sent.iter_mut().flatten().for_each(&text);
@@ -214,6 +196,75 @@ pub(crate) fn mask_context_report_changed(report: &mut AssemblyReport, secrets: 
     changed.get()
 }
 
+/// Mask a succession pass both when it is captured and when it is read
+/// with a later set of secrets. Walk the serialised values so a new text
+/// field is covered automatically. Only the typed identities and measures
+/// are exempt. The provider request is opaque, including its field names.
+pub fn mask_succession(records: &mut Vec<CompactionRecord>, secrets: Option<&[String]>) -> bool {
+    if secrets.is_some_and(<[String]>::is_empty) {
+        return false;
+    }
+    let mut changed = false;
+    records.retain_mut(|record| {
+        let masked = serde_json::to_value(&*record).and_then(|mut value| {
+            if !mask_pass_value(&mut value, secrets) {
+                return Ok(None);
+            }
+            serde_json::from_value(value).map(Some)
+        });
+        match masked {
+            Ok(None) => true,
+            Ok(Some(masked)) => {
+                *record = masked;
+                changed = true;
+                true
+            }
+            Err(_) => {
+                tracing::warn!("Omitted a succession record that could not be masked");
+                changed = true;
+                false
+            }
+        }
+    });
+    changed
+}
+
+fn mask_pass_value(value: &mut Value, secrets: Option<&[String]>) -> bool {
+    let mut changed = false;
+    match value {
+        Value::Object(fields) => {
+            for (name, item) in fields {
+                match (name.as_str(), secrets) {
+                    ("stage" | "reused_from_turn", _) => {}
+                    // The compaction decision is still known when a
+                    // backend cannot supply the values for masking.
+                    ("element" | "requested_strategy" | "actual_strategy", None) => {}
+                    ("request", Some(values)) => changed |= mask_json_strings(item, values),
+                    ("request" | "response" | "provider_stop_reason", None) => {
+                        *item = Value::Null;
+                        changed = true;
+                    }
+                    _ => changed |= mask_pass_value(item, secrets),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                changed |= mask_pass_value(item, secrets);
+            }
+        }
+        Value::String(text) => match secrets {
+            Some(values) => changed = mask_record_text(text, values),
+            None => {
+                *text = swage_core::secret_masking::REDACTED_SECRET.into();
+                changed = true;
+            }
+        },
+        Value::Number(_) | Value::Bool(_) | Value::Null => {}
+    }
+    changed
+}
+
 fn mask_elements(elements: &mut [ElementReport], secrets: &[String]) -> bool {
     let mut changed = false;
     for element in elements {
@@ -270,7 +321,8 @@ mod tests {
                 json!([{
                     "element": "history", "requested_strategy": "trim",
                     "actual_strategy": "trim", "messages_removed": 1,
-                    "tokens_before": 2, "tokens_after": 1, "calls": [],
+                    "tokens_before": 2, "tokens_after": 1,
+                    "calls": [{"stage":"reader", "model":"test", "report":VALUE}],
                     "diagnosis": {
                         "signal": VALUE, "walls": [VALUE],
                         "synthesis": VALUE, "notes": VALUE,

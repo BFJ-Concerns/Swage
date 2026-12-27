@@ -3706,7 +3706,7 @@ pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
     /// The reply text sent to views since the previous recorded round, masked
-    /// as the recorded reply is. Views were sent it as the model wrote it.
+    /// as the recorded reply is. Views receive it with secrets masked.
     /// Empty when they were sent none; `None` when carried from a release
     /// that did not record delivery order.
     pub emitted_text: Option<String>,
