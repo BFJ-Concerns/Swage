@@ -24,7 +24,8 @@
 //! the settings surface neither reads nor writes: each turn compares the
 //! scopes it runs under with what was last recorded for them — the install
 //! on the checks in force, which take its file's edits at restart, a topic
-//! or an agent on what its own file holds — and records a difference once,
+//! or an agent on what its own file holds and how that affects approval
+//! prompts — and records a difference once,
 //! the same kind of record with the file as its source and the two readings
 //! compared as its prior and new states. These records are the ones a
 //! relaxation leaves: a turn run under it records only its own isolation. A write takes
@@ -354,10 +355,27 @@ fn read_record(mut recorded: serde_json::Value) -> Result<RecordedReading, ApiEr
 
 fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
     if reading.response.scope == SettingsScope::Install {
-        serde_json::to_value((&reading.response.effective, &reading.bundles))
+        serde_json::to_value((
+            &reading.response.effective,
+            &reading.bundles,
+            &reading.gated_tools,
+        ))
     } else {
+        // An inherited rule can start or stop using a local definition
+        // even if the tools it prompts for have not changed.
+        let approvals = reading
+            .response
+            .effective
+            .require_approval
+            .iter()
+            .map(RequireApprovalEntry::tool_name)
+            .filter(|name| reading.bundles.contains_key(*name))
+            .collect::<std::collections::BTreeSet<_>>();
         serde_json::to_value((
             &reading.response.overrides,
+            approvals,
+            &reading.gated_tools,
+            reading.local_grants,
             reading.skip_override(),
             &reading.bundles,
             &reading.inherited,
@@ -375,6 +393,7 @@ fn recorded_settings(reading: &Reading) -> Result<serde_json::Value, ApiError> {
 struct Reading {
     response: SecuritySettingsResponse,
     gated_tools: Vec<String>,
+    local_grants: bool,
     layers: Vec<SecurityLayer>,
     bundles: Bundles,
     inherited: BundleDistances,
@@ -399,6 +418,10 @@ struct RecordedReading {
     #[serde(flatten)]
     response: SecuritySettingsResponse,
     approval_bundles: Bundles,
+    // Earlier records have no snapshot of the prompts the grants reached.
+    gated_tools: Option<Vec<String>>,
+    #[serde(default)]
+    local_grants: bool,
     #[serde(default)]
     inherited: BundleDistances,
     skip_questions: Option<bool>,
@@ -437,6 +460,8 @@ impl Reading {
         serde_json::to_value(RecordedReading {
             response: self.response.clone(),
             approval_bundles: self.bundles.clone(),
+            gated_tools: Some(self.gated_tools.clone()),
+            local_grants: self.local_grants,
             inherited: self.inherited.clone(),
             skip_questions: self.skip_override(),
         })
@@ -660,7 +685,8 @@ impl ResolvedScope {
     }
 
     async fn reading(&self, state: &AppState) -> Result<Reading, ApiError> {
-        let (config, layers, mut bundles, inherited) = self.configuration(state).await?;
+        let (config, layers, mut bundles, inherited, local_grants) =
+            self.configuration(state).await?;
         let effective = EffectiveSecurityChecks {
             sandbox_enabled: config.sandbox.enabled,
             sandbox_network: config.sandbox.network,
@@ -709,6 +735,7 @@ impl ResolvedScope {
                 relaxed,
             },
             gated_tools,
+            local_grants,
             layers,
             inherited,
             bundles,
@@ -728,6 +755,7 @@ impl ResolvedScope {
             Vec<SecurityLayer>,
             Bundles,
             BundleDistances,
+            bool,
         ),
         ApiError,
     > {
@@ -778,12 +806,26 @@ impl ResolvedScope {
                 .and_then(|tools| tools.permissions.bundles.clone())
                 .unwrap_or_default()
         };
+        let grants_overridden = chain.len() > 1
+            && chain
+                .last()
+                .and_then(|own| own.runtime.tools.as_ref())
+                .is_some_and(|tools| {
+                    tools.permissions.allow.is_some() || tools.permissions.deny.is_some()
+                });
         let config = if chain.len() == 1 {
             active
         } else {
             swage_config::merge::resolve(swage_config::merge::merge_chain(chain))
         };
-        Ok((config, layers, bundles, inherited))
+        let rules = &config.runtime.tools.permissions;
+        let local_grants = grants_overridden
+            || rules
+                .allow
+                .iter()
+                .chain(&rules.deny)
+                .any(|name| bundles.contains_key(name));
+        Ok((config, layers, bundles, inherited, local_grants))
     }
 
     /// The reading a hand edit is described from. For the install, its last
@@ -798,40 +840,49 @@ impl ResolvedScope {
         current: &Reading,
         recorded: Option<RecordedReading>,
     ) -> Result<Reading, ApiError> {
-        // Expand the prior approval list with the bundles that were in
-        // force then. A new scoped override starts above its enclosing bundles.
-        let (recorded, bundles, inherited, skip_questions) = match recorded {
-            Some(RecordedReading {
-                response,
-                approval_bundles,
-                inherited,
-                skip_questions,
-            }) => (Some(response), approval_bundles, inherited, skip_questions),
-            None if self.files.len() == 1 => (
-                None,
-                swage_config::ToolPermissionConfig::default().bundles,
-                BundleDistances::new(),
-                None,
-            ),
-            None => (None, Bundles::new(), BundleDistances::new(), None),
-        };
-        if self.files.len() == 1 {
-            let mut config = state.active_config();
-            config.runtime.tools.permissions.bundles = bundles.clone().into_iter().collect();
-            let response = recorded.unwrap_or_else(|| SecuritySettingsResponse {
+        let install = self.files.len() == 1;
+        let RecordedReading {
+            response,
+            approval_bundles: bundles,
+            inherited,
+            gated_tools: prompts,
+            local_grants,
+            skip_questions,
+        } = recorded.unwrap_or_else(|| RecordedReading {
+            response: SecuritySettingsResponse {
                 available_tools: current.response.available_tools.clone(),
-                scope: SettingsScope::Install,
+                scope: self.file().scope.clone(),
                 effective: shipped_defaults(),
                 overrides: SecurityOverrides::default(),
                 relaxed: Vec::new(),
-            });
+            },
+            approval_bundles: if install {
+                swage_config::ToolPermissionConfig::default().bundles
+            } else {
+                Bundles::new()
+            },
+            inherited: BundleDistances::new(),
+            gated_tools: None,
+            local_grants: false,
+            skip_questions: None,
+        });
+        if install {
             return Ok(Reading {
-                gated_tools: gated_tools(
-                    state,
-                    &config,
-                    &response.effective,
-                    &config.runtime.tools.permissions,
-                ),
+                gated_tools: prompts.unwrap_or_else(|| {
+                    let mut config = state.active_config();
+                    config
+                        .runtime
+                        .tools
+                        .permissions
+                        .bundles
+                        .clone_from(&bundles);
+                    gated_tools(
+                        state,
+                        &config,
+                        &response.effective,
+                        &config.runtime.tools.permissions,
+                    )
+                }),
                 layers: vec![SecurityLayer {
                     scope: SettingsScope::Install,
                     overrides: response.overrides.clone(),
@@ -840,35 +891,39 @@ impl ResolvedScope {
                 response,
                 inherited,
                 bundles,
+                local_grants,
             });
         }
-        let overrides = recorded
-            .map(|reading| reading.overrides)
-            .unwrap_or_default();
-        let enclosing_scope = self.prefix(self.files.len() - 1);
-        let enclosing = enclosing_scope.reading(state).await?;
-        let (mut config, _, _, _) = enclosing_scope.configuration(state).await?;
-        config
-            .runtime
-            .tools
-            .permissions
-            .bundles
-            .extend(bundles.clone());
+        let overrides = response.overrides;
+        let enclosing = self.prefix(self.files.len() - 1).reading(state).await?;
         let base = &enclosing.response.effective;
+        // Rebase checks the scope merely inherits. Where its grants,
+        // approval list or bundles contribute, keep the actual earlier
+        // prompts, including when an outer rule starts using a local bundle.
+        let local_approval = overrides.require_approval.is_some()
+            || skip_questions.is_some()
+            || local_grants
+            || response
+                .effective
+                .require_approval
+                .iter()
+                .chain(&base.require_approval)
+                .any(|entry| bundles.contains_key(entry.tool_name()));
+        let approvals = if local_approval {
+            &response.effective
+        } else {
+            base
+        };
         let effective = EffectiveSecurityChecks {
             sandbox_enabled: overrides.sandbox_enabled.unwrap_or(base.sandbox_enabled),
             sandbox_network: overrides.sandbox_network.unwrap_or(base.sandbox_network),
-            require_approval: overrides
-                .require_approval
-                .clone()
-                .unwrap_or_else(|| base.require_approval.clone()),
+            require_approval: approvals.require_approval.clone(),
             // The access gate is the install's alone.
             access_gate: base.access_gate,
             permission_preset: overrides
                 .permission_preset
                 .unwrap_or(base.permission_preset),
-            questions_skipped: state.config.dangerously_skip_permissions
-                || skip_questions.unwrap_or(base.questions_skipped),
+            questions_skipped: approvals.questions_skipped,
             local_sockets: overrides
                 .local_sockets
                 .clone()
@@ -880,12 +935,27 @@ impl ResolvedScope {
             // The install's alone, as the access gate is.
             environment_passthrough: base.environment_passthrough.clone(),
         };
-        let gated_tools = gated_tools(
-            state,
-            &config,
-            &effective,
-            &state.active_config().runtime.tools.permissions,
-        );
+        let gated_tools = if !local_approval {
+            enclosing.gated_tools
+        } else if let Some(prompts) = prompts {
+            prompts
+        } else {
+            // For pre-snapshot records use the scope's available grants
+            // and the definitions the record did keep.
+            let (mut config, ..) = self.configuration(state).await?;
+            config
+                .runtime
+                .tools
+                .permissions
+                .bundles
+                .extend(bundles.clone());
+            gated_tools(
+                state,
+                &config,
+                &effective,
+                &state.active_config().runtime.tools.permissions,
+            )
+        };
         let mut layers = enclosing.layers;
         layers.push(SecurityLayer {
             scope: self.file().scope.clone(),
@@ -907,6 +977,7 @@ impl ResolvedScope {
                 relaxed,
             },
             gated_tools,
+            local_grants,
             layers,
             inherited,
             bundles,
