@@ -20,6 +20,7 @@ pub(crate) fn provider_witness_chunks() -> Vec<StreamChunk> {
         StreamChunk::ProviderResponseWitness(swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 2)),
@@ -80,9 +81,7 @@ impl LlmProvider for MockProvider {
         }
         Ok(CompletionResponse {
             content: "Compacted history".to_string(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -457,7 +456,8 @@ pub(crate) async fn spawn_answering_capture_endpoint(
 }
 
 /// Serves `{route}` on a fresh local port, recording each request body and
-/// answering with a non-retriable rejection so the turn settles at once.
+/// answering that the model is missing so neither a retry nor a change to
+/// the message layout can make the request succeed.
 pub(crate) async fn spawn_rejecting_capture_endpoint(
     route: &'static str,
 ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
@@ -471,7 +471,7 @@ pub(crate) async fn spawn_rejecting_capture_endpoint(
             let captured = Arc::clone(&captured);
             async move {
                 captured.lock().unwrap().push(body);
-                (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+                (StatusCode::NOT_FOUND, "model not found")
             }
         }),
     );

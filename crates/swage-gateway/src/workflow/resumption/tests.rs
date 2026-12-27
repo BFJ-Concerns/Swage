@@ -209,6 +209,7 @@ async fn startup_recovery_redrives_a_continuation_after_its_worker_turn_was_orph
                 },
                 working_directory: None,
                 served_model: None,
+                served_family: None,
                 provider_route: None,
                 session_id: Some(session.id),
                 thread_id: Some(thread.id),

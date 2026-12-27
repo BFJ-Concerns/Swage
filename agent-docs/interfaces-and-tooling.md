@@ -129,8 +129,8 @@ webhooks, `swage run` and a device's link to its gateway) first offers:
 
 | Server's best | Result |
 |---|---|
-| TLS 1.2 with RSA or finite-field DHE key exchange, a CBC suite (AES or 3DES), a SHA-1 signature, or RSA and DH keys from 1024 bits | Connects with nothing set |
-| TLS 1.0 or 1.1; RC4 and other suites no current system enables; RSA or DH keys under 1024 bits; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
+| TLS 1.0 or 1.1; RSA or finite-field DHE key exchange; an AES-CCM or CBC suite (AES or 3DES); a SHA-1 signature; an RSASSA-PSS key; RSA keys from 1024 bits; DH keys from 1008 bits | Connects with nothing set |
+| RC4 and other suites no current system enables; RSA keys under 1024 bits; DH keys under 1008 bits where the server has no other key exchange; curves other than P-256, P-384, P-521, Curve25519 and Curve448; DSA; MD5 | Refused before any request is sent, naming what the server offers, unless `connections.old_servers` names it |
 | SSL 3.0 or older; single DES, export, unencrypted or anonymous suites | Refused always |
 
 - `connections.old_servers` (**Settings → Tools → Old servers**, or
@@ -138,13 +138,15 @@ webhooks, `swage run` and a device's link to its gateway) first offers:
   `host:port`, port 443 where none is given, global only. A save applies to the
   next connection; removing an entry closes the connections that needed it.
   `swage run` and `swage device connect` read the list from the `config.toml`
-  of the machine they run on.
+  of the machine they run on; `swage device connect` follows changes to it
+  while it runs.
 - An old server's certificate is checked against the same roots, for its host
   and its dates. Someone on the network between can read or change what is sent
   to a server that connects only by `old_servers`.
-- A server never settles for less than it has because its first handshake was
-  interfered with, except one that has TLS 1.2 at most and itself prefers an
-  old suite to a stronger one it also has.
+- Every handshake offers TLS 1.3 and 1.2 beside anything older, so interfering
+  with one never brings a server to an older version than its newest, nor to a
+  weaker suite, unless the server itself prefers an old suite to a stronger
+  one it also has.
 - A peer's certificate is checked against the machine's certificate store.
   Where that store cannot be read, HTTPS and `wss` connections cannot be
   made, nor can a delivery to a webhook target at any address; other plain
@@ -631,12 +633,22 @@ one way from the token (SHA-384, `AccessGate::kept_for`). The page opens
 its store under that name, clears a store kept under another before
 reading it, and re-checks ownership inside every read and write transaction
 so a tab left open on an earlier install never writes into another's storage.
-A small synchronous `localStorage` write-ahead journal (`swage-kept-pending`)
-records pending puts and deletes until their IndexedDB transactions commit
-and replays them on open, so a cleared draft does not reappear after an
-immediate reload. Redeeming a pairing code in the page deletes the store
-and journal. Absent `kept_for`, or where the browser refuses storage, the
-page keeps the same things in memory until it is closed.
+A small synchronous `localStorage` write-ahead journal holds one entry for
+each record with a change pending (`swage-kept-pending:<key>`), from the
+change until its IndexedDB transaction commits. Reads lay the pending
+changes over what the database holds, so a cleared draft does not reappear
+after an immediate reload, and a store that cannot be written, as where the
+browser has no room left, can still be read. Opening the store tries each
+pending change again in a transaction of its own; one that fails stays
+pending. Each entry carries a token, and only the change that wrote it
+clears it, so one tab never clears what another has just written.
+`Shelf.together` commits several changes as one. When the journal cannot
+hold the whole transfer, Send, Queue, Send again and restoration of a
+refused message wait for IndexedDB. If that write fails too, the original
+stays in place and nothing is dispatched. Redeeming a pairing code in the
+page deletes the store and journal. Absent `kept_for`, or where the browser
+refuses storage, the page keeps the same things in memory until it is
+closed.
 
 - **Drafts** (`frontend/src/lib/stores/drafts.ts`): one for each
   conversation, shared by its threads, and one for the session not yet
@@ -645,29 +657,50 @@ page keeps the same things in memory until it is closed.
   never resurrects a deleted draft. A component that takes a secret does
   not use this store.
 - **Sent messages** (`frontend/src/lib/stores/kept-sends.ts`, `KeptSend`,
-  `sent:<client_id>`): one ledger decides when a kept message may be
-  forgotten — only when the gateway accounts for its `client_id`, when the
-  person takes it back into their draft, clears it, or sends it again, or
-  when its conversation is confirmed deleted. The gateway accounts for it
-  with a `request_recorded` frame, sent as soon as storage holds the message
-  and its attachments, or by replying to it. A turn that ends in any way
+  `sent:<client_id>`): one ledger decides who owns a kept message and when
+  it may be forgotten: only when the agent has it, when the person takes it
+  back into their draft, clears it, or sends it again, or when its
+  conversation is confirmed deleted. The agent has it once a
+  `request_recorded` frame names its `client_id`, sent as soon as storage
+  holds the message and its attachments on an admitted turn, once a turn
+  followed continuously from the live queue drain replies to it, or once
+  the record shows it on a turn that has ended. After a reconnect, an
+  answer can cover just the other inputs in the batch, so the page checks
+  each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
   Its `state` is `waiting` before it is written to a socket, `written`
-  after, `unconfirmed` once an idle record lacks it, and `returned` once
-  given back with a reason; `retry_of` is preserved across refusals and
-  resends. Notices are tracked per message and thread. On load, startup
-  verifies kept sends per conversation in the background so one slow read
-  never blocks the page; `waiting` becomes a returned message and is not
-  sent, and `written` is looked for by `client_id` in its thread's record
-  and re-checked on `session_updated` once a working conversation finishes.
+  after, `held` while the gateway has it in the queue or on a turn that has
+  yet to admit it, `unconfirmed` once an idle record lacks it, and
+  `returned` once given back with a reason. A `held` message is kept with
+  its attachments because a plugin may still refuse it: `message_refused`
+  gives it back, and so does an idle record that lacks it where nobody was
+  connected to be told. `retry_of` is preserved across refusals and
+  resends. `page` names the open page that sent it. Another page takes it up
+  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  the browser's locks, or by asking over a `BroadcastChannel` where the page
+  is served over plain HTTP and has none. Silence may mean the page is
+  frozen. Both waiting and written messages from a silent page are checked
+  against the record and shown as uncertain if absent. A message is not
+  called missing while the record names it in `arriving`, or its `view` is
+  still the page that sent it. In either case, or when a running turn
+  prevents a decision about a missing message, the record is read again
+  after two seconds, as it is if the read fails. Notices are tracked per
+  message and thread. On load, startup verifies kept sends per conversation
+  in the background so one slow read never blocks the page. Each is looked
+  for by `client_id` in its thread's record before it can be offered back.
+  A saved `waiting` can outlast a socket write. Only an idle record without
+  the message lets the page restore it or a saved refusal to the composer.
+  A working conversation is checked again on `session_updated` too.
   The same check asks whether a conversation out of view that holds a
   returned message or a draft still exists, and moves both to the unstarted
-  session's draft where it does not. A send whose attachments are too large
-  for the `localStorage` journal is journaled without them; cut off before
-  its IndexedDB write, it is read back with `left_out: ["attachments"]`, and
-  the page says that its pictures did not come back.
+  session's draft where it does not. A saved picture has its own
+  `picture:<uuid>` record. Drafts and sends refer to it, so the journal
+  can record a transfer without copying the picture. The shelf removes
+  the picture once no saved or pending record refers to it. Where neither
+  store holds the picture, `left_out: ["attachments"]` tells the page to
+  report it missing.
 
 The conversation socket client reports on admission which waiting
 `send_message` frames it wrote. A reconnect reads the record for every
@@ -1877,6 +1910,17 @@ when the channel reconnects. A view shows "could not load" from the state,
 and "none yet" only for a list that was read and is empty. A view or store
 that reads something the gateway holds and shows it keeps it the same way.
 
+What a person is writing in the surfaces pane or on the library's page and
+has not saved is the store's as well (`drafts`,
+`frontend/src/lib/stores/surface-drafts.ts`): the new-surface form by
+session, the change to a library entry by entry (`drafts.entries`), and by
+surface the new name, the library form, and the module edits, notes and
+rewordings, each by its module or note. `SurfacesPane` and `SurfaceLibrary`
+hold no form of their own, so a draft goes only when the person saves or
+drops it. A form closes after a save only if it still holds what was sent,
+and a refused save leaves its reason in the draft, shown beside the text.
+Drafts last for the life of the page.
+
 ### Annotations
 
 Annotations are notes hung on individual modules of a surface, anchored at
@@ -1904,6 +1948,13 @@ annotation and returns `{deleted: true}`. The
 `SurfacesPane` opens the routed surface once the session's list is loaded
 and reports the surface the user opens (`onOpenSurface`) so the shell keeps
 the URL in step; a deep link or Back restores the surface with the session.
+
+`/library?session={id}` (`Route.librarySessionId`; `libraryPath(id)`) is the
+library as opened from a session. `AppLayout` adds entries to that session
+and returns to it from the address when the page holds no open
+conversation, as after a reload. With a conversation open the library acts
+on that one, and an address that names another session or none is replaced
+in place with one that names it, so a reload acts on the same session.
 
 ### Work-surface reconnect
 
@@ -2371,7 +2422,17 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
-A name the gateway does not recognise is ignored. A `subscribe` frame
+`view=<uuid>` in the same query names the view the socket belongs to, the
+same on each socket that view opens. `GET /api/conversations/<id>` answers
+with the name of the view holding the conversation's socket (`view`) and
+with the `client_id` of each `send_message` the gateway has read and not yet
+recorded, queued or refused (`arriving`). Both are read before the messages
+and the queue. Both this route and `GET /api/threads/<id>` read the
+thread's messages, turn states and session queue in one snapshot. A branch
+uses the queue read with its own messages, so a Stop returning a message to
+the queue between requests cannot make it look missing.
+
+A channel name the gateway does not recognise is ignored. A `subscribe` frame
 (`{"type":"subscribe","channels":["tools"]}`) adds channels to an open
 socket and is acknowledged with `subscribed`, whose `channels` array lists
 the recognised names from the request. It carries only what is sent after
@@ -2468,7 +2529,10 @@ conversation's model is switched off — neither starts a turn nor joins the
 queue, and nothing of it is recorded. The gateway answers that socket with
 `message_refused` (`client_id` as the frame carried it, `code`
 `request_failed`, `message` saying why); a running turn carries on. Give
-the message's text and attachments back to the composer. A send that has
+the message's text and attachments back to the composer. The same frame
+follows for a message that was queued and that a plugin then vetoed as its
+turn began, so keep a queued message's text and attachments until its turn
+answers. A send that has
 its turn and then fails ends that turn's frames with `turn_failed` or a
 turn-ending `error`, on the turn's own stream.
 
@@ -2520,7 +2584,9 @@ message ID. A request that turn refuses ends it `failed`, with
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept stands for it on the failed turn.
+  the request was refused and not kept stands for it on the failed turn. For
+  each one sent with a `client_id`, `message_refused` follows on the
+  conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
 deleted, polls as `state: "discarded"` with `failure_message` saying how.
@@ -3302,7 +3368,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Same topic scoping as `workflow_run_account`. |
+| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Workers are summarised unless the request names both `run_id` and `worker_id` from `workers[].id`, which selects one full worker entry. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -3917,7 +3983,7 @@ The `request` handler receives:
 |---|---|
 | `{ action: "continue" }` | Passed on as built |
 | `{ action: "rewrite", body?, headers? }` | `body` replaces the body; each of `headers` is set. Omit `body` to change headers only |
-| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason` |
+| `{ action: "veto", reason }` | Nothing is sent; the turn fails with `reason`, after who gave it |
 
 The `reply` handler receives `{ call_id, part }`:
 
@@ -3932,7 +3998,7 @@ The `reply` handler receives `{ call_id, part }`:
 |---|---|
 | `{ action: "continue" }` | The original part is passed on |
 | `{ action: "rewrite", bytes }` | `bytes` stand in the part's place; empty bytes hold back what has arrived until a later part |
-| `{ action: "veto", reason }` | No more is read and the call fails with `reason` |
+| `{ action: "veto", reason }` | No more is read and the call fails with `reason`, after who gave it |
 
 - A request passes the wrappers in placement order and its reply in reverse.
 - Parts of several calls may interleave. Keep state under `call_id` and drop it
@@ -3975,7 +4041,7 @@ attempt with no wrapper asked. `connection` holds:
 |---|---|
 | `address` | IP address and port reached, as `203.0.113.7:443` or `[2001:db8::7]:443` |
 | `tls` | `null` over plain `http`; otherwise the fields below |
-| `tls.version` | `"1.3"` or `"1.2"`; `"1.1"` or `"1.0"` for a server `connections.old_servers` names |
+| `tls.version` | `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"` |
 | `tls.group`, `tls.cipher_suite` | IANA names, as `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`; `group` is `null` for an RSA key exchange or a finite field of the server's own |
 | `tls.certificates` | The peer's chain, its own first, each standard padded base64 of the DER |
 | `tls.public_key_sha384` | SHA-384 of the peer certificate's DER SubjectPublicKeyInfo, lower-case hex |

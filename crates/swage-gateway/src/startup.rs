@@ -1877,7 +1877,9 @@ fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
     swage_config::discovery::resolve_root().map(|root| root.join(STORE_FILE))
 }
 
-/// The provider that serves a turn for the configuration's selected model.
+/// Build the provider for the model a turn has already settled. Do not
+/// start discovery here. In particular a Stop during discovery must not
+/// join the same greeting again when preparing hooks.
 ///
 /// The runtime provider routes a request to the first catalogue entry whose
 /// upstream model id it names. Reuse it only when that entry's provider ID,
@@ -1895,15 +1897,9 @@ pub(crate) async fn selected_model_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    let found = Box::pin(crate::settings::model_check::before_use(
-        state,
-        config,
-        &config.models.default,
-        None,
-    ))
-    .await
-    .map(Box::new);
-    let config = found.as_deref().unwrap_or(config);
+    if config.default_provider_protocol().runs_installed_program() {
+        return installed_program_completion_refusal(state, config.default_model_id());
+    }
     let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
     let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
@@ -1932,13 +1928,39 @@ async fn selected_model_provider_now(
     }
     create_provider_with_retry(
         config,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
+}
+
+/// Resolve a provider once the turn exists. An automatic check made by
+/// resolution needs the turn's session and the work that started the turn.
+pub(crate) async fn turn_provider(
+    state: &crate::state::AppState,
+    config: &mut swage_config::ResolvedConfig,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    discover: bool,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+    COMPLETION_ATTRIBUTION
+        .scope(
+            CompletionAttribution {
+                session_id,
+                turn_id: Some(turn_id),
+            },
+            async {
+                if discover {
+                    crate::settings::model_check::prepare_selected_model(state, config, None).await;
+                }
+                selected_model_provider(state, config).await
+            },
+        )
+        .await
 }
 
 /// The completion provider for a conversation. An installed program runs
@@ -1948,10 +1970,16 @@ pub(crate) async fn conversation_completion_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    if !config.default_provider_protocol().runs_installed_program() {
-        return selected_model_provider(state, config).await;
-    }
-    installed_program_completion_refusal(state, config.default_model_id())
+    let found = Box::pin(crate::settings::model_check::before_use(
+        state,
+        config,
+        &config.models.default,
+        None,
+    ))
+    .await
+    .map(Box::new);
+    let config = found.as_deref().unwrap_or(config);
+    selected_model_provider(state, config).await
 }
 
 /// What a completion asking for an installed program's model is answered by:
@@ -1981,24 +2009,12 @@ pub(crate) async fn catalogue_entry_provider(
     config: &swage_config::ResolvedConfig,
     entry_key: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    // An installed program's entry has no completion adapter; built as the
-    // selected entry it would leave the request to another provider's, under
-    // this model's id.
-    if let Some(model) = config.models.entries.get(entry_key)
-        && config
-            .providers
-            .entries
-            .get(&model.provider_id)
-            .is_some_and(|provider| provider.protocol.runs_installed_program())
-    {
-        return installed_program_completion_refusal(state, &model.model_id);
-    }
     if config.models.default == entry_key {
-        return selected_model_provider(state, config).await;
+        return conversation_completion_provider(state, config).await;
     }
     let mut entry_config = config.clone();
     entry_config.models.default = entry_key.to_owned();
-    selected_model_provider(state, &entry_config).await
+    conversation_completion_provider(state, &entry_config).await
 }
 
 /// Build a completion adapter pinned to this catalogue route. Credential
@@ -2058,7 +2074,7 @@ pub(crate) async fn unretried_provider(
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
     )
     .await?;
     let judgement = crate::provider_credential_exposure::judge(
@@ -2090,16 +2106,9 @@ fn runtime_serves_selected_route(
     runtime_config: &swage_config::ResolvedConfig,
     config: &swage_config::ResolvedConfig,
 ) -> bool {
-    let Some(selected) = config.models.entries.get(&config.models.default) else {
-        return false;
-    };
-    config
-        .providers
-        .entries
-        .get(&selected.provider_id)
-        .is_some_and(|endpoint| {
-            runtime_serves_route(runtime_config, &config.models.default, selected, endpoint)
-        })
+    swage_config::resolve_provider_route(&config.models, &config.providers, None).is_some_and(
+        |route| runtime_serves_route(runtime_config, route.model_key, route.model, route.endpoint),
+    )
 }
 
 /// The most output tokens a provider adapter gives the running

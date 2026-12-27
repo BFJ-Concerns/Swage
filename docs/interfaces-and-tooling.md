@@ -224,16 +224,20 @@ met with it.
 
 ### Older servers
 
-A server with nothing newer than TLS 1.2 and its older algorithms (RSA or
-finite-field Diffie-Hellman key exchange, CBC cipher suites, SHA-1
-signatures) connects with nothing to set, as it does for the programs on a
-current Windows, Debian or Ubuntu. Swage asks for its usual algorithms first
-and for the older ones only when a server has none of those, so a server that
-is brought up to date is met on its new algorithms from the next connection.
+Swage connects with nothing to set to any server that a current Windows,
+Debian or Ubuntu would connect to for the programs it runs. That includes one
+with nothing newer than TLS 1.0 or 1.1, and one with only older algorithms:
+RSA or finite-field Diffie-Hellman key exchange, AES-CCM or CBC cipher suites,
+or SHA-1 signatures. Swage asks for its usual algorithms first and for the
+older ones only when a server has none of those, so a server that is brought
+up to date is met on its new algorithms from the next connection. Someone on
+the network between can stop a connection from being made, but can't bring a
+server down to an older TLS version than the newest it has.
 
-A server too old even for those systems, such as one that has only TLS 1.0 or
-1.1, is refused, and the error says what it offers. You can have Swage connect
-to it all the same:
+A server too old even for those systems is refused, and the error says what it
+offers. That is one whose only cipher suites use RC4, for instance, or whose
+key is an RSA one shorter than 1024 bits. You can have Swage connect to it all
+the same:
 
 1. Open **Settings → Tools** and find **Old servers**.
 2. Add the server on a line of its own, as `printer.example`, or as
@@ -252,6 +256,9 @@ For `swage run` or a device whose gateway is behind such a server, add it to
 [connections]
 old_servers = ["gateway.example:8443"]
 ```
+
+A device that is already running takes up a change to that file within a few
+seconds.
 
 A server is refused whatever you add if it has only SSL 3.0 or older, or only
 cipher suites that use single DES, are export-grade, encrypt nothing or check
@@ -358,7 +365,10 @@ nothing is sent to another model. An instruction you give in the **Memory**
 tab belongs to no conversation. It runs on the model in the curator's own
 `config.toml`, or else on the topic's default or yours. A pass that
 fails is not tried again for at least five minutes, and that wait doubles with
-each further failure, up to six hours. An archived conversation gets no pass.
+each further failure, up to six hours. If you stop a pass, Swage waits until
+you or the agent say more in that thread. The next pass reads the messages
+you stopped it reading together with the new ones.
+An archived conversation gets no pass.
 When a new turn brings it back, the next pass reads whatever was left unread.
 
 ## The record
@@ -668,8 +678,8 @@ kept before showing anything. A private window keeps a draft for as long
 as it stays open. The boxes that take a secret, such as a provider's API
 key, are never kept.
 
-A message you have sent is kept the same way until Swage has answered for
-it:
+A message you have sent is kept the same way, pictures included, until the
+agent has it:
 
 - **not sent yet** beside a message means it is waiting for the page's
   connection to the gateway. It goes as soon as it can. **Stop** takes a
@@ -683,6 +693,15 @@ it:
   stopped or failed before Swage had stored it, and Swage has no record of
   it. The text and pictures are all there: **Send again** sends them, and
   **Clear** removes them.
+- **delivery uncertain** means another tab did not answer. The browser may
+  have paused that tab. Check the conversation before sending the message
+  again, as it may already have arrived.
+- **held for the next turn** beside a message sent while a reply was running
+  means Swage has it and will hand it over when that turn ends. A plugin may
+  refuse it at that point. The message then comes back to the message box
+  with its pictures, and the conversation says why it was refused. If you
+  missed the refusal while away, look for **Send again** when the turn
+  finishes, even if another message in the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
   says that a message there did not go, and **Open the session** or **Open
   the branch** takes you to it. Each given-back message has its own notice,
@@ -691,12 +710,28 @@ it:
   agent, a message that did not go there and anything you had written in its
   message box move to the message box of a new session, and a notice says so.
 
-After a reload, a message that had not gone is back in the message box
-with the reason, and is not sent for you. One that may have gone is looked
-for in the session's record, which says whether it arrived. A browser may
-not have finished keeping a picture of several megabytes if you reload in the
-moments after **Send**: the text is still given back, with a note that its
-pictures did not come back and need attaching again.
+After a reload or a lost connection, **checking delivery** means Swage is
+looking for your message in the session. This includes a message that was
+waiting for a connection when you closed the page. If Swage is unreachable
+or still taking the message in, the page keeps it and checks again. Once
+Swage confirms that the waiting message never arrived, it comes back to
+the message box with its pictures. Nothing is sent again for you.
+
+With Swage open in several tabs, a message on its way is followed by the tab
+that sent it, and the others do not offer it. Close that tab, and another
+takes it up within a few seconds. A message that has come back can be sent
+again from any tab, and goes from the others once you do.
+
+Where the browser has no room left to keep anything more, what it kept
+before is still shown, and what you write stays on the page until you close
+or reload it. If there is too little room to save a message when you
+press **Send** or **Queue**, the message stays in the box. Free some
+space and try again. Swage does not send it automatically.
+
+A saved picture goes with the message when you send it. You can start a
+new draft with other pictures while you wait for a reply. If the browser
+never had room to save a picture and you reload the page, you may need to
+attach it again.
 
 ## Commands and skills
 
@@ -1968,7 +2003,18 @@ new delivery; an edit by hand keeps the one the module has.
 Open the surface in the surfaces pane. On a document module, click
 **Edit**, change the text and click **Save**. If the module changed while
 you were editing, the pane shows the current version. Review it, then
-choose **Keep the current version** or **Replace it with my edit**.
+choose **Keep current version** or **Replace with my edit**.
+
+What you are writing in the pane stays with what you wrote it for until you
+save it or cancel it: a module you are editing, a note, a surface's new name
+and the form that saves it to the library belong to their surface, and the
+title of a new surface to its session. Open another surface or another
+session, close the pane or go to the library, and it is there when you come
+back. A save that fails says so beside what you typed and leaves it in its
+box. If the module or the note you were writing for is removed meanwhile,
+your text is shown at the head of the surface: an edit can be added as a
+new module, and any of it discarded. All of this is kept in the open page,
+so a reload starts without it.
 
 Click **Move up** or **Move down** to reorder a module. **Delete** removes
 the module and its notes from the surface. Their content remains in the
@@ -2017,13 +2063,23 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-surfaces pane of any session and at `/library`.
+surfaces pane of any session and at `/library`. Opened from a session, its
+address names that session (`/library?session={id}`), so **Back to
+session** returns there after a reload as well.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
-description and its tags. The entry stays the one it was, with the content
-it saved, and surfaces already started from it are not changed; an agent
-makes the same change through the `surface` tool when asked to. The audit
+description and its tags: each tag it has is shown with a control that
+takes it off, and a field adds more, separated by commas. Several entries
+can be open for change at once, and what you have typed for each stays
+until you save it or cancel it, through a look at the session and back as
+well; a reload starts without it. A change that is refused says so in its
+own form, and one whose entry somebody removed meanwhile is shown at the
+head of the page to read and discard. The entry stays the one it was, with
+the content it saved and the day it was saved, which is the date the
+Library page and a topic's page show, and surfaces already started from it
+are not changed; an agent makes the same change through the `surface` tool
+when asked to. The audit
 trail records a `surface_library_entry_updated` event holding what the
 entry had before. A save, change or removal — from any session, by the
 user or an agent — reaches every open catalogue live, without a reload.
@@ -2172,6 +2228,11 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
+
+While Swage cannot read the bot's messages, the page gives Telegram's status as
+`degraded` and says why under **Problem**: that Telegram refused the bot's
+token, say, or could not be reached, and at which address. Swage keeps trying,
+and the problem goes once it succeeds.
 
 ## Delivery targets
 
@@ -2848,11 +2909,12 @@ the secret and the page (see
 
 **Workflow** — `workflow_run` (start a workflow), `workflow_list` (list the
 workflows the session can start by name), `workflow_hold` (list and answer
-the decision holds runs wait on), `workflow_save` (save a script), `workflow_run_status` (list the
-topic's runs that have not ended with the events each is waiting on, or read
-one run in any state), and `workflow_run_account` (read a run's terminal
-account — see
-[Workflow engine — Terminal account](workflow-engine.md#terminal-account)).
+decisions runs wait on), and `workflow_save` (save a script).
+`workflow_run_status` lists open runs and what they are waiting for, or
+reads one run in any state. Each worker has a short activity record. Giving
+its `id` as `worker_id` alongside `run_id` retrieves that worker's
+instructions and result. `workflow_run_account` reads the
+[terminal account](workflow-engine.md#terminal-account).
 `workflow_run_status` and `workflow_run_account` are scoped to the caller's
 session topic: a run in another topic reads as absent rather than forbidden.
 `model_list` lists the models the catalogue serves to the session — each id,
@@ -3822,9 +3884,10 @@ as one of several variants at a location is named by that location alone,
 so that a conversation is not told which variant serves it; the record
 names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
-fails with the reason shown in the conversation — a `veto` reason as the
-wrapper wrote it — and `swage.complete` hands the plugin that asked a
-`ProviderError` carrying it.
+fails with the reason shown in the conversation — a `veto` reason in the
+wrapper's own words, after which wrapper and plugin gave it, or after the
+location where variants can stand at it — and `swage.complete` hands the
+plugin that asked a `ProviderError` carrying it.
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the
@@ -4382,7 +4445,9 @@ it, drawn through `slot.curator` as for any slot, runs the pass with
 `swage.runTurn({ message, instructions? })` under the `run_turn` grant: the
 host runs the pass's one turn in the curator session, as the curator
 definition, with `message` as what the curator is sent. The definition fixes
-the turn's tools and model; `instructions`, when given, replace the
+the turn's tools. The pass chooses its model before the first step. The turn,
+the steps and any call to `swage.complete` that leaves the model unnamed
+use that choice throughout the pass. When given, `instructions` replace the
 definition's instructions for that turn alone. With none given, the turn
 runs under the definition's own, the variant drawn at
 `prompts.memory_curator` and recorded; with its own, no draw is recorded.

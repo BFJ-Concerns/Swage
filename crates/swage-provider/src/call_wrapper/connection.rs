@@ -37,7 +37,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use reqwest::header::{ACCEPT, HOST, HeaderMap, HeaderValue};
-use swage_outbound_tls::ConnectError;
+use swage_outbound_tls::{ConnectError, connect_failure_in_words};
 use swage_protocol::plugin::provider_call::PeerConnection;
 use tokio::net::TcpStream;
 
@@ -208,11 +208,12 @@ impl HeldConnection {
         };
         let unopened =
             |error: &dyn fmt::Display| failed(&format_args!("could not be opened: {error}"));
+        let undialled = |error: &std::io::Error| unopened(&connect_failure_in_words(error));
         let dial = || TcpStream::connect((host, port));
         let opening = async {
             match tls {
                 None => {
-                    let stream = dial().await.map_err(|error| unopened(&error))?;
+                    let stream = dial().await.map_err(|error| undialled(&error))?;
                     let address = stream.peer_addr().map_err(|error| unopened(&error))?;
                     let (sender, driver) = drive(stream).await.map_err(|error| unopened(&error))?;
                     Ok((sender, driver, address, None))
@@ -226,8 +227,8 @@ impl HeldConnection {
                             .connect(host, port, dial)
                             .await
                             .map_err(|error| match error {
-                                ConnectError::Dial(error) => unopened(&error),
-                                error => unsecured(&error),
+                                ConnectError::Dial(error) => undialled(&error),
+                                error => unsecured(&error.in_words()),
                             })?;
                     let address = stream
                         .get_ref()

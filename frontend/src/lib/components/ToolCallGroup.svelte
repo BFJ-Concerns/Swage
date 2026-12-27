@@ -1,7 +1,7 @@
 <!--
   Reasoning and tool calls, folded into one line that says what was run, what is
-  running, and what went wrong. Opening it shows each entry. The line is the
-  whole account while folded, so a failure is named on it.
+  running, what was stopped and what went wrong. Opening it shows each entry.
+  The line is the whole account while folded, so a failure is named on it.
 -->
 <script module lang="ts">
   /** Which runs the person has opened, by turn and position, so a run stays open when its record replaces the running reply. */
@@ -9,11 +9,13 @@
 </script>
 
 <script lang="ts">
-  import { getContext, untrack } from "svelte";
+  import { getContext, setContext, untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ToolCallDisplay, { OPENED_INSIDE_CONTEXT } from "./ToolCallDisplay.svelte";
   import { displayedTool } from "../tool-call-outcome";
-  import { didNotRunWords, durationWords, summariseToolRun, stoppedWords, timesWords, toolRunWords } from "../tool-call-summary";
+  import {
+    countCallSeconds, didNotRunWords, durationWords, summariseToolRun, stoppedTools, stoppedWords, timesWords, toolRunWords,
+  } from "../tool-call-summary";
   import { callsOf, type RunEntry } from "../message-parts";
   import ReasoningPassage from "./ReasoningPassage.svelte";
 
@@ -47,6 +49,16 @@
     if (key) openGroups?.set(key, choice);
   }
 
+  // What the reader opens inside a run that opened by itself is theirs to
+  // go on reading: the run stays open around it once the thinking that
+  // opened it is over.
+  function keepOpenAroundReadersChoice(): void {
+    if (choice !== undefined || !open) return;
+    choice = true;
+    if (key) openGroups?.set(key, true);
+  }
+  setContext(OPENED_INSIDE_CONTEXT, keepOpenAroundReadersChoice);
+
   const summary = $derived(summariseToolRun(calls, live));
   const runState = $derived(summary.running ? "running" : (summary.problems.length || summary.didNotRun.length) ? "failed" : "done");
   // More tools than read well on one line are counted, and named when opened.
@@ -54,19 +66,21 @@
   const named = $derived(summary.ran.slice(0, NAMED_TOOLS));
   const unnamed = $derived(summary.ran.length - named.length);
   const problemTools = $derived([...new Set(summary.problems)]);
+  const stopped = $derived(stoppedTools(summary));
   const panelId = $props.id();
   const label = $derived([skillLabel, calls.length === 0
     ? (hasReasoning ? reasoningLabel : "")
     : `Tool calls. ${toolRunWords(summary)}. ${open ? "Hide" : "Show"} the calls${hasReasoning ? " and reasoning" : ""}`].filter(Boolean).join(". "));
 
-  // The running call's time so far, counted here while it runs.
+  // The running call's time so far, counted from when it began: a run found
+  // already at work, on coming back to its conversation, shows the call's
+  // own time and not the time since the page drew it.
   const runningId = $derived(summary.running?.call_id);
+  const runningSince = $derived(summary.running?.started_at_ms);
   let elapsedSeconds = $state(0);
   $effect(() => {
     if (runningId === undefined) return;
-    elapsedSeconds = 0;
-    const timer = setInterval(() => { elapsedSeconds += 1; }, 1_000);
-    return () => clearInterval(timer);
+    return countCallSeconds(runningSince, (seconds) => { elapsedSeconds = seconds; });
   });
 </script>
 
@@ -101,6 +115,14 @@
           {#if summary.settled === 1 && !summary.running && calls[0].summary && !calls[0].admitted_as}<span class="headline">{calls[0].summary}</span>{/if}
         </span>
       {/if}
+      {#if stopped.length > 0}
+        <span class="ran">
+          Stopped
+          {#each stopped as tool, index (tool)}
+            <span class="tool">{tool}</span>{index < stopped.length - 1 ? ", " : ""}
+          {/each}
+        </span>
+      {/if}
       {#if summary.stopped > 0}<span class="ran">{stoppedWords(summary)}</span>{/if}
       {#if summary.didNotRun.length}
         <span class="problems">
@@ -111,7 +133,7 @@
       {#if problemTools.length > 0}
         <span class="problems">
           <Icon name="alert" size={0.8} />
-          {summary.problems.length === 1 && summary.settled === 1 ? "Problem" : `${summary.problems.length} ${summary.problems.length === 1 ? "problem" : "problems"}`}: {problemTools.join(", ")}
+          {summary.soleCallFailed ? "Problem" : `${summary.problems.length} ${summary.problems.length === 1 ? "problem" : "problems"}`}: {problemTools.join(", ")}
         </span>
       {/if}
     </span>
@@ -135,7 +157,10 @@
           <ReasoningPassage text={entry.text} active={thinking && index === entries.length - 1}
             nested={calls.length > 0}
             initial={passageKey ? openGroups?.get(passageKey) : undefined}
-            remember={(expanded) => { if (passageKey) openGroups?.set(passageKey, expanded); }} />
+            remember={(expanded) => {
+              if (expanded) keepOpenAroundReadersChoice();
+              if (passageKey) openGroups?.set(passageKey, expanded);
+            }} />
         {:else}
           {@const toolCall = entry.call}
           {#key toolCall.call_id}

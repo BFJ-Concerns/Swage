@@ -388,7 +388,7 @@ async fn an_older_session_is_described_with_no_group_where_it_has_none() {
 
 #[tokio::test]
 async fn a_server_too_old_to_connect_to_is_refused_before_any_wrapper_is_asked() {
-    let peer = test_peer::old::serve(test_peer::old::OldPeer::tls10()).await;
+    let peer = test_peer::old::serve(test_peer::old::OldPeer::rc4()).await;
     let checking = Checking::trusting(test_peer::trusting(&[&peer.root]));
     let wrapper: Arc<dyn CallWrapper> = checking.clone();
     let error = send(
@@ -405,10 +405,46 @@ async fn a_server_too_old_to_connect_to_is_refused_before_any_wrapper_is_asked()
     };
     assert_eq!(error.stage, ConnectionStage::Opening);
     assert!(
-        error.message.contains("the best it offers is TLS 1.0"),
+        error
+            .message
+            .contains("the best it offers is the TLS_RSA_WITH_RC4_128_SHA cipher suite"),
         "{error}"
     );
     assert!(checking.told.lock().unwrap().is_empty());
+}
+
+/// A call's connection is made by this module where a wrapper stands around
+/// it and by `reqwest` where none does.
+#[tokio::test]
+async fn a_call_that_made_no_connection_says_which_way_it_failed_wrapped_or_not() {
+    let (untrusted, _) = tls_peer(&rustls::version::TLS13).await;
+    let free = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let nobody = free.local_addr().unwrap().port();
+    drop(free);
+    let trust = || test_peer::trusting(&[test_peer::ML_DSA_87_CA]);
+    let checking: Arc<dyn CallWrapper> = Checking::trusting(trust());
+    for (port, says) in [
+        (nobody, "nothing is listening there"),
+        (untrusted, "its certificate is not one this machine trusts"),
+    ] {
+        for wrapper in [None, Some(&checking)] {
+            let request = swage_outbound_tls::http_client_builder(&trust())
+                .unwrap()
+                .build()
+                .unwrap()
+                .post(format!("https://localhost:{port}/v1/messages"));
+            let error = send(ProviderCallPurpose::Round, wrapper, "hosted", "", request)
+                .await
+                .expect_err("no connection");
+            let error = swage_core::ProviderError::from(error);
+            assert!(
+                matches!(&error, swage_core::ProviderError::NotConnected(told) if told.contains(says)),
+                "wrapped: {}, {error:?}",
+                wrapper.is_some()
+            );
+            assert!(error.is_retriable());
+        }
+    }
 }
 
 #[tokio::test]

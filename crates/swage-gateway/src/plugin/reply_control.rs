@@ -379,6 +379,7 @@ async fn invoke_control(
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
         completion_caller: super::completion::CompletionCaller {
+            causes: work.sessions.clone(),
             kind: "reply_control",
             name: target.declaration.name.clone(),
             turn_id: None,
@@ -799,10 +800,13 @@ async fn session_config(
     // dispatching context placed on it, so a control's calls are held to
     // the grants and denials the session's own calls meet. One an agent runs
     // is held to that agent's permission preset too.
-    let (config, _) =
+    let (mut config, _) =
         crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None, work)
             .await
             .map_err(configuration_error)?;
+    crate::turn::restore_session_model(state, &mut config, session)
+        .await
+        .map_err(configuration_error)?;
     // A conversation whose model has gone keeps that model as its default,
     // so nothing the control does falls back to another model; only a
     // completion it asks for is refused.

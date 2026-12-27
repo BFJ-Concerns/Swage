@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use reqwest::header::HeaderValue;
+use swage_outbound_tls::ConnectFailure;
 use swage_provider::CallWrapper;
 use swage_provider::call_wrapper::{SendError, stopped_in};
 
@@ -266,11 +267,16 @@ impl ListingCall {
         ))
     }
 
+    /// A request that got no reply: no connection to the endpoint could be
+    /// made, which way being said, or one that was made failed.
     fn failed(&self, error: reqwest::Error) -> ApiError {
+        let why = match ConnectFailure::beneath(&error) {
+            Some(why) => why.to_string(),
+            None => error.without_url().to_string(),
+        };
         listing_failure(format!(
-            "model discovery at {} failed: {}",
-            self.endpoint,
-            error.without_url()
+            "model discovery at {} failed: {why}",
+            self.endpoint
         ))
     }
 
@@ -436,6 +442,39 @@ mod tests {
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_which_way_its_connection_failed() {
+        let free = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let untrusted = swage_outbound_tls::test_peer::old::serve(
+            swage_outbound_tls::test_peer::old::OldPeer::tls10(),
+        )
+        .await;
+        for (address, said) in [
+            (format!("http://{free}"), "nothing is listening there"),
+            (
+                format!("https://localhost:{}", untrusted.port),
+                "its certificate is not one this machine trusts",
+            ),
+        ] {
+            let url = reqwest::Url::parse(&format!("{address}/v1/models")).unwrap();
+            let call = ListingCall::new("hosted", &url, url.as_str(), None);
+            let client = call
+                .client(&url, reqwest::redirect::Policy::default)
+                .unwrap();
+            let error = call.send(client.get(url.clone())).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("model discovery at {address} failed: {said}")),
+                "{error}"
+            );
+        }
     }
 
     /// Lets every request go once its time has passed.

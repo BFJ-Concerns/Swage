@@ -153,9 +153,21 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     assert!(state.occupied_sessions().await.is_empty());
 }
 
+/// The client ids of the messages the views were told to give back.
+fn given_back(events: &[ServerEvent]) -> Vec<Uuid> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ServerEvent::MessageRefused { client_id, .. } => *client_id,
+            _ => None,
+        })
+        .collect()
+}
+
 /// A queued message a plugin refuses was already shown to the open views
-/// as sent; it is not kept, so they are told to drop it, and the
-/// conversation reads as a refused direct message's does.
+/// as sent; it is not kept, so they are told to drop it, the view that sent
+/// it is told to give it back, and the conversation reads as a refused direct
+/// message's does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
     let root = tempfile::tempdir().unwrap();
@@ -169,11 +181,12 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
+    let client_id = Uuid::new_v4();
     crate::turn_queue::queue_input(
         &state,
         session.id,
         thread.id,
-        TurnInput::text("the refused text"),
+        TurnInput::text("the refused text").with_client_id(Some(client_id)),
         None,
     )
     .await
@@ -201,6 +214,11 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
         .collect();
     assert_eq!(shown.len(), 1);
     assert_eq!(removed, shown, "the views drop the row they were shown");
+    assert_eq!(
+        given_back(&events),
+        [client_id],
+        "the view that sent it gives it back"
+    );
     let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
     let [account] = messages.as_slice() else {
         panic!("one account and no refused text: {messages:?}");
@@ -210,7 +228,8 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
 
 /// A queued message a plugin refuses goes alone: the messages queued
 /// beside it run as their turn, and the refused one leaves the account a
-/// refused direct message leaves, on a failed turn of its own.
+/// refused direct message leaves, on a failed turn of its own, and is given
+/// back to the view that sent it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
     let root = tempfile::tempdir().unwrap();
@@ -224,10 +243,21 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
-    for text in ["keep this", "the refused text", "and this"] {
-        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text), None)
-            .await
-            .expect("queued");
+    let refused_client = Uuid::new_v4();
+    for (text, client_id) in [
+        ("keep this", Uuid::new_v4()),
+        ("the refused text", refused_client),
+        ("and this", Uuid::new_v4()),
+    ] {
+        crate::turn_queue::queue_input(
+            &state,
+            session.id,
+            thread.id,
+            TurnInput::text(text).with_client_id(Some(client_id)),
+            None,
+        )
+        .await
+        .expect("queued");
     }
     state.vacate_session(session.id).await;
     let ran = crate::turn_queue::drain_queue(&state, session.id)
@@ -259,6 +289,11 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
         .flatten()
         .collect();
     assert_eq!(removed, [refused_id], "only the refused row is dropped");
+    assert_eq!(
+        given_back(&events),
+        [refused_client],
+        "only the refused message is given back"
+    );
     assert!(
         !events
             .iter()
