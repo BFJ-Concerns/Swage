@@ -27,8 +27,29 @@ async fn state_with_refusing_plugin(
     Arc<swage_storage::SqliteStorage>,
     swage_storage::Session,
 ) {
+    state_with_inbound_plugin(
+        root,
+        "refuser",
+        swage_protocol::client::turn_graph::HookMode::Veto,
+        r#"swage.provide.hook("message_inbound", (event) => event.content.includes("refused") ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
+    )
+    .await
+}
+
+/// A gateway whose turn graph attaches the plugin `name`, running `script`,
+/// at `message_inbound` in `mode`, with one session on its own thread.
+pub(super) async fn state_with_inbound_plugin(
+    root: &std::path::Path,
+    name: &str,
+    mode: swage_protocol::client::turn_graph::HookMode,
+    script: &str,
+) -> (
+    AppState,
+    Arc<swage_storage::SqliteStorage>,
+    swage_storage::Session,
+) {
     use swage_protocol::client::turn_graph::{
-        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
+        HookAttachment, HookPoint, RevisionActivation, StepFiller, TurnGraph, TurnSlot,
     };
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
@@ -54,22 +75,19 @@ async fn state_with_refusing_plugin(
         None,
         root.to_owned(),
     );
-    let package = root.join("refuser");
+    let package = root.join(name);
+    let provided_mode = serde_json::to_value(mode).unwrap();
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
-        "name = \"refuser\"\nversion = \"1\"\ndescription = \"Refuses.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = \"veto\"\n",
+        format!("name = \"{name}\"\nversion = \"1\"\ndescription = \"Reads messages.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"message_inbound\"\nmode = {provided_mode}\n"),
     )
     .unwrap();
-    std::fs::write(
-        package.join("plugin.js"),
-        r#"swage.provide.hook("message_inbound", (event) => event.content.includes("refused") ? { action: "veto", reason: "not this one" } : { action: "continue" });"#,
-    )
-    .unwrap();
+    std::fs::write(package.join("plugin.js"), script).unwrap();
     state.plugins.install(&package, &[], None).await.unwrap();
     state
         .plugins
-        .set_enablement("refuser", None, true, None)
+        .set_enablement(name, None, true, None)
         .await
         .unwrap();
     let mut graph = TurnGraph::shipped();
@@ -80,8 +98,8 @@ async fn state_with_refusing_plugin(
     graph.hooks.push(HookAttachment {
         function: None,
         point: HookPoint::MessageInbound,
-        plugin: "refuser".into(),
-        mode: HookMode::Veto,
+        plugin: name.into(),
+        mode,
         placed_by: None,
     });
     let revision = state.turn_graph.propose(graph, None).await.unwrap();

@@ -155,12 +155,20 @@ pub(crate) enum Summariser {
 }
 
 impl Summariser {
-    /// What serves the slot, as the turn's record names it.
+    /// What serves the slot, as the audit trail names it.
     pub(crate) fn describe(&self) -> String {
         match self {
             Summariser::Builtin => "builtin".to_owned(),
             Summariser::Plugin(slot) => format!("plugin {}", slot.plugin),
             Summariser::Workflow { name, .. } => format!("workflow {name}"),
+        }
+    }
+
+    /// What serves the slot, as the turn's report tells the person.
+    pub(crate) fn served_as(&self) -> String {
+        match self {
+            Summariser::Plugin(slot) => slot.served_as(),
+            _ => self.describe(),
         }
     }
 }

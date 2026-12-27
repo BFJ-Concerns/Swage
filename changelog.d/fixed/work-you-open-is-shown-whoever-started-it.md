@@ -3,4 +3,5 @@
   memory pass or another agent. Its reasoning, calls and text so far are on
   the page as it opens, later ones appear as they are written, and a reload
   shows the same. These conversations used to say only "Preparing reply…"
-  until they had finished.
+  until they had finished. The reasoning of an agent that runs in Codex,
+  Antigravity or Claude Code is not shown while it works.

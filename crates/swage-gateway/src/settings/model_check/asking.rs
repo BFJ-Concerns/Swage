@@ -28,6 +28,7 @@ use swage_core::{
 use swage_provider::LlmProvider;
 
 use crate::experimentation::{LOCATION_MODEL_CHECK_PROMPT, select_value_once};
+use crate::provider_keys::ProviderKeys;
 use crate::state::AppState;
 
 /// How long one request may take. A local server may load the model first.
@@ -275,6 +276,7 @@ impl Ask {
 /// is to find set to the one that lets the question be put.
 pub(super) struct Subject<'a> {
     state: &'a AppState,
+    keys: &'a ProviderKeys,
     config: ResolvedConfig,
     key: String,
     wording: Wording,
@@ -292,6 +294,7 @@ impl<'a> Subject<'a> {
     /// one of OpenAI's. `sent` counts the requests made.
     pub(super) fn new(
         state: &'a AppState,
+        keys: &'a ProviderKeys,
         config: &ResolvedConfig,
         endpoint: &ProviderEndpointConfig,
         model: &ModelEndpointConfig,
@@ -319,6 +322,7 @@ impl<'a> Subject<'a> {
         config.models.entries.insert(key.clone(), model);
         Self {
             state,
+            keys,
             config,
             key,
             wording,
@@ -347,13 +351,14 @@ impl<'a> Subject<'a> {
         // A server naming its upstream does not imply it supports
         // OpenRouter's routing extension.
         let order = upstream.filter(|_| route.endpoint.protocol == Protocol::OpenRouter);
-        crate::startup::unretried_provider(
+        crate::startup::unretried_provider_with_keys(
             self.state,
             &self.config,
             swage_config::ProviderRoute {
                 model: &model,
                 ..route
             },
+            self.keys,
             |provider| {
                 provider
                     .with_upstream(order.map(str::to_owned))
@@ -453,6 +458,7 @@ pub(super) struct ApiAnswered {
 /// for a model whose settings only that API carries.
 pub(super) async fn which_api(
     state: &AppState,
+    keys: &ProviderKeys,
     config: &ResolvedConfig,
     endpoint: &ProviderEndpointConfig,
     model: &ModelEndpointConfig,
@@ -471,9 +477,18 @@ pub(super) async fn which_api(
     };
     let mut first_miss = None;
     for api in order {
-        match Subject::new(state, config, endpoint, model, Some(api), wording, sent)
-            .greet()
-            .await
+        match Subject::new(
+            state,
+            keys,
+            config,
+            endpoint,
+            model,
+            Some(api),
+            wording,
+            sent,
+        )
+        .greet()
+        .await
         {
             Ok(greeted) => return Ok(ApiAnswered { api, greeted }),
             // The other API would meet the same, so nothing more is asked.
@@ -529,8 +544,13 @@ impl<'a> Examination<'a> {
         })
     }
 
-    pub(super) async fn answer(&self, questions: Questions) -> Result<CheckedCapabilities, Miss> {
-        let mut found = CheckedCapabilities::default();
+    /// Fill in each answer as it arrives. A key refusal stops the check
+    /// without losing answers already obtained from this upstream.
+    pub(super) async fn answer(
+        &self,
+        questions: Questions,
+        found: &mut CheckedCapabilities,
+    ) -> Result<(), Miss> {
         if questions.drops_earlier_reasoning {
             found.drops_earlier_reasoning = Some(self.drops_earlier_reasoning().await?.checked());
         }
@@ -546,7 +566,7 @@ impl<'a> Examination<'a> {
             found.supports_tools = Some(takes_tools.checked());
             found.several_tool_calls = Some(several.checked());
         }
-        Ok(found)
+        Ok(())
     }
 
     /// Whether `reply` came from the upstream provider this check is about.

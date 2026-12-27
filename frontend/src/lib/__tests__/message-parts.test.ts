@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  appendText, callsOf, drawingOf, endCall, endingOnPassage, nestCalls, startCall, textOf, textThenCalls, withCalls,
+  appendText, callsOf, drawingOf, endCall, endingOnPassage, nestCalls, reportCall, startCall, textOf, textThenCalls, withCalls,
   type MessagePart,
 } from "../message-parts";
 import type { ServerEvent, ToolCallView } from "../types";
@@ -49,6 +49,19 @@ describe("a turn's parts, built from its frames", () => {
     expect(listed(parts)).toEqual(["Looking first.", "a:success", "b:success", "Then done."]);
     expect(textOf(parts)).toBe("Looking first.Then done.");
     expect(callsOf(parts).map((made) => made.call_id)).toEqual(["a", "b"]);
+  });
+
+  it("keeps a running call's latest word, wherever the call is held, until it ends", () => {
+    const report = (call_id: string, message: string): ServerEvent & { type: "tool_progress" } =>
+      ({ type: "tool_progress", call_id, message });
+    let parts = startCall(startCall([], start("a")), start("b", "a"));
+    parts = reportCall(reportCall(parts, report("b", "10 of 40")), report("b", "20 of 40"));
+
+    expect(callsOf(parts)[0].progress).toBeUndefined();
+    expect(callsOf(parts)[0].sub_calls?.[0].progress).toBe("20 of 40");
+
+    parts = reportCall(endCall(parts, end("b", "a")), report("b", "late"));
+    expect(callsOf(parts)[0].sub_calls?.[0].progress).toBeUndefined();
   });
 
   it("begins a new passage after a call and adds nothing for empty text", () => {

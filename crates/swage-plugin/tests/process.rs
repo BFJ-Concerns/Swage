@@ -35,6 +35,7 @@ fn spec(grants: Vec<HostGrant>, args: Vec<String>, idle: Duration) -> ProcessSpe
             "count".into(),
             "call".into(),
             "log".into(),
+            "progress".into(),
             "reach".into(),
         ],
     }
@@ -57,6 +58,7 @@ fn context(session: &str) -> InvocationContext {
 struct RecordingHost {
     calls: Mutex<Vec<(String, Value)>>,
     logged: Mutex<Vec<String>>,
+    progress: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -73,6 +75,11 @@ impl PluginHost for RecordingHost {
             });
         }
         Ok(json!({ "ran": name, "with": arguments }))
+    }
+
+    fn progress(&self, message: &str) -> Result<(), HostCallFailure> {
+        self.progress.lock().unwrap().push(message.to_owned());
+        Ok(())
     }
 
     fn log(&self, message: &str) {
@@ -243,6 +250,17 @@ async fn a_host_call_from_the_process_is_answered_under_the_plugin_s_grants() {
         Arc::new(SilentObserver),
     );
     let host = Arc::new(RecordingHost::default());
+    let told = invoke(
+        &ungranted,
+        "s",
+        "progress",
+        json!({ "message": "20 of 40" }),
+        &host,
+    )
+    .await
+    .expect("serves");
+    assert_eq!(told, json!({ "told": true }), "progress needs no grant");
+    assert_eq!(*host.progress.lock().unwrap(), vec!["20 of 40"]);
     let refused = invoke(&ungranted, "s", "call", json!({ "tool": "shell" }), &host)
         .await
         .expect("serves");
