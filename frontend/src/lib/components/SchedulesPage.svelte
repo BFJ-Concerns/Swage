@@ -34,6 +34,7 @@
   import {
     agentMissingWords,
     atItsScript,
+    checkWords,
     deliveryWords,
     destinationWords,
     INTERVAL_UNITS,
@@ -50,6 +51,7 @@
     scheduleName,
     scheduleRegister,
     scheduleStatusWords,
+    SCRIPT_WOKE_AGENT,
     scriptRunning,
     scriptRunWords,
     scriptTrouble,
@@ -1088,7 +1090,7 @@
                   {#if reply && run.script?.script.then === "deliver_output"}
                     <p class="run-outcome">{reply}</p>
                   {:else if reply}
-                    <div class="run-outcome reply"><RenderedMarkdown text={reply} /></div>
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}
@@ -1106,7 +1108,7 @@
                     <div>{@render sendAgainControl(schedule, run.id)}</div>
                   {/if}
                   {#if run.script?.result === "wake_agent" && run.session_id}
-                    <p class="run-check">Script ran first and found work to do.</p>
+                    <p class="run-check">{SCRIPT_WOKE_AGENT}</p>
                   {/if}
                   {#if run.script && scriptWrote(run.script) && scriptWrote(run.script) !== reply}
                     <details>
@@ -1115,7 +1117,7 @@
                     </details>
                   {/if}
                   {#if run.gate && run.state !== "skipped"}
-                    <p class="run-check">Pre-check passed: {run.gate.reasoning}</p>
+                    <p class="run-check">{checkWords(run.gate)}</p>
                   {/if}
                 </li>
               {:else}

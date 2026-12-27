@@ -262,6 +262,7 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    provider_failure_json TEXT,
     -- Provider refusals and truncated replies have their own transcript accounts.
     provider_ending_reason TEXT,
     branch_source_turn_id TEXT,

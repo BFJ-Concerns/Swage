@@ -591,3 +591,26 @@ async fn independent_edits_to_two_membership_lists_still_save_together() {
         ["file_edit", "shell"]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_membership_edits_can_save_with_a_bundle_added_or_removed() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, &format!("[tools]\ndeny=['review']\n{BUNDLE}"));
+    for add in [true, false] {
+        let edit = if add {
+            bundle_draft(
+                &state,
+                &[
+                    ("review", &["shell", "file_edit"]),
+                    ("reading", &["file_read"]),
+                ],
+            )
+        } else {
+            bundle_draft(&state, &[("review", &["shell"])])
+        };
+        let saved = save_settings(&state, edit).await.unwrap();
+        let bundles = saved.runtime.tools.permissions.bundles;
+        assert_eq!(bundles.contains_key("reading"), add);
+        assert_eq!(bundles["review"].contains(&"file_edit".to_owned()), add);
+    }
+}

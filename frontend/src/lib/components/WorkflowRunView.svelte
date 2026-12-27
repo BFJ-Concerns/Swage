@@ -186,17 +186,24 @@
     }
   }
 
+  // What asked for the cancellation, from the gateway's own name for it.
+  // Each says only what that name records. A request that names no agent
+  // came through the API as the person, from this page or another client.
+  // A child is stopped with its parent whether the parent was cancelled,
+  // was stopped after its script returned or had already ended. A topic's
+  // deletion stops its runs before it removes anything, and may then be
+  // given up, as it was wherever this page can still be read.
   function describeCancellationSource(cancellation: { source: string; actor?: string | null }): string {
     const actor = cancellation.actor ?? null;
     switch (cancellation.source) {
       case "agent request":
         return actor ? `Cancelled by agent ${actor}` : "Cancelled by an agent";
       case "API request":
-        return actor ? `Cancelled by ${actor}` : "Cancelled";
+        return "Cancelled by a person, from the web UI or another client signed in as them";
       case "topic deletion":
-        return actor ? `Cancelled when its topic was deleted by agent ${actor}` : "Cancelled when its topic was deleted";
+        return actor ? `Cancelled when agent ${actor} asked to delete its topic` : "Cancelled when a person asked to delete its topic";
       case "parent run cancelled":
-        return "Cancelled because its parent run was cancelled";
+        return "Cancelled because its parent run had ended or been stopped";
       case "turn graph step ended":
         return "Cancelled when its turn graph step ended";
       default:
@@ -461,7 +468,7 @@
   {@const error = answerErrors[key]}
   {@const triage = triageQuestion(decision)}
   {@const editing = decision.state === "open" && !awaited && takesAnswers}
-  {@const selected = decision.state === "answered" ? decision.dispositions : choices[key] ?? []}
+  {@const selected = decision.state === "open" ? choices[key] ?? [] : decision.dispositions}
   {@const repair = selected.some((item) => item.disposition === "fix")}
   {@const question = selected.some((item) => item.disposition === "contract-question")}
   {@const missingReason = selected.some((item) => item.disposition === "accept-with-note" && !item.note?.trim())}
@@ -506,12 +513,12 @@
               {/if}
             {:else if choice}
               <p class="answered">{choice.disposition === "fix" ? "Fix" : choice.disposition === "accept-with-note" ? "Accept with a note" : "Contract question"}</p>
-              {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} /></div>{/if}
+              {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} {onNavigate} /></div>{/if}
             {/if}
           </section>
         {/each}
       {:else if typeof decision.content === "string"}
-        <RenderedMarkdown text={decision.content} />
+        <RenderedMarkdown text={decision.content} {onNavigate} />
       {:else}
         {@render outputValue(decision.content)}
       {/if}
@@ -520,12 +527,12 @@
       <p class="answered">
         Answered <strong>{decision.verdict}</strong>{#if decision.answeredBy}{" "}by {describeAnswerer(decision.answeredBy)}{/if}{#if decision.answeredAt}{" "}at {@render recordedTime(decision.answeredAt)}{/if}
       </p>
-      {#if decision.note}<div class="note"><RenderedMarkdown text={decision.note} /></div>{/if}
+      {#if decision.note}<div class="note"><RenderedMarkdown text={decision.note} {onNavigate} /></div>{/if}
     {:else if decision.state === "open" && awaited}
       <p class="answered" role="status">
         Sent <strong>{awaited.verdict}</strong>. The run takes it when it next reads its events.
       </p>
-      {#if awaited.note}<div class="note"><RenderedMarkdown text={awaited.note} /></div>{/if}
+      {#if awaited.note}<div class="note"><RenderedMarkdown text={awaited.note} {onNavigate} /></div>{/if}
     {:else if decision.state === "open" && takesAnswers}
       {@const noteId = `note-${decision.key}`}
       <div class="answer">
@@ -578,7 +585,7 @@
 
 {#snippet workerOutput(output: unknown)}
   {#if typeof output === "string"}
-    <div class="output rendered"><RenderedMarkdown text={output} /></div>
+    <div class="output rendered"><RenderedMarkdown text={output} {onNavigate} /></div>
   {:else}
     <span class="output">{renderOutput(output)}</span>
   {/if}
@@ -605,7 +612,7 @@
   {:else if typeof value === "string" && value.includes("\n")}
     <!-- Prose a worker wrote runs over lines; a value on one line is most
          often a name, a path or an address, which Markdown would mangle. -->
-    <RenderedMarkdown text={value} />
+    <RenderedMarkdown text={value} {onNavigate} />
   {:else}
     <span>{value === null ? "None" : String(value)}</span>
   {/if}

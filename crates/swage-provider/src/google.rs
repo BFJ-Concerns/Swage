@@ -327,6 +327,7 @@ struct GeminiFunctionDeclaration {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 struct GenerateContentResponse {
+    error: Option<serde_json::Value>,
     model_version: Option<String>,
     #[serde(default)]
     candidates: Vec<Candidate>,
@@ -520,10 +521,10 @@ impl GoogleProvider {
             ));
         }
 
-        let gemini_response: GenerateContentResponse = crate::http::reply_json(
+        let gemini_response: GenerateContentResponse = crate::http::completion_json(
             response,
             &self.config.base_url,
-            ProviderError::InvalidResponse,
+            self.config.provider_id_or(ADAPTER),
         )
         .await?;
 
@@ -1133,6 +1134,18 @@ impl GeminiStream {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
         })?;
 
+        if let Some(error) = &response.error {
+            let provider = self
+                .origin
+                .as_ref()
+                .map_or(ADAPTER, ReasoningOrigin::provider_id);
+            return Ok(vec![crate::http::stream_failure(provider, error, || {
+                error["message"]
+                    .as_str()
+                    .unwrap_or("Gemini stream error")
+                    .to_owned()
+            })]);
+        }
         if let Some(reason) = response.stop_reason() {
             if response.candidates.is_empty() {
                 self.finish_reason = Some(FinishReason::ContentFilter);
@@ -1379,9 +1392,7 @@ impl LlmProvider for GoogleProvider {
                     }
                 };
                 let err = crate::http::map_http_error(&provider_id, status, body_text, None);
-                let _ = tx.send(StreamChunk::Error {
-                    message: err.to_string(),
-                });
+                let _ = tx.send(crate::http::failure_chunk(err));
                 return;
             }
 
@@ -1466,7 +1477,20 @@ impl LlmProvider for GoogleProvider {
                         .await;
                     }
                 };
-                for chunk in chunks {
+                for mut chunk in chunks {
+                    if matches!(
+                        chunk,
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                    ) {
+                        crate::provider::mask_failure(&mut chunk, api_key.as_deref());
+                        return crate::http::end_reply(
+                            &tx,
+                            events.as_mut(),
+                            chunk,
+                            wrapped.as_ref(),
+                        )
+                        .await;
+                    }
                     saw_output |= matches!(
                         &chunk,
                         StreamChunk::Delta { content } if !content.is_empty()
@@ -2496,6 +2520,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_text() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
@@ -2531,6 +2556,7 @@ mod tests {
     #[test]
     fn parse_response_extracts_function_calls() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![Candidate {
                 content: Some(GeminiContent {
@@ -2567,6 +2593,7 @@ mod tests {
     #[test]
     fn parse_response_errors_on_empty_candidates() {
         let response = GenerateContentResponse {
+            error: None,
             model_version: None,
             candidates: vec![],
             usage_metadata: None,

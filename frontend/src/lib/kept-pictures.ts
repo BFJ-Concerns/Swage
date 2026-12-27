@@ -27,12 +27,23 @@ export function pictureKeys(value: unknown): string[] {
   return pictures(value).flatMap((item) => reference(item) ?? []);
 }
 
+// A following change can see a new key before its bytes reach either
+// store. Until then every move must include the bytes as well.
+interface PictureRef {
+  readonly key: string;
+  saved: boolean;
+}
+
+function newReference(): PictureRef {
+  return { key: PICTURE + randomUuid(), saved: false };
+}
+
 /** Only reuse pictures belonging to the records in this change. In
  *  particular, sending the same file twice can give it two owners. */
 export function keptPictures() {
-  const byRecord = new Map<string, Map<string, string>>();
+  const byRecord = new Map<string, Map<string, PictureRef>>();
 
-  function remember(key: string, refs: Map<string, string>): void {
+  function remember(key: string, refs: Map<string, PictureRef>): void {
     if (refs.size) byRecord.set(key, refs);
     else byRecord.delete(key);
   }
@@ -40,35 +51,34 @@ export function keptPictures() {
   return {
     change(keys: string[]) {
       const before = new Map(keys.map((key) => [key, byRecord.get(key)]));
-      const packedRefs = new Map<string, Map<string, string>>();
-      const available = new Map<string, string>();
+      const packedRefs = new Map<string, Map<string, PictureRef>>();
+      const available = new Map<string, PictureRef>();
       const released = new Set<string>();
       for (const key of keys) {
         byRecord.get(key)?.forEach((ref, url) => {
           available.set(url, ref);
-          released.add(ref);
+          released.add(ref.key);
         });
         byRecord.delete(key);
       }
       const reused = new Map<string, string>();
-      const added = new Map<string, string>();
+      const added = new Map<PictureRef, string>();
       function pack(key: string, value: unknown): unknown {
         if (!canHoldPictures(key) || !pictures(value).length) return value;
-        const refs = new Map<string, string>();
+        const refs = new Map<string, PictureRef>();
         const packed = pictures(value).map((item) => {
           if (!isObject(item) || typeof item.url !== "string") return item;
           const { url, ...fields } = item;
-          let picture = available.get(url);
-          if (!picture) {
-            picture = PICTURE + randomUuid();
-            added.set(picture, url);
-            available.set(url, picture);
-          } else if (!added.has(picture)) {
-            reused.set(picture, url);
-            released.delete(picture);
+          let ref = available.get(url);
+          if (!ref) {
+            ref = newReference();
+            available.set(url, ref);
           }
-          refs.set(url, picture);
-          return { ...fields, picture };
+          if (ref.saved) reused.set(ref.key, url);
+          else added.set(ref, url);
+          released.delete(ref.key);
+          refs.set(url, ref);
+          return { ...fields, picture: ref.key };
         });
         remember(key, refs);
         if (refs.size) packedRefs.set(key, refs);
@@ -81,22 +91,27 @@ export function keptPictures() {
           if (byRecord.get(key) === packedRefs.get(key)) remember(key, refs ?? new Map());
         }
       }
-      return { pack, added, reused, released, undo };
+      return { pack, added, reused, released, undo, replacing: available.size > 0 };
     },
 
     unpack(key: string, value: unknown, bytes: Map<string, unknown>): unknown {
       if (!canHoldPictures(key)) return value;
-      const refs = new Map<string, string>();
+      const refs = new Map<string, PictureRef>();
       let missing = false;
       const unpacked = pictures(value).flatMap((item) => {
         const ref = reference(item);
-        if (!ref || !isObject(item)) return [item];
+        if (!isObject(item)) return [item];
+        if (!ref) {
+          // An inline picture is already kept, but only on this owner.
+          if (typeof item.url === "string") refs.set(item.url, newReference());
+          return [item];
+        }
         const url = bytes.get(ref);
         if (typeof url !== "string") {
           missing = true;
           return [];
         }
-        refs.set(url, ref);
+        refs.set(url, { key: ref, saved: true });
         const { picture: _ref, ...fields } = item;
         return [{ ...fields, url }];
       });

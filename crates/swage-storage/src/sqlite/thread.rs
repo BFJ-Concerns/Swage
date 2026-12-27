@@ -659,7 +659,7 @@ impl ThreadStore for SqliteStorage {
                                           WHERE turn_id = turns.id AND recorded_at > ?3)
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
-                                step_failure_notices, branch_source_turn_id
+                                step_failure_notices, branch_source_turn_id, provider_failure_json
                          FROM turns WHERE id = ?1",
                         params![original_turn_id, last_position, through_text, reaches_settlement],
                         |row| {
@@ -681,6 +681,7 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, bool>(14)?,
                                 row.get::<_, String>(15)?,
                                 row.get::<_, Option<String>>(16)?,
+                                row.get::<_, Option<String>>(17)?,
                             ))
                         },
                     )
@@ -704,6 +705,7 @@ impl ThreadStore for SqliteStorage {
                     later_activity,
                     step_failure_notices,
                     branch_source_turn_id,
+                    provider_failure,
                 )) = turn
                 {
                     let recorded_state = state.parse::<TurnState>().map_err(|error| {
@@ -774,8 +776,8 @@ impl ThreadStore for SqliteStorage {
                         "INSERT INTO turns
                          (id, thread_id, agent_id, user_input, inbound_audit, assistant_response,
                           input_tokens, output_tokens, state, created_at, completed_at,
-                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices, branch_source_turn_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                          cost_microcents, structured_output, parent_turn_id, failure_message, step_failure_notices, branch_source_turn_id, provider_failure_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                         params![
                             &child_turn_id,
                             child_thread_id.to_string(),
@@ -796,6 +798,7 @@ impl ThreadStore for SqliteStorage {
                             failure_message.filter(|_| keeps_turn_outcome),
                             step_failure_notices,
                             branch_source_turn_id.as_deref().unwrap_or(original_turn_id),
+                            provider_failure.filter(|_| keeps_turn_outcome),
                         ],
                     )?;
                     // A retained turn keeps its compaction fact whether or

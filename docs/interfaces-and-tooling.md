@@ -378,7 +378,7 @@ filters for session, entity and event kind. Recorded tool calls
 (`tool_call`) show their arguments and result. Recorded model completions
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
-ran in. An entry with returned content shows it under **What it returned**.
+ran in. An entry with returned content shows it under **Output**.
 **Model calls**, **Setting changes**, **Variants chosen** and **Turn
 context** are the record's other views.
 
@@ -389,7 +389,7 @@ opens the list for that session. Each call shows whose work it was, what it
 was for (an agent's turn, a summary of earlier conversation, the judge
 answering for a request, a schedule's or a workflow run's check, and so on),
 its model, its tokens, what the provider's prompt cache served and wrote,
-its cost and how it ended; **Everything sent** opens the call's whole
+its cost and how it ended; **View record** opens the call's whole
 record. With the session field left empty the list is of the calls that
 belong to no session. A call recorded before purposes were says **Not
 recorded**.
@@ -526,7 +526,7 @@ Around them, these sections appear when there is something to show:
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
   it took, stop or failure reason, and its request and reply.
-- **Declared omissions** — elements the assembly left out, each with its
+- **Omitted from context** — elements the assembly left out, each with its
   reason.
 - **Fallbacks** — errors during assembly, and which fallback assembly was
   used.
@@ -682,9 +682,10 @@ A message you have sent is kept the same way, pictures included, until the
 agent has it:
 
 - **not sent yet** beside a message means it is waiting for the page's
-  connection to the gateway. It goes as soon as it can. **Stop** takes a
-  first message back, and a message that cannot go within twenty seconds
-  comes back by itself.
+  connection to the gateway. It goes as soon as it can. **Stop** takes
+  back messages still being saved in the browser or waiting for that
+  connection. If a reply is running, **Stop** also stops the reply. A message
+  that cannot go within twenty seconds comes back by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
@@ -703,8 +704,8 @@ agent has it:
   missed the refusal while away, look for **Send again** when the turn
   finishes, even if another message in the queue got a reply.
 - Where this happens in a session or branch you have since left, a notice
-  says that a message there did not go, and **Open the session** or **Open
-  the branch** takes you to it. Each given-back message has its own notice,
+  says that a message there did not go, and **Open session** or **Open
+  branch** takes you to it. Each given-back message has its own notice,
   so dismissing one does not hide another.
 - Where the session itself has been deleted, in another window or by an
   agent, a message that did not go there and anything you had written in its
@@ -717,16 +718,19 @@ or still taking the message in, the page keeps it and checks again. Once
 Swage confirms that the waiting message never arrived, it comes back to
 the message box with its pictures. Nothing is sent again for you.
 
-With Swage open in several tabs, a message on its way is followed by the tab
-that sent it, and the others do not offer it. Close that tab, and another
-takes it up within a few seconds. A message that has come back can be sent
-again from any tab, and goes from the others once you do.
+With Swage open in several tabs, the sending tab follows the message while
+it is on its way. Close that tab and another takes over. Once Swage has
+queued or refused the message, each tab checks what happened to it, even
+while the sending tab stays open. You can send a returned message again
+from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it. If there is too little room to save a message when you
 press **Send** or **Queue**, the message stays in the box. Free some
-space and try again. Swage does not send it automatically.
+space and try again. Swage does not send it automatically. If **Clear** or
+a move to a new draft fails, the original stays where it was. Free some
+space, then use **Clear** or **Retry move**.
 
 A saved picture goes with the message when you send it. You can start a
 new draft with other pictures while you wait for a reply. If the browser
@@ -925,7 +929,7 @@ For any other kind, give the provider its key. Then choose a model.
 1. Paste your key into **API key** and wait for the saved notice and the stored
    credential indicator. For an installed program, sign in instead.
 2. Let the provider's model listing load. Swage offers every chat model the
-   listing names, so you need not add them one by one. **Read listing** reads
+   listing names, so you need not add them one by one. **Refresh models** reads
    it again now. For a model the listing does not name, enter its upstream ID
    beside **Add model**.
 3. Choose **Make default** on the row of the model you want, or **Keep as
@@ -1989,7 +1993,7 @@ are three ways to it:
   permissions: one that needs your leave for nothing still cannot sign in for
   you. **Open the page** on the question takes you to the page as the agent
   left it, and **Not now** tells the agent that you will not.
-- **Use its browser yourself**, among a session's actions, takes the page its
+- **Open its browser**, among a session's actions, takes the page its
   agent has open, whether or not the agent asked.
 - **Settings → Security → Signing in yourself** opens a website with no agent
   involved.
@@ -2351,7 +2355,7 @@ wrote, the **Activity** page names the schedule, and a message goes where
 the schedule delivers. While the script goes on failing no further message
 is sent until it has worked again.
 
-**Stop the script** ends a script that is running. It stands beside the
+**Stop script** ends a script that is running. It stands beside the
 script on the schedule's card, beside the run in **Show runs** and on the
 **Activity** page, which lists a running script. The run
 is recorded as stopped, no agent is woken, nothing is sent, and the schedule
@@ -2854,6 +2858,7 @@ Each code names exactly one HTTP status:
 | `internal_error` | 500 | An unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | The upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | The upstream model provider refused the key it was sent, or wanted one and was sent none |
 | `sign_in_failed` | 502 | The provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | The gateway could not deliver output to its destination |
@@ -4211,8 +4216,8 @@ A section has shared values unless it declares `varies_by`. Set
 `varies_by = "model"` in `[[provides.settings_sections]]` to give each model
 in the installation's catalogue its own values. Settings → Plugins shows
 the section default and the key of each offered model with its effective
-values and whether it overrides the default. **Save for this one** saves
-that model's whole section as its override. **Follow the default**, shown
+values and whether it overrides the default. **Save override** saves
+that model's whole section as its override. **Use default**, shown
 where the model has an override, clears it. A model
 switched off is not shown and its key cannot be set, but its override is
 kept and applies again once the model is switched back on. An override is

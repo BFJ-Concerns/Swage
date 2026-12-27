@@ -1297,8 +1297,11 @@ turn's commands do:
 - **Run without isolation after the sandbox could not start** (the question
   allowed, or `allow_degraded_execution`): the shell and Python run on the
   host, held by Landlock to what the turn may write and kept from the
-  gateway's port and your local sockets, as far as the running kernel's
-  Landlock supports; on a kernel without Landlock nothing confines them.
+  gateway's port and from your local sockets, as far as the running kernel's
+  Landlock supports; on a kernel without Landlock nothing confines them. The
+  sockets a sandboxed command reaches stay open to them: your SSH agent,
+  those in the folders the turn was given, the system's lookups of names,
+  and any you list as `sandbox.local_sockets`.
 - **Sandbox turned off** (`enabled = false`, or *Sandbox: Off*): both run
   on the host with no such rules.
 

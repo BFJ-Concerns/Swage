@@ -64,6 +64,7 @@
     count?: number;
     note?: string;
     refused?: boolean;
+    keyUnavailable?: string;
     error?: string;
   }
   let listings = $state<Record<string, Listing>>({});
@@ -162,8 +163,10 @@
   // read.
   let providerCalls = $state<ProviderCallPlacement | null>(null);
   // The adapters and what stands around every provider call come from one
-  // reading of the installed plugins; where it fails, both are unknown and
-  // the panel says so with a way to read again.
+  // reading of the installed plugins; where it fails, the adapters are
+  // unknown and what stands around the calls is as it was last read, or
+  // unknown where it never was, and the panel says so with a way to read
+  // again.
   let pluginRequest = 0;
   async function loadPluginListing(): Promise<void> {
     const request = ++pluginRequest;
@@ -351,8 +354,10 @@
     } catch (err) {
       if (pending.get(id) !== request || source !== discoverySource(id)) return;
       const reason = err instanceof Error ? err.message : "Could not load models from this provider.";
-      // An installed program has no address or key here to give.
-      if (!installedProgram(provider.protocol) && err instanceof ApiError && err.is("provider_refused_key")) {
+      if (err instanceof ApiError && err.is("provider_key_unavailable")) {
+        listings[id].keyUnavailable = reason;
+      } else if (!installedProgram(provider.protocol) && err instanceof ApiError && err.is("provider_refused_key")) {
+        // An installed program has no address or key here to give.
         if (hasKey(provider)) listings[id].refused = true;
         else listings[id].note = "This address asks for a key. Enter the API key and this provider's models are listed here.";
       } else if (hasKey(provider)) listings[id].error = reason;
@@ -678,6 +683,7 @@
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         signInAttempt={signInAttempts[id]} signInError={signInErrors[id]} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
@@ -688,7 +694,9 @@
     {/each}
     <ProviderCreation kinds={offeredKinds} {adapters} hasProviders={providerIds.length > 0} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
     {#if adapterListing === "failed"}
-      <p class="setting-note" role="status">Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable. <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
+      <!-- The listing says what the page can show, never what is running:
+           a plugin that wraps provider calls goes on wrapping them. -->
+      <p class="setting-note" role="status">Could not load installed plugins, so this page cannot offer plugin adapters. {providerCalls ? "The plugins shown below as wrapping provider calls are as this page last read them, and may have changed since." : "Nor can it tell which plugins provider calls pass through: any that were wrapping them still are."} <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
     {/if}
   </section>
 

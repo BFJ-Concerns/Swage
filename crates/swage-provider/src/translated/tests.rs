@@ -282,7 +282,10 @@ async fn an_endpoint_refusal_ends_the_stream_with_its_status() {
     assert!(matches!(chunks[0], StreamChunk::ProviderRequestHeld(_)));
     assert!(matches!(chunks[1], StreamChunk::ProviderRequestSent { .. }));
     assert!(
-        matches!(&chunks[2], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
+        matches!(
+            &chunks[2],
+            StreamChunk::ProviderFailure(ProviderError::HttpError { status: 400, .. })
+        ),
         "{chunks:?}"
     );
 }
