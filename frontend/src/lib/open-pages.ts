@@ -6,8 +6,8 @@
 // what becomes of it. Another page that took the message up as well would
 // call it lost while it was only slow, and the person would send it twice.
 //
-// So a page takes up another's messages only once that page is gone, closed
-// or reloaded, and of several pages that would, one does. `succeed` says when.
+// Once that page goes, one other page takes over its outstanding writes.
+// Queued messages and refusals no longer need the original connection.
 
 /** How long a page is waited for before it is taken to be gone. */
 const ANSWER_MS = 1_000;
@@ -65,15 +65,16 @@ function pageByAsking(id: string): OpenPage {
   let closed = false;
 
   channel?.addEventListener("message", (event: MessageEvent) => {
-    const heard = event.data as { ask?: unknown; by?: unknown; here?: unknown } | null;
+    const heard = event.data as { ask?: unknown; by?: unknown; here?: unknown; to?: unknown } | null;
     if (typeof heard?.here === "string") {
-      if (asking.has(heard.here)) asking.set(heard.here, true);
+      if (heard.to === id && asking.has(heard.here)) asking.set(heard.here, true);
       return;
     }
     if (typeof heard?.ask !== "string" || typeof heard.by !== "string") return;
     const page = heard.ask;
-    // Of two pages asking after the same one, the lower name succeeds it.
-    if (answersFor.has(page) || (asking.has(page) && id < heard.by)) channel.postMessage({ here: page });
+    // Answer just the page that asked. Otherwise, with three candidates
+    // the middle one's answer to the last can also silence the first.
+    if (answersFor.has(page) || (asking.has(page) && id < heard.by)) channel.postMessage({ here: page, to: heard.by });
     else if (asking.has(page)) asking.set(page, true);
   });
 

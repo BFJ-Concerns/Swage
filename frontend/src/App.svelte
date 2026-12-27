@@ -90,7 +90,7 @@
       const coming = streamingStore.reconcileWaitingSends(
         record.id, threadId, record.messages, record.queued, checkMissing, record,
       );
-      if (coming) lookAgainSoon(record.id);
+      if (coming || (record.processing && streamingStore.adriftSends(record.id).length)) lookAgainSoon(record.id);
     },
     (conversationId, threadId) => streamingStore.sendsLookedFor(conversationId, threadId),
     (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
@@ -130,15 +130,23 @@
       before: ending?.visibleMessages,
       reportFailure: true,
     });
-    if (!record || !isCurrent()) return;
+    if (!isCurrent()) return;
+    if (!record) {
+      if (streamingStore.adriftSends(conversationId).length) lookAgainSoon(conversationId);
+      return;
+    }
     if (ending) {
       recoveringTurns.delete(conversationId);
     } else {
       streamingStore.reconcileAfterReconnect(
         recovery.generation, conversationId, record.messages, record.queued, recovery.reportMissingRequest, record,
       );
-      if (recoveringTurn(conversationId) && recovery.reportMissingRequest &&
-          streamingStore.requestStillComing(conversationId, record)) lookAgainSoon(conversationId);
+      // A pending request can be hidden by the running turn until this
+      // read ends it. Give any remaining input its own delivery check.
+      if (recovery.reportMissingRequest && (streamingStore.requestStillComing(conversationId, record) ||
+          streamingStore.adriftSends(conversationId).length)) {
+        lookAgainSoon(conversationId);
+      }
     }
   }
 
@@ -203,14 +211,20 @@
       }
       if (recovery) threads.delete(conversationStore.branchIdFor(conversationId, recovery.threadId));
       for (const threadId of threads) {
-        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true });
+        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true }).then((record) => {
+          if (!record && streamingStore.adriftSends(conversationId).length) lookAgainSoon(conversationId);
+        });
       }
     },
     // A turn followed here goes on where this tab cannot hold its
     // conversation. The record then says what becomes of it, read now and at
     // each session signal, as for a conversation another tab holds.
     onUnavailable: (conversationId) => {
-      if (!connectionStore.hasLocalStream(conversationId)) return;
+      streamingStore.connectionReplaced(conversationId, new Set());
+      if (!connectionStore.hasLocalStream(conversationId)) {
+        lookForWhatIsKept(conversationId);
+        return;
+      }
       const stream = streamingStore.streamFor(conversationId);
       const recovery = { generation: stream.activeTurnGeneration, threadId: stream.threadId, reportMissingRequest: true };
       recoveringTurns.set(conversationId, recovery);
@@ -258,6 +272,18 @@
     const recordedEnding = recovery && !recovery.ending && streamingStore.recordedTurnEnding(conversationId);
     const endedBefore = new Set(endedUnheld(conversationId));
     streamingStore.handleServerEvent(event, conversationId, Boolean(recordedEnding));
+    // This socket may hear the refusal of a message sent by another
+    // page before storage has caught up with its queue acknowledgement.
+    if (event.type === "message_refused" && event.client_id && shelf &&
+        !streamingStore.hasKeptSend(conversationId, event.client_id)) {
+      const readAt = streamingStore.keptSendChanges;
+      const clientId = event.client_id;
+      void shelf.get(KEPT_SEND + clientId).then((send) => {
+        if (!isKeptSend(send) || send.conversation_id !== conversationId || send.client_id !== clientId) return;
+        streamingStore.takeUpKeptSends([{ ...send, state: "returned", reason: event.message }], readAt);
+        lookForWhatIsKept(conversationId);
+      }).catch((error: unknown) => console.warn("Could not read the refused message:", error));
+    }
     // The gateway may have refused a message, or failed a turn, over a model
     // that has changed. A message the page could not send says nothing of
     // the models, and the read would fail with the connection.
@@ -312,47 +338,49 @@
     const activeShelf = shelf;
     const pages = openPage(page);
     openPages = pages;
-    // A message on its way is followed by the page that sent it. This one
-    // takes it up once that page is gone.
+    // Only an outstanding socket write needs the sending tab. Once the
+    // gateway held or refused the message every tab can check its fate.
     const following = new Set([page]);
+    const succeeded = new Map<string, "closed" | "silent">();
     const follow = (other: string): void => {
       if (following.has(other)) return;
       following.add(other);
-      void pages.succeed(other).then((status) => takeUp(other, status === "silent")).catch((error: unknown) =>
+      void pages.succeed(other).then((status) => {
+        succeeded.set(other, status);
+        return takeUp();
+      }).catch((error: unknown) =>
         console.warn("Could not bring back what was sent from another tab:", error));
     };
-    const isAnotherPages = (send: KeptSend, gone?: string): boolean =>
-      send.state !== "returned" && send.page !== undefined && send.page !== gone &&
-      !streamingStore.hasKeptSend(send.conversation_id, send.client_id);
-    const takeUp = async (gone?: string, silent = false): Promise<void> => {
+    function consider(send: KeptSend, readAt: number): void {
+      if (streamingStore.hasKeptSend(send.conversation_id, send.client_id)) return;
+      const status = send.page && succeeded.get(send.page);
+      if (send.page && !status) {
+        follow(send.page);
+        if (send.state === "waiting" || send.state === "written") return;
+      }
+      streamingStore.takeUpKeptSends([send], readAt, status === "silent");
+    }
+    const takeUp = async (): Promise<void> => {
       const readAt = streamingStore.keptSendChanges;
-      const kept = [...await activeShelf.entries()].flatMap(([key, value]) =>
-        key.startsWith(KEPT_SEND) && isKeptSend(value) ? [value] : []);
-      streamingStore.takeUpKeptSends(kept.filter((send) => !isAnotherPages(send, gone)), readAt, silent);
-      for (const send of kept) if (isAnotherPages(send, gone)) follow(send.page!);
-      // Looked for as well whenever its thread's record is read in the page,
-      // or a session signal announces that the conversation changed.
+      for (const [key, value] of await activeShelf.entries()) {
+        if (key.startsWith(KEPT_SEND) && isKeptSend(value)) consider(value, readAt);
+      }
       lookForWhatIsKept();
     };
-    // Keep the kept-sends ledger in sync with other tabs: when another tab
-    // restores, clears, resends, confirms, or deletes a kept send, drop it
-    // here too so notices disappear and switching to its session never brings
-    // it back a second time.
     activeShelf.onChangedElsewhere((key) => {
       if (!key.startsWith(KEPT_SEND)) return;
       const clientId = key.slice(KEPT_SEND.length);
       if (!clientId) return;
+      // A storage change can supersede the whole-shelf read made on
+      // takeover. Consider this message under the change's own revision.
       const read = activeShelf.get(key);
-      void streamingStore.syncKeptSendFromStorage(clientId, () => read);
-      read.then((send) => {
+      const synced = streamingStore.syncKeptSendFromStorage(clientId, () => read);
+      const readAt = streamingStore.keptSendChanges;
+      void Promise.all([synced, read]).then(([, send]) => {
         if (!isKeptSend(send)) return;
-        if (isAnotherPages(send)) follow(send.page!);
-        else if (streamingStore.adriftSends(send.conversation_id).some((item) => item.clientId === clientId)) {
-          lookForWhatIsKept(send.conversation_id);
-        }
-      }, () => {
-        // What cannot be read now is read when the page next opens.
-      });
+        consider(send, readAt);
+        lookForWhatIsKept(send.conversation_id);
+      }).catch((error: unknown) => console.warn("Could not check a message from another tab:", error));
     });
     await keepDrafts(activeShelf);
     await takeUp();
@@ -372,8 +400,8 @@
     lookingAgain.set(conversationId, setTimeout(() => {
       lookingAgain.delete(conversationId);
       const recovery = recoveringTurn(conversationId);
-      if (recovery) void refreshRecoveringTurn(conversationId, recovery);
-      lookForWhatIsKept(conversationId);
+      if (recovery) void refreshRecoveringTurn(conversationId, recovery).then(() => lookForWhatIsKept(conversationId));
+      else lookForWhatIsKept(conversationId);
     }, LOOK_AGAIN_MS));
   }
 
@@ -407,6 +435,25 @@
           const threads = new Map<string | null, SendsLookedFor>();
           for (const { threadId } of streamingStore.adriftSends(id)) {
             threads.set(threadId, streamingStore.sendsLookedFor(id, threadId));
+          }
+          // In the open thread, also install the fresh queue and
+          // transcript. A missed Stop or refusal can have changed both.
+          const active = conversationStore.activeThreadId ?? null;
+          if (conversationStore.activeConversation?.id === id && threads.has(active) && !recoveringTurn(id)) {
+            try {
+              const refreshed = await conversationStore.refreshConversationRecord(id, active);
+              if (!refreshed) lookAgainSoon(id);
+              threads.delete(active);
+              if (threads.size === 0) return;
+            } catch (error) {
+              // A missing branch and a deleted session need different
+              // handling. Check the session first below.
+              if (!(error instanceof ApiError && error.status === 404)) {
+                console.warn("Could not check kept messages in conversation record:", error);
+                lookAgainSoon(id);
+                return;
+              }
+            }
           }
           let record: ConversationDetail;
           try {

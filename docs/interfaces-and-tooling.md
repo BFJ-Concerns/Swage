@@ -682,9 +682,10 @@ A message you have sent is kept the same way, pictures included, until the
 agent has it:
 
 - **not sent yet** beside a message means it is waiting for the page's
-  connection to the gateway. It goes as soon as it can. **Stop** takes a
-  first message back, and a message that cannot go within twenty seconds
-  comes back by itself.
+  connection to the gateway. It goes as soon as it can. **Stop** takes
+  back messages still being saved in the browser or waiting for that
+  connection. If a reply is running, **Stop** also stops the reply. A message
+  that cannot go within twenty seconds comes back by itself.
 - A message that comes back returns to the message box with the reason
   beneath it. Where you have typed something else since, it is shown by
   the box with **Add to draft**.
@@ -717,16 +718,19 @@ or still taking the message in, the page keeps it and checks again. Once
 Swage confirms that the waiting message never arrived, it comes back to
 the message box with its pictures. Nothing is sent again for you.
 
-With Swage open in several tabs, a message on its way is followed by the tab
-that sent it, and the others do not offer it. Close that tab, and another
-takes it up within a few seconds. A message that has come back can be sent
-again from any tab, and goes from the others once you do.
+With Swage open in several tabs, the sending tab follows the message while
+it is on its way. Close that tab and another takes over. Once Swage has
+queued or refused the message, each tab checks what happened to it, even
+while the sending tab stays open. You can send a returned message again
+from any tab. It disappears from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
 or reload it. If there is too little room to save a message when you
 press **Send** or **Queue**, the message stays in the box. Free some
-space and try again. Swage does not send it automatically.
+space and try again. Swage does not send it automatically. If **Clear** or
+a move to a new draft fails, the original stays where it was. Free some
+space, then use **Clear** or **Retry move**.
 
 A saved picture goes with the message when you send it. You can start a
 new draft with other pictures while you wait for a reply. If the browser

@@ -688,6 +688,7 @@ export function createStreamingStore(
     conversationId: string,
     messages: readonly MessageView[],
     queued: ConversationDetail["queued"],
+    asOf?: number,
   ): ReadonlySet<string> {
     const held: HeldMessage[] = [];
     const told: string[] = [];
@@ -701,7 +702,10 @@ export function createStreamingStore(
       if (runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
       else told.push(row.client_id);
     }
-    ledger.heldByGateway(conversationId, held);
+    // Only a read known to have begun after the offer can retract it.
+    // A superseded read and the second pass for turn recovery lack that
+    // evidence. They can still confirm an answered message.
+    ledger.heldByGateway(conversationId, held, asOf ?? 0);
     ledger.accountedFor(conversationId, told);
     return new Set([...held.map(({ clientId }) => clientId), ...told]);
   }
@@ -1544,7 +1548,7 @@ export function createStreamingStore(
       if (request && !recordedRequest) {
         const sent = conversationId ? unrecordedRequest(conversationId, stream) : undefined;
         const unconfirmed = !turnId && reportMissingRequest &&
-          !runningStates.has(latest?.turn_state ?? "") && !(sent && ledger.stillComing(sent, onTheWay));
+          !onTheWay?.processing && !runningStates.has(latest?.turn_state ?? "") && !(sent && ledger.stillComing(sent, onTheWay));
         const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
         if (unconfirmed) {
           // It did not arrive, so it is no part of the conversation: it
@@ -1564,7 +1568,7 @@ export function createStreamingStore(
 
     reconcileWaitingSends(conversationId, threadId, messages, queued, checkMissing, onTheWay): boolean {
       const stream = streams.get(conversationId);
-      const recorded = takeInRecord(conversationId, messages, queued);
+      const recorded = takeInRecord(conversationId, messages, queued, checkMissing?.asOf);
       if (!stream) return false;
       // A message the gateway has not yet answered for is still the
       // person's latest word on its thread: a record read without it, as
@@ -1581,9 +1585,13 @@ export function createStreamingStore(
         !recorded.has(send.client_id) &&
         // The message that began the turn here is settled with that turn.
         (request?.queued || send.client_id !== request?.message.client_id));
-      // A running thread can still take a missing send. Check again even
-      // if its ending and the session update both pass before we connect.
-      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
+      // A running thread can still take a missing send or lose a
+      // provisional row to a veto. Its ending and the session update
+      // can both pass before this page connects.
+      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) {
+        return missing.length > 0 || messages.some((row) =>
+          row.turn_id && row.client_id && checkMissing.has(row.client_id) && runningStates.has(row.turn_state ?? ""));
+      }
       const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
       ledger.markUnconfirmed(
         conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
@@ -1645,7 +1653,7 @@ export function createStreamingStore(
       const stream = streams.get(conversationId);
       if (!stream || stream.runningTurnId) return false;
       const sent = unrecordedRequest(conversationId, stream);
-      return sent !== undefined && ledger.stillComing(sent, onTheWay);
+      return sent !== undefined && (Boolean(onTheWay.processing) || ledger.stillComing(sent, onTheWay));
     },
 
     keptConversationIds() {

@@ -2876,6 +2876,15 @@ describe("a sent message, until the gateway answers for it", () => {
     expect(kept.get(clientId)?.state).toBe("held");
   });
 
+  it("keeps the offer made by an idle read when an older queue arrives afterwards", () => {
+    const { store, clientId } = heldFollowUp();
+    const stale = store.sendsLookedFor("conv-1", null);
+    store.reconcileWaitingSends("conv-1", null, [], [], store.sendsLookedFor("conv-1", null));
+    store.reconcileWaitingSends("conv-1", null, [], [queuedView(clientId)], stale);
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [queuedView(clientId)]);
+    expect(store.streamFor("conv-1").waitingSends[0]?.unconfirmed).toContain("a plugin refused it");
+  });
+
   it("is not called lost by a record read before the gateway said that it holds it", () => {
     const { store } = conversation(true);
     store.takeUpKeptSends([{

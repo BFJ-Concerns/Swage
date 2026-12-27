@@ -932,6 +932,34 @@ describe("ambient channel control path", () => {
     expect(document.body.textContent).not.toContain("Provider settings");
   });
 
+  it.each(["connected", "error"] as const)("checks again after the first read fails with socket status %s", async (status) => {
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const read = vi.mocked(getConversation);
+    setStatus("connected");
+    await sendDraft();
+    const first = wsClient.send.mock.lastCall![0].client_id;
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first });
+    receive({ type: "token", content: "Working on it." });
+    const draft = fillDraft("Queued before disconnect");
+    flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    const original = { ...detail("conv-1").messages[0], client_id: first, turn_id: "turn-1" };
+    read.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce({
+      ...detail("conv-1"), messages: [original], arriving: [clientId],
+    }).mockResolvedValue({ ...detail("conv-1"), messages: [original] });
+    onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+    setStatus("reconnecting");
+    setStatus(status);
+    const row = () => document.querySelector('[aria-label="Waiting message"]');
+    await vi.waitFor(() => expect(row()?.textContent).toContain("checking delivery"));
+    expect(button("Send again")).toBeUndefined();
+    await vi.waitFor(() => expect(row()?.textContent).toContain("not sent"), { timeout: 6_000 });
+    expect(row()?.textContent).toContain("Queued before disconnect");
+    expect(button("Send again")).toBeDefined();
+  }, 8_000);
+
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
     "updates a waiting message from a %s while a reply is live",
     async (source) => {
@@ -1470,21 +1498,125 @@ describe("ambient channel control path", () => {
       expect(wsClient.send).not.toHaveBeenCalled();
     });
 
-    it("checks a held message inherited after connecting, where the earlier tab missed its refusal", async () => {
+    it("lets other pages check a written message once this page has found it missing", async () => {
+      const shelf = await mountWith({});
+      const status = wsClient.onStatusChange.mock.lastCall![0];
+      status("connected");
+      await sendDraft();
+      const key = "sent:" + wsClient.send.mock.lastCall![0].client_id;
+      expect(shelf.kept.get(key)).toHaveProperty("page");
+      status("reconnecting");
+      status("connected");
+      await vi.waitFor(() => expect(button("Send again")).toBeDefined());
+      expect(shelf.kept.get(key)).toMatchObject({ state: "written", content: "First message" });
+      expect(shelf.kept.get(key)).not.toHaveProperty("page");
+    });
+
+    it("recovers a live plugin refusal here while another tab still has the written send", async () => {
       Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
       onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
       const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({
+        "sent:waiting": {
+          ...sent, client_id: "waiting", conversation_id: "conv-1", content: "Please check the picture",
+          page: "sender", state: "written", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }],
+        },
+      });
+      wsClient.onStatusChange.mock.lastCall![0]("connected");
+      const reason = "A plugin refused your message, so it did not reach the agent.";
+      wsClient.onEvent.mock.lastCall![0]({
+        type: "message_refused", client_id: "waiting", code: "request_failed", message: reason,
+      });
+      await vi.waitFor(() => expect(document.querySelector<HTMLTextAreaElement>(composer)!.value).toBe("Please check the picture"));
+      expect(document.body.textContent).toContain(reason);
+      expect(shelf.kept.get("draft-pictures:conv-1")).toHaveLength(1);
+      expect(shelf.kept.has("sent:waiting")).toBe(false);
+    });
+
+    it("checks a refusal arriving through storage on an already open page, even with the sender open", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      onTestFinished(() => other.close());
+      const shelf = await mountWith({});
+      const kept = {
+        ...sent, client_id: "late", conversation_id: "conv-1", content: "A picture from another tab",
+        attachments: [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }], page: "sender",
+      };
+      const read = vi.mocked(getConversation);
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      read.mockClear().mockResolvedValue({
+        ...detail("conv-1"), view: "sender",
+        queued: [{ ...kept, id: "queued", thread_id: "root-1", origin: "user", queued_at: sent.timestamp }],
+      });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "written" });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "held" });
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(kept.content));
+      expect(button("Send again")).toBeUndefined();
+      read.mockResolvedValue({ ...detail("conv-1"), view: "sender" });
+      shelf.changeElsewhere("sent:late", { ...kept, state: "returned", reason: "A plugin refused it." });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("a plugin refused it"));
+      expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
+      expect(button("Send again")).toBeDefined();
+      expect(document.querySelector('[aria-label="Waiting message"] img')?.getAttribute("src")).toBe(kept.attachments[0].url);
+    });
+
+    it("checks a storage change that overtakes a read begun on takeover", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      const kept = {
+        ...sent, client_id: "late", conversation_id: "conv-1", content: "Overtaken", page: "sender", state: "written",
+      };
+      const shelf = await mountWith({ "sent:late": kept });
+      const snapshot = new Map(shelf.kept);
+      const delayed = Promise.withResolvers<Map<string, unknown>>();
+      const entries = vi.spyOn(shelf, "entries").mockReturnValueOnce(delayed.promise);
+      other.close();
+      await vi.waitFor(() => expect(entries).toHaveBeenCalled());
+      shelf.changeElsewhere("sent:late", { ...kept, content: "Latest words" });
+      delayed.resolve(snapshot);
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Waiting message"]')?.textContent).toContain("Latest words"));
+      expect(button("Send again")).toBeDefined();
+    });
+
+    it("checks a held message even while the tab that missed its refusal still has the socket", async () => {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+      onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });
+      const other = openPage("sender");
+      const read = vi.mocked(getConversation).mockImplementation(async (id) => ({ ...detail(id), view: "sender" }));
+      onTestFinished(() => { other.close(); read.mockImplementation(async (id) => detail(id)); });
       await mountWith({
         "sent:held": {
           ...sent, client_id: "held", conversation_id: "conv-1", content: "Refused while away",
           state: "held", page: "sender",
         },
       });
-      wsClient.onStatusChange.mock.lastCall![0]("connected");
-      await tick();
-      expect(document.body.textContent).not.toContain("Refused while away");
-      other.close();
       await vi.waitFor(() => expect(document.body.textContent).toContain("Refused while away"));
+      expect(button("Send again")).toBeDefined();
+      expect(document.body.textContent).toContain("a plugin refused it");
+    });
+
+    it("checks a provisional row again if the plugin refuses it with no further event", async () => {
+      let deciding = true;
+      const read = vi.mocked(getConversation).mockImplementation(async (id) => ({
+        ...detail(id),
+        messages: deciding ? [...detail(id).messages, {
+          id: "pending", role: "user" as const, content: "Check before sending", thread_id: "root-1",
+          turn_id: "batch", client_id: "held", timestamp: sent.timestamp, turn_state: "pending" as const,
+        }] : detail(id).messages,
+      }));
+      onTestFinished(() => { read.mockImplementation(async (id) => detail(id)); });
+      await mountWith({
+        "sent:held": {
+          ...sent, client_id: "held", conversation_id: "conv-1", content: "Check before sending", state: "held",
+        },
+      });
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Check before sending"));
+      expect(button("Send again")).toBeUndefined();
+      deciding = false;
+      await vi.waitFor(() => expect(button("Send again")).toBeDefined(), { timeout: 4_000 });
       expect(document.body.textContent).toContain("a plugin refused it");
     });
 

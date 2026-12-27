@@ -340,7 +340,7 @@ describe("the thread a conversation opens on", () => {
 
     vi.mocked(api.getThread).mockResolvedValueOnce({
       ...makeThread("branch-1"),
-      messages: [{ ...said(waiting.content, "branch-1"), client_id: "sent", turn_state: "completed" }],
+      messages: [{ ...said(waiting.content, "branch-1"), client_id: "sent", turn_id: "turn-1", turn_state: "completed" }],
     });
     await store.refreshActiveConversation!();
     expect(streaming.hasKeptSend("conv-1", "sent")).toBe(false);
@@ -906,6 +906,19 @@ describe("durable local updates", () => {
       messages: store.activeConversation!.messages.map(message => ({ client_id: message.client_id, timestamp: message.timestamp })),
       queued: store.activeConversation!.queued,
     }).toEqual({ messages: [{ client_id: "first-send", timestamp: "2026-01-01T00:00:01Z" }], queued: [queued] });
+  });
+
+  it("accepts the same queue id after a missed Stop restoration, only on a fresh read", async () => {
+    const store = createConversationStore();
+    const queued = { id: "returned", origin: "user" as const, content: "Try later", thread_id: "root-1", queued_at: "2026-01-01T00:02:00Z" };
+    vi.mocked(api.getConversation).mockResolvedValue({ ...makeDetail("conv-1"), queued: [queued] });
+    await store.selectConversation("conv-1");
+    const stale = store.refreshConversationRecord("conv-1", null);
+    store.clearQueuedMessages("conv-1", [queued.id]);
+    await stale;
+    expect(store.activeConversation?.queued).toEqual([]);
+    await store.refreshConversationRecord("conv-1", null);
+    expect(store.activeConversation?.queued).toEqual([queued]);
   });
 
   it("ignores a queued acknowledgement arriving after its drain, including after reopening the conversation", async () => {

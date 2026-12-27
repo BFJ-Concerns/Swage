@@ -36,9 +36,9 @@
 // only the conversation's record can say, and `stillComing` is what the
 // record says of a message that the gateway has yet to finish taking in.
 //
-// Among a person's tabs, a send on its way belongs to the page that sent it,
-// which `page` names: another page takes it up only once that one is gone
-// (`open-pages.ts`).
+// The sending page alone answers for a frame still on its way. A queued
+// or refused message can be checked by any page. Once delivery checking
+// has found no record, the original page also releases its claim.
 //
 // Notices are tracked per message (`clientId`) and per thread (`threadId`),
 // never collapsed to one per conversation.
@@ -185,6 +185,9 @@ export interface TrackedSend {
   /** Why it did not arrive if the gateway proves not to hold it, once its
    *  turn has ended with no word that it does. */
   readonly endedBecause?: string;
+  /** The sending page has heard a refusal, so its socket can no longer
+   *  deliver this frame. The record must still be checked. */
+  readonly reportedRefused?: boolean;
   readonly left_out?: readonly string[];
 }
 
@@ -242,7 +245,7 @@ export interface KeptSendsLedger {
    * answered. Each stays kept, for the gateway may still refuse it. One the
    * record was thought to lack is no longer offered back.
    */
-  heldByGateway(conversationId: string, held: Iterable<HeldMessage>): void;
+  heldByGateway(conversationId: string, held: Iterable<HeldMessage>, asOf?: number): void;
   /** `turnId` has answered, so the agent has every message it began with. */
   turnAnswered(conversationId: string, turnId: string): void;
   /**
@@ -293,7 +296,7 @@ function toKeptSend(send: TrackedSend): KeptSend {
     // What the record lacked is looked for again when the page next opens.
     state: send.state === "unconfirmed" ? send.was ?? "written" : send.state,
     ...(send.state === "returned" && send.reason !== undefined ? { reason: send.reason } : {}),
-    ...(send.page ? { page: send.page } : {}),
+    ...(send.page && !(send.state === "unconfirmed" && send.was === "written") ? { page: send.page } : {}),
     ...(send.left_out ? { left_out: send.left_out } : {}),
   };
 }
@@ -335,7 +338,7 @@ function toRefusedSend(send: TrackedSend): RefusedSend {
 }
 
 function shelfSignature(send: KeptSend): string {
-  return `${send.state}\n${send.reason ?? ""}\n${send.retry_of ?? ""}`;
+  return `${send.state}\n${send.reason ?? ""}\n${send.retry_of ?? ""}\n${send.page ?? ""}`;
 }
 
 /** `page` names this open page, which owns what is sent from it until it goes. */
@@ -502,7 +505,10 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       if (record.arriving?.includes(send.client_id)) return true;
       // The page that sent it has gone, and the gateway has yet to notice: it
       // may not have read all that the page wrote to it.
-      return send.page !== undefined && send.page !== page && record.view === send.page;
+      // Once queued, the frame has already been read. The sender may
+      // still hold the socket long after the gateway refused that input.
+      return send.state !== "held" && !send.reportedRefused &&
+        send.page !== undefined && send.page !== page && record.view === send.page;
     },
 
     get changes() {
@@ -572,12 +578,13 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       });
     },
 
-    heldByGateway(conversationId, held) {
+    heldByGateway(conversationId, held, asOf = Infinity) {
       const turns = new Map(Array.from(held, ({ clientId, turnId }) => [clientId, turnId]));
       if (turns.size === 0) return;
       changeSends(conversationId, (send) => {
         // One given back is the person's, whatever an older read says.
         if (!turns.has(send.client_id) || send.state === "returned") return send;
+        if (send.state === "unconfirmed" && (revisions.get(send.client_id) ?? 0) > asOf) return send;
         const turnId = turns.get(send.client_id);
         if (send.state === "held" && send.turn_id === turnId) return send;
         const { mayHaveArrived: _uncertain, reason: _reason, was: _was, adrift: _adrift, turn_id: _turn, endedBecause: _because, ...message } = send;
@@ -648,7 +655,9 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     },
 
     takenByPerson(conversationId, clientId, receive) {
-      if (!this.get(conversationId, clientId) || transferring.has(clientId)) return false;
+      const send = this.get(conversationId, clientId);
+      if (transferring.has(clientId)) return false;
+      if (send?.state !== "returned" && (receive || send?.state !== "unconfirmed")) return false;
       let showDraft: (() => void) | undefined;
       const saved = keepTogether(() => {
         showDraft = receive?.();
@@ -711,6 +720,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         const taken: TrackedSend = state === "held" ? send : {
           ...message, state: "written", adrift: true,
           mayHaveArrived: silent && send.page !== undefined && state !== "returned",
+          reportedRefused: state === "returned",
           reason: state === "written" ? undefined : reason ?? missingReason,
         };
         updateConversation(send.conversation_id, (current) => [...current, taken]);
@@ -757,7 +767,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
           // The page sending on a live connection still owns its message.
           const reason = value.reason ?? existing.reason;
           if (existing.state !== "written" || !existing.adrift || existing.reason === reason) return all;
-          const next = { ...existing, reason };
+          const next = { ...existing, reason, reportedRefused: true };
           const updated = new Map(all);
           updated.set(value.conversation_id, current.map((send, i) => (i === index ? next : send)));
           persisted.set(clientId, shelfSignature(value));
