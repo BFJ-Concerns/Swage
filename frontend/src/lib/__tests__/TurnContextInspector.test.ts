@@ -583,6 +583,47 @@ it("reads a divergence recorded as a pair, and shows any other shape as recorded
   expect(items[1].querySelector("pre")?.textContent).toContain('"unexpected": 7');
 });
 
+it("names the plugin behind the context, each added step and each change, with the change beside it", async () => {
+  const report = recordedRequest();
+  vi.mocked(fetchTurnContext).mockResolvedValue({
+    report: {
+      ...report,
+      turn_graph: {
+        revision: 3,
+        context_program: { filler: { kind: "plugin", name: "house-note" }, served: "plugin house-note" },
+        succession: { filler: { kind: "builtin" }, summariser: "builtin" },
+        hooks: { attached: [], skipped: [] },
+        steps: [{
+          id: "guard_calls", slot: "tool_dispatch", position: "before",
+          filler: { kind: "plugin", name: "guard" }, placed_by: { plugin: "guard", revision: 2 },
+        }],
+        branches: [],
+      },
+    },
+    running: false, isolation: null,
+    changes: [
+      {
+        by: { kind: "plugin", name: "guard" }, changed: "tool_call", step: "guard_calls", call_id: "c1", tool: "shell",
+        before: { arguments: { command: "ls" } }, after: { arguments: { command: "ls -a" } },
+      },
+      { by: { kind: "location", location: "wrapper.soften" }, changed: "reply", round: 2, before: "No.", after: "Perhaps." },
+    ],
+  });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "changed", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Changed by plugins"]')).not.toBeNull());
+
+  expect(document.querySelector(".summary")?.textContent).toContain("Composed by plugin house-note");
+  expect(document.querySelector(".turn-graph")?.textContent).toMatch(
+    /step guard_calls, before tool_dispatch: plugin guard, placed by plugin guard/);
+  const [call, reply] = document.querySelectorAll('[aria-label="Changed by plugins"] li');
+  expect(call.textContent).toContain("Plugin guard changed the call to shell · step guard_calls");
+  expect([...call.querySelectorAll("pre")].map((shown) => JSON.parse(shown.textContent!))).toEqual([
+    { arguments: { command: "ls" } }, { arguments: { command: "ls -a" } },
+  ]);
+  expect(reply.textContent).toContain("The plugin serving wrapper.soften changed the model’s reply in round 2");
+  expect([...reply.querySelectorAll("pre")].map((shown) => shown.textContent)).toEqual(["No.", "Perhaps."]);
+});
+
 it("shows what each tool's definition adds to a request, the dearest first", async () => {
   vi.mocked(fetchTurnContext).mockResolvedValue({ report: { ...recordedRequest(),
     tool_definitions: [{ name: "file_read", token_count: 300 }, { name: "browser", token_count: 1200 }],

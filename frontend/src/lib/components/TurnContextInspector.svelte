@@ -17,6 +17,9 @@
   import type { RequireApprovalEntry } from "../protocol/RequireApprovalEntry";
   import type { OpeningAccount } from "../protocol/OpeningAccount";
   import type { ProviderAttemptOutcome } from "../protocol/ProviderAttemptOutcome";
+  import type { TurnChange } from "../protocol/TurnChange";
+  import type { TurnChangeMaker } from "../protocol/TurnChangeMaker";
+  import type { TurnChangePart } from "../protocol/TurnChangePart";
   import type { TurnIsolationView } from "../protocol/TurnIsolationView";
   import {
     fetchTurnContext,
@@ -56,6 +59,7 @@
   let running = $state(false);
   let isolation = $state<TurnIsolationView | null>(null);
   let costMicrocents = $state<number | null>(null);
+  let changes = $state<TurnChange[]>([]);
   let loadState = $state<"loading" | "loaded" | "absent" | "error">("loading");
   let errorMessage = $state("");
 
@@ -80,6 +84,7 @@
           running = loaded?.running ?? false;
           isolation = loaded?.isolation ?? null;
           costMicrocents = loaded?.costMicrocents ?? null;
+          changes = loaded?.changes ?? [];
           loadState = loaded === null ? "absent" : "loaded";
           if (running || sawRunning) refresh = setTimeout(load, RUNNING_REFRESH_MS);
           sawRunning = running;
@@ -240,6 +245,45 @@
         return `workflow ${filler.name}`;
     }
   }
+
+  // The plugin that composed the context, where the assembly did not.
+  const composer = $derived.by(() => {
+    const served = turnGraph?.context_program.served;
+    return served && served !== "builtin" ? served : null;
+  });
+
+  const changedParts: Record<TurnChangePart, string> = {
+    context: "the context",
+    summary_request: "what the summary was written from",
+    summary: "the summary",
+    request: "the request to the model",
+    reply: "the model’s reply",
+    tool_call: "a tool call",
+    tool_result: "a tool’s result",
+  };
+
+  function makerLabel(by: TurnChangeMaker): string {
+    switch (by.kind) {
+      case "plugin":
+        return `Plugin ${by.name}`;
+      case "workflow":
+        return `Workflow ${by.name}`;
+      case "location":
+        return `The plugin serving ${by.location}`;
+    }
+  }
+
+  function changeLabel(change: TurnChange): string {
+    const part = change.tool && change.changed === "tool_call" ? `the call to ${change.tool}`
+      : change.tool && change.changed === "tool_result" ? `the result of ${change.tool}`
+      : changedParts[change.changed];
+    return `changed ${part}${change.round != null ? ` in round ${change.round}` : ""}${change.step ? ` · step ${change.step}` : ""}`;
+  }
+
+  function changedText(value: unknown): string {
+    return typeof value === "string" ? value : JSON.stringify(blind(value), null, 2);
+  }
+
   const durationMs = $derived(
     report
       ? Math.round(
@@ -268,7 +312,7 @@
     <p class="status error">{errorMessage}</p>
   {:else if report}
     <p class="summary">
-      Assembled by <strong>{report.assembly_name}</strong> — request total:
+      {#if composer}Composed by <strong>{composer}</strong>{:else}Assembled by <strong>{report.assembly_name}</strong>{/if} — request total:
       {totalTokens} tokens in {durationMs}&nbsp;ms{toolDefinitions.length > 0
         ? `, and about ${toolTokens} more for the definitions of ${toolDefinitions.length} ${toolDefinitions.length === 1 ? "tool" : "tools"}`
         : ""}. The
@@ -332,6 +376,26 @@
         {/if}
       </tbody>
     </table>
+
+    {#if changes.length > 0}
+      <section class="changes" aria-label="Changed by plugins">
+        <h3>Changed by plugins</h3>
+        <ol>
+          {#each changes as change, index (index)}
+            <li>
+              <strong>{makerLabel(change.by)}</strong> {changeLabel(change)}
+              <details>
+                <summary>Before and after</summary>
+                <h4>Before</h4>
+                <pre>{changedText(change.before)}</pre>
+                <h4>After</h4>
+                <pre>{changedText(change.after)}</pre>
+              </details>
+            </li>
+          {/each}
+        </ol>
+      </section>
+    {/if}
 
     {#if opening}
       <section aria-label="Opening">
@@ -470,6 +534,13 @@
                 : ""}
             {/if}
           </li>
+          {#each turnGraph.steps ?? [] as step (step.id)}
+            <li>
+              step {step.id}, {step.position} {step.slot}: {fillerLabel(step.filler)}{step.placed_by
+                ? `, placed by plugin ${step.placed_by.plugin}`
+                : ""}
+            </li>
+          {/each}
           {#if turnGraph.hooks.attached.length > 0}
             <li>
               hooks: {turnGraph.hooks.attached

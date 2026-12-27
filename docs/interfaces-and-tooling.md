@@ -496,9 +496,11 @@ gateway writes the assembly report as a JSON snapshot while the turn runs.
 The inspector shows the saved report and refreshes it while the turn is
 running.
 
-The panel opens with a summary line — the assembly's name, the request's
+The panel opens with a summary line — the assembly's name, or the plugin
+that composed the context in its place, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text. The
+its source, an estimated token count and, where recorded, its full text.
+Messages a composing plugin wrote itself are a row under the plugin's name. The
 last row is what the tools' definitions add to each request; open it for each
 tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
@@ -509,6 +511,12 @@ it are listed there too, each with why (see [Tools a definition names but does
 not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
 Around them, these sections appear when there is something to show:
 
+- **Changed by plugins** — each change a plugin or saved workflow made to the
+  context, a request, a reply, a tool call or its result, in the order they
+  were made, with who made it and the parts that differ before and after.
+  Where variants can stand in for one another, the location is named in place
+  of the plugin, and the audit trail says which served. A string longer than
+  16,000 characters is cut here and kept whole in the audit trail.
 - **Opening** — whether the turn sent what an earlier turn did ahead of the
   conversation, or why it was sent afresh, and what the turn told the model
   had changed: see [What a conversation opens
@@ -521,7 +529,8 @@ Around them, these sections appear when there is something to show:
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Turn graph** — the revision, the context programme and succession
-  implementations and fallbacks, and hooks that were available or skipped at setup.
+  implementations and fallbacks, each added step with what fills it and the
+  plugin that placed it, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long

@@ -821,6 +821,7 @@ impl CallWrapper for InstallCallWrapper {
                 Ok((RequestDecision::Rewrite { body, headers }, _)) => {
                     let set = headers.clone();
                     let replaces_body = body.is_some();
+                    let given = bytes_of(&request.body);
                     // A replacement identical to the body it was given
                     // changes nothing, and is not what a refusal answers.
                     let changes_body = body
@@ -834,12 +835,23 @@ impl CallWrapper for InstallCallWrapper {
                         &set,
                         &record.secret_values(),
                     );
+                    event.metadata["location"] = json!(wrapper.function);
+                    let proposed = event.clone();
+                    let secrets = record.secret_values();
+                    if let Some((before, after)) =
+                        request_change(given.as_ref(), &request.body, &set, &secrets)
+                    {
+                        event.metadata["change"] = json!({ "before": before, "after": after });
+                    }
                     rewrites.push(RequestRewrite {
                         placed: placed.clone(),
                         event: event.clone(),
                         headers: set.keys().map(|name| name.to_ascii_lowercase()).collect(),
                         changes_body,
                     });
+                    // The proposal says what the wrapper answered; what it
+                    // changed is kept once, with the request that left.
+                    let mut event = proposed;
                     event.id = Uuid::new_v4().to_string();
                     event.event_kind = PROPOSED_EVENT.to_owned();
                     event.summary = format!(
@@ -1288,11 +1300,11 @@ impl PluginReplyReader {
         if self.rewrites.is_empty() {
             return None;
         }
-        Some(
-            record
-                .of(&self.wrapper.placed)
-                .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values()),
-        )
+        let mut event = record
+            .of(&self.wrapper.placed)
+            .reply_rewritten(std::mem::take(&mut self.rewrites), &record.secret_values());
+        event.metadata["location"] = json!(self.wrapper.function);
+        Some(event)
     }
 }
 
@@ -1633,6 +1645,28 @@ fn bytes_of(bytes: &CallBytes) -> Option<Bytes> {
             .ok()
             .map(Bytes::from),
     }
+}
+
+/// The parts of a request a wrapper's rewrite changed, as it was handed them
+/// and as it passed them on, masked: the body's differing parts where both
+/// bodies are JSON, otherwise the bodies whole, and the headers it set.
+fn request_change(
+    given: Option<&Bytes>,
+    passed: &CallBytes,
+    headers: &std::collections::BTreeMap<String, String>,
+    secrets: &[String],
+) -> Option<(serde_json::Value, serde_json::Value)> {
+    let shown = |body: Option<&Bytes>| {
+        let masked = body.map(|body| masked_run(std::slice::from_ref(body), secrets).concat());
+        masked.map_or(serde_json::Value::Null, |body| {
+            serde_json::from_slice(&body).unwrap_or_else(|_| json!(call_bytes(&body)))
+        })
+    };
+    let mut before = json!({ "body": shown(given) });
+    let mut after = json!({ "body": shown(bytes_of(passed).as_ref()), "headers": headers });
+    swage_core::secret_masking::mask_json_strings(&mut before, secrets);
+    swage_core::secret_masking::mask_json_strings(&mut after, secrets);
+    crate::turn::changes::what_changed(&before, &after)
 }
 
 /// Headers by lower-case name, a name that appears more than once given

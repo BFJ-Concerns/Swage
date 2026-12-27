@@ -2722,7 +2722,8 @@ opens `TurnContextInspector.svelte`, which fetches
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
 `report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
-`{ "turn_id": ..., "report": ..., "running": ... }`. A 404 means no snapshot
+`{ "turn_id": ..., "report": ..., "running": ..., "changes": [...] }`, with
+`changes` left out when empty. A 404 means no snapshot
 exists for that turn. The handler reads turn state before the snapshot.
 When `running` is true, the inspector refetches after two seconds. It fetches
 once more after a turn first seen running reports `running: false`, to pick
@@ -2732,18 +2733,32 @@ The inspector panel displays:
 
 | Section | Shown when | Content |
 |---|---|---|
-| Summary | Always | Assembly name, request total tokens, element count, duration |
+| Summary | Always | Assembly name, or `turn_graph.context_program.served` where a plugin composed the context, request total tokens, element count, duration |
 | Effective request | A model, effort, attempt or budget is recorded | Selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
 | Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools the agent's definition names that the turn did not give it (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count; then the tools' definitions, with each tool's count from `tool_definitions` |
+| Changed by plugins | `changes` is non-empty | Each `TurnChange`: who made it (`by`), the part `changed`, its step, round or tool, and the differing parts `before` and `after` |
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
-| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
+| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, added steps (`steps`) with `placed_by`, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
 | Declared omissions | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
+
+`changes` is read from the audit trail each time (`turn::changes`): completed
+`turn_graph_step` events at added steps, `tool_call_rewritten`,
+`provider_call_rewritten` (its `change`) and `provider_call_reply_rewritten`,
+found by `metadata.turn_id` (`AuditEventFilter::turn_id`). One wrapper's
+rewrites of one streamed reply are one change. `by` is a `plugin`, a
+`workflow`, or a `location` where variants can stand in for one another. Lists
+are shown without the items both sides begin and end with, and a string is cut
+at 16,000 characters. A hook's refusal of a call is not a change: see
+`tool_call_refused`.
+
+A context a plugin composes reports the messages it wrote itself as an element
+named `plugin <name>`.
 
 A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
@@ -5283,7 +5298,7 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   tool and notes it in the turn's `ModelChoices`, and `call_hook_for`
   wraps the hooks and dispatch steps in `ModelChoiceGuard`, which masks a
   call that ends on another tool than `ModelChoices::chosen` gives. Through
-  `audit_call_hook_recorder`, a rewrite is `tool_call_rewritten` (`call_id`,
+  `audit_call_hook_recorder`, a rewrite is `tool_call_rewritten` (`call_id`, `turn_id`, `location`,
   `from` and `to`, each `{name, arguments}` masked) and a veto is
   `tool_call_refused` (`call_id`, `location`, `name`, `reason`), both under
   the hook's plugin; the model is told the reason alone.
@@ -6451,7 +6466,7 @@ masked in recorded headers and bytes, in base64 and across reply parts too.
 | `provider_evidence_read` | One read: source, path, peer address and key digest, status, size, SHA-384 of the body. A kept answer handed on is not recorded again. Filed under no session where `max_age_seconds` is above zero |
 | `provider_call_admitted` | A request let go unchanged |
 | `provider_call_rewrite_proposed` | A request rewrite as it was answered |
-| `provider_call_rewritten` | A rewrite that was accepted: `body` as passed on (null where it was not replaced) and the `headers` set |
+| `provider_call_rewritten` | A rewrite that was accepted: `body` as passed on (null where it was not replaced) and the `headers` set, and `change`, the parts that differ `before` and `after` |
 | `provider_call_leaving` | For a turn's attempt, the masked request as it leaves, joined to `provider_attempt` by attempt id. Not the bytes on the wire |
 | `provider_call_reply_rewritten` | `parts`, each `part`, `handed` and `passed`, committed before the adapter reads the changed bytes |
 | `provider_call_reply_rewrite_proposed` | The same, for a reply rewrite that never reached the adapter |

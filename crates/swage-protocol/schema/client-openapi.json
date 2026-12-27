@@ -15876,8 +15876,154 @@
         ],
         "type": "object"
       },
+      "TurnChange": {
+        "description": "One change made to what a turn sent, received or ran.",
+        "properties": {
+          "after": true,
+          "before": {
+            "description": "The parts that differ, as they were and as they were made, with\nregistered secret values masked."
+          },
+          "by": {
+            "$ref": "#/components/schemas/TurnChangeMaker"
+          },
+          "call_id": {
+            "description": "The tool call changed, and the tool the model named in it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed": {
+            "$ref": "#/components/schemas/TurnChangePart"
+          },
+          "round": {
+            "description": "The round whose provider call was changed, where that is recorded.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The turn graph step that made the change, where a step did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "changed",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "TurnChangeMaker": {
+        "description": "What made a change.",
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "plugin",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A saved workflow.",
+            "properties": {
+              "kind": {
+                "const": "workflow",
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Whatever serves a location where variants can stand in for one\nanother. The audit trail says which did.",
+            "properties": {
+              "kind": {
+                "const": "location",
+                "type": "string"
+              },
+              "location": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "location"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TurnChangePart": {
+        "description": "The part of a turn a change was made to.",
+        "oneOf": [
+          {
+            "enum": [
+              "summary",
+              "tool_call",
+              "tool_result"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "context",
+            "description": "The context the turn was assembled from.",
+            "type": "string"
+          },
+          {
+            "const": "summary_request",
+            "description": "What was asked of the model summarising earlier messages.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "What was sent to the model.",
+            "type": "string"
+          },
+          {
+            "const": "reply",
+            "description": "What the model answered.",
+            "type": "string"
+          }
+        ]
+      },
       "TurnContextResponse": {
         "properties": {
+          "changes": {
+            "description": "What plugins and saved workflows changed in the turn, in the order\nthey changed it.",
+            "items": {
+              "$ref": "#/components/schemas/TurnChange"
+            },
+            "type": "array"
+          },
           "cost_microcents": {
             "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
             "format": "int64",
@@ -16203,6 +16349,13 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "steps": {
+            "description": "The steps added before and after the kernel's own, each naming the\nplugin that placed it where one did.",
+            "items": {
+              "$ref": "#/components/schemas/TurnStep"
+            },
+            "type": "array"
           },
           "succession": {
             "$ref": "#/components/schemas/SuccessionAccount"

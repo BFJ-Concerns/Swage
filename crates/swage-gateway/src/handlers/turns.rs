@@ -111,9 +111,13 @@ pub async fn get_turn_context(
             let report: swage_protocol::client::context::AssemblyReport =
                 serde_json::from_str(&report_json)
                     .map_err(|e| ApiError::from(GatewayError::ConfigError(e.to_string())))?;
+            let changes =
+                crate::turn::changes::turn_changes(&state, turn_id, &report.provider_attempts)
+                    .await?;
             Ok(typed_response(
                 state.storage.as_ref(),
                 swage_protocol::client::context::TurnContextResponse {
+                    changes,
                     turn_id,
                     report,
                     running,
@@ -121,7 +125,10 @@ pub async fn get_turn_context(
                     cost_microcents,
                 },
                 |response, secrets| {
-                    swage_storage::mask_context_report(&mut response.report, secrets)
+                    swage_storage::mask_context_report(&mut response.report, secrets);
+                    for change in &mut response.changes {
+                        crate::turn::changes::mask(change, secrets);
+                    }
                 },
             ))
         }

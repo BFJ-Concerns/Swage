@@ -10,6 +10,7 @@ export function setBaseUrl(url: string): void {
 }
 
 import type { AssemblyReport } from "../protocol/AssemblyReport";
+import type { TurnChange } from "../protocol/TurnChange";
 import type { TurnIsolationView } from "../protocol/TurnIsolationView";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
@@ -25,6 +26,8 @@ export interface TurnContextRecord {
   isolation: TurnIsolationView | null;
   // What the turn cost in microcents once it ended; null while running or unpriced.
   costMicrocents?: number | null;
+  // What plugins and saved workflows changed, in the order they changed it.
+  changes?: TurnChange[];
 }
 
 /**
@@ -38,8 +41,8 @@ export async function fetchTurnContext(
   turnId: string,
 ): Promise<TurnContextRecord | null> {
   try {
-    const { report, running, execution_isolation, cost_microcents } = await generated.getTurnContext(turnId);
-    return { report, running, isolation: execution_isolation ?? null, costMicrocents: cost_microcents ?? null };
+    const { report, running, execution_isolation, cost_microcents, changes } = await generated.getTurnContext(turnId);
+    return { report, running, isolation: execution_isolation ?? null, costMicrocents: cost_microcents ?? null, changes: changes ?? [] };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return null;

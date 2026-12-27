@@ -49,6 +49,7 @@ use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent
 
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
+pub(crate) mod changes;
 mod configuration;
 mod context;
 mod context_selection;
@@ -2124,6 +2125,7 @@ async fn coordinate_turn(
         context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
+        steps: active_graph.graph.added_steps(),
         branches: active_graph
             .graph
             .branches

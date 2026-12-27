@@ -716,6 +716,22 @@ impl PluginSlot {
         // it declared left out, and nothing it claims about where an element
         // came from, what it held or what was compacted stands.
         let mut report = swage_context::report::AssemblyReport::new(assembly_name);
+        // Every message the host gave the plugin, by whichever way.
+        let handed: Vec<Value> = descriptors
+            .iter()
+            .flat_map(|element| element.messages.iter().chain(&element.rendered_messages))
+            .cloned()
+            .chain(
+                work.compactions
+                    .iter()
+                    .flat_map(|compaction| message_values(&compaction.output)),
+            )
+            .chain(
+                work.named
+                    .iter()
+                    .flat_map(|named| message_values(&named.messages)),
+            )
+            .collect();
         // A composition that carries the named assembly the host ran is
         // that assembly's account — the assembly that actually served, its
         // compactions included.
@@ -775,6 +791,26 @@ impl PluginSlot {
                 }
                 None => report.elements = supplied,
             }
+        }
+        // What the plugin wrote itself came from no element, so it has a row
+        // of its own: the person sees what it put in front of the model.
+        let added: Vec<ChatMessage> = messages
+            .iter()
+            .zip(&composed)
+            .filter(|(_, value)| !handed.contains(value))
+            .map(|(message, _)| message.clone())
+            .collect();
+        if !added.is_empty() {
+            let name = format!("plugin {}", self.plugin);
+            report.elements.push(swage_context::report::ElementReport {
+                source: "written by the plugin that composed the context".to_owned(),
+                token_count: tokeniser.count_messages(&added),
+                preview: None,
+                full_text: Some(swage_context::report::element_full_text(&added)),
+                priority: 0,
+                named_assembly: None,
+                name,
+            });
         }
         report.budget = config.budget;
         report.total_tokens = tokeniser.count_messages(&messages);
@@ -1213,7 +1249,9 @@ pub enum CallHookRecord {
 #[derive(Debug, Clone)]
 pub struct RewrittenCall {
     pub call_id: Option<String>,
+    pub turn_id: Option<Uuid>,
     pub plugin: String,
+    pub location: String,
     pub from_name: String,
     pub from_arguments: Value,
     pub to_name: String,
@@ -1293,7 +1331,9 @@ impl ToolCallHook for PluginCallHook {
                     );
                     self.record(CallHookRecord::Rewritten(RewrittenCall {
                         call_id: ctx.call_id().map(str::to_owned),
+                        turn_id: ctx.turn_id(),
                         plugin: slot.plugin.clone(),
+                        location: slot.hook_label("tool_call").to_owned(),
                         from_name: name.clone(),
                         from_arguments: event.masked()["arguments"].clone(),
                         to_name: to_name.clone(),
@@ -1343,6 +1383,8 @@ pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> Ca
                 ),
                 metadata: json!({
                     "call_id": rewrite.call_id,
+                    "turn_id": rewrite.turn_id,
+                    "location": rewrite.location,
                     "from": { "name": rewrite.from_name, "arguments": rewrite.from_arguments },
                     "to": { "name": rewrite.to_name, "arguments": rewrite.to_arguments },
                 }),
@@ -2416,6 +2458,13 @@ mod tests {
             output.report.elements[0].full_text.as_deref(),
             Some("old question\n\nold answer\n\nrecent question\n\nrecent answer")
         );
+        // What the plugin wrote has a row of its own, under its name.
+        let [_, written] = output.report.elements.as_slice() else {
+            panic!("the history and what was written: {:?}", output.report);
+        };
+        assert_eq!(written.name, "plugin report-composer");
+        assert_eq!(written.full_text.as_deref(), Some("composed afresh"));
+        assert!(written.token_count > 0);
     }
 
     /// A tool round carries its call and result as replay, not as ordinary

@@ -486,6 +486,14 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     );
     assert_eq!(rewritten[0].entity_id, "attested-calls");
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
+    // Beside the whole body is what the wrapper changed in it.
+    assert_eq!(
+        rewritten[0].metadata["change"],
+        json!({
+            "before": { "body": {} },
+            "after": { "body": { "attested": true }, "headers": { "X-Attested": "hosted" } },
+        })
+    );
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
     // Each records the connection its wrapper was told of when it decided.
     for event in &rewritten {

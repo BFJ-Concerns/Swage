@@ -383,6 +383,71 @@ pub struct TurnContextResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What plugins and saved workflows changed in the turn, in the order
+    /// they changed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub changes: Vec<TurnChange>,
+}
+
+/// One change made to what a turn sent, received or ran.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TurnChange {
+    pub by: TurnChangeMaker,
+    pub changed: TurnChangePart,
+    /// The turn graph step that made the change, where a step did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// The round whose provider call was changed, where that is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<usize>,
+    /// The tool call changed, and the tool the model named in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// The parts that differ, as they were and as they were made, with
+    /// registered secret values masked.
+    #[ts(type = "unknown")]
+    pub before: serde_json::Value,
+    #[ts(type = "unknown")]
+    pub after: serde_json::Value,
+}
+
+/// What made a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnChangeMaker {
+    Plugin {
+        name: String,
+    },
+    /// A saved workflow.
+    Workflow {
+        name: String,
+    },
+    /// Whatever serves a location where variants can stand in for one
+    /// another. The audit trail says which did.
+    Location {
+        location: String,
+    },
+}
+
+/// The part of a turn a change was made to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnChangePart {
+    /// The context the turn was assembled from.
+    Context,
+    /// What was asked of the model summarising earlier messages.
+    SummaryRequest,
+    Summary,
+    /// What was sent to the model.
+    Request,
+    /// What the model answered.
+    Reply,
+    ToolCall,
+    ToolResult,
 }
 
 /// One actual stream attempt, including the initial request and any retries.
