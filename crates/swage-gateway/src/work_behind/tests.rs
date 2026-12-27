@@ -143,6 +143,11 @@ impl Installation {
 
     /// The person's schedule, or an agent's, continuing `session_id`.
     async fn schedule(&self, session: SessionPolicy, author: Option<Uuid>) -> Uuid {
+        self.schedule_asked_for(session, author.map(AskedIn::session))
+            .await
+    }
+
+    async fn schedule_asked_for(&self, session: SessionPolicy, author: Option<AskedIn>) -> Uuid {
         crate::schedule::create_schedule_change(
             &self.state,
             CreateScheduleRequest {
@@ -219,6 +224,7 @@ fn agent_in(session_id: Uuid) -> RouteCaller {
         agent_id: "reviewer".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into()
 }
@@ -315,7 +321,7 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
             ..Default::default()
         },
         "schedule",
-        Some(agent),
+        Some(AskedIn::session(agent)),
     )
     .await
     .map_err(GatewayError::from)
@@ -330,10 +336,15 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
     crate::schedule::pause_schedule(state, schedule)
         .await
         .expect("paused");
-    crate::schedule::resume_schedule_change(state, schedule, "schedule", Some(agent))
-        .await
-        .map_err(GatewayError::from)
-        .expect("resumed");
+    crate::schedule::resume_schedule_change(
+        state,
+        schedule,
+        "schedule",
+        Some(AskedIn::session(agent)),
+    )
+    .await
+    .map_err(GatewayError::from)
+    .expect("resumed");
     crate::schedule::trigger_schedule(state, schedule)
         .await
         .expect("fired");
@@ -437,7 +448,9 @@ async fn model_calls_follow_immediate_and_queued_continuations_without_sharing_t
                 .map(|call| call.turn_id)
                 .collect();
             assert_eq!(calls, [Some(turn)], "queued={queued}, parent={parent}");
-            assert!(page.sessions.iter().all(|s| s.id != host));
+            // The host is named as where the call is recorded.
+            assert_eq!(page.sessions[0].id, parent);
+            assert!(page.sessions[1..].iter().any(|session| session.id == host));
         }
     }
 }
@@ -490,7 +503,7 @@ async fn a_queued_firing_and_a_fresh_session_keep_whose_work_they_are() {
             ..Default::default()
         },
         "schedule",
-        Some(agent),
+        Some(AskedIn::session(agent)),
     )
     .await
     .map_err(GatewayError::from)
@@ -837,4 +850,167 @@ async fn a_wake_check_keeps_the_conversation_after_its_dispatcher_is_deleted() {
         crate::model_calls::outside_a_session_for_any(&on.state, purpose, &behind.sessions).await,
         MadeFor::outside_a_session(purpose, Some(parent))
     );
+}
+
+fn asking(session_id: Uuid, asker: Asker) -> AskedIn {
+    AskedIn {
+        session_id,
+        asker: Some(asker),
+    }
+}
+
+/// A conversation another's work opened, in which the person asks for
+/// something of their own while a reply control a third's agent ran is
+/// still going: the work of all three decides what may be done there, and
+/// what the person asked for is charged to that conversation alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charge_follows_the_request_and_permission_the_whole_of_the_work() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let [opener, presser, sender] = [
+        on.conversation().await,
+        on.conversation().await,
+        on.conversation().await,
+    ];
+    let host = {
+        let work = of_session(state, opener).await.unwrap();
+        let session = state
+            .storage
+            .create_session(NewSession {
+                metadata: Some(serde_json::json!({ METADATA_KEY: work })),
+                ..swage_storage::fixtures::new_session(on.topic)
+            })
+            .await
+            .unwrap();
+        session.id
+    };
+    let control = Uuid::new_v4();
+    let pressing = of_session(state, presser).await.unwrap();
+    keep(state, Some(host), REPLY_CONTROL, control, &pressing)
+        .await
+        .unwrap();
+    let the_persons = on.turn_begins(host).await;
+    let whole = of_session(state, host).await.unwrap();
+    for session in [host, opener, presser] {
+        assert!(whole.sessions.contains(&session));
+    }
+
+    let requested = async |asker| {
+        let asked = of_request(state, host, Some(asker)).await.unwrap();
+        assert_eq!(
+            Behind {
+                requested_by: None,
+                ..asked.clone()
+            },
+            whole,
+            "what decides permissions is the same whoever asks"
+        );
+        asked.requested().to_vec()
+    };
+    assert_eq!(requested(Asker::Turn(the_persons)).await, [host]);
+    assert_eq!(
+        requested(Asker::ReplyControl(control)).await,
+        [host, presser]
+    );
+    on.turn_ends(the_persons).await;
+
+    let sent = on.message_begins_turn(sender, host).await;
+    let asked = of_request(state, host, Some(Asker::Turn(sent)))
+        .await
+        .unwrap();
+    assert_eq!(asked.requested(), [host, sender]);
+    for session in [host, opener, presser, sender] {
+        assert!(asked.sessions.contains(&session));
+    }
+
+    // Nothing says which of them an unnamed asker was, so it is all of them.
+    let unnamed = of_request(state, host, None).await.unwrap();
+    assert_eq!(unnamed.requested(), unnamed.sessions);
+
+    // What was asked for is read back with the record of it.
+    let turn = on.turn_begins(sender).await;
+    keep(state, Some(sender), TURN, turn, &asked).await.unwrap();
+    assert_eq!(kept(state, TURN, turn).await.unwrap().unwrap(), asked);
+}
+
+/// The calls a schedule makes in another conversation are listed with those
+/// of the conversation whose request made it, and not with those of one that
+/// only opened that conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedules_calls_elsewhere_are_listed_with_the_work_that_asked_for_them() {
+    let on = Installation::new().await;
+    let state = &on.state;
+    let opener = on.conversation().await;
+    let work = of_session(state, opener).await.unwrap();
+    let opened = state
+        .storage
+        .create_session(NewSession {
+            metadata: Some(serde_json::json!({ METADATA_KEY: work })),
+            ..swage_storage::fixtures::new_session(on.topic)
+        })
+        .await
+        .unwrap()
+        .id;
+    let host = on.conversation().await;
+    let asking_turn = on.turn_begins(opened).await;
+    let schedule = on
+        .schedule_asked_for(
+            SessionPolicy::Continuation { session_id: host },
+            Some(asking(opened, Asker::Turn(asking_turn))),
+        )
+        .await;
+    on.turn_ends(asking_turn).await;
+    crate::schedule::trigger_schedule(state, schedule)
+        .await
+        .unwrap();
+    let turn = on.turns(host).await[0].id;
+    assert!(
+        on.led_to_the_turn_of(opener, host).await,
+        "the opener still restricts what the firing may do"
+    );
+    state
+        .storage
+        .record_model_call(
+            NewAuditEvent {
+                id: turn.to_string(),
+                session_id: Some(host),
+                entity_kind: "completion".into(),
+                entity_id: turn.to_string(),
+                event_kind: "completion".into(),
+                summary: "Reply".into(),
+                metadata: serde_json::json!({}),
+            },
+            swage_storage::NewModelCall {
+                turn_id: Some(turn),
+                ..swage_storage::fixtures::new_model_call("test", "finished")
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    let listed = async |session_id| {
+        crate::model_calls::list(
+            state,
+            swage_protocol::hosting::ModelCallQuery {
+                session_id: Some(session_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+
+    let page = listed(opened).await;
+    assert_eq!(page.calls.len(), 1);
+    assert_eq!(page.calls[0].session_id, Some(host));
+    let owner = page
+        .sessions
+        .iter()
+        .find(|session| session.id == host)
+        .expect("the session the call is recorded under is named");
+    assert_eq!(
+        owner.origin,
+        swage_protocol::client::conversation::SessionOrigin::Direct
+    );
+    assert!(listed(opener).await.calls.is_empty());
 }

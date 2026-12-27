@@ -27,6 +27,7 @@ use swage_tool::context::ToolContext;
 use crate::config_change::AgentCaller;
 use crate::state::AppState;
 use crate::tool::Tool;
+use crate::work_behind::{AskedIn, Asker};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -523,15 +524,16 @@ impl Tool for ScheduleTool {
         let state = gateway_state(SCHEDULE_TOOL, ctx)?;
         let action = required_str(SCHEDULE_TOOL, &params, "action")?;
         let session_id = parse_uuid(SCHEDULE_TOOL, "session", ctx.session_id())?;
+        let asked_in = AskedIn {
+            session_id,
+            asker: Asker::of_tool(ctx),
+        };
         match action {
-            "create" => {
-                self.create(state, &params, ctx.agent_id(), session_id)
-                    .await
-            }
+            "create" => self.create(state, &params, ctx.agent_id(), asked_in).await,
             "list" => self.list(state).await,
-            "update" => self.update(state, &params, session_id).await,
+            "update" => self.update(state, &params, asked_in).await,
             "pause" => self.pause(state, &params, session_id).await,
-            "resume" => self.resume(state, &params, session_id).await,
+            "resume" => self.resume(state, &params, asked_in).await,
             "remove" => self.remove(state, &params, session_id).await,
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
@@ -563,7 +565,7 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         agent_id: &str,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
         let spec = build_spec(params)?;
@@ -571,7 +573,7 @@ impl ScheduleTool {
             state.storage.as_ref(),
             state.topic_store.as_ref(),
             params,
-            session_id,
+            asked_in.session_id,
         )
         .await?;
         let gate = build_gate(params)?;
@@ -593,7 +595,7 @@ impl ScheduleTool {
             request,
             creator,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -633,7 +635,7 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
             SCHEDULE_TOOL,
@@ -673,7 +675,7 @@ impl ScheduleTool {
             schedule_id,
             request,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -726,14 +728,14 @@ impl ScheduleTool {
         &self,
         state: &AppState,
         params: &Value,
-        session_id: Uuid,
+        asked_in: AskedIn,
     ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let schedule = crate::schedule::resume_schedule_change(
             state,
             schedule_id,
             SCHEDULE_TOOL,
-            Some(session_id),
+            Some(asked_in),
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1213,7 +1215,10 @@ impl Tool for WakeMeLaterTool {
             request,
             creator,
             WAKE_TOOL,
-            Some(session_id),
+            Some(AskedIn {
+                session_id,
+                asker: Asker::of_tool(ctx),
+            }),
         )
         .await
         .map_err(|error| map_change_error(WAKE_TOOL, error))?;
@@ -1369,6 +1374,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         }
     }
 

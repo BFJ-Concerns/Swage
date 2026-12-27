@@ -1578,7 +1578,7 @@
           "type": "array"
         },
         "sessions": {
-          "description": "The sessions the calls were made in, the asked-about session first\nand then each session its work set going, whether or not this page\nholds a call of it. Empty for the calls of no session.",
+          "description": "The sessions the calls are recorded under: the asked-about session\nfirst, then each session its work set going, whether or not this page\nholds a call of it, and then any other that a call on this page is\nrecorded under, the asked-about session having shared in causing it.\nEmpty for the calls of no session.",
           "items": {
             "$ref": "#/$defs/ModelCallSession"
           },
@@ -1682,7 +1682,7 @@
       "type": "object"
     },
     "ModelCallSession": {
-      "description": "A session some of the listed calls were made in.",
+      "description": "A session some of the listed calls are recorded under.",
       "properties": {
         "agent_id": {
           "type": "string"
@@ -1846,6 +1846,10 @@
           ],
           "description": "What the call was for; absent where whoever made it did not say, as\nfor a call recorded before purposes were."
         },
+        "sent": {
+          "description": "Whether the call's request may have reached the provider. A call that\nwas never sent has no cost.",
+          "type": "boolean"
+        },
         "session_id": {
           "description": "The session whose work the call was; absent for a call that belongs\nto none.",
           "format": "uuid",
@@ -1867,7 +1871,8 @@
         "id",
         "ended_at",
         "model",
-        "outcome"
+        "outcome",
+        "sent"
       ],
       "type": "object"
     },
@@ -3265,7 +3270,7 @@
     "RunUsage": {
       "properties": {
         "cost_microcents": {
-          "description": "Unknown if any included turn has no recorded cost.",
+          "description": "Absent where any call of the run has no known cost.",
           "format": "int64",
           "type": [
             "integer",
@@ -3276,15 +3281,30 @@
           "type": "string"
         },
         "input_tokens": {
+          "description": "Absent where the provider did not report it.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "kind": {
           "$ref": "#/$defs/RunKind"
         },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "output_tokens": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "session_id": {
           "format": "uuid",
@@ -3296,9 +3316,7 @@
       },
       "required": [
         "kind",
-        "id",
-        "input_tokens",
-        "output_tokens"
+        "id"
       ],
       "type": "object"
     },
@@ -4477,6 +4495,14 @@
             "null"
           ]
         },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "output_tokens": {
           "format": "int64",
           "type": [
@@ -4590,7 +4616,7 @@
     "UsageAggregate": {
       "properties": {
         "cost_microcents": {
-          "description": "Unknown if any included turn has no recorded cost.",
+          "description": "Absent where any part of it has no known cost.",
           "format": "int64",
           "type": [
             "integer",
@@ -4601,14 +4627,45 @@
           "type": "string"
         },
         "input_tokens": {
+          "description": "Absent where a count is missing for any of it, which `known_` then\ngives the rest of.",
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_cost_microcents": {
+          "description": "What is known of the cost, which came to at least this; absent where\nnothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_input_tokens": {
+          "description": "The input that was reported; absent where none was.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "known_output_tokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "output_tokens": {
           "format": "int64",
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "run_count": {
+          "description": "Every run that had a turn, one whose turn has since been deleted\nincluded: nothing is known of what that one used.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -4620,9 +4677,7 @@
       "required": [
         "scope",
         "id",
-        "run_count",
-        "input_tokens",
-        "output_tokens"
+        "run_count"
       ],
       "type": "object"
     },

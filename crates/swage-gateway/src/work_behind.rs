@@ -22,6 +22,10 @@
 //! ([`crate::permission_preset::held_to`]). For the first, work whose beginnings could not be read
 //! when it was recorded is marked so ([`Behind::whole`]), and counts as
 //! anyone's own: nothing shows it is a stranger's.
+//!
+//! What a model call is charged to is narrower: the work whose request led
+//! to it, and not what else was behind or running in the sessions on the way
+//! ([`Behind::requested`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -75,6 +79,32 @@ pub(crate) struct Behind {
     /// those that held that one's own turn. Read through [`Self::held_by`].
     #[serde(default)]
     held_by: Vec<HeldBy>,
+    /// The sessions whose requests led to it, where those are not all of
+    /// `sessions`. Read through [`Self::requested`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_by: Option<Vec<Uuid>>,
+}
+
+/// What in a session asked for something: one of its turns, or a reply
+/// control run there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    Turn(Uuid),
+    ReplyControl(Uuid),
+}
+
+impl Asker {
+    /// What the call of an agent's tool was made in.
+    pub(crate) fn of_tool(context: &dyn swage_tool::context::ToolContext) -> Option<Self> {
+        if let Some(crate::tool_executor::ToolInvocation::ReplyAction(action)) = context
+            .as_any()
+            .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+            .and_then(crate::tool_executor::GatewayToolContext::invocation)
+        {
+            return Some(Self::ReplyControl(action.reference.invocation_id));
+        }
+        context.turn_id().map(Self::Turn)
+    }
 }
 
 impl Behind {
@@ -84,6 +114,7 @@ impl Behind {
         runs: Vec::new(),
         whole: true,
         held_by: Vec::new(),
+        requested_by: None,
     };
 
     /// The work of `session_id` alone, held by that session's preset.
@@ -107,8 +138,21 @@ impl Behind {
         }
     }
 
+    /// The sessions a model call made for this is charged to, nearest first:
+    /// those whose requests led to it. Work recorded before requests were
+    /// told apart is charged to all of its sessions.
+    pub(crate) fn requested(&self) -> &[Uuid] {
+        self.requested_by.as_ref().unwrap_or(&self.sessions)
+    }
+
     /// Take in what else was behind the same thing.
     pub(crate) fn add(&mut self, other: Self) {
+        let mut requested = self.requested().to_vec();
+        for session in other.requested() {
+            if !requested.contains(session) {
+                requested.push(*session);
+            }
+        }
         // Read before the sessions are joined, while each side's nearest
         // session is its own.
         let mut held_by = self.held_by();
@@ -129,6 +173,7 @@ impl Behind {
             }
         }
         self.whole &= other.whole;
+        self.requested_by = (requested != self.sessions).then_some(requested);
     }
 
     /// Whether two things are parts of one piece of work. Work that could
@@ -156,10 +201,46 @@ pub(crate) async fn of_caller(
     state: &AppState,
     caller: &RouteCaller,
 ) -> Result<Behind, GatewayError> {
-    match caller.session_id() {
-        Some(session_id) => of_session(state, session_id).await,
+    match caller.agent() {
+        Some(agent) => of_request(state, agent.session_id, agent.asker()).await,
         None => Ok(Behind::NOTHING),
     }
+}
+
+/// The work `session_id` is doing now ([`of_session`]), asked for by `asker`.
+/// Where what asked is not known, everything behind the session stands for it.
+pub(crate) async fn of_request(
+    state: &AppState,
+    session_id: Uuid,
+    asker: Option<Asker>,
+) -> Result<Behind, GatewayError> {
+    let mut behind = of_session(state, session_id).await?;
+    let Some(asker) = asker else {
+        return Ok(behind);
+    };
+    let mut requested = vec![session_id];
+    let mut led_here = Vec::new();
+    let kept = match asker {
+        Asker::Turn(turn) => kept(state, TURN, turn).await?,
+        Asker::ReplyControl(invocation) => kept(state, REPLY_CONTROL, invocation).await?,
+    };
+    if let Some(kept) = kept {
+        led_here.extend(kept.requested().to_vec());
+    }
+    // A worker's turns keep no work of their own: the run's is theirs.
+    if matches!(asker, Asker::Turn(_))
+        && let Some(session) = state.storage.get_session(session_id).await?
+        && let SessionOrigin::WorkflowWorker { run_id } = session.origin
+    {
+        led_here.extend(of_workers_run(state, run_id).await?.requested().to_vec());
+    }
+    for session in led_here {
+        if !requested.contains(&session) {
+            requested.push(session);
+        }
+    }
+    behind.requested_by = (requested != behind.sessions).then_some(requested);
+    Ok(behind)
 }
 
 /// The work `session_id` is doing now: the session, what started it, and
@@ -450,7 +531,10 @@ pub(crate) async fn of_schedule(
             && sets_going
             && !behind.sessions.contains(&author)
         {
-            behind.add(of_session(state, author).await?);
+            behind.add(Behind {
+                requested_by: Some(vec![author]),
+                ..of_session(state, author).await?
+            });
         }
     }
     if behind.sessions.is_empty() && matches!(schedule.creator, ScheduleCreator::Agent { .. }) {
@@ -516,9 +600,10 @@ impl Dispatch {
     pub(crate) async fn from_session(
         state: &AppState,
         session_id: Uuid,
+        asker: Option<Asker>,
     ) -> Result<Self, GatewayError> {
         Ok(Self {
-            behind: of_session(state, session_id).await?,
+            behind: of_request(state, session_id, asker).await?,
             started_in: session_lineage::StartedIn::beneath(state, session_id).await?,
         })
     }
@@ -584,19 +669,37 @@ fn read(metadata: serde_json::Value) -> Behind {
     })
 }
 
-/// Keep, for an agent calling from `session_id`, its work with a schedule it
+/// The session an agent called from, and what in it made the call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AskedIn {
+    pub session_id: Uuid,
+    pub asker: Option<Asker>,
+}
+
+#[cfg(test)]
+impl AskedIn {
+    /// Called from `session_id`, by nothing in particular.
+    pub(crate) fn session(session_id: Uuid) -> Self {
+        Self {
+            session_id,
+            asker: None,
+        }
+    }
+}
+
+/// Keep, for an agent calling from `asked_in`, its work with a schedule it
 /// is making, changing or setting going again. Before the change, so that no
 /// firing of it finds the record missing. What can be read of who set it
 /// going earlier is kept with it.
 pub(crate) async fn keep_with_schedule(
     state: &AppState,
     schedule_id: Uuid,
-    session_id: Option<Uuid>,
+    asked_in: Option<AskedIn>,
 ) -> Result<(), GatewayError> {
-    let Some(session_id) = session_id else {
+    let Some(AskedIn { session_id, asker }) = asked_in else {
         return Ok(());
     };
-    let mut behind = of_session(state, session_id).await?;
+    let mut behind = of_request(state, session_id, asker).await?;
     if let Some(schedule) = state.storage.get_schedule(schedule_id).await? {
         behind.add(of_schedule(state, &schedule).await?);
     }
@@ -608,7 +711,7 @@ pub(crate) async fn keep_with_schedule(
 #[cfg(test)]
 pub(crate) async fn keep_as_dispatched(state: &AppState, run: &WorkflowRunRecord) {
     if let Some(session_id) = run.dispatching_session_id {
-        Dispatch::from_session(state, session_id)
+        Dispatch::from_session(state, session_id, None)
             .await
             .expect("its work")
             .keep(state, run.id)

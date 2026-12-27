@@ -55,12 +55,13 @@ pub async fn check_provider_model(
     Path(provider_id): Path<String>,
     Json(request): Json<CheckModelRequest>,
 ) -> Result<Json<ModelCheckResponse>, ApiError> {
+    let work = crate::work_behind::of_caller(&state, &caller).await?;
     Ok(Json(
         crate::settings::model_check::check_model(
             &state,
             &provider_id,
             &request.model_id,
-            caller.session_id(),
+            work.requested().to_vec(),
         )
         .await?,
     ))

@@ -378,11 +378,19 @@ pub struct TurnContextResponse {
     /// Whether the turn's commands ran sandboxed, as the turn recorded when
     /// its tools were set up; absent until then.
     pub execution_isolation: Option<super::turn::TurnIsolationView>,
-    /// What the turn cost in microcents, as stored on the turn once it ended;
-    /// absent while running or where no price or usage was known.
+    /// What the turn cost in microcents, its hooks included; absent until
+    /// that has settled, and where any call of it has no known price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number | null")]
     pub cost_microcents: Option<i64>,
+    /// What is known of the settled cost, which came to at least this; absent
+    /// where nothing is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub known_cost_microcents: Option<i64>,
+    /// More may yet be charged to the turn, so its cost is still to come. A
+    /// turn that has ended can still be waiting for the calls of its hooks.
+    pub cost_pending: bool,
 }
 
 /// One actual stream attempt, including the initial request and any retries.

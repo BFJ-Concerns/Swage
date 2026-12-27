@@ -477,6 +477,14 @@ async fn run_admitted(
         }
     }
 
+    match crate::completion_record::turn_cost::settle_after_restart(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Settled what {n} turn(s) from before this start are known to have cost"),
+        Err(e) => {
+            return Err(format!("Turn cost startup recovery failed: {e}"));
+        }
+    }
+
     match crate::shutdown::recover_orphaned_background_runs(&*raw_storage).await {
         Ok(counts) => {
             if counts.schedule_runs_failed > 0 {
@@ -2811,6 +2819,7 @@ mod tests {
             agent_id: "default".into(),
             policy: None,
             turn_id: Some(uuid::Uuid::new_v4()),
+            reply_control: None,
         };
 
         // The store is busy, so the restart waits to read the turn that asked.

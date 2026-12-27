@@ -43,7 +43,7 @@ use crate::channel_gateway::{
 use crate::config_change::{ConfigChange, RouteCaller, config_change_event, write_change};
 use crate::service::ConversationService;
 use crate::state::AppState;
-use crate::work_behind::Behind;
+use crate::work_behind::{AskedIn, Behind};
 use delivery::{SendingRun, Sends};
 pub(crate) use script::RunningScripts;
 use script::ScriptOutcome;
@@ -279,8 +279,9 @@ pub(crate) async fn create_schedule_change(
     request: wire::CreateScheduleRequest,
     creator: ScheduleCreator,
     source: &str,
-    session_id: Option<Uuid>,
+    asked_in: Option<AskedIn>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    let session_id = asked_in.map(|asked_in| asked_in.session_id);
     if let Some(script) = &request.script {
         script::refuse_stored_secret(state, script)?;
     }
@@ -298,7 +299,7 @@ pub(crate) async fn create_schedule_change(
     let schedule_id = intended.id;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("created schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
+    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
     state.storage.create_schedule(intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -407,8 +408,9 @@ pub(crate) async fn update_schedule_change(
     schedule_id: Uuid,
     request: wire::UpdateScheduleRequest,
     source: &str,
-    session_id: Option<Uuid>,
+    asked_in: Option<AskedIn>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    let session_id = asked_in.map(|asked_in| asked_in.session_id);
     validate_schedule_agent_update(request.agent_id.is_some())?;
     if let Some(wire::ScheduleScriptUpdate::Set(script)) = &request.script {
         script::refuse_stored_secret(state, script)?;
@@ -420,7 +422,7 @@ pub(crate) async fn update_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("updated schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
+    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
     let replacing_destinations = update.expected_delivery_routing.is_some();
     match state.storage.update_schedule(schedule_id, update).await {
         Err(StorageError::ConstraintViolation(_)) if replacing_destinations => {
@@ -622,8 +624,9 @@ pub(crate) async fn resume_schedule_change(
     state: &AppState,
     schedule_id: Uuid,
     source: &str,
-    session_id: Option<Uuid>,
+    asked_in: Option<AskedIn>,
 ) -> Result<wire::Schedule, ScheduleChangeError> {
+    let session_id = asked_in.map(|asked_in| asked_in.session_id);
     let intended = resolve_resume_schedule(state, schedule_id).await?;
     validate_schedule_shape(&intended)?;
     validate_resolved_schedule(state, &intended).await?;
@@ -631,7 +634,7 @@ pub(crate) async fn resume_schedule_change(
     let prior = schedule_snapshot(state, schedule_id).await?;
     let continued = continued_session(&intended.session_policy);
     let summary = format!("resumed schedule '{}'", intended.message);
-    crate::work_behind::keep_with_schedule(state, schedule_id, session_id).await?;
+    crate::work_behind::keep_with_schedule(state, schedule_id, asked_in).await?;
     apply_schedule_resume(state, &intended).await?;
     notify_schedules_changed(state);
     let new_state = schedule_snapshot(state, schedule_id)
@@ -1846,7 +1849,7 @@ async fn run_body(
     // Read as it fires and kept with what the firing starts, since the
     // schedule may be gone before that has finished.
     let mut behind = crate::work_behind::of_schedule(state, schedule).await?;
-    let fired_sessions = fired_in.sessions.clone();
+    let fired_sessions = fired_in.requested().to_vec();
     behind.add(fired_in);
     // Stored schedules also need admission before a script can run in their
     // target or a gate observe it. A continuation resolves its agent again after the gate.
@@ -1884,7 +1887,7 @@ async fn run_body(
 
     if let Some(gate) = &schedule.gate {
         let mut gate_sessions = fired_sessions;
-        for session_id in &behind.sessions {
+        for session_id in behind.requested() {
             if !gate_sessions.contains(session_id) {
                 gate_sessions.push(*session_id);
             }

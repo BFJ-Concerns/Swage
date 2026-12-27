@@ -500,6 +500,7 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         }
         .into()
     };
@@ -543,7 +544,7 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             },
             creator,
             "schedule",
-            made_in,
+            made_in.map(crate::work_behind::AskedIn::session),
         )
         .await
         .map_err(GatewayError::from)
@@ -2451,6 +2452,7 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         };
         for caller in [RouteCaller::PERSON, agent.into()] {
             let error = retry(first.id, caller).await.unwrap_err();

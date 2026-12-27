@@ -15895,12 +15895,16 @@
     "TurnContextResponse": {
       "properties": {
         "cost_microcents": {
-          "description": "What the turn cost in microcents, as stored on the turn once it ended;\nabsent while running or where no price or usage was known.",
+          "description": "What the turn cost in microcents, its hooks included; absent until\nthat has settled, and where any call of it has no known price.",
           "format": "int64",
           "type": [
             "integer",
             "null"
           ]
+        },
+        "cost_pending": {
+          "description": "More may yet be charged to the turn, so its cost is still to come. A\nturn that has ended can still be waiting for the calls of its hooks.",
+          "type": "boolean"
         },
         "execution_isolation": {
           "anyOf": [
@@ -15912,6 +15916,14 @@
             }
           ],
           "description": "Whether the turn's commands ran sandboxed, as the turn recorded when\nits tools were set up; absent until then."
+        },
+        "known_cost_microcents": {
+          "description": "What is known of the settled cost, which came to at least this; absent\nwhere nothing is.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "report": {
           "$ref": "#/$defs/AssemblyReport"
@@ -15928,7 +15940,8 @@
       "required": [
         "turn_id",
         "report",
-        "running"
+        "running",
+        "cost_pending"
       ],
       "type": "object"
     },

@@ -871,11 +871,17 @@ impl ThreadStore for SqliteStorage {
                     // copied here, and the history it compacted precedes
                     // the turn's first input, so it is in the prefix.
                     tx.execute(
-                        "UPDATE turns SET (history_compacted, loaded_skills) =
-                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END
+                        "UPDATE turns SET (history_compacted, loaded_skills, known_cost_microcents) =
+                            (SELECT history_compacted, CASE WHEN ?3 THEN loaded_skills END,
+                                    CASE WHEN ?4 THEN known_cost_microcents END
                              FROM turns WHERE id = ?1)
                          WHERE id = ?2",
-                        params![original_turn_id, &child_turn_id, keeps_activity],
+                        params![
+                            original_turn_id,
+                            &child_turn_id,
+                            keeps_activity,
+                            keeps_turn_outcome
+                        ],
                     )?;
 
                     tx.execute(
@@ -1626,7 +1632,10 @@ mod tests {
             .await
             .unwrap();
         storage.update_tokens(turn.id, 9, 3).await.unwrap();
-        storage.update_cost(turn.id, 42).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(42))
+            .await
+            .unwrap();
         storage
             .update_turn_state(turn.id, state.clone())
             .await
@@ -2118,7 +2127,10 @@ mod tests {
 
         storage.update_response(turn.id, "answer").await.unwrap();
         storage.update_tokens(turn.id, 8, 4).await.unwrap();
-        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(50))
+            .await
+            .unwrap();
         storage
             .update_structured_output(turn.id, &serde_json::json!({"answer": true}))
             .await
@@ -2294,7 +2306,10 @@ mod tests {
             .await
             .unwrap();
         storage.update_tokens(turn.id, 8, 4).await.unwrap();
-        storage.update_cost(turn.id, 50).await.unwrap();
+        storage
+            .update_cost(turn.id, crate::model::TurnCost::whole(50))
+            .await
+            .unwrap();
         storage
             .record_turn_failure_message(turn.id, "later failure")
             .await

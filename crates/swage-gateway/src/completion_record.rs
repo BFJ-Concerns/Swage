@@ -12,7 +12,9 @@
 //! ended it, with the request it sent: the one its adapter built, or the
 //! one an adapter that prepares its body as it sends, or a wrapper that
 //! replaced the body, stated. A call whose request never left records
-//! none. Recorded text is masked of every
+//! none. A request the endpoint refused and the adapter corrected and sent
+//! again is two calls, each with its own request, usage and ending.
+//! Recorded text is masked of every
 //! registered secret value before it is written. A completion that does not
 //! stream comes back naming the model that served it, so a caller behind a
 //! chain of several providers can tell which one answered.
@@ -45,6 +47,8 @@
 //! the adapter left it out, and the event says which messages carried it
 //! and why the model serving the request does not take it.
 
+#[cfg(test)]
+mod corrected_request_tests;
 pub(crate) mod turn_cost;
 
 use std::pin::Pin;
@@ -93,6 +97,7 @@ pub struct RefusedReasoning {
 }
 
 /// The messages of one request whose supplied reasoning was left out.
+#[derive(Clone)]
 struct LeftOutReasoning {
     refused: RefusedReasoning,
     messages: Vec<usize>,
@@ -212,6 +217,9 @@ struct CompletionAccount {
     sent_request: Option<Value>,
     /// Whether a stream's request may have left, where its adapter says.
     departure: Option<swage_core::RequestDeparture>,
+    /// The call is known to have sent nothing, or, where it replaces a
+    /// request that was refused, to have sent nothing yet.
+    unsent: bool,
     /// Supplied reasoning the request carried that the model does not take.
     left_out_reasoning: Option<LeftOutReasoning>,
     /// The provider the call went to, where it is a configured one.
@@ -254,11 +262,59 @@ impl CompletionAccount {
             provider_witness: None,
             sent_request: None,
             departure: None,
+            unsent: false,
             left_out_reasoning: None,
             provider_id: None,
             sent_at: Utc::now(),
             opening: None,
         }
+    }
+
+    /// The account of the request that corrects this one, which the endpoint
+    /// refused. It serves the same purpose and shares nothing else: nothing
+    /// of it has left yet.
+    fn replacement(&self) -> Self {
+        Self {
+            charge: None,
+            attribution: self.attribution,
+            made_for: self.made_for.clone(),
+            model: self.requested_model.clone(),
+            streamed: self.streamed,
+            max_tokens: self.max_tokens,
+            started: Instant::now(),
+            content: String::new(),
+            held_text: swage_core::ReportedHeldText::default(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            provider_stop_reason: None,
+            usage: swage_provider::CallUsage::default(),
+            cost: None,
+            error: None,
+            interrupted: false,
+            withdrawn: self.withdrawn.clone(),
+            provider_witness: None,
+            sent_request: None,
+            // A stream is told of its next request before that request is
+            // held; a whole reply hears of it only as it leaves.
+            departure: self.streamed.then(swage_core::RequestDeparture::default),
+            unsent: !self.streamed,
+            left_out_reasoning: self.left_out_reasoning.clone(),
+            provider_id: self.provider_id.clone(),
+            requested_model: self.requested_model.clone(),
+            sent_at: Utc::now(),
+            opening: None,
+        }
+    }
+
+    /// Whether the call's request may have reached its endpoint, and so may
+    /// be charged for.
+    fn may_have_been_sent(&self) -> bool {
+        !self.unsent
+            && self
+                .departure
+                .as_ref()
+                .is_none_or(swage_core::RequestDeparture::may_have_left)
     }
 
     fn is_withdrawn(&self) -> bool {
@@ -383,6 +439,7 @@ impl CompletionAccount {
             StreamChunk::ProviderCallStopped { message, sent } => {
                 if !sent {
                     self.sent_request = None;
+                    self.unsent = true;
                 }
                 if self.is_withdrawn() {
                     self.interrupted = true;
@@ -391,13 +448,19 @@ impl CompletionAccount {
                 }
             }
             StreamChunk::ProviderFailure(error) => self.error = Some(error.to_string()),
-            StreamChunk::Error { message }
-            | StreamChunk::ProviderClientUnavailable { message }
-            | StreamChunk::ProviderRedirected { message } => {
+            StreamChunk::ProviderClientUnavailable { message } => {
+                self.unsent = true;
+                self.error = Some(message.clone());
+            }
+            StreamChunk::Error { message } | StreamChunk::ProviderRedirected { message } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
                 self.error = Some(format!("provider response anomaly: {message}"));
+            }
+            // Its own refusal, ahead of the one the stream ends on.
+            StreamChunk::ProviderRequestRefused { message, .. } => {
+                self.error = Some(message.clone());
             }
             StreamChunk::ToolUse {
                 call_id,
@@ -426,7 +489,10 @@ impl CompletionAccount {
             }
             // The failure that follows it is what the record keeps, and no
             // request was sent.
-            StreamChunk::ProviderRequestNotSent => self.sent_request = None,
+            StreamChunk::ProviderRequestNotSent => {
+                self.sent_request = None;
+                self.unsent = true;
+            }
             StreamChunk::ProviderRequestHeld(departure) => {
                 self.departure = Some(departure.clone());
             }
@@ -447,7 +513,9 @@ impl CompletionAccount {
                     .to_owned();
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
+                self.unsent = false;
             }
+            CallObservation::Refused { message, .. } => self.error = Some(message.clone()),
             CallObservation::ResponseModel(model) => self.model.clone_from(model),
             CallObservation::Usage(usage) => self.usage.report_totals(usage),
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
@@ -500,6 +568,7 @@ impl CompletionAccount {
         prompt_cache: Option<&PromptCacheAccount>,
     ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
+        let sent = self.may_have_been_sent();
         let TokenUsage {
             input_tokens,
             output_tokens,
@@ -534,14 +603,11 @@ impl CompletionAccount {
             cache_verdict: prompt_cache.map(|account| account.judgement.verdict),
             cost_usd: self.cost,
             duration_ms: Some(duration_ms),
+            sent,
         };
         // A stream stopped before its transport was handed the request sent
         // none.
-        let request = self.sent_request.as_ref().filter(|_| {
-            self.departure
-                .as_ref()
-                .is_none_or(swage_core::RequestDeparture::may_have_left)
-        });
+        let request = self.sent_request.as_ref().filter(|_| sent);
         let mut returned = json!({
             "request": request,
             "provider_stop_reason": self.provider_stop_reason,
@@ -570,6 +636,7 @@ impl CompletionAccount {
             "max_tokens": self.max_tokens,
             "finish_reason": self.finish_reason,
             "outcome": outcome,
+            "sent": sent,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": self.cost,
@@ -760,6 +827,29 @@ impl PendingCompletion {
         self.account.as_mut()
     }
 
+    fn observe(&mut self, observation: &CallObservation) {
+        if let Some(account) = self.account() {
+            account.observe_call(observation);
+        }
+        if let CallObservation::Refused {
+            resending: true, ..
+        } = observation
+        {
+            self.go_on_to_replacement();
+        }
+    }
+
+    /// The endpoint refused the request last sent and the call goes on to
+    /// send another in its place: each is a call of its own on the record.
+    fn go_on_to_replacement(&mut self) {
+        let Some(mut next) = self.account.as_ref().map(CompletionAccount::replacement) else {
+            return;
+        };
+        self.finish();
+        next.charge = turn_cost::started(&next);
+        self.account = Some(next);
+    }
+
     fn finish(&mut self) {
         if let Some(account) = self.account.take() {
             turn_cost::ended(&account);
@@ -806,8 +896,14 @@ impl Stream for RecordingStream {
                 }
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
-                    if account.error.is_some() || account.interrupted {
-                        this.pending.finish();
+                    match chunk {
+                        StreamChunk::ProviderRequestRefused {
+                            resending: true, ..
+                        } => this.pending.go_on_to_replacement(),
+                        _ if account.error.is_some() || account.interrupted => {
+                            this.pending.finish();
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -878,19 +974,19 @@ impl LlmProvider for RecordingProvider {
     ) -> Result<CompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
-        let pending = std::sync::Mutex::new(self.pending(
-            CompletionAccount::new(
-                self.inner.as_ref(),
-                request.model.as_deref(),
-                request.max_tokens,
-                false,
-            ),
-            &request.messages,
-        ));
+        let mut account = CompletionAccount::new(
+            self.inner.as_ref(),
+            request.model.as_deref(),
+            request.max_tokens,
+            false,
+        );
+        account.unsent = !self.inner.sends_requests(&request);
+        let pending = std::sync::Mutex::new(self.pending(account, &request.messages));
         let report = |observation| {
-            if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
-                account.observe_call(&observation);
-            }
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(&observation);
             observe(observation);
         };
         let mut result = self
@@ -906,14 +1002,21 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
-                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                    if matches!(
+                        error,
+                        ProviderError::CallStopped { sent: false, .. }
+                            | ProviderError::ClientUnavailable { .. }
+                    ) {
                         account.sent_request = None;
+                        account.unsent = true;
                     }
                     if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
                     {
                         account.interrupted = true;
                     } else {
-                        account.error = Some(error.to_string());
+                        // The request sent last may have been refused for a
+                        // reason of its own, already on its record.
+                        account.error.get_or_insert_with(|| error.to_string());
                     }
                 }
             }
@@ -936,19 +1039,18 @@ impl LlmProvider for RecordingProvider {
     ) -> Result<ToolCompletionResponse, ProviderError> {
         // What the call reports lands in the record as it arrives, so a
         // caller that stops waiting still leaves the record what was sent.
-        let pending = std::sync::Mutex::new(self.pending(
-            CompletionAccount::new(
-                self.inner.as_ref(),
-                request.model.as_deref(),
-                request.max_tokens,
-                false,
-            ),
-            &request.messages,
-        ));
+        let account = CompletionAccount::new(
+            self.inner.as_ref(),
+            request.model.as_deref(),
+            request.max_tokens,
+            false,
+        );
+        let pending = std::sync::Mutex::new(self.pending(account, &request.messages));
         let report = |observation| {
-            if let Some(account) = pending.lock().unwrap_or_else(|e| e.into_inner()).account() {
-                account.observe_call(&observation);
-            }
+            pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(&observation);
             observe(observation);
         };
         let mut result = self
@@ -964,14 +1066,21 @@ impl LlmProvider for RecordingProvider {
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
                 Err(error) => {
-                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                    if matches!(
+                        error,
+                        ProviderError::CallStopped { sent: false, .. }
+                            | ProviderError::ClientUnavailable { .. }
+                    ) {
                         account.sent_request = None;
+                        account.unsent = true;
                     }
                     if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
                     {
                         account.interrupted = true;
                     } else {
-                        account.error = Some(error.to_string());
+                        // The request sent last may have been refused for a
+                        // reason of its own, already on its record.
+                        account.error.get_or_insert_with(|| error.to_string());
                     }
                 }
             }
@@ -1002,6 +1111,7 @@ impl LlmProvider for RecordingProvider {
             account.opening = RequestOpening::of(&built["body"]);
         }
         account.sent_request = (!built["body"].is_null()).then_some(built);
+        account.unsent = !self.inner.sends_requests(&request);
         let pending = self.pending(account, &request.messages);
         Box::pin(RecordingStream {
             checks: self.checks.clone(),
@@ -1287,7 +1397,6 @@ mod tests {
         let provider = recording(&storage);
         let session_id = stored_session(&storage).await;
         let turn = Uuid::new_v4();
-        let _watch = turn_cost::TurnCosts::watch(turn);
         let mut prices = swage_config::PricingConfig::default();
         prices.models.insert(
             "fixture-model".into(),
@@ -1297,6 +1406,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        let _costs = turn_cost::TurnCosts::open(storage.clone(), prices.clone(), turn);
         COMPLETION_ATTRIBUTION
             .scope(
                 CompletionAttribution {
@@ -1318,7 +1428,7 @@ mod tests {
                         provider.stream(request(None))
                     })
                     .await;
-                    assert_eq!(turn_cost::total(turn, &prices, None, || Some(12)), None);
+                    assert_eq!(turn_cost::completed(turn, &prices, None, Some(12)), None);
                     while stream.next().await.is_some() {}
                 },
             )
@@ -1326,16 +1436,16 @@ mod tests {
         // Four 40 + 8 calls. The streamed reply is counted once, whether
         // its price came from attempts or from the completion itself.
         assert_eq!(
-            turn_cost::total(turn, &prices, Some(16), || None),
+            turn_cost::completed(turn, &prices, Some(16), None),
             Some(208)
         );
-        assert_eq!(turn_cost::total(turn, &prices, None, || None), Some(208));
+        assert_eq!(turn_cost::completed(turn, &prices, None, None), Some(208));
         assert_eq!(
-            turn_cost::total(Uuid::new_v4(), &prices, Some(16), || None),
+            turn_cost::completed(Uuid::new_v4(), &prices, Some(16), None),
             Some(16)
         );
         assert_eq!(
-            turn_cost::total(turn, &Default::default(), Some(16), || None),
+            turn_cost::completed(turn, &Default::default(), Some(16), None),
             None
         );
         completions(&storage, 5).await;
