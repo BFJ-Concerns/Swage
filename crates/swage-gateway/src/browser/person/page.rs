@@ -364,15 +364,25 @@ impl PersonPage {
         }
     }
 
-    /// A message can itself be the response to a click or key press.
+    /// A window can answer an input by showing a message or closing
+    /// itself before Chromium acknowledges the command.
     async fn send_input<T>(
         &self,
+        page: &Page,
         command: impl Future<Output = Result<T, CdpError>>,
     ) -> Result<(), PersonPageError> {
-        if self.answer(command).await.is_some() || self.boxes.now().is_some() {
-            Ok(())
-        } else {
-            Err(refused(NOT_ANSWERING))
+        let popup = page.target_id() != self.page.target_id();
+        tokio::select! {
+            answered = self.answer(command) => {
+                if answered.is_some() || self.boxes.now().is_some()
+                    || (popup && self.has_closed(page).await)
+                {
+                    Ok(())
+                } else {
+                    Err(refused(NOT_ANSWERING))
+                }
+            }
+            () = self.closes(page), if popup => Ok(()),
         }
     }
 
@@ -655,7 +665,7 @@ impl PersonPage {
             }
             BrowserPageInput::Back => self.go_back(&page).await?,
             BrowserPageInput::Reload => {
-                self.send_input(page.execute(ReloadParams::default()))
+                self.send_input(&page, page.execute(ReloadParams::default()))
                     .await?;
             }
             BrowserPageInput::ClosePopup => {
@@ -754,7 +764,7 @@ impl PersonPage {
         page: &Page,
         event: DispatchMouseEventParams,
     ) -> Result<(), PersonPageError> {
-        self.send_input(async {
+        self.send_input(page, async {
             let _still = self.drawing.lock().await;
             page.execute(event).await
         })
@@ -773,7 +783,8 @@ impl PersonPage {
         } else {
             self.leave_off_typing(page).await;
         }
-        self.send_input(typing::press(page, key, modifiers)).await?;
+        self.send_input(page, typing::press(page, key, modifiers))
+            .await?;
         if name == "Delete" || modifiers.command() {
             self.now().typed.may_have_changed();
         }
@@ -986,7 +997,7 @@ impl PersonPage {
             Next::Key(key) => key,
         };
         let key = typing::key(key).expect("the keyboard has its named keys");
-        self.send_input(typing::press(page, key, Modifiers::default()))
+        self.send_input(page, typing::press(page, key, Modifiers::default()))
             .await?;
         Ok(())
     }
@@ -1044,8 +1055,11 @@ impl PersonPage {
             // Every page starts empty, which is nowhere to go back to.
             .filter(|entry| entry.url != "about:blank");
         if let Some(before) = before {
-            self.send_input(page.execute(NavigateToHistoryEntryParams::new(before.id)))
-                .await?;
+            self.send_input(
+                page,
+                page.execute(NavigateToHistoryEntryParams::new(before.id)),
+            )
+            .await?;
             self.now().problem = None;
         }
         Ok(())

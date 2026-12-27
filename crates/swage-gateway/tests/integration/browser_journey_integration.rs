@@ -4458,6 +4458,38 @@ async fn an_inline_question_has_a_site_to_hand_over() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_window_answers_the_press_that_closed_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/opens-windows").await;
+    for how in ["list", "keyboard", "custom", "picture"] {
+        let shown = view_until(&pages.router, &page, |v| {
+            part(v, "button", "Open to finish").is_some()
+        })
+        .await;
+        act(&pages.router, &page, press("Open to finish")(&shown)).await;
+        let window = view_until(&pages.router, &page, |v| {
+            part(v, "button", "Finish").is_some()
+        })
+        .await;
+        let inputs = match how {
+            "list" => press("Finish")(&window),
+            "custom" => press("Finish another way")(&window),
+            "keyboard" => json!([{"kind":"key","key":"Tab"},{"kind":"key","key":"Enter"}]),
+            _ => {
+                json!([{"kind":"pointer","phase":"down","x":40,"y":30},{"kind":"pointer","phase":"up","x":40,"y":30}])
+            }
+        };
+        act(&pages.router, &page, inputs).await;
+        view_until(&pages.router, &page, |v| v["popup"] == false).await;
+    }
+    pages.host.shutdown().await;
+}
+
 /// A window can ask something as it loads, which holds up the page that opened
 /// it as well. The agent and the person are each told, and answer it, as they
 /// do for a window that runs apart from the page. That one opens without a
@@ -7041,6 +7073,10 @@ impl SignInSite {
             .route("/asks-inline", get(|| async {
                 Html(r#"<iframe srcdoc="<script>setTimeout(() => prompt('Framed?'), 300)</script>"></iframe>"#)
             }))
+            .route("/close-on-press", get(|| async {
+                Html(r#"<button style="width:150px;height:70px" onclick="window.close()">Finish</button>
+                    <div role="button" onclick="window.close()">Finish another way</div>"#)
+            }))
             .route("/asks-as-it-loads", get(asks_as_it_loads_page))
             .route("/asks-once-loaded", get(asks_once_loaded_page))
             .route("/stuck", get(stuck_page))
@@ -7381,6 +7417,7 @@ async fn opens_windows_page() -> Html<&'static str> {
         <button onclick="open('/asks-as-it-loads', '_blank', 'noopener,width=400,height=300')">Open one that asks at once</button>
         <button onclick="const one = open('', 'two', 'width=400,height=300'); one.alert('Empty?')">Ask in an empty window</button>
         <button onclick="open(window.URL.createObjectURL(new Blob(['&lt;script&gt;alert(&quot;Local?&quot;)&lt;/script&gt;'], {type:'text/html'})), '_blank', 'width=400,height=300')">Ask in a local document</button>
+        <button onclick="open('/close-on-press', '_blank', 'width=400,height=300')">Open to finish</button>
         <button onclick="count.textContent = 'Counted ' + ++counted">Count</button>
         <p id="count"></p>
         <script>let counted = 0;</script>"#,
