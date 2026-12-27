@@ -2560,6 +2560,7 @@ describe("a sent message, until the gateway answers for it", () => {
     store.reconcileWaitingSends("conv-1", null, [], [], new Set(["returned"]));
     expect(store.givenBackIn).toEqual([{ clientId: "returned", conversationId: "conv-1", threadId: null }]);
 
+    const discarded = [...kept.values()];
     store.forgetSends("conv-1");
 
     const stream = store.streamFor("conv-1");
@@ -2574,6 +2575,15 @@ describe("a sent message, until the gateway answers for it", () => {
     }, "conv-1");
     expect(store.givenBackIn).toEqual([]);
     expect(kept.size).toBe(0);
+
+    // A later handover can include these same records alongside one
+    // from another tab. Only the latter still needs rescuing.
+    const inherited = { ...send, client_id: "other", page: "sender", content: "Keep this", state: "written" as const };
+    store.takeUpKeptSends([...discarded, inherited], store.keptSendChanges, "closed");
+    expect(store.adriftSends().map((item) => item.clientId)).toEqual(["other"]);
+    const rescued: string[] = [];
+    store.forgetSends("conv-1", (sends) => () => { rescued.push(...sends.map((item) => item.client_id)); });
+    expect(rescued).toEqual(["other"]);
   });
 
   it("keeps an unacknowledged first message when another turn is replayed so a following refusal is still shown", () => {

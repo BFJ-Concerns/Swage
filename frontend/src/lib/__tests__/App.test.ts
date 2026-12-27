@@ -1865,6 +1865,14 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.has("sent:gone")).toBe(false);
     });
 
+    async function confirmSessionDeletion() {
+      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
+      flushSync(() => button("Delete session…")!.click());
+      // The question waits to learn which schedules run in the session.
+      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
+      flushSync(() => button("Delete session")!.click());
+    }
+
     it("forgets a message that did not go when the person deletes its session", async () => {
       const shelf = await mountWith({
         "sent:written": { ...sent, client_id: "written", conversation_id: "conv-1", content: "Written, and no word since", state: "written" },
@@ -1876,15 +1884,61 @@ describe("ambient channel control path", () => {
       vi.mocked(deleteConversation).mockResolvedValue({
         stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
       });
-      flushSync(() => document.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!.click());
-      flushSync(() => button("Delete session…")!.click());
-      // The question waits to learn which schedules run in the session.
-      await vi.waitFor(() => expect(button("Delete session")!.disabled).toBe(false));
-      flushSync(() => button("Delete session")!.click());
+      await confirmSessionDeletion();
 
       await vi.waitFor(() => expect(shelf.kept.has("sent:written")).toBe(false));
       expect(document.body.textContent).not.toContain("A message you sent in another session was not sent.");
     });
+
+    it.each(["session", "missing session", "topic"])(
+      "can inherit another tab's send after deleting its %s here", async (target) => {
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        const sender = openPage("sender");
+        const read = vi.mocked(getConversation);
+        onTestFinished(() => {
+          sender.close();
+          Reflect.deleteProperty(navigator, "locks");
+          read.mockImplementation(async (id) => detail(id));
+        });
+        const send = {
+          ...sent, conversation_id: "conv-1", client_id: "other", page: "sender", content: "Keep the plan",
+          state: "waiting", attachments: [{ kind: "image_url", url: "data:image/png;base64,YQ==" }],
+        };
+        const shelf = await mountWith({ "sent:other": send });
+        const missing = new ApiError(404, "not_found", "Conversation missing");
+        if (target === "topic") {
+          vi.mocked(deleteTopic).mockResolvedValueOnce({
+            conversations_deleted: 1, conversations_stopped: ["conv-1"], workflow_runs_stopped: [],
+            folders_removed: [], folders_kept: [], schedules_deleted: [],
+          });
+          flushSync(() => document.querySelector<HTMLButtonElement>(`button[title="Open this topic's settings"]`)!.click());
+          await vi.waitFor(() => expect(button("Delete topic…")).toBeDefined());
+          flushSync(() => button("Delete topic…")!.click());
+          flushSync(() => button(`Delete ${topic.name}`)!.click());
+          await vi.waitFor(() => expect(window.location.pathname).toBe("/settings/providers"));
+        } else {
+          if (target === "missing session") vi.mocked(deleteConversation).mockRejectedValueOnce(missing);
+          else vi.mocked(deleteConversation).mockResolvedValueOnce({
+            stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [],
+          });
+          await confirmSessionDeletion();
+          await vi.waitFor(() => expect(window.location.pathname).not.toBe("/conversations/conv-1"));
+        }
+        expect(shelf.kept.get("sent:other")).toEqual(send);
+        read.mockImplementation(async (id) => {
+          if (id === "conv-1") throw missing;
+          return detail(id);
+        });
+        // The sender can flush its write after the other tab deleted the session.
+        shelf.changeElsewhere("sent:other", { ...send, state: "written" });
+        await tick();
+        sender.close();
+        await vi.waitFor(() => expect(shelf.kept.get("draft-text:unstarted")).toBe(send.content));
+        expect(shelf.kept.get("draft-pictures:unstarted")).toEqual([expect.objectContaining({ url: send.attachments[0].url })]);
+        expect(shelf.kept.has("sent:other")).toBe(false);
+        expect(wsClient.send).not.toHaveBeenCalled();
+      },
+    );
 
     it("does not block startup on a slow check for a kept message in another conversation", async () => {
       const slow = Promise.withResolvers<ReturnType<typeof detail>>();

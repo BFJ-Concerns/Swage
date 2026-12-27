@@ -2,7 +2,7 @@
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { keepDrafts } from "../stores/drafts";
+import { forgetDraftsForTest, keepDrafts, prepareRescue } from "../stores/drafts";
 import { createStreamingStore, type KeptSend } from "../stores/streaming";
 import { forgetWhatIsKept, openShelf } from "../kept-in-browser";
 
@@ -50,6 +50,7 @@ describe("what the browser keeps for a person", () => {
   });
 
   afterEach(() => {
+    forgetDraftsForTest();
     vi.unstubAllGlobals();
   });
 
@@ -162,29 +163,72 @@ describe("what the browser keeps for a person", () => {
     expect(await reloaded!.get(key)).toEqual(value);
   });
 
+  async function openPageStore(page: string) {
+    const shelf = (await openShelf("this install"))!;
+    await keepDrafts(shelf);
+    const sendMessage = vi.fn(() => false);
+    const store = createStreamingStore({
+      page,
+      conversationStore: {
+        activeConversation: { id: "conv-1", messages: [] },
+        appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
+      },
+      connectionStore: { sendMessage },
+      keptSends: {
+        put: (send) => shelf.put("sent:" + send.client_id, send),
+        remove: (id) => shelf.remove("sent:" + id),
+      },
+    });
+    return { shelf, store, sendMessage };
+  }
+
+  it.each(["waiting", "written"])(
+    "preserves a %s message in shared storage when a different tab deletes its session", async (state) => {
+      vi.stubGlobal("BroadcastChannel", undefined);
+      const sender = await openPageStore("sender");
+      const attachments = [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }];
+      await sender.store.startTurn("Keep the plan", null, null, null, attachments);
+      const [key] = (await sender.shelf.entries()).keys();
+      const id = key.slice("sent:".length);
+      if (state === "written") sender.store.messagesWritten("conv-1", [id]);
+      await written();
+
+      const deleting = await openPageStore("deleting");
+      const successor = await openPageStore("successor");
+      for (const tab of [deleting, successor]) {
+        const send = await tab.shelf.get(key) as KeptSend;
+        expect(send).toMatchObject({ state, attachments });
+        tab.store.takeUpKeptSends([send], 0, "open");
+        expect(tab.store.streamFor("conv-1").waitingSends).toEqual([]);
+      }
+      deleting.store.forgetSends("conv-1");
+      await written();
+      // Deliver the shared storage state before either page learns of the deletion.
+      for (const tab of [sender, successor]) {
+        await tab.store.syncKeptSendFromStorage(id, () => tab.shelf.get(key));
+      }
+      expect(sender.store.hasKeptSend("conv-1", id)).toBe(true);
+      const rescue = () => successor.store.forgetSends("conv-1", (sends) => prepareRescue("conv-1", sends));
+      await rescue();
+      const inherited = await successor.shelf.get(key) as KeptSend;
+      expect(inherited).toMatchObject({ state, attachments });
+      const readAt = successor.store.keptSendChanges;
+      successor.store.takeUpKeptSends([inherited], readAt, "closed");
+      await rescue();
+      successor.store.takeUpKeptSends([inherited], readAt, "closed");
+      expect(successor.store.hasKeptSend("conv-1", id)).toBe(false);
+      await written();
+      const reloaded = (await openShelf("this install"))!;
+      expect(await reloaded.get(key)).toBeUndefined();
+      expect(await reloaded.get("draft-text:unstarted")).toBe("Keep the plan");
+      expect(await reloaded.get("draft-pictures:unstarted")).toEqual([expect.objectContaining({ url: attachments[0].url })]);
+    },
+  );
+
   it.each(["queued", "queued before acknowledgement", "running", "answered", "missing", "never reconnected"])(
     "checks a saved waiting message after reopening when it was %s", async (outcome) => {
       vi.stubGlobal("BroadcastChannel", undefined);
-      async function open(page: string) {
-        const shelf = (await openShelf("this install"))!;
-        await keepDrafts(shelf);
-        const sendMessage = vi.fn(() => false);
-        const store = createStreamingStore({
-          page,
-          conversationStore: {
-            activeConversation: { id: "conv-1", messages: [] },
-            appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
-          },
-          connectionStore: { sendMessage },
-          keptSends: {
-            put: (send) => shelf.put("sent:" + send.client_id, send),
-            remove: (id) => shelf.remove("sent:" + id),
-          },
-        });
-        return { shelf, store, sendMessage };
-      }
-
-      const first = await open("first");
+      const first = await openPageStore("first");
       const attachments = [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }];
       await first.store.startTurn("Hello", null, null, null, attachments);
       await written();
@@ -211,7 +255,7 @@ describe("what the browser keeps for a person", () => {
         localStorage.removeItem("full");
       }
 
-      const { shelf, store, sendMessage } = await open("next");
+      const { shelf, store, sendMessage } = await openPageStore("next");
       const reopened = await shelf.get(key) as KeptSend;
       expect(reopened).toEqual(saved);
       store.takeUpKeptSends([reopened]);
