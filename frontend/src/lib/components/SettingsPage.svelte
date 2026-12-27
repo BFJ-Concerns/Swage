@@ -408,6 +408,18 @@
       const before = fields[key];
       if (requestKey(value) === requestKey(before)) continue;
       const live = next[key];
+      // Runtime pickers edit membership. Keep additions and removals
+      // made elsewhere when adopting a refresh or a save response.
+      if (Array.isArray(value) && Array.isArray(live) && (before === undefined || Array.isArray(before))
+        && [...value, ...live, ...(before ?? [])].every(item => typeof item === "string")
+        && requestKey(live) !== requestKey(before)) {
+        const original = new Set(before ?? []);
+        const local = new Set(value);
+        const combined = new Set(live.filter(item => !original.has(item) || local.has(item)));
+        for (const item of value) if (!original.has(item)) combined.add(item);
+        next[key] = [...combined];
+        continue;
+      }
       next[key] = key !== "metadata" && table(value) && table(before) && table(live)
         ? adoptFields(value, before, live) : value;
     }

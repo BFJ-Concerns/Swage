@@ -1420,8 +1420,8 @@ async fn refuse_private_endpoints_an_agent_names(
 ///
 /// The caller's edits are laid over as a change naming them is
 /// ([`apply_settings_change`]): a table within a section is merged setting
-/// by setting, an entry `draft` no longer holds is removed, and a list is
-/// taken whole.
+/// by setting, an entry `draft` no longer holds is removed, and a list carries
+/// the choices added and removed.
 fn apply_runtime_edits(
     running: &swage_protocol::client::runtime_settings::RuntimeSettings,
     baseline: &swage_protocol::client::runtime_settings::RuntimeSettingsUpdate,
@@ -1461,7 +1461,7 @@ fn apply_runtime_edits(
             })
             .collect();
         document.insert(section.clone(), Value::Object(held));
-        if let Some(edit) = edits_between(read, &edited) {
+        if let Some(edit) = edits_between(read, &edited, &document[&section]) {
             edits.insert(section, edit);
         }
     }
@@ -1476,25 +1476,26 @@ fn apply_runtime_edits(
 
 /// The merge patch that turns `read` into `edited`, or none where the two
 /// are alike: each field of an object that differs, a `null` for one
-/// `edited` no longer holds, and any other value whole.
-fn edits_between(read: &Value, edited: &Value) -> Option<Value> {
+/// `edited` no longer holds, and list edits applied to the running list.
+fn edits_between(read: &Value, edited: &Value, running: &Value) -> Option<Value> {
     if read == edited {
         return None;
+    }
+    if let (Value::Array(items), Value::Array(held)) = (edited, running) {
+        let original = read.as_array().map(Vec::as_slice).unwrap_or_default();
+        return Some(Value::Array(
+            swage_protocol::client::settings_change::edited_choices(original, items, held),
+        ));
     }
     let (Value::Object(read), Value::Object(edited)) = (read, edited) else {
         return Some(edited.clone());
     };
     let mut patch = serde_json::Map::new();
     for (key, value) in edited {
-        match read.get(key) {
-            Some(was) => {
-                if let Some(edit) = edits_between(was, value) {
-                    patch.insert(key.clone(), edit);
-                }
-            }
-            None => {
-                patch.insert(key.clone(), value.clone());
-            }
+        if let Some(edit) =
+            edits_between(read.get(key).unwrap_or(&Value::Null), value, &running[key])
+        {
+            patch.insert(key.clone(), edit);
         }
     }
     for key in read.keys() {
@@ -5794,6 +5795,7 @@ max_tokens = 256
         // The page edits what it read: one tool setting, and the policy
         // beside the timer the other set.
         let mut edited_tools = read_tools.clone();
+        edited_tools["deny"] = json!(["file_edit"]);
         edited_tools["max_identical_failures"] = serde_json::json!(5);
         edited_tools["bundles"]["mine"] = serde_json::json!(["file_read"]);
         let mut edited_hitl = read_hitl.clone();
@@ -5815,7 +5817,7 @@ max_tokens = 256
             "a bundle the page left alone stays"
         );
         assert_eq!(tools.shell_timeout_secs, 45, "the other's change stays");
-        assert_eq!(tools.permissions.deny, ["shell"]);
+        assert_eq!(tools.permissions.deny, ["shell", "file_edit"]);
         assert_eq!(
             tools.search.as_ref().map(|search| search.base_url.as_str()),
             Some("https://search.example.org")
@@ -5958,17 +5960,54 @@ max_tokens = 256
     }
 
     #[test]
+    fn runtime_lists_keep_other_edits_in_memory_and_on_disk() {
+        let read = json!({"allow":["shell","file_read"],"bundles":{"reading":["shell"]}});
+        let edited =
+            json!({"allow":["file_read","file_edit"],"bundles":{"reading":["shell","file_read"]}});
+        let held =
+            json!({"allow":["shell","url_fetch"],"bundles":{"reading":["shell","url_fetch"]}});
+        let expected = json!({"allow":["url_fetch","file_edit"],"bundles":{"reading":["shell","url_fetch","file_read"]}});
+        assert_eq!(edits_between(&read, &edited, &held), Some(expected.clone()));
+        let mut file: swage_config::PartialConfig =
+            serde_json::from_value(json!({"tools":held})).unwrap();
+        let mut before = swage_config::ResolvedConfig::default().runtime;
+        before.tools.permissions.allow = vec!["shell".into(), "file_read".into()];
+        before
+            .tools
+            .permissions
+            .bundles
+            .insert("reading".into(), vec!["shell".into()]);
+        let mut after = before.clone();
+        after.tools.permissions.allow = vec!["file_read".into(), "file_edit".into()];
+        after
+            .tools
+            .permissions
+            .bundles
+            .get_mut("reading")
+            .unwrap()
+            .push("file_read".into());
+        file.runtime.write_changes(&before, &after);
+        let stored = serde_json::to_value(file).unwrap();
+        assert_eq!(stored["tools"]["allow"], expected["allow"]);
+        assert_eq!(stored["tools"]["bundles"], expected["bundles"]);
+    }
+
+    #[test]
     fn a_page_edit_is_the_difference_from_what_the_page_read() {
         let read =
             json!({"a": 1, "table": {"kept": true, "gone": 2}, "list": [1, 2], "unset": null});
-        assert_eq!(edits_between(&read, &read), None);
+        assert_eq!(edits_between(&read, &read, &read), None);
         let edited = json!({"a": 1, "table": {"kept": true, "new": 3}, "list": [2], "unset": 7});
         assert_eq!(
-            edits_between(&read, &edited),
+            edits_between(&read, &edited, &read),
             Some(json!({"table": {"gone": null, "new": 3}, "list": [2], "unset": 7}))
         );
         assert_eq!(
-            edits_between(&json!({"table": {"kept": true}}), &json!({"table": null})),
+            edits_between(
+                &json!({"table": {"kept": true}}),
+                &json!({"table": null}),
+                &Value::Null
+            ),
             Some(json!({"table": null}))
         );
     }

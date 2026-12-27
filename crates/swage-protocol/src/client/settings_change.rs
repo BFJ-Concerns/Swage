@@ -18,6 +18,25 @@ pub fn name_without_a_setting(change: &Map<String, Value>) -> Option<Vec<String>
     unknown_in_object(&DOCUMENT, &DOCUMENT, change)
 }
 
+/// Carry the additions and removals of a runtime picker onto the list
+/// held now. Keep its order and append new choices in the order picked.
+pub fn edited_choices<T: Clone + PartialEq>(read: &[T], edited: &[T], held: &[T]) -> Vec<T> {
+    if held == read {
+        return edited.to_vec();
+    }
+    let mut result: Vec<_> = held
+        .iter()
+        .filter(|item| !read.contains(item) || edited.contains(item))
+        .cloned()
+        .collect();
+    for item in edited {
+        if !read.contains(item) && !result.contains(item) {
+            result.push(item.clone());
+        }
+    }
+    result
+}
+
 /// Lay `change` over `document`, a Settings document, as a JSON merge patch
 /// (RFC 7396) does, but for a setting that is one of several choices, such
 /// as a compaction threshold in tokens or in messages. A plain merge patch

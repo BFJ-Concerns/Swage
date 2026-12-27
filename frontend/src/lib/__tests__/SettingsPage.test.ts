@@ -2974,6 +2974,44 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveInstallSecuritySettings).not.toHaveBeenCalled();
   });
 
+  it("keeps other clients' list additions and removals before autosave", async () => {
+    const initial = emptySettings();
+    initial.tools.allow = [];
+    initial.tools.bundles = { reading: ["shell"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
+      { value: "shell", description: "Run a command.", group: "Built in" },
+      { value: "file_read", description: "Read a file.", group: "Built in" },
+    ] }] });
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    pick("Add to Tool allow rules", "shell");
+    pick("Add to Tool deny rules", "browser_*");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Accepted image reference schemes", "http");
+    const servers = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Old servers"]')!;
+    servers.value = "local.test";
+    servers.dispatchEvent(new Event("input", { bubbles: true }));
+    const live = emptySettings();
+    live.tools.allow = ["file_read"];
+    live.tools.deny = ["file_edit"];
+    live.tools.bundles = { reading: ["shell", "url_fetch"] };
+    live.attachments.accepted_schemes = ["https"];
+    live.connections.old_servers = ["remote.test"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    await waitForSaveCall();
+    const [sent] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(sent.tools?.allow).toEqual(["file_read", "shell"]);
+    expect(sent.tools?.deny).toEqual(["file_edit", "browser_*"]);
+    expect(sent.tools?.bundles).toEqual({ reading: ["shell", "url_fetch", "file_read"] });
+    expect(sent.attachments?.accepted_schemes).toEqual(["https", "http"]);
+    expect(sent.connections?.old_servers).toEqual(["remote.test", "local.test"]);
+  });
+
   it("builds a tool bundle from a name and the tools picked for it, and offers it to the allow rules", async () => {
     vi.mocked(settingsApi.fetchSettingsChoices).mockResolvedValue({ catalogues: [{ catalogue: "tool", choices: [
       { value: "file_read", description: "Read a text file.", group: "Built in" },

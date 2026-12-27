@@ -50,20 +50,13 @@ pub struct TopicTags {
 }
 
 impl TopicTags {
-    pub fn apply(self, mut held: Vec<String>) -> Vec<String> {
-        let Some(read) = self.baseline else {
-            return self.tags;
-        };
-        if held == read {
-            return self.tags;
-        }
-        held.retain(|tag| !read.contains(tag) || self.tags.contains(tag));
-        for tag in self.tags {
-            if !read.contains(&tag) && !held.contains(&tag) {
-                held.push(tag);
+    pub fn apply(self, held: Vec<String>) -> Vec<String> {
+        match self.baseline {
+            Some(read) => {
+                swage_protocol::client::settings_change::edited_choices(&read, &self.tags, &held)
             }
+            None => self.tags,
         }
-        held
     }
 }
 

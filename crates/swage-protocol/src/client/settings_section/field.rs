@@ -136,6 +136,12 @@ impl<T: Clone + PartialEq> SettingsField for Vec<T> {
     fn resolve(layer: Self, _: Self) -> Self {
         layer
     }
+    fn write_change(file: &mut Option<Self>, before: &Self, after: &Self) {
+        let held = file.as_ref().unwrap_or(before);
+        *file = Some(crate::client::settings_change::edited_choices(
+            before, after, held,
+        ));
+    }
 }
 
 // Each named entry replaces the entry with that name as a unit. An omitted
@@ -174,7 +180,15 @@ macro_rules! named_fields {
                 entries.retain(|name, _| after.contains_key(name) || !before.contains_key(name));
                 for (name, value) in after {
                     if before.get(name) != Some(value) {
-                        entries.insert(name.clone(), value.clone().into_layer());
+                        let mut held = entries.remove(name);
+                        T::write_change(
+                            &mut held,
+                            before.get(name).unwrap_or(&T::default()),
+                            value,
+                        );
+                        if let Some(updated) = held {
+                            entries.insert(name.clone(), updated);
+                        }
                     }
                 }
             }
