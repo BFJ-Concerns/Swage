@@ -353,12 +353,9 @@
     };
     function consider(send: KeptSend, readAt: number): void {
       if (streamingStore.hasKeptSend(send.conversation_id, send.client_id)) return;
-      const status = send.page && succeeded.get(send.page);
-      if (send.page && !status) {
-        follow(send.page);
-        if (send.state === "waiting" || send.state === "written") return;
-      }
-      streamingStore.takeUpKeptSends([send], readAt, status === "silent");
+      if (send.page) follow(send.page);
+      const status = send.page ? succeeded.get(send.page) ?? "open" : undefined;
+      streamingStore.takeUpKeptSends([send], readAt, status);
     }
     const takeUp = async (): Promise<void> => {
       const readAt = streamingStore.keptSendChanges;

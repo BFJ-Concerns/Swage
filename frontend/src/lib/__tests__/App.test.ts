@@ -1512,6 +1512,52 @@ describe("ambient channel control path", () => {
       expect(shelf.kept.get(key)).not.toHaveProperty("page");
     });
 
+    it.each(["written", "waiting"] as const)(
+      "recovers just the queued send after its open sender missed the acknowledgement and saved %s", async (state) => {
+        Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
+        const sender = openPage("sender");
+        const read = vi.mocked(getConversation);
+        onTestFinished(() => {
+          sender.close();
+          Reflect.deleteProperty(navigator, "locks");
+          read.mockImplementation(async (id) => detail(id));
+        });
+        const message = {
+          ...sent, conversation_id: "conv-1", page: "sender", client_id: "seen", content: "The photograph", state,
+          attachments: [{ kind: "image_url" as const, url: "data:image/png;base64,YQ==" }],
+        };
+        const queue = { ...message, id: "queued", thread_id: "root-1", origin: "user" as const, queued_at: sent.timestamp };
+        const idle = { ...detail("conv-1"), view: "sender" };
+        const records = {
+          "sent:seen": message,
+          "sent:other": { ...message, client_id: "other", content: "Still on its way" },
+        };
+        // Exercise both orders of opening the page and the storage notification.
+        read.mockResolvedValue({ ...idle, queued: [queue] });
+        const shelf = await mountWith(state === "written" ? records : {});
+        const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+        setStatus("connected");
+        expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(message.content);
+        expect(button("Send again")).toBeUndefined();
+        setStatus("reconnecting");
+        read.mockResolvedValue(idle);
+        if (state === "waiting") {
+          // The next read will already lack the queued input.
+          for (const [key, value] of Object.entries(records)) shelf.changeElsewhere(key, value);
+        }
+        await vi.waitFor(() => expect(shelf.kept.get("sent:seen")).toHaveProperty("state", "held"));
+        setStatus("connected");
+        await vi.waitFor(() => expect(button("Send again")).toBeDefined());
+        const waiting = document.querySelectorAll('[aria-label="Waiting message"]');
+        expect(waiting).toHaveLength(1);
+        expect(waiting[0].textContent).toContain("a plugin refused it");
+        expect(waiting[0].querySelector("img")?.getAttribute("src")).toBe(message.attachments[0].url);
+        expect(shelf.kept.get("sent:other")).toEqual(records["sent:other"]);
+        expect(document.body.textContent).not.toContain("Still on its way");
+        expect(wsClient.send).not.toHaveBeenCalled();
+      },
+    );
+
     it("recovers a live plugin refusal here while another tab still has the written send", async () => {
       Object.defineProperty(navigator, "locks", { configurable: true, value: lockManager() });
       onTestFinished(() => { Reflect.deleteProperty(navigator, "locks"); });

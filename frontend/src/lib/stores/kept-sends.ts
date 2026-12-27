@@ -104,6 +104,10 @@ export interface KeptSend {
   readonly left_out?: readonly string[];
 }
 
+/** Until a page takes over, only positive gateway evidence can settle
+ *  another page's outstanding socket write. */
+export type SendingPage = "open" | "closed" | "silent";
+
 /** Whether `value`, as read back from the browser, is a kept send. */
 export function isKeptSend(value: unknown): value is KeptSend {
   if (typeof value !== "object" || value === null) return false;
@@ -214,10 +218,10 @@ export interface KeptSendsLedger {
   hasUnanswered(conversationId: string): boolean;
   /** Every conversation currently holding at least one tracked send. */
   conversationIds(): string[];
-  /** Every send that only its conversation's record can settle: one adrift,
-   *  or held by the gateway. */
+  /** Messages to check against the record. Another tab's outstanding
+   *  writes are checked only for evidence that the gateway has them. */
   adrift(conversationId?: string): AdriftSend[];
-  /** Snapshot the adrift sends before a read. Omit the thread to cover
+  /** Snapshot the sends to check before a read. Omit the thread to cover
    *  the whole conversation, or pass null for just the main thread. */
   lookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
   /** Whether the gateway may still be taking `send` in, by a record without it. */
@@ -272,11 +276,12 @@ export interface KeptSendsLedger {
    */
   conversationDeleted(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => () => void): boolean | Promise<boolean>;
   /**
-   * Take up sends kept by this browser that a page now gone left. One that has
+   * Check sends kept by this browser, leaving outstanding writes with
+   * their sending page until takeover. A message that has
    * changed on this page or in another tab since `kept` was read, when this
    * ledger had seen `readAt` changes, is left as that change made it.
    */
-  takeUp(kept: readonly KeptSend[], missingReason: string, readAt?: number, silent?: boolean): WaitingSend[];
+  takeUp(kept: readonly KeptSend[], missingReason: string, readAt?: number, sender?: SendingPage): WaitingSend[];
   /**
    * Synchronise one kept send after another tab changed or removed its
    * browser record. Returns true when this ledger removed `clientId`.
@@ -344,6 +349,10 @@ function shelfSignature(send: KeptSend): string {
 /** `page` names this open page, which owns what is sent from it until it goes. */
 export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptSendsLedger {
   const byConversation = writable<ReadonlyMap<string, readonly TrackedSend[]>>(new Map());
+  // Other tabs may have missed the acknowledgement. Look for their
+  // writes by client id, but keep them out of this page's composer,
+  // connection and recovery offers until the gateway confirms receipt.
+  const elsewhere = new Map<string, KeptSend>();
   // What was last persisted to `storage` by client id, so unchanged records
   // are not rewritten and forgotten records are always removed.
   const persisted = new Map<string, string>();
@@ -362,6 +371,13 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     changes += 1;
     revisions.set(clientId, changes);
     return changes;
+  }
+
+  function takeFromOtherPage(conversationId: string, clientId: string): KeptSend | undefined {
+    const send = elsewhere.get(clientId);
+    if (send?.conversation_id !== conversationId) return;
+    elsewhere.delete(clientId);
+    return send;
   }
 
   /** Make `change` to each of a conversation's sends, and keep what changed. */
@@ -487,7 +503,9 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     adrift(conversationId) {
       const all = get(byConversation);
       const sends = conversationId !== undefined ? all.get(conversationId) ?? [] : [...all.values()].flat();
-      return sends.filter(isAdrift).map((send) => ({
+      const checking = [...elsewhere.values()].filter((send) =>
+        conversationId === undefined || send.conversation_id === conversationId);
+      return [...sends.filter(isAdrift), ...checking].map((send) => ({
         conversationId: send.conversation_id,
         clientId: send.client_id,
         threadId: send.thread_id,
@@ -495,9 +513,8 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     },
 
     lookedFor(conversationId, threadId) {
-      const sends = (get(byConversation).get(conversationId) ?? [])
-        .filter((send) => isAdrift(send) && (threadId === undefined || send.thread_id === threadId));
-      return Object.assign(new Set(sends.map((send) => send.client_id)), { asOf: changes });
+      const sends = this.adrift(conversationId).filter((send) => threadId === undefined || send.threadId === threadId);
+      return Object.assign(new Set(sends.map((send) => send.clientId)), { asOf: changes });
     },
 
     stillComing(send, record) {
@@ -581,6 +598,13 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     heldByGateway(conversationId, held, asOf = Infinity) {
       const turns = new Map(Array.from(held, ({ clientId, turnId }) => [clientId, turnId]));
       if (turns.size === 0) return;
+      for (const [clientId, turnId] of turns) {
+        const other = takeFromOtherPage(conversationId, clientId);
+        if (!other) continue;
+        const send: TrackedSend = { ...other, state: "held", turn_id: turnId };
+        updateConversation(conversationId, (current) => [...current, send]);
+        syncPut(send);
+      }
       changeSends(conversationId, (send) => {
         // One given back is the person's, whatever an older read says.
         if (!turns.has(send.client_id) || send.state === "returned") return send;
@@ -640,6 +664,10 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       const ids = new Set(clientIds);
       if (ids.size === 0) return [];
       const removed: TrackedSend[] = [];
+      for (const id of ids) {
+        const other = takeFromOtherPage(conversationId, id);
+        if (other) removed.push(other);
+      }
       updateConversation(conversationId, (current) => {
         const remaining = current.filter((send) => {
           if (ids.has(send.client_id)) {
@@ -673,6 +701,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
     },
 
     conversationDeleted(conversationId, rescue) {
+      for (const [id, other] of elsewhere) {
+        if (other.conversation_id !== conversationId) continue;
+        elsewhere.delete(id);
+        if (!rescue) syncRemove(id);
+      }
       const standing = this.snapshotFor(conversationId);
       if (!rescue) {
         gone.set(conversationId, null);
@@ -699,7 +732,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       });
     },
 
-    takeUp(kept, missingReason, readAt = 0, silent = false) {
+    takeUp(kept, missingReason, readAt = 0, sender) {
       const waiting: WaitingSend[] = [];
       for (const send of kept) {
         const moved = gone.get(send.conversation_id);
@@ -712,6 +745,11 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if ((revisions.get(send.client_id) ?? 0) > readAt) continue;
         const tracked = get(byConversation).get(send.conversation_id) ?? [];
         if (tracked.some((existing) => existing.client_id === send.client_id)) continue;
+        if (sender === "open" && (send.state === "waiting" || send.state === "written")) {
+          if (!moved) elsewhere.set(send.client_id, send);
+          continue;
+        }
+        elsewhere.delete(send.client_id);
         persisted.set(send.client_id, shelfSignature(send));
         const { state, reason, ...message } = send;
         // The socket can flush before the browser saves that it did. Even
@@ -719,7 +757,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         // Keep any reason for giving it back until the record settles it.
         const taken: TrackedSend = state === "held" ? send : {
           ...message, state: "written", adrift: true,
-          mayHaveArrived: silent && send.page !== undefined && state !== "returned",
+          mayHaveArrived: sender === "silent" && send.page !== undefined && state !== "returned",
           reportedRefused: state === "returned",
           reason: state === "written" ? undefined : reason ?? missingReason,
         };
@@ -740,7 +778,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       }
       if (revisions.get(clientId) !== revision) return false;
       if (value === undefined) {
-        let removed = false;
+        let removed = elsewhere.delete(clientId);
         byConversation.update((all) => {
           for (const [conversationId, sends] of all) {
             if (!sends.some((send) => send.client_id === clientId)) continue;
@@ -756,7 +794,14 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
         if (removed) persisted.delete(clientId);
         return removed;
       }
-      if (isKeptSend(value) && value.state === "returned") {
+      if (!isKeptSend(value) || value.client_id !== clientId) return false;
+      // Another page may have seen the acknowledgement this socket
+      // missed. Keep the message for a fresh check here as well.
+      if (value.state === "held" && this.get(value.conversation_id, clientId)?.state === "written") {
+        persisted.set(clientId, shelfSignature(value));
+        this.heldByGateway(value.conversation_id, [{ clientId }]);
+      }
+      if (value.state === "returned") {
         byConversation.update((all) => {
           const current = all.get(value.conversation_id);
           if (!current) return all;

@@ -33,6 +33,7 @@ import {
   type OnTheWay,
   type RefusedSend,
   type PrepareDraft,
+  type SendingPage,
   type SendSource,
   type SendsLookedFor,
   type TrackedSend,
@@ -361,11 +362,11 @@ export function createStreamingStore(
   /** The messages named were written to the conversation's connection. */
   messagesWritten(conversationId: string, clientIds: readonly string[]): void;
   /**
-   * Take up the sends this browser kept from a page now gone, read when
+   * Check the sends this browser kept from another page, read when
    * `keptSendChanges` was `readAt`. The next read of each thread's record
    * says whether its messages arrived, even those last saved as waiting.
    */
-  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, silent?: boolean): WaitingSend[];
+  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, sender?: SendingPage): WaitingSend[];
   /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
   readonly keptSendChanges: number;
   /** Whether this page has the send `clientId` of `conversationId`. */
@@ -384,7 +385,7 @@ export function createStreamingStore(
    * before being forgotten.
    */
   forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => () => void): boolean | Promise<boolean>;
-  /** Every send that only its conversation's record can settle. */
+  /** All sends to look for, including those still owned by other pages. */
   adriftSends(conversationId?: string): AdriftSend[];
   /** Snapshot the sends to check, across all threads when opening a conversation. */
   sendsLookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
@@ -1555,7 +1556,7 @@ export function createStreamingStore(
           // stands below it as a message to send again or clear.
           if (conversationId) {
             options?.conversationStore?.discardOptimisticRequest?.(request.message.client_id, conversationId);
-            ledger.markUnconfirmed(conversationId, new Set([request.message.client_id]), UNCONFIRMED_SEND);
+            ledger.markUnconfirmed(conversationId, new Set([request.message.client_id]), UNCONFIRMED_SEND, REFUSED_WHILE_HELD);
           }
           finishStream(conversationId, stream);
         } else if (!visibleMessages.some((row) => row.client_id === request.message.client_id)) {
@@ -1579,6 +1580,9 @@ export function createStreamingStore(
         options?.conversationStore?.appendOptimisticUserMessage(request.message, conversationId);
       }
       if (!checkMissing?.size) return false;
+      // Another page's frame can be arriving before the gateway has
+      // queued it. Look again without calling that frame missing here.
+      const arriving = onTheWay?.arriving?.some((id) => checkMissing.has(id) && !recorded.has(id)) ?? false;
       const missing = ledger.snapshotFor(conversationId).filter((send) =>
         send.thread_id === threadId &&
         checkMissing.has(send.client_id) &&
@@ -1589,14 +1593,14 @@ export function createStreamingStore(
       // provisional row to a veto. Its ending and the session update
       // can both pass before this page connects.
       if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) {
-        return missing.length > 0 || messages.some((row) =>
+        return arriving || missing.length > 0 || messages.some((row) =>
           row.turn_id && row.client_id && checkMissing.has(row.client_id) && runningStates.has(row.turn_state ?? ""));
       }
       const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
       ledger.markUnconfirmed(
         conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
       );
-      return lost.length < missing.length;
+      return arriving || lost.length < missing.length;
     },
 
     takeRefusedSend(conversationId, clientId, receive) {
@@ -1616,9 +1620,23 @@ export function createStreamingStore(
       ledger.markWritten(conversationId, clientIds);
     },
 
-    takeUpKeptSends(kept, readAt, silent): WaitingSend[] {
+    takeUpKeptSends(kept, readAt, sender): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
-      return ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, silent);
+      const waiting = ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, sender);
+      // A queue announcement or transcript read can precede the
+      // browser's storage notification. Keep that evidence even if
+      // the next read comes after the plugin has removed the row.
+      const active = options?.conversationStore?.activeConversation;
+      if (sender === "open" && active?.id) {
+        const ids = new Set(kept.filter((send) => send.conversation_id === active.id &&
+          (send.state === "waiting" || send.state === "written")).map((send) => send.client_id));
+        if (ids.size) takeInRecord(
+          active.id,
+          active.messages.filter((row) => row.id && row.client_id && ids.has(row.client_id)),
+          active.queued?.filter((row) => row.client_id && ids.has(row.client_id)),
+        );
+      }
+      return waiting;
     },
 
     get keptSendChanges(): number {
