@@ -2287,6 +2287,12 @@ which topic new codes link chats to, and the chat talks to **Assistant** there.
 To move a chat to another topic, link it again with a new code from that topic.
 It starts a new session there. Swage reads text messages in private chats only.
 
+Each message is answered in the chat it came from. If no answer comes, the chat
+is told so, and why where Swage knows: the agent was stopped, the model refused
+the request or could not be reached, a plugin did not let the message through,
+or Swage was shut down first. An answer the model's length limit cut short is
+sent with a line saying that it is unfinished.
+
 While Swage cannot read the bot's messages, the page gives Telegram's status as
 `degraded` and says why under **Problem**: that Telegram refused the bot's
 token, say, or could not be reached, and at which address. Swage keeps trying,

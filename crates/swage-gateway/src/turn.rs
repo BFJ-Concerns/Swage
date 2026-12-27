@@ -67,7 +67,7 @@ mod opening;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
-pub(crate) use projection::TurnFailureWording;
+pub(crate) use projection::{TurnFailureWording, is_provider_failure};
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;

@@ -816,6 +816,7 @@ async fn run_admitted(
     if let Err(error) = model_listing_handle.await {
         warn!(%error, "background model listing loop did not shut down cleanly");
     }
+    state.drain_sends().await;
     state.model_checks.drained().await;
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;

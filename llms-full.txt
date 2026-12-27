@@ -4313,6 +4313,19 @@ first three. A run that fails after delivery has already been attempted does
 not receive a no-delivery record — `delivery_attempted` on the failure
 controls this (`schedule.rs`).
 
+### What a chat is sent
+
+A message from a channel runs as a turn of its own or, where the session is
+busy, waits in its queue. Either way the chat is sent what that turn came to,
+read from the turn itself (`channel_gateway/reply.rs`, `Reply::of`): its reply,
+or word that no answer came, with the reason where one is known that means
+something outside Swage. The delivery is recorded under that turn. A queued
+message refused on admission is told of under its own turn, while the rest of
+its batch is answered. A turn whose delegated work goes on after a restart
+sends nothing: the turn that takes up the results answers.
+`ChannelInboundResponse.answered` tells the development routes' caller whether
+`response` is the agent's answer.
+
 ## Devices
 
 A device registers once, naming the gateway secret its credential resolves
