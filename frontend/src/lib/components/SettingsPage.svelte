@@ -13,7 +13,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { acceptBundleRenames, rulesUnderDraftNames } from "../bundle-renames";
+  import { acceptBundleRenames, rulesUnderDraftNames, type BundleOrigins } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -72,9 +72,8 @@
   // goes with it as the reading its edits are measured against.
   let settings = $state<SettingsResponse | null>(null);
   let saved = $state<SettingsResponse | null>(null);
-  // A refused rename can outlive the Tools tab. Keep its earlier names
-  // until a save tells us which name the gateway now holds.
-  const bundleNames = new Map<string, string[]>();
+  // A refused rename can outlive the Tools tab.
+  const bundleNames: BundleOrigins = new Map();
   let savedRequest = $state("");
   let isPersisting = $state(false);
   let failedSave = $state<{ draft: string; message: string } | null>(null);
@@ -660,7 +659,6 @@
     // person types, and a record sharing that object would change with it:
     // what was typed while the save was out would then look like what was
     // sent, and the answer would be put over it.
-    const previous = saved;
     const sentNames = new Map(bundleNames);
     const sentCopy = $state.snapshot(settings) as SettingsResponse;
     const sentProviders = sentCopy.providers;
@@ -708,7 +706,7 @@
       keepTypedText(() => {
         draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
-        acceptBundleRenames(bundleNames, sentNames, previous.tools, sentCopy.tools, draft.tools);
+        acceptBundleRenames(bundleNames, sentNames, sentCopy.tools, draft.tools);
         adoptRuntime(draft, sentCopy, answer, sentRuntime);
         draft.restart_required = answer.restart_required;
         draft.listed_model_counts = answer.listed_model_counts;

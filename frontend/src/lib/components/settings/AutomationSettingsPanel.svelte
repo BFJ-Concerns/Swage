@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-  import { renamedRules } from "../../bundle-renames";
+  import { renamedRules, type BundleOrigins } from "../../bundle-renames";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import ToolBundles from "./ToolBundles.svelte";
@@ -19,7 +19,7 @@
   // savedSearch is the web search the gateway holds, apart from the draft.
   // choices is what the installation offers for the settings that name one
   // of its own things, and null until that has been read.
-  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedTools?: SettingsResponse["tools"]; bundleNames?: Map<string, string[]>; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedTools?: SettingsResponse["tools"]; bundleNames?: BundleOrigins; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
   let { refusals = {}, settings = $bindable(), savedTools, bundleNames = new Map(), savedSearch = null, choices = null, choicesCurrent = true, onNavigate }: Props = $props();
   const id = $props.id();
   function changed(): void { settings = { ...settings }; }
@@ -68,21 +68,21 @@
   ]);
 
   function savedName(name: string): string | undefined {
-    const saved = savedTools?.bundles ?? {};
-    if (Object.hasOwn(saved, name)) return name;
-    return bundleNames.get(name)?.findLast(previous => Object.hasOwn(saved, previous));
+    const origin = bundleNames.get(name);
+    if (origin !== undefined) return typeof origin === "string" ? origin : undefined;
+    return Object.hasOwn(savedTools?.bundles ?? {}, name) ? name : undefined;
   }
 
   function changeBundles(bundles: SettingsResponse["tools"]["bundles"], renamed?: { from: string; to: string }): void {
     const removed = Object.keys(settings.tools.bundles).find(name => !Object.hasOwn(bundles, name));
     if (removed) {
       const original = savedName(removed);
-      const history = bundleNames.get(removed) ?? [];
+      const origin = bundleNames.get(removed) ?? original;
       bundleNames.delete(removed);
       const undo = original && original !== removed && (!renamed || renamed.to === original);
       const to = undo ? original : renamed?.to;
       if (to) {
-        if (!undo) bundleNames.set(to, [...history, removed]);
+        if (!undo) bundleNames.set(to, origin ?? Symbol());
         // Removing a draft name undoes its rule moves too. An entry
         // already present at the destination belongs there independently.
         for (const list of ["allow", "deny"] as const) {
@@ -96,6 +96,10 @@
           settings.tools[list] = undo && saved && saved.length === moved.length && saved.every(entry => moved.includes(entry))
             ? [...saved] : moved;
         }
+      }
+    } else {
+      for (const name of Object.keys(bundles)) {
+        if (!Object.hasOwn(settings.tools.bundles, name) && !savedName(name)) bundleNames.set(name, Symbol());
       }
     }
     settings.tools.bundles = bundles;

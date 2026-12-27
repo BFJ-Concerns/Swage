@@ -3663,6 +3663,73 @@ describe("SettingsPage", () => {
     });
   });
 
+  it.each(["undo", "restore"])("keeps the original bundle on %s when another window takes an intermediate name", async (via) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading"];
+    initial.tools.deny = ["reading"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const save = vi.mocked(settingsApi.saveSettings)
+      .mockRejectedValueOnce(new Error("Nothing was saved."))
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    save.mockClear();
+    renameBundle("looking", "checking");
+    await waitForSaveCall();
+    const live = structuredClone(initial);
+    live.tools.bundles.looking = ["shell"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    if (via === "undo") renameBundle("checking", "reading");
+    else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle checking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tools in looking"]')?.textContent).toContain("shell");
+    save.mockClear();
+    pick("Add to Tool deny rules", "browser_*");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: live.tools.bundles, allow: ["reading"], deny: ["reading", "browser_*"],
+    });
+  });
+
+  it("follows a new bundle through two renames while its first save is outstanding", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("reading");
+    pick("Add to Tools in reading", "file_read");
+    pick("Add to Tool deny rules", "reading");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    renameBundle("looking", "checking");
+    const live = structuredClone(initial);
+    live.tools.bundles = { reading: ["file_read"] };
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["checking"]);
+    renameBundle("checking", "reading");
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(document.querySelector('[aria-label="Tool deny rules"]')?.textContent).toContain("reading");
+  });
+
   it("keeps separate rule edits when a save answer removes one of two overlapping names", async () => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
