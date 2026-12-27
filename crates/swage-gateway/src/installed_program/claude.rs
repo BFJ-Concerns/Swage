@@ -203,19 +203,43 @@ fn find_secrets(name: &str, value: &str, secrets: &mut Vec<String>) {
     {
         // A key is given as the name alone where there is no password.
         let signed_in_as = address.password().unwrap_or(address.username());
-        secrets.push(signed_in_as.to_owned());
-        secrets.push(
-            percent_encoding::percent_decode_str(signed_in_as)
-                .decode_utf8_lossy()
-                .into_owned(),
-        );
+        secrets.extend(as_written_and_meant(signed_in_as));
         for (name, value) in address.query_pairs() {
             find_secrets(&name, &value, secrets);
         }
         for part in address.path_segments().into_iter().flatten() {
             secrets.extend(keys_among(part));
         }
-    } else if names_a_secret(name) {
+    } else {
+        if let Some(password) = password_in(value) {
+            secrets.extend(as_written_and_meant(password));
+        }
+        find_secrets_in_text(name, value, secrets);
+    }
+}
+
+/// `part` of an address as it is written there, and as it is meant.
+fn as_written_and_meant(part: &str) -> [String; 2] {
+    let meant = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+    [part.to_owned(), meant.into_owned()]
+}
+
+/// The password in `address`, where it is one that is not written in full: it
+/// can lack its scheme, or have a character in its password that ends the
+/// host.
+fn password_in(address: &str) -> Option<&str> {
+    let address = address
+        .split_once("://")
+        .map_or(address, |(_, address)| address);
+    let (signed_in_as, host) = address.rsplit_once('@')?;
+    let (_, password) = signed_in_as.split_once(':')?;
+    (!host.is_empty() && !address.contains(char::is_whitespace)).then_some(password)
+}
+
+/// [`find_secrets`], in a `value` that is not made of named parts and is no
+/// whole address.
+fn find_secrets_in_text(name: &str, value: &str, secrets: &mut Vec<String>) {
+    if names_a_secret(name) && !is_a_place(value) {
         secrets.push(value.to_owned());
         if name.to_ascii_uppercase().ends_with("COOKIE") {
             let cookies = value.split(';').filter_map(|cookie| cookie.split_once('='));
@@ -251,15 +275,42 @@ fn keys_among(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_owned)
 }
 
-/// Whether `word` holds a long run of letters and digits together, as keys do
-/// and the names of models, regions and hosts do not.
-fn looks_like_a_key(word: &str) -> bool {
-    word.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| {
-        run.len() >= LONG_RUN
-            && run.contains(|c: char| c.is_ascii_digit())
-            && run.contains(|c: char| c.is_ascii_alphabetic())
-    })
+/// Whether `value`, which goes by the name of a secret, says instead where one
+/// is kept. A key can begin as a path does, but has no such ending as the name
+/// of a file.
+fn is_a_place(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    let begins_as_one = ["/", "~/", "./", "../"]
+        .iter()
+        .any(|begins| value.starts_with(begins));
+    begins_as_one
+        && !value.contains(char::is_whitespace)
+        && (path.extension().is_some() || path.exists())
 }
+
+/// Whether `word` holds a long run of letters and digits together, as keys do
+/// and the names of models, regions and hosts do not, or is made of short
+/// groups of them, as a UUID is.
+fn looks_like_a_key(word: &str) -> bool {
+    let has_a_digit = |run: &str| run.contains(|c: char| c.is_ascii_digit());
+    let has_a_letter = |run: &str| run.contains(|c: char| c.is_ascii_alphabetic());
+    let long_run = word
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|run| run.len() >= LONG_RUN && has_a_digit(run) && has_a_letter(run));
+    let groups: Vec<_> = word.split(['-', '_']).collect();
+    let of_groups = groups.len() >= 3
+        && groups.iter().all(|group| {
+            group.len() >= SHORTEST_GROUP && group.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        && groups.iter().map(|group| group.len()).sum::<usize>() >= LONG_RUN
+        && has_a_letter(word)
+        // A name that ends in a date has digits in one group alone.
+        && groups.iter().filter(|group| has_a_digit(group)).count() * 2 >= groups.len();
+    long_run || of_groups
+}
+
+/// The fewest characters of each group in a key that is made of them.
+const SHORTEST_GROUP: usize = 4;
 
 /// The fewest characters of a run that no ordinary word or name has.
 const LONG_RUN: usize = 16;
@@ -279,15 +330,25 @@ fn is_told_from_words(secret: &str) -> bool {
     length >= SHORTEST_KEY || (mixed && length >= SHORTEST_MIXED_KEY)
 }
 
-/// Whether what goes by `name` is a secret, by the words of the name.
+/// Whether what goes by `name` is a secret, by the words of the name. One that
+/// ends in what else it is, such as how long a key lasts or the file it is in,
+/// is not.
 fn names_a_secret(name: &str) -> bool {
     let name = name.trim().to_ascii_uppercase();
-    !name.ends_with("_MS")
+    let is_of_a_secret = name
+        .rsplit(['_', '-'])
+        .next()
+        .is_some_and(|last| matches!(last, "MS" | "FILE" | "PATH" | "DIR"));
+    !is_of_a_secret
+        && name != KEY_FILE_VARIABLE
         && name.split(['_', '-']).any(|part| {
             matches!(part, "PASS" | "AUTH" | "AUTHORIZATION")
                 || SECRET_ENDINGS.iter().any(|ending| part.ends_with(ending))
         })
 }
+
+/// Names the file the program's client key is in, for all it says.
+const KEY_FILE_VARIABLE: &str = "CLAUDE_CODE_CLIENT_KEY";
 
 /// How a word that names a secret ends, `apiKey` and `authtoken` included.
 const SECRET_ENDINGS: &[&str] = &[
@@ -766,6 +827,28 @@ mod tests {
                 "X-Caller: 9f8Kq27XwZ41mN0pLr",
                 "9f8Kq27XwZ41mN0pLr",
             ),
+            // Made of short groups.
+            (
+                "GATEWAY_LOGIN",
+                "3f2b8c1d-9a4e-4c7b-8d2f-1e6a9b0c5d7e",
+                "3f2b8c1d-9a4e-4c7b-8d2f-1e6a9b0c5d7e",
+            ),
+            (
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "X-Caller: QX7F-29KD-81MZ-W4TB",
+                "QX7F-29KD-81MZ-W4TB",
+            ),
+            // An address is often given without its scheme, and a password
+            // in one with what should have been written otherwise.
+            ("HTTPS_PROXY", "me:p%40ss7@proxy.example:8080", "p%40ss7"),
+            ("HTTPS_PROXY", "me:p%40ss7@proxy.example:8080", "p@ss7"),
+            ("HTTPS_PROXY", "http://me:pa/ss7@proxy.example", "pa/ss7"),
+            // Not a path, though it begins as one.
+            (
+                "ANTHROPIC_AUTH_TOKEN",
+                "/9f8Kq27XwZ41mN0pLr+a/b=",
+                "/9f8Kq27XwZ41mN0pLr+a/b=",
+            ),
         ] {
             let found = in_variable(name, value);
             assert!(
@@ -790,6 +873,16 @@ mod tests {
             ("SONNET", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
             ("AWS_REGION", "ap-southeast-2"),
             ("NODE_EXTRA_CA_CERTS", "/etc/ssl/0123456789abcdef0123.pem"),
+            // Where a key is, which an error that names it is of use for.
+            ("CLAUDE_CODE_CLIENT_KEY", "/home/me/keys/client.pem"),
+            (
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "/var/run/secrets/eks.amazonaws.com/token",
+            ),
+            ("GATEWAY_KEY_PATH", "keys/gateway"),
+            ("HTTPS_PROXY", "proxy.example:8080"),
+            ("GATEWAY_CONTACT", "someone@gateway.example"),
+            ("BUILD", "claude-sonnet-build-20250929"),
             (
                 "ANTHROPIC_CUSTOM_HEADERS",
                 "X-Team: builders\nCookie: theme=dark",
