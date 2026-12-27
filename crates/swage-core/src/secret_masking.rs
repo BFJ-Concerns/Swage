@@ -507,7 +507,7 @@ impl Iterator for DocumentSpans<'_> {
                     self.secrets,
                     self.may_embed_in_string,
                 );
-                if self.secrets.contains(&parsed.value) {
+                if matches_document(&parsed.value, self.secrets) {
                     self.cursor = if has_nested { start + 1 } else { end };
                     return Some(source);
                 }
@@ -686,7 +686,7 @@ fn has_nested_document_match(
         secrets: &[serde_json::Value],
         may_embed_in_string: bool,
     ) -> bool {
-        if (node.is_object() || node.is_array()) && secrets.contains(node) {
+        if matches_document(node, secrets) {
             return true;
         }
         match node {
@@ -913,6 +913,11 @@ fn encoded_secret(text: &str, matcher: &Matcher, depth: usize) -> RecordMask {
     result
 }
 
+fn matches_document(value: &serde_json::Value, secrets: &[serde_json::Value]) -> bool {
+    (value.is_object() || value.is_array())
+        && secrets.iter().any(|secret| equivalent(value, secret))
+}
+
 /// A structured secret may arrive with just its keys or strings encoded.
 /// Compare leaves so that URL escapes for quotes stay inside their field.
 fn equivalent(value: &serde_json::Value, secret: &serde_json::Value) -> bool {
@@ -1054,7 +1059,7 @@ fn mask_answer_part(
     matcher: &Matcher,
     keys: &HashSet<String>,
 ) -> bool {
-    if matcher.matches_document(value) {
+    if matches_document(value, &matcher.documents) {
         *value = serde_json::Value::String(REDACTED_SECRET.into());
         return true;
     }
@@ -1114,16 +1119,8 @@ impl Matcher<'_> {
                 .any(|part| self.any_match(part, |_| true))
     }
 
-    fn matches_document(&self, value: &serde_json::Value) -> bool {
-        (value.is_object() || value.is_array())
-            && self
-                .documents
-                .iter()
-                .any(|secret| equivalent(value, secret))
-    }
-
     fn document(&self, value: &mut serde_json::Value) -> RecordMask {
-        if self.matches_document(value) {
+        if matches_document(value, &self.documents) {
             *value = serde_json::Value::String(REDACTED_SECRET.to_owned());
             return RecordMask::Secret;
         }

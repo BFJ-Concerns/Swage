@@ -375,3 +375,21 @@ fn overlapping_matches_stay_together_across_stream_boundaries() {
         }
     }
 }
+
+#[test]
+fn encoded_document_fields_stay_inside_their_json_strings_in_prose() {
+    for (secret, spelling) in [
+        (r#"{"key":"blue\npears"}"#, r#"{"key":"blue%0Apears"}"#),
+        (r#"{"key":"a\"b"}"#, r#"{"key":"a%22b"}"#),
+        (r#"{"a\"b":"c\\d"}"#, r#"{"a%22b":"c%5Cd"}"#),
+        (r#"["blue\tpears"]"#, r#"["blue%2509pears"]"#),
+        (r#"{"key":"a\"b"}"#, r#"{"key":"a\u002522b"}"#),
+    ] {
+        for input in [
+            format!("result={spelling} done"),
+            format!(r#"note=[{{"inside":{spelling}}}] done"#),
+        ] {
+            check_all_pieces(secret, &input);
+        }
+    }
+}
