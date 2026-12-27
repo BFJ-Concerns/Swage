@@ -7,16 +7,26 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      sockets they may connect to, which granted tools wait for the person's approval, the \
      preset new sessions start under, and, for the installation, what is asked of a client on another machine. Each scope \
      holds only the settings it was given: a topic that sets nothing follows the \
-     installation, and the installation follows the shipped defaults. `read` returns, for \
-     one scope: as `effective`, every setting as it stands there once the scopes beneath \
-     have decided what the scope leaves unset; as `overrides`, the scope's own settings; \
-     as `relaxed`, each check standing below its shipped default with the scope that \
-     relaxed it; and as `available_tools`, the tool names an approval list accepts. `save` \
-     changes the settings it is given for one scope: a setting left out keeps its value, \
-     and a setting given as null is cleared, so that the scope beneath decides it \
-     again. A list given is the scope's whole list: it replaces the stored one, and a \
-     topic's stands in place of the installation's. So to add or remove an entry, read the \
-     scope first and save the list `effective` gives with that one change.\n\n\
+     installation, and the installation follows the shipped defaults. Before saving, \
+     `read` the installation or topic you intend to change. Both actions return the \
+     scope's current settings in `effective`, its own saved settings in `overrides`, \
+     each check below its shipped default and the scope that relaxed it in `relaxed`, \
+     and tool and bundle names for approval rules in `available_tools`.\n\n\
+     In `save`, omit unchanged settings. To clear an override and inherit again, \
+     send `null` for that setting. A topic's own list takes the place of the \
+     installation's list.\n\n\
+     For each list you edit or reset (`local_sockets`, `egress_hosts`, `require_approval`), \
+     copy the original array unchanged into `list_baseline` under its field name. \
+     Use that field from `overrides`, even when it is `[]`. If the field is absent, \
+     use it from `effective`. At the top level, send the same field with the full \
+     edited array or `null` to reset it. Preserve each approval rule's `timeout` and \
+     `timeout_policy` unless asked to change them.\n\n\
+     Swage applies only the differences to each list, so `[]` removes the entries \
+     you read. The installation's saved and running lists can differ until restart. \
+     If a list conflict stops the save, nothing in that call was saved. Read the \
+     same scope again. If the edit or reset would undo someone else's change, ask \
+     the person which to keep. Otherwise, rebuild the edit from the fresh reading \
+     and use its original arrays as the new baseline.\n\n\
      `effective` describes the scope and no one session: the checks its sessions run \
      under, and as `permission_preset` the preset a new session starts under. A session \
      whose preset has since been switched asks and is confined as its own preset says. \
@@ -36,7 +46,7 @@ pub(super) const DESCRIPTION: &str = "Read or change the security settings of th
      person's to change, and no tool changes it. When they ask for that, tell them to choose it \
      from the Permissions menu in that conversation. Which tools an agent may call is not a check and is not \
      set here: grants are narrowed per agent with `agent_definition`.\n\n\
-     An installation or topic `save` is made as given, with no confirmation from the person. It applies to turns \
+     Once admitted, a `save` needs no further confirmation. A change applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \
      with the scope's settings before and after, and Settings shows the new state.";
@@ -55,6 +65,21 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
 }];
 
 pub(super) fn parameters() -> Value {
+    let approval_entry = json!({
+        "oneOf": [
+            { "type": "string" },
+            {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string" },
+                    "timeout": { "type": ["integer", "null"], "minimum": 0 },
+                    "timeout_policy": { "type": ["string", "null"], "enum": ["reject", "interrupt", null] }
+                },
+                "required": ["tool"],
+                "additionalProperties": false
+            }
+        ]
+    });
     json!({
         "type": "object",
         "properties": {
@@ -84,22 +109,18 @@ pub(super) fn parameters() -> Value {
             },
             "require_approval": {
                 "type": ["array", "null"],
-                "items": {
-                    "oneOf": [
-                        { "type": "string" },
-                        {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string" },
-                                "timeout": { "type": ["integer", "null"], "minimum": 0 },
-                                "timeout_policy": { "type": ["string", "null"], "enum": ["reject", "interrupt", null] }
-                            },
-                            "required": ["tool"],
-                            "additionalProperties": false
-                        }
-                    ]
+                "items": approval_entry,
+                "description": "For save, the granted tools that wait for the person's approval before each call in attended sessions. Use a tool or bundle name from `available_tools`, or an object with `tool` and optional `timeout` (seconds) and `timeout_policy` (`reject` or `interrupt`). Listing a tool does not grant it."
+            },
+            "list_baseline": {
+                "type": "object",
+                "description": "For save, the original arrays from the same scope's read, one for each list you edit or reset. Include empty arrays.",
+                "properties": {
+                    "local_sockets": { "type": "array", "items": { "type": "string" } },
+                    "egress_hosts": { "type": "array", "items": { "type": "string" } },
+                    "require_approval": { "type": "array", "items": approval_entry }
                 },
-                "description": "For save: the granted tools that wait for the person's approval before each call in the scope's attended sessions. Each entry is a tool name or bundle name from the names read returns, or an entry object exactly as read returned it. The list replaces the scope's stored one, so include every entry that should remain; an empty list asks about no tool. Listing a tool does not grant it."
+                "additionalProperties": false
             },
             "access_gate": {
                 "type": ["string", "null"],
@@ -114,7 +135,7 @@ pub(super) fn parameters() -> Value {
             "local_sockets": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
-                "description": "For save: every local (Unix) socket a sandboxed command may connect to beyond those it can always reach, such as the ones it makes itself and the ones in its workspace. Each entry is the path of a socket, or of a folder to allow every socket in it, either absolute or starting with `~/`. What listens on a socket runs outside the sandbox and can act as the person, and Docker's gives a command control of the whole machine, so name the one socket that is needed in preference to its folder. An empty list allows none beyond those."
+                "description": "For save: every local (Unix) socket a sandboxed command may connect to beyond those it can always reach, such as the ones it makes itself and the ones in its workspace. Each entry is the path of a socket, or of a folder to allow every socket in it, either absolute or starting with `~/`. What listens on a socket runs outside the sandbox and can act as the person, and Docker's gives a command control of the whole machine, so name the one socket that is needed in preference to its folder."
             },
             "egress_hosts": {
                 "type": ["array", "null"],
