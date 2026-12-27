@@ -66,6 +66,8 @@ struct Routes {
     workers: HashMap<String, String>,
     /// The threads started over this connection.
     started: HashSet<String>,
+    /// The turns the server has said began, or ended.
+    announced: HashSet<String>,
     /// The sign-ins begun over this connection and not finished, with when
     /// each began. Only the server that began one can finish it.
     sign_ins: HashMap<String, Instant>,
@@ -124,6 +126,11 @@ impl Routes {
         if let ThreadEvent::Notification(notification) = &event {
             let params = &notification.params;
             let method = notification.method.as_str();
+            if let "turn/started" | "turn/completed" = method
+                && let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str)
+            {
+                self.announced.insert(turn.to_owned());
+            }
             match method {
                 "turn/started" => self.note_turn(params),
                 "account/login/completed" => match params["loginId"].as_str() {
@@ -304,6 +311,12 @@ impl AppServerClient {
     /// server that is still running.
     pub fn has_started(&self, thread_id: &str) -> bool {
         lock(&self.routes).started.contains(thread_id)
+    }
+
+    /// Whether the server has said that the turn `turn_id` began. It answers
+    /// a request for one before it has, and cannot stop it until then.
+    pub fn has_announced(&self, turn_id: &str) -> bool {
+        lock(&self.routes).announced.contains(turn_id)
     }
 
     pub async fn closed(&self) {

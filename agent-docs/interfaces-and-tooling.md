@@ -1513,9 +1513,15 @@ to fifteen minutes, since only the process that began one can finish it.
   second again once that turn is over, since an interrupted turn leaves its
   commands running. This goes on until every thread known has been asked,
   those of agents that start, or start and end, meanwhile included. A Stop
-  sends them before anything is recorded. A refused request
-  is sent again. What Codex still did not stop is recorded as
-  `installed_program_not_stopped`, with its `turns`, `commands_on_threads` and
+  sends them before anything is recorded. A refused request is sent again, up to
+  four times. Codex names a turn in its answer to `turn/start` a moment before
+  it begins it, and until it has said `turn/started` it refuses
+  `turn/interrupt` as it does for a turn that is over ("no active turn"). That
+  refusal is taken for the end of the turn only once `turn/started` has been
+  read; before, the interrupt is sent again until Codex takes it, for as long as
+  one request may take.
+- What Codex still did not stop is recorded as `installed_program_not_stopped`,
+  with its `turns`, `commands_on_threads` and
   `may_have_started_a_turn`. A command cut off is recorded as cancelled only
   where Codex has said that nothing of its thread goes on. Otherwise, a gateway
   that is shutting down included, it is recorded as Codex told its end, or with
@@ -1523,7 +1529,8 @@ to fifteen minutes, since only the process that began one can finish it.
 - A `turn/start` that Codex does not answer in time fails the turn and is not
   sent again, since Codex may be at work on it. If the answer comes within ten
   minutes of the turn's end, the turn it names is stopped with the agents it
-  started, and what they did joins the record.
+  started, and what they did joins the record. So is a turn that Codex named
+  and had not begun when the Stop was given up.
 - A Stop is heard while Codex is being started, and until the turn is recorded
   as completed: one accepted while the end of a reply waits on Codex ends the
   turn as cancelled, with its reply. The reply is written before the turn

@@ -413,17 +413,22 @@ async fn follow_late_start(
     turns: CodexTurns,
     mut thread: Option<Thread>,
 ) {
-    if tokio::time::timeout(LATE_START, turns.no_start_awaited())
-        .await
-        .is_err()
-    {
-        return;
-    }
     let mut late = Vec::new();
-    let goes_on = stop_all(&turns, thread.as_mut(), &mut late).await;
+    let following = async {
+        loop {
+            turns.no_start_awaited().await;
+            turns.ask_again_of_what_had_not_begun();
+            let goes_on = stop_all(&turns, thread.as_mut(), &mut late).await;
+            if !goes_on.may_have_started {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(LATE_START, following).await;
     if let Some(thread) = &mut thread {
         late.extend(thread.take_cut_off(&turns));
     }
+    let goes_on = turns.goes_on();
     for (kind, item) in late.into_iter().filter_map(super::kept_as) {
         let item = json!({ "program": "Codex", "item": item });
         let recorded = record_audit(

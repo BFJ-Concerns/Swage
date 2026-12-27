@@ -4201,6 +4201,53 @@ async fn a_stop_while_codex_is_being_started_ends_the_turn_at_once() {
     assert_eq!(ran.turn().await.state, TurnState::Cancelled);
 }
 
+/// What Codex answers a request to stop a turn it has not begun yet, or that
+/// is over.
+fn nothing_to_interrupt() -> Value {
+    json!({
+        "receive":{"method":"turn/interrupt"},
+        "send":[{"jsonrpc":"2.0","id":"$request_id","error":{
+            "code":-32600,"message":"no active turn to interrupt"
+        }}]
+    })
+}
+
+/// `step`, with Codex saying `first` before it does what the step has it do.
+fn saying_first(first: impl IntoIterator<Item = Value>, mut step: Value) -> Value {
+    step["send"].as_array_mut().unwrap().splice(0..0, first);
+    step
+}
+
+/// Codex begins a turn a moment after it has named it, and until then says
+/// that there is none to stop. A Stop in that moment is asked for again until
+/// Codex takes it.
+#[tokio::test]
+async fn a_stop_that_reaches_codex_before_its_turn_has_begun_is_asked_again() {
+    let begun =
+        json!({"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"fake-turn"}}});
+    let mut asked = vec![nothing_to_interrupt(); 5];
+    asked.push(saying_first([begun], nothing_to_interrupt()));
+    asked.push(interrupted());
+    asked.extend([
+        commands_stopped("fake-thread"),
+        commands_stopped("fake-thread"),
+    ]);
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(200)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([]),
+            {"anyOrder":asked},
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    assert_eq!(ran.turn().await.state, TurnState::Cancelled);
+    let not_stopped = ran.recorded("installed_program_not_stopped").await;
+    assert!(not_stopped.is_empty(), "{not_stopped:?}");
+}
+
 /// Work cut off with its turn was not done, whatever kind it is: Codex gives
 /// some of it no status to say so.
 #[tokio::test]

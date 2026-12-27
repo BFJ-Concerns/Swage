@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use swage_codex::{AppServerClient, ClientError, ServerEvent};
 use swage_core::secret_masking::RegisteredSecretValues;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// The request that ends every command left running on a thread.
 const STOP_COMMANDS: &str = "thread/backgroundTerminals/clean";
@@ -27,6 +28,11 @@ const STOP_ATTEMPTS: u32 = 4;
 /// How long the first refusal is waited on before asking again. Each later
 /// one is waited on for as long again as the one before it.
 const STOP_WAIT: Duration = Duration::from_millis(100);
+
+/// How long a turn Codex has named and not begun is first waited on before
+/// Codex is asked again to stop it, and the longest that wait grows to.
+const BEGIN_WAIT: Duration = Duration::from_millis(20);
+const LONGEST_BEGIN_WAIT: Duration = Duration::from_millis(250);
 
 /// The Codex turns that have worked for one turn. Each copy is of the same
 /// account.
@@ -68,6 +74,9 @@ struct CodexTurn {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stands {
     Running,
+    /// Codex had named it, and would not stop it for as long as it had not
+    /// said that it began.
+    NotBegun,
     /// Codex was asked to stop it and would not.
     NotStopped,
     Over,
@@ -103,7 +112,8 @@ pub(super) struct GoesOn {
     pub(super) turns: Vec<String>,
     /// The threads whose commands it would not stop.
     pub(super) commands_on: Vec<String>,
-    /// Whether it has yet to say if it started a turn it was asked for.
+    /// Whether it has yet to say that it began a turn it was asked for, or
+    /// that it did not.
     pub(super) may_have_started: bool,
 }
 
@@ -160,6 +170,11 @@ impl Account {
         turns.filter(|turn| turn.thread_id == thread_id).count()
     }
 
+    fn any_not_begun(&self) -> bool {
+        let mut turns = self.turns.values();
+        turns.any(|turn| turn.stands == Stands::NotBegun)
+    }
+
     fn goes_on(&self) -> GoesOn {
         let mut turns: Vec<_> = self
             .turns
@@ -176,7 +191,7 @@ impl Account {
                 .filter(|(_, commands)| **commands == Commands::NotStopped)
                 .map(|(thread_id, _)| thread_id.clone())
                 .collect(),
-            may_have_started: self.starting.is_some(),
+            may_have_started: self.starting.is_some() || self.any_not_begun(),
         }
     }
 }
@@ -318,13 +333,23 @@ impl CodexTurns {
         self.account().goes_on()
     }
 
-    /// Whether Codex has yet to say if it began a turn it was asked for.
+    /// Whether Codex has yet to answer for a turn it was asked for.
     pub(super) fn awaits_a_start(&self) -> bool {
         self.account().starting.is_some()
     }
 
-    /// Resolves once Codex has said whether it began the turn it was asked
-    /// for, however long it takes.
+    /// Have the next stop ask again for what Codex would not stop because it
+    /// had not begun it.
+    pub(super) fn ask_again_of_what_had_not_begun(&self) {
+        for turn in self.account().turns.values_mut() {
+            if turn.stands == Stands::NotBegun {
+                turn.stands = Stands::Running;
+            }
+        }
+    }
+
+    /// Resolves once Codex has answered for the turn it was asked for, however
+    /// long it takes.
     pub(super) async fn no_start_awaited(&self) {
         let starting = self.account().starting.clone();
         if let Some(starting) = starting {
@@ -448,23 +473,40 @@ impl CodexTurns {
         thread_id
     }
 
-    /// Have Codex interrupt one turn, and note whether it did.
+    /// Have Codex interrupt one turn, and note whether it did. Codex names a
+    /// turn a moment before it begins it, and says until then what it says of
+    /// one that is over: that there is none to stop. So it is asked again
+    /// until it has said that the turn began.
     async fn interrupt(&self, client: &AppServerClient, thread_id: &str, turn_id: String) {
         let params = json!({ "threadId": thread_id, "turnId": turn_id });
-        let stopped = match self.ask_to_stop(client, "turn/interrupt", params).await {
-            Ok(()) | Err(ClientError::Closed) => true,
-            Err(ClientError::Rpc { message, .. }) => is_over(&message),
-            Err(_) => false,
+        let limit = Instant::now() + client.time_limit();
+        let mut wait = BEGIN_WAIT;
+        let stands = loop {
+            // Looked at before asking: it may begin while Codex answers.
+            let had_begun = client.has_announced(&turn_id);
+            match self
+                .ask_to_stop(client, "turn/interrupt", params.clone())
+                .await
+            {
+                Ok(()) | Err(ClientError::Closed) => break Stands::Over,
+                Err(ClientError::Rpc { message, .. }) if is_over(&message) => {
+                    if had_begun {
+                        break Stands::Over;
+                    }
+                    if Instant::now() >= limit {
+                        break Stands::NotBegun;
+                    }
+                }
+                Err(_) => break Stands::NotStopped,
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(LONGEST_BEGIN_WAIT);
         };
         // It may have ended by itself meanwhile.
         if let Some(turn) = self.account().turns.get_mut(&turn_id)
             && turn.stands == Stands::Running
         {
-            turn.stands = if stopped {
-                Stands::Over
-            } else {
-                Stands::NotStopped
-            };
+            turn.stands = stands;
         }
     }
 
@@ -703,6 +745,92 @@ mod tests {
         rest.abort();
         assert!(!turns.any_unasked());
         assert!(turns.are_stopped_on("agent-thread") && turns.are_stopped_on("thread"));
+    }
+
+    /// Take a request to interrupt the turn, and answer that there is none.
+    async fn finds_none_to_stop(codex: &mut Codex) {
+        loop {
+            let request = codex.asked().await;
+            if request["method"] == STOP_COMMANDS {
+                codex.answer(&request, json!({"result":{}})).await;
+                continue;
+            }
+            assert_eq!(request["method"], "turn/interrupt");
+            let refusal = json!({"error":{"code":-32600,"message":"no active turn to interrupt"}});
+            return codex.answer(&request, refusal).await;
+        }
+    }
+
+    async fn says_it_began(codex: &mut Codex) {
+        let began = json!({"jsonrpc":"2.0","method":"turn/started","params":{
+            "threadId":"thread","turn":{"id":"late"}
+        }});
+        let line = format!("{began}\n");
+        codex.write.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    /// Codex names a turn a moment before it can stop it, and says meanwhile
+    /// that there is none.
+    #[tokio::test]
+    async fn a_turn_codex_has_named_and_not_begun_is_asked_for_until_it_is_stopped() {
+        let (turns, mut codex, start) = asked_to_start(Duration::from_secs(10)).await;
+        codex.answer(&start, started()).await;
+        turns.no_start_awaited().await;
+        let stopping = tokio::spawn(async move { turns.stop().await });
+        for _ in 0..6 {
+            finds_none_to_stop(&mut codex).await;
+        }
+        says_it_began(&mut codex).await;
+        let interrupt = codex.asked().await;
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        codex.answer(&interrupt, json!({"result":{}})).await;
+        codex.cleans("thread").await;
+        assert!(stopping.await.unwrap().is_empty());
+    }
+
+    /// Once Codex has said that a turn began, there is none to stop only where
+    /// it is over.
+    #[tokio::test]
+    async fn a_turn_that_began_and_is_not_there_to_stop_is_over() {
+        let (turns, mut codex, start) = asked_to_start(Duration::from_secs(10)).await;
+        says_it_began(&mut codex).await;
+        codex.answer(&start, started()).await;
+        turns.no_start_awaited().await;
+        let stopping = tokio::spawn(async move { turns.stop().await });
+        let interrupt = codex.asked().await;
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        codex.cleans("thread").await;
+        let refusal = json!({"error":{"code":-32600,"message":"no active turn to interrupt"}});
+        codex.answer(&interrupt, refusal).await;
+        // The commands again, and not the turn.
+        codex.cleans("thread").await;
+        assert!(stopping.await.unwrap().is_empty());
+    }
+
+    /// One Codex never says it began is not said to have been stopped, and is
+    /// asked for again by a later stop.
+    #[tokio::test]
+    async fn a_turn_codex_never_says_it_began_may_still_begin() {
+        let (turns, mut codex, start) = asked_to_start(Duration::from_millis(300)).await;
+        codex.answer(&start, started()).await;
+        turns.no_start_awaited().await;
+        let answering = tokio::spawn(async move {
+            // The stop gives up while this waits to be asked again.
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    finds_none_to_stop(&mut codex).await;
+                }
+            })
+            .await;
+            codex
+        });
+        assert!(turns.stop().await.may_have_started);
+        let mut codex = answering.await.unwrap();
+        turns.ask_again_of_what_had_not_begun();
+        let stopping = tokio::spawn(async move { turns.stop().await });
+        says_it_began(&mut codex).await;
+        codex.stops("late").await;
+        assert!(stopping.await.unwrap().is_empty());
     }
 
     /// Nobody waits for ever for Codex to say whether it has begun, and what
