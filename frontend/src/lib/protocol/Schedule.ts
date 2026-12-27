@@ -31,7 +31,7 @@ gate_warnings?: Array<GateWarning>, script?: ScheduleScript | null,
 last_script_run?: ScriptRun | null,
 /**
  * Whether the agent this schedule runs as no longer exists, so that no
- * run of it can start. Never set on a schedule that has finished.
+ * run of it can start, including a repeat of a finished one-off.
  */
 agent_missing?: boolean,
 /**

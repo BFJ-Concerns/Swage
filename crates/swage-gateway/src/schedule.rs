@@ -1096,7 +1096,7 @@ fn agent_missing_words(agent_id: &str, then: &str) -> String {
 }
 
 /// The schedules that would run as `agent_id` and can't, because no agent
-/// has that id where they run. One that has finished is left out.
+/// has that id where they run. One-offs can be run again after their time.
 pub(crate) async fn schedules_without_agent(
     state: &AppState,
     agent_id: &str,
@@ -1104,10 +1104,9 @@ pub(crate) async fn schedules_without_agent(
 ) -> Result<Vec<Schedule>, GatewayError> {
     let mut left = Vec::new();
     for schedule in state.storage.list_schedules().await? {
-        if schedule.status != ScheduleStatus::Completed
-            && missing_agent(state, Some(schedule.id), &schedule.session_policy)
-                .await?
-                .is_some_and(|(missing, scope)| missing == agent_id && scope == topic_id)
+        if missing_agent(state, Some(schedule.id), &schedule.session_policy)
+            .await?
+            .is_some_and(|(missing, scope)| missing == agent_id && scope == topic_id)
         {
             left.push(schedule);
         }
@@ -3301,10 +3300,9 @@ async fn map_schedule(
     state: &AppState,
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
-    let agent_missing = schedule.status != ScheduleStatus::Completed
-        && missing_agent(state, Some(schedule.id), &schedule.session_policy)
-            .await?
-            .is_some();
+    let agent_missing = missing_agent(state, Some(schedule.id), &schedule.session_policy)
+        .await?
+        .is_some();
     let undelivered = undelivered_run(state, &schedule).await?;
     let session = project_session_policy(state, schedule.session_policy).await?;
     let last_script_run = state

@@ -1522,3 +1522,80 @@ async fn a_run_after_a_skipped_one_is_not_called_the_first() {
     assert!(asked.contains("was skipped"), "{asked}");
     assert!(!asked.contains("first run"), "{asked}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_offs_keep_the_agent_warning_while_they_can_be_run_again() {
+    for delete_before_tick in [true, false] {
+        let fixture = fixture(1, |_| {}).await;
+        let state = &fixture.state;
+        crate::service::upsert_agent_definition(state, reader(), "test", None)
+            .await
+            .unwrap();
+        let due = Utc::now() + chrono::Duration::minutes(5);
+        let created = crate::schedule::create_schedule(
+            state,
+            wire::CreateScheduleRequest {
+                spec: wire::ScheduleSpec::OneShot {
+                    at: due.to_rfc3339(),
+                },
+                session: SessionPolicy::Fresh {
+                    topic_id: None,
+                    agent_id: "reader".into(),
+                },
+                script: None,
+                ..request("true", ScriptFollowUp::WakeAgent)
+            },
+            ScheduleCreator::User,
+        )
+        .await
+        .unwrap();
+        let delete = async || {
+            let change =
+                crate::service::delete_agent_definition(state, "reader", None, "test", None)
+                    .await
+                    .unwrap();
+            assert_eq!(change.schedules_without_agent.len(), 1);
+            assert_eq!(change.schedules_without_agent[0].id, created.id);
+        };
+        if delete_before_tick {
+            delete().await;
+        }
+        let mut runs = crate::schedule::tick_once(state, due).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        runs.pop().unwrap().await.unwrap();
+        let history = fixture
+            .storage
+            .list_schedule_runs(created.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            history[0].state,
+            if delete_before_tick {
+                ScheduleRunState::Failed
+            } else {
+                ScheduleRunState::Completed
+            }
+        );
+        if !delete_before_tick {
+            delete().await;
+        }
+        let listed = crate::schedule::get_schedule_wire(state, created.id)
+            .await
+            .unwrap();
+        assert_eq!(listed.status, wire::ScheduleStatus::Completed);
+        assert!(listed.agent_missing);
+        assert_eq!(
+            fixture.run(created.id).await.state,
+            ScheduleRunState::Failed
+        );
+        crate::service::upsert_agent_definition(state, reader(), "test", None)
+            .await
+            .unwrap();
+        assert!(
+            !crate::schedule::get_schedule_wire(state, created.id)
+                .await
+                .unwrap()
+                .agent_missing
+        );
+    }
+}

@@ -473,7 +473,7 @@ pub struct Schedule {
     /// even after removal. The run keeps the whole output.
     pub last_script_run: Option<ScriptRun>,
     /// Whether the agent this schedule runs as no longer exists, so that no
-    /// run of it can start. Never set on a schedule that has finished.
+    /// run of it can start, including a repeat of a finished one-off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub agent_missing: bool,

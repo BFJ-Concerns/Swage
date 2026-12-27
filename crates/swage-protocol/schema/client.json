@@ -10572,7 +10572,7 @@
       "description": "A schedule as returned by the API.",
       "properties": {
         "agent_missing": {
-          "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start. Never set on a schedule that has finished.",
+          "description": "Whether the agent this schedule runs as no longer exists, so that no\nrun of it can start, including a repeat of a finished one-off.",
           "type": "boolean"
         },
         "created_at": {

@@ -723,7 +723,7 @@ describe("ActivityPage", () => {
             result: "failed", exit_code: 2, output: "", errors: "", problem: "It ended with exit status 2.",
           },
         }),
-        makeSchedule({ id: "gone", message: "Read the news.", agent_missing: true }),
+        makeSchedule({ id: "gone", message: "Read the news.", agent_missing: true, status: "completed", spec: { kind: "one_shot", at: "2026-01-01T00:00:00Z" } }),
         makeSchedule({
           id: "unsent", message: "Report the disk.",
           undelivered: { run_id: "run-1", deliveries: [{ target, status: "failed", at: "2026-01-01T00:00:00Z" }] },

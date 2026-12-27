@@ -1341,6 +1341,12 @@ describe("passed one-shot cards", () => {
     expect(statusOf(card)).toBe(words);
     expect(card.querySelector("ol")).toBeNull();
   });
+  it("keeps the missing-agent explanation beside Run again", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...schedule, agent_missing: true }] });
+    const card = await renderCard();
+    expect(card.textContent).toContain("Restore the agent where it was deleted");
+    expect(buttonIn(card, "Run again")).toBeDefined();
+  });
   it("runs the passed one-shot again through the manual trigger", async () => {
     vi.mocked(operatorApi.triggerSchedule).mockResolvedValue({ run: { ...latest, state: "completed" } });
     const card = await renderCard();
