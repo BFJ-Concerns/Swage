@@ -522,9 +522,6 @@
   // from another window. Keep the pair out of autosave in either order.
   function adoptProviders(draft: Providers, baseline: Providers, live: Providers): Providers {
     const rows = adoptRows(draft, baseline, live);
-    for (const id of Object.keys(keysAwaitingReview)) {
-      if (!rows[id] && !heldProviders.has(id)) delete keysAwaitingReview[id];
-    }
     for (const [id, edited] of Object.entries(draft)) {
       const before = baseline[id];
       const current = live[id];
@@ -759,6 +756,7 @@
   $effect.pre(() => {
     if (!settings || !saved) return;
     for (const id of Object.keys(edits.efforts)) if (!settings.models[id]) delete edits.efforts[id];
+    for (const id of Object.keys(keysAwaitingReview)) if (!settings.providers[id]) delete keysAwaitingReview[id];
     for (const id of Object.keys(edits.manualModels)) if (!settings.providers[id]) delete edits.manualModels[id];
     for (const row of conflicts) {
       if (!rowsOf(settings, row.group)[row.id]) settleDraft(row, false);

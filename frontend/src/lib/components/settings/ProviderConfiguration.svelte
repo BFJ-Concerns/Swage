@@ -74,6 +74,12 @@
     onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
+  // An answer about discarding the draft cannot authorise removing
+  // the provider now saved under that name, or the other way round.
+  $effect.pre(() => {
+    void draftHeld;
+    confirmingRemoval = false;
+  });
   const saved = $derived(!!savedProvider);
   const savedAddress = $derived(savedProvider && (savedProvider.base_url || providerAddresses[savedProvider.protocol]));
   const defaultAddress = $derived(providerAddresses[provider.protocol]);
@@ -459,7 +465,11 @@
 
       <div class="removal">
         {#if confirmingRemoval}
-          <p role="alert">Remove {displayName}? Its key reference and everything set on its {models.length} {models.length === 1 ? "model" : "models"} go with it.</p>
+          {#if draftHeld || removed}
+            <p role="alert">Discard your draft of {displayName} and its model edits? Saved settings stay as they are.</p>
+          {:else}
+            <p role="alert">Remove {displayName}? Its key reference and everything set on its {models.length} {models.length === 1 ? "model" : "models"} go with it.</p>
+          {/if}
           <button type="button" class="btn small danger" aria-label={`Remove provider ${displayName}`} onclick={() => onremoveprovider(id)}>Remove provider</button>
           <button type="button" class="btn small quiet" onclick={() => (confirmingRemoval = false)}>Cancel</button>
         {:else}

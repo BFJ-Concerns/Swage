@@ -2547,6 +2547,7 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     expect(saveState()).toBe("All changes saved");
     expect(offerSwitch(replacement.default_model)).toBeTruthy();
+    expect(document.querySelector('[aria-label^="Remove provider "]')).toBeNull();
   });
 
   it.each(["new", "replaced"])("deleting a %s held preset keeps the other person's binding", async origin => {
@@ -3407,7 +3408,7 @@ describe("SettingsPage", () => {
     expect(sent.api_key).toBeFalsy();
   });
 
-  it.each(["discard", "restore"])("holds a paste when a provider disappears during key review until I %s", async action => {
+  it.each(["discard", "restore", "remove after restore"])("holds a paste when a provider disappears during key review until I %s", async action => {
     const original = configuredProvider("environment");
     const changed = structuredClone(original);
     changed.providers.proxy.base_url = "https://changed.example";
@@ -3445,6 +3446,15 @@ describe("SettingsPage", () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(save).not.toHaveBeenCalled();
       expect(document.body.textContent).toContain("https://changed.example");
+      if (action === "remove after restore") {
+        flushSync(() => buttonNamed("Remove this provider…").click());
+        document.querySelector<HTMLButtonElement>('[aria-label^="Remove provider "]')!.click();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(document.querySelector("#provider-proxy-key")).toBeNull();
+        expect(saveState()).toBe("All changes saved");
+        expect(save).not.toHaveBeenCalled();
+        return;
+      }
       buttonNamed("Apply key change to this address").click();
       await vi.advanceTimersByTimeAsync(1000);
       expect(save.mock.calls[0][0].providers.proxy).toMatchObject({ api_key: "temporary", base_url: "https://changed.example" });
