@@ -18,6 +18,7 @@
       byte.toString(16).padStart(2, "0")).join(""),
     numbers: new WeakMap(),
     next: 1,
+    reference(number) { return `${context}-${this.mark}-${number}`; },
     elements: new Map(),
   });
   known.elements = new Map();
@@ -47,7 +48,7 @@
       known.numbers.set(element, number);
     }
     known.elements.set(number, new WeakRef(element));
-    return `${context}-${known.mark}-${number}`;
+    return known.reference(number);
   };
 
   const textOfIds = (element, attribute) => {

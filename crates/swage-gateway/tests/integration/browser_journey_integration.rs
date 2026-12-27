@@ -3962,6 +3962,51 @@ async fn a_named_draft_stops_when_the_site_moves_the_cursor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_code_can_follow_the_cursor_along_its_boxes() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    for kind in ["text", "fill"] {
+        for path in ["/digits?unlimited", "/digits?advance"] {
+            let page = pages.open(path).await;
+            let view = view_until(&pages.router, &page, |v| {
+                part(v, "field", "Digit 1").is_some()
+            })
+            .await;
+            let first = reference(&view, "field", "Digit 1");
+            let input = if kind == "text" {
+                json!([{"kind":"text","into":first,"text":SITE_CODE}])
+            } else {
+                fill("Digit 1", SITE_CODE)(&view)
+            };
+            act(&pages.router, &page, input).await;
+            view_until(&pages.router, &page, |v| {
+                part(v, "text", "Your code: 493817").is_some()
+            })
+            .await;
+            close_page(&pages.router, &page, false).await;
+        }
+    }
+    let page = pages.open("/digits?jump").await;
+    let view = view_until(&pages.router, &page, |v| {
+        part(v, "field", "Digit 1").is_some()
+    })
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind":"text","into":reference(&view,"field","Digit 1"),"text":SITE_CODE}]),
+    )
+    .await;
+    assert_eq!(got["typed"], 1, "{got}");
+    assert_eq!(got["done"], 0, "{got}");
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_submitted_during_typing_stays_hidden() {
     let _browser_guard = BROWSER_TEST_LOCK.lock().await;
     let Some(binary) = browser_binary_or_skip() else {
@@ -7289,6 +7334,8 @@ async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<Strin
         })
         .collect();
     let goes = asked.contains_key("then");
+    let advance = asked.contains_key("advance") || asked.contains_key("unlimited");
+    let jump = asked.contains_key("jump");
     Html(format!(
         r#"<!doctype html>
         <title>Digits</title>
@@ -7303,7 +7350,8 @@ async fn digits_page(Query(asked): Query<HashMap<String, String>>) -> Html<Strin
             whole.textContent = "Restored";
         }}
         addEventListener("input", (event) => {{
-            if (event.target.maxLength < 0) event.target.nextElementSibling?.focus();
+            if ({advance}) event.target.nextElementSibling?.focus();
+            if ({jump}) document.querySelectorAll("input")[4].focus();
             const code = Array.from(document.querySelectorAll("input"), (box) => box.value).join("");
             whole.textContent = "Your code: " + code;
             if ({goes} && code.length === 6) {{

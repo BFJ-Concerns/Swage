@@ -3326,7 +3326,8 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   origins and closed shadow roots are in the picture alone (`parts_missing`).
 - Inputs are pointer, wheel, key and text events, or act on a part by its
   `reference`. `text` with `into` gives that field the cursor where it has
-  lost it and checks it before each stroke. The first input that cannot be done ends
+  lost it and checks it before each stroke. Both `text` and `fill` follow
+  the cursor to the next box of a recognised code. The first input that cannot be done ends
   the request, and the response tells how far it got: `done` inputs, `typed`
   characters of the `text` after them, and `stopped`, the reason in words for
   the person. A window the page opens is shown in its place. A JavaScript

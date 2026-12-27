@@ -1884,9 +1884,11 @@ picture, click it or press Enter on it; Escape gives the keyboard back. A
 part of the page that belongs to another website, as some "I am not a robot"
 checks do, is in the picture only. A phone's keyboard types in the box under
 the picture. If the box names a field, **Send** puts the cursor back there.
-Swage checks the field before each keystroke and stops if the cursor has
-moved. When a website moves the cursor along a row of boxes for a code,
-type straight onto the picture or fill the boxes one at a time.
+When a website asks for a code in a row of matching boxes and moves the
+cursor along as you type, you can send the whole code from the first box.
+Before each keystroke, Swage checks that the cursor is still in the
+field or has moved to the next box of a code it recognises. If the
+cursor has moved anywhere else, typing stops.
 
 If the page stops taking what you type, because it showed a message or closed
 the window for instance, Swage says so. The box under the picture gets back

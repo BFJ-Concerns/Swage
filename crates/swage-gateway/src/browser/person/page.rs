@@ -840,23 +840,35 @@ impl PersonPage {
         // What the boxes of a code will hold is worked out from all of it.
         self.now().typed.add(text, field);
         let mut typed = 0;
+        // A code can move one box per stroke. Keep the original row's
+        // references so a jump or replacement cannot redirect the draft.
+        let row = field
+            .boxes
+            .as_ref()
+            .map(|boxes| boxes.row.as_slice())
+            .filter(|row| row.first().map(String::as_str) == into)
+            .unwrap_or_default();
+        let mut following = row.iter().skip(1);
+        let mut target = into;
         for (at, stroke) in strokes.into_iter().enumerate() {
-            // A named draft belongs to one control. Typing straight on
-            // the picture can follow the cursor along a row of code boxes.
-            if let Some(reference) = into
-                && !matches!(
-                    self.ask_part(page, reference, Act::Ask).await,
-                    Ok(Next::Type)
-                )
-            {
-                let why = if self.boxes.now().is_some() {
-                    MESSAGE_FIRST
-                } else if self.has_closed(page).await {
-                    WINDOW_CLOSED
-                } else {
-                    CURSOR_MOVED
-                };
-                return Err(self.stopped_typing(text, typed, why));
+            if let Some(reference) = target {
+                let cursor = self.ask_part(page, reference, Act::Ask).await;
+                if matches!(cursor, Ok(Next::Elsewhere))
+                    && at > 0
+                    && let Some(next) = following.next()
+                    && matches!(self.ask_part(page, next, Act::Ask).await, Ok(Next::Type))
+                {
+                    target = Some(next);
+                } else if !matches!(cursor, Ok(Next::Type)) {
+                    let why = if self.boxes.now().is_some() {
+                        MESSAGE_FIRST
+                    } else if self.has_closed(page).await {
+                        WINDOW_CLOSED
+                    } else {
+                        CURSOR_MOVED
+                    };
+                    return Err(self.stopped_typing(text, typed, why));
+                }
             }
             let length = stroke.text().chars().count();
             // Pressed and let go whatever comes between: a key left down by a

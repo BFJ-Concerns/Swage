@@ -25,10 +25,21 @@
     if (!limited && element.type === "password") return null;
     const alike = (other) => other.type === element.type && other.maxLength === element.maxLength
       && other.inputMode === element.inputMode && [...other.value].length <= 1 && kindOf(other) === "kept";
-    const inputs = (element.form ?? element.getRootNode()).querySelectorAll("input");
-    const group = Array.from(inputs).filter(alike);
+    const inputs = Array.from((element.form ?? element.getRootNode()).querySelectorAll("input"));
+    const group = inputs.filter(alike);
     const at = group.indexOf(element);
-    return at >= 0 && group.length >= (limited ? 2 : 3) ? { values: group.map((box) => box.value), at } : null;
+    if (at < 0 || group.length < (limited ? 2 : 3)) return null;
+
+    // Mask the whole group, but only follow the cursor through consecutive
+    // boxes already known to the person, starting with this one.
+    const row = [];
+    const known = globalThis.swageParts;
+    for (const box of inputs.slice(inputs.indexOf(element))) {
+      const number = known?.numbers.get(box);
+      if (number === undefined || box !== group[at + row.length] || box.form !== element.form) break;
+      row.push(known.reference(number));
+    }
+    return { values: group.map((box) => box.value), at, row };
   };
 
   return {

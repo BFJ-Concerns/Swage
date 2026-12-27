@@ -451,6 +451,7 @@ mod tests {
             boxes: Some(Boxes {
                 values: values.map(str::to_owned).to_vec(),
                 at,
+                row: Vec::new(),
             }),
             ..KEPT
         }

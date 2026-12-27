@@ -151,6 +151,8 @@ pub(super) struct Boxes {
     pub(super) values: Vec<String>,
     /// The one that has the cursor.
     pub(super) at: usize,
+    /// References in order from the box the person started in.
+    pub(super) row: Vec<String>,
 }
 
 impl Boxes {
@@ -397,6 +399,7 @@ mod tests {
         let boxes = |values: &[&str], at| Boxes {
             values: values.iter().map(|value| (*value).to_owned()).collect(),
             at,
+            row: Vec::new(),
         };
         let one = boxes(&["4", "9", "", "8"], 2).with("3");
         assert_eq!((one.together().as_str(), one.full()), ("4938", true));
