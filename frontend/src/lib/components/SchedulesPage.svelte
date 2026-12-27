@@ -456,8 +456,16 @@
     chosenTargets = keptTargets.map(targetKey);
   }
 
+  /** Offer a field for one more web address, or the empty one there already is. */
+  async function addAddress(): Promise<void> {
+    let index = addresses.findIndex((url) => !url.trim());
+    if (index < 0) index = addresses.push("") - 1;
+    await tick();
+    document.getElementById(`schedule-address-${index}`)?.focus();
+  }
+
   function destinationFields(): string {
-    return JSON.stringify([chosenTargets.toSorted(), addresses.map((url) => url.trim())]);
+    return JSON.stringify([chosenTargets.toSorted(), addresses.map((url) => url.trim()).filter(Boolean)]);
   }
 
   function timingFields(): string {
@@ -894,9 +902,10 @@
           {#each addresses as _, index}
             <label class="under">
               <span>Web address {index + 1}</span>
-              <input class="input" type="text" inputmode="url" bind:value={addresses[index]} placeholder="https://example.com/hook" spellcheck="false" />
+              <input id={`schedule-address-${index}`} class="input" type="text" inputmode="url" bind:value={addresses[index]} placeholder="https://example.com/hook" spellcheck="false" />
             </label>
           {/each}
+          <button type="button" class="btn small" onclick={addAddress}><Icon name="plus" /><span>Add web address</span></button>
           <small>Swage posts the output to each address. Clear an address to stop sending there.</small>
         </div>
       </div>

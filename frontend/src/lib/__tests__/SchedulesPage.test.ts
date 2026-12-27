@@ -1000,6 +1000,30 @@ describe("SchedulesPage", () => {
     });
   });
 
+  it("sends to a second web address once one is added", async () => {
+    const first = { kind: "webhook", url: "https://hooks.example/one" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first], store_local_output: false };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.activeElement).toBe(fieldLabelled("Web address 2"));
+    // The empty field is the one to fill, however often it is asked for.
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Web address 3");
+    setFieldValue(fieldLabelled("Web address 2"), "https://hooks.example/two");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
+      routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
+    });
+  });
+
   it.each(["add", "remove", "replace"])("keeps concurrent destination changes on save (%s)", async (change) => {
     const old = { kind: "webhook", url: "https://hooks.example/old" } as const;
     const other = { kind: "webhook", url: "https://hooks.example/other" } as const;
