@@ -41,6 +41,11 @@ model: string,
  */
 outcome: string,
 /**
+ * Whether the call's request may have reached the provider. A call that
+ * was never sent has no cost.
+ */
+sent: boolean,
+/**
  * Everything the model read, cached or not; absent where the provider
  * reported no usage.
  */

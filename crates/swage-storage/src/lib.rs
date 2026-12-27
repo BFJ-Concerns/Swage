@@ -76,6 +76,6 @@ pub use model::{
 // The model calls the audit record holds, as a list reads them.
 pub use model::{
     INSTALLED_PROGRAM_TURN_EVENT, ModelCallFilter, ModelCallPage, ModelCallRecord, ModelCallTotals,
-    NewModelCall, ProgramTurnCalls,
+    NewModelCall, ProgramTurnCalls, TurnCost,
 };
 pub use store::TurnQueueStore;

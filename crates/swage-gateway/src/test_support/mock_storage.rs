@@ -861,6 +861,7 @@ impl InMemoryDb {
             input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
             output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
             cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            known_cost_microcents: parent.known_cost_microcents.filter(|_| keeps_turn_outcome),
             structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
             // A branch copy has no parent delegation or execution of its own.
             parent_turn_id: None,
@@ -3414,6 +3415,7 @@ impl MockStorage {
             input_tokens: None,
             output_tokens: None,
             cost_microcents: None,
+            known_cost_microcents: None,
             structured_output: None,
             parent_turn_id: turn.parent_turn_id,
             created_at: chrono::Utc::now(),
@@ -3744,9 +3746,14 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn update_cost(&self, id: Uuid, cost: i64) -> Result<(), StorageError> {
+    async fn update_cost(
+        &self,
+        id: Uuid,
+        cost: swage_storage::TurnCost,
+    ) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
-            t.cost_microcents = Some(cost);
+            t.cost_microcents = cost.total();
+            t.known_cost_microcents = cost.known_microcents;
         }
         Ok(())
     }
@@ -5310,6 +5317,12 @@ impl swage_storage::store::AuditStore for MockStorage {
                 call,
             });
         Ok(())
+    }
+
+    async fn list_calls_of_unsettled_turns(
+        &self,
+    ) -> Result<Vec<swage_storage::NewModelCall>, StorageError> {
+        Ok(Vec::new())
     }
 
     async fn list_model_calls(

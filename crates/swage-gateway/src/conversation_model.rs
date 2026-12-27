@@ -198,6 +198,7 @@ mod tests {
             agent_id: "gateway".into(),
             policy: None,
             turn_id: None,
+            reply_control: None,
         }
         .into();
         let config = swage_config::ResolvedConfig::default();

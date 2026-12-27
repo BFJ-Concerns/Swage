@@ -65,6 +65,32 @@ export function costWords(microcents: number): string {
   return `$${dollars.toFixed(dollars >= 1 ? 2 : 4)}`;
 }
 
+/** What a turn is known to have cost, as its context report gives it. */
+export interface TurnCostFigures {
+  // The whole cost in microcents; null where any part of it is unknown.
+  costMicrocents?: number | null;
+  // What is known of it; null where nothing is.
+  knownCostMicrocents?: number | null;
+  // More may yet be charged to the turn.
+  costPending?: boolean;
+}
+
+/** What a turn cost: in full, at least, or that it is unknown or still to come. */
+export function turnCostWords({ costMicrocents, knownCostMicrocents, costPending }: TurnCostFigures): string {
+  if (costMicrocents != null) return costWords(costMicrocents);
+  if (costPending) return "not final yet";
+  // A known part too small to show says no more than that the cost is unknown.
+  if (knownCostMicrocents == null || knownCostMicrocents < MICROCENTS_PER_DOLLAR / 10_000) return "unknown";
+  return `at least ${costWords(knownCostMicrocents)}; the cost of some model calls is unknown`;
+}
+
+/** The tokens a call was reported to use; a count that is missing says so. */
+export function tokensWords(input: number | null | undefined, output: number | null | undefined): string | null {
+  if (input == null && output == null) return null;
+  if (input == null) return `in not reported, ${tokenCount(output!)} out`;
+  return `${tokenCount(input)} in, ${output == null ? "out not reported" : `${tokenCount(output)} out`}`;
+}
+
 /**
  * Why the calls of some turns are missing from a list, and what is known of
  * them: the turns ran in an installed program, which sends its own requests

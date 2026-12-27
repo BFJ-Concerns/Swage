@@ -3028,6 +3028,13 @@ impl Agent {
                         // The retry layer settles its attempt by this; the
                         // attempt records reaching here are already settled.
                         Some(StreamChunk::ProviderRequestNotSent) => {}
+                        // Until the request replacing a refused one is held
+                        // in its turn, nothing of it has left.
+                        Some(StreamChunk::ProviderRequestRefused { resending, .. }) => {
+                            if resending {
+                                attempt_departure = Some(Default::default());
+                            }
+                        }
                         Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {

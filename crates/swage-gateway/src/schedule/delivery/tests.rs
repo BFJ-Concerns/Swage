@@ -139,6 +139,7 @@ fn an_agent() -> RouteCaller {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     })
 }
 
@@ -536,7 +537,7 @@ async fn a_shutdown_begins_no_further_part_and_keeps_those_that_arrived() {
     // Shutdown goes on only once the answer to the part under way is kept.
     stopping.await.unwrap();
     firing.await.unwrap().unwrap();
-    assert_eq!(telegram.received(), [one.clone()]);
+    assert_eq!(telegram.received(), std::slice::from_ref(&one));
 
     let mut state = restarted(&fixture).await;
     state.telegram = fixture.state.telegram.clone();

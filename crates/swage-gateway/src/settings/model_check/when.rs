@@ -378,7 +378,7 @@ pub(crate) async fn before_use(
                 // initiating sessions must travel with it explicitly.
                 if let Some(turn) = attribution.turn_id {
                     match crate::work_behind::kept(state, crate::work_behind::TURN, turn).await {
-                        Ok(Some(work)) => causes.extend(work.sessions),
+                        Ok(Some(work)) => causes.extend(work.requested()),
                         Ok(None) => {}
                         Err(error) => {
                             tracing::warn!(%turn, %error, "could not read what started a model check")
@@ -628,15 +628,15 @@ pub(crate) fn queue_newly_chosen(
     }
 }
 
-/// Check the saved provider's model again because `session`'s agent, or
-/// where it is `None` a person, asks: everything its listing leaves open is
+/// Check the saved provider's model again because the work of `sessions`, or
+/// where there are none a person, asks: everything its listing leaves open is
 /// asked, whatever was found before. The check goes on where the caller
 /// stops waiting for it.
 pub async fn check_model(
     state: &AppState,
     provider_id: &str,
     model_id: &str,
-    session: Option<Uuid>,
+    sessions: Vec<Uuid>,
 ) -> Result<ModelCheckResponse, ApiError> {
     let config = state.active_config();
     let endpoint = config
@@ -666,7 +666,7 @@ pub async fn check_model(
                 () = stopping.cancelled() => {
                     Err(ApiError::conflict("Swage is stopping, so the model was not checked".to_owned()))
                 }
-                checked = check(&state, &target, true, session.into_iter().collect()) => checked,
+                checked = check(&state, &target, true, sessions) => checked,
             }
         })
         .await
