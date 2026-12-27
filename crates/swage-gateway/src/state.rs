@@ -208,6 +208,10 @@ impl RunningTurn {
                 return;
             }
             ServerEvent::ToolPreparationEnded => self.argument_previews.clear(),
+            // A call's latest word stands in place of what it said before,
+            // and its end in place of them all.
+            ServerEvent::ToolProgress { call_id, .. } => self.forget_progress(call_id),
+            ServerEvent::ToolEnd { call_id, .. } => self.forget_progress(call_id),
             _ => {}
         }
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content })
@@ -256,6 +260,16 @@ impl RunningTurn {
         }
         self.frames.push(kept_event);
         self.kept_at.push(std::time::Instant::now());
+    }
+
+    fn forget_progress(&mut self, of: &str) {
+        let said = self.frames.iter().rposition(
+            |frame| matches!(frame, ServerEvent::ToolProgress { call_id, .. } if call_id == of),
+        );
+        if let Some(index) = said {
+            self.frames.remove(index);
+            self.kept_at.remove(index);
+        }
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -417,6 +431,8 @@ pub struct GatewayState {
     /// The checks of what each model does on its provider, waiting and
     /// under way.
     pub(crate) model_checks: Arc<crate::settings::model_check::ModelChecks>,
+    /// What refusals have taught of the requests each model connection takes.
+    pub(crate) model_corrections: Arc<crate::model_connection::HeldCorrections>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -513,6 +529,11 @@ pub struct GatewayState {
     /// work that started them was dropped; shutdown waits for them, so the
     /// record of what a stopped turn did is not lost at exit.
     pub(crate) record_writes: tokio_util::task::TaskTracker,
+
+    /// Work that ends by sending something out of Swage: a chat's reply, a
+    /// schedule's output. Shutdown waits a while for it, so what a stopped
+    /// turn has to say, and what a destination answered, is not lost at exit.
+    pub(crate) sends: tokio_util::task::TaskTracker,
 
     /// Workspace operations that finish after a dropped HTTP request.
     pub(crate) workspace_changes: tokio_util::task::TaskTracker,
@@ -611,12 +632,27 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
+/// How long shutdown waits for messages on their way out of Swage.
+const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
 }
 
 impl AppState {
+    /// Wait for what is being sent out of Swage, no longer than one request
+    /// to a destination may take.
+    pub(crate) async fn drain_sends(&self) {
+        self.sends.close();
+        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("something was still being sent out of Swage at shutdown");
+        }
+    }
+
     /// Drain admitted workspace changes after HTTP handlers have exited.
     pub(crate) async fn drain_workspace_changes(&self) {
         self.workspace_changes.close();
@@ -771,6 +807,7 @@ impl AppState {
             provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
             model_checks: Arc::default(),
+            model_corrections: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -804,6 +841,7 @@ impl AppState {
             turn_interruption: Default::default(),
             restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
+            sends: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
@@ -1561,6 +1599,42 @@ mod tests {
         assert!(turn.previews().any(|e| matches!(e, ServerEvent::ToolArguments { index:0, content, replace: true } if content == "ac")));
         turn.keep(&ServerEvent::ToolPreparationEnded);
         assert_eq!(turn.previews().count(), 0);
+    }
+
+    #[test]
+    fn a_running_calls_latest_word_alone_is_sent_again_and_none_once_it_ends() {
+        let said = |turn: &RunningTurn| {
+            turn.replay()
+                .filter_map(|frame| match frame {
+                    ServerEvent::ToolProgress {
+                        call_id, message, ..
+                    } => Some(format!("{call_id}: {message}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        for (call_id, message) in [("a", "10 of 40"), ("b", "started"), ("a", "20 of 40")] {
+            turn.keep(&ServerEvent::ToolProgress {
+                call_id: call_id.into(),
+                message: message.into(),
+                parent_call_id: None,
+            });
+        }
+        assert_eq!(said(&turn), ["b: started", "a: 20 of 40"]);
+        turn.keep(&ServerEvent::ToolEnd {
+            call_id: "a".into(),
+            tool: "import".into(),
+            result: serde_json::Value::Null,
+            status: "success".into(),
+            execution: None,
+            admitted_as: None,
+            duration_ms: 1,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: None,
+        });
+        assert_eq!(said(&turn), ["b: started"]);
     }
 
     #[test]

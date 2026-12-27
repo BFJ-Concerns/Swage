@@ -51,6 +51,7 @@ use crate::{state::AppState, turn_queue::TurnEventReader, websocket::ServerEvent
 pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
 mod access;
+pub(crate) mod changes;
 mod configuration;
 mod context;
 mod context_selection;
@@ -69,7 +70,7 @@ mod opening;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
-pub(crate) use projection::TurnFailureWording;
+pub(crate) use projection::{TurnFailureWording, is_provider_failure};
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
@@ -761,7 +762,6 @@ async fn coordinate_turn(
         text: content,
         attachments,
         origin,
-        delivery_targets,
         resume_from,
         client_id,
         retry_of,
@@ -1091,12 +1091,12 @@ async fn coordinate_turn(
                     swage_storage::model::TurnAttribution {
                         attended: attendance == TurnAttendance::Attended,
                         client_id,
-                        delivery_targets,
                         automation_owned: matches!(
                             origin,
                             swage_storage::MessageOrigin::Schedule
                                 | swage_storage::MessageOrigin::Workflow
                         ),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1461,6 +1461,7 @@ async fn coordinate_turn(
     let mut admitted = Vec::with_capacity(awaiting_admission.len());
     let mut refused = Vec::new();
     let mut modified_by_hooks = Vec::new();
+    let mut plugin_rewrites = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
         let schedule_run = accounts
@@ -1488,6 +1489,7 @@ async fn coordinate_turn(
                     );
                 }
                 modified_by_hooks.extend(result.modified_by_hooks);
+                plugin_rewrites.extend(result.plugin_rewrites);
                 admitted.push((message.id, result.canonical_content));
             }
             Err(refusal) => refused.push((message, refusal)),
@@ -1519,6 +1521,7 @@ async fn coordinate_turn(
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 modified_by_hooks,
+                plugin_rewrites,
             },
             admitted,
         )),
@@ -1612,6 +1615,16 @@ async fn coordinate_turn(
     } else {
         None
     };
+    if !before_inbound.plugin_rewrites.is_empty() {
+        let rewrites = before_inbound
+            .plugin_rewrites
+            .iter()
+            .cloned()
+            .map(|rewrite| rewrite.into_audit_event(session_id, prepared_turn_id))
+            .collect();
+        inbound_hooks::admission_write(&cancel_token, state.storage.create_audit_events(rewrites))
+            .await?;
+    }
     if retry_of.is_some() || !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
             submitted_inputs
@@ -2203,6 +2216,7 @@ async fn coordinate_turn(
         context_program: context_program.account,
         succession: succession_record,
         hooks: turn_hooks,
+        steps: active_graph.graph.added_steps(),
         branches: active_graph
             .graph
             .branches
@@ -2906,14 +2920,6 @@ fn after_reason(earlier: Option<String>, reason: String) -> String {
     }
 }
 
-/// Two reasons a slot is not served as chosen, as one; none when neither.
-fn join_reasons(first: Option<String>, second: Option<String>) -> Option<String> {
-    match second {
-        Some(second) => Some(after_reason(first, second)),
-        None => first,
-    }
-}
-
 /// What fills the succession slot under the turn's revision, drawn through
 /// the slot's variants: a named plugin — or an installed variant of the slot
 /// drawn in its place — and the kernel's own when that plugin is not serving
@@ -2940,14 +2946,13 @@ async fn summariser_for(
                 topic_id,
             )
             .await;
-            let (summariser, reason) = summariser_named(
-                state,
-                &StepFiller::Plugin { name: draw.name },
-                context,
-                topic_id,
-                session_id,
-            );
-            (summariser, join_reasons(draw.refusal, reason))
+            match crate::plugin::slot::slot_for_draw(state, &draw, context, topic_id) {
+                Ok(slot) => (succession::Summariser::Plugin(slot), draw.refusal),
+                Err(reason) => (
+                    succession::Summariser::Builtin,
+                    Some(after_reason(draw.refusal, reason)),
+                ),
+            }
         }
         other => summariser_named(state, other, context, topic_id, session_id),
     }

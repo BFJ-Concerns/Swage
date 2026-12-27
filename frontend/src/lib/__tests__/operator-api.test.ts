@@ -216,11 +216,16 @@ describe("operator actions", () => {
     vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
 
     await sendScheduleRunAgain("schedule-1", "run-1");
+    vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
+    await sendScheduleRunAgain("schedule-1", "run-1", 0);
 
-    expect(fetch).toHaveBeenCalledWith(
-      "/api/schedules/schedule-1/runs/run-1/send",
-      expect.objectContaining({ method: "POST" }),
-    );
+    for (const [call, body] of [[1, "{}"], [2, '{"destination":0}']] as const) {
+      expect(fetch).toHaveBeenNthCalledWith(
+        call,
+        "/api/schedules/schedule-1/runs/run-1/send",
+        expect.objectContaining({ method: "POST", body }),
+      );
+    }
   });
 
   it("prepends the configured base URL", async () => {

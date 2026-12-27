@@ -3758,6 +3758,26 @@ pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 /// itself is marked incomplete, so the account says only why it stopped.
 const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
+/// Why a reply was cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutShort {
+    ByLength,
+    ByContentFilter,
+}
+
+impl CutShort {
+    /// Read back from the account the reply left on its thread; `None` for
+    /// any other message.
+    pub fn from_account(account: &str) -> Option<Self> {
+        let account = account.strip_prefix(STOPPED_EARLY_ACCOUNT_PREFIX)?;
+        Some(if account.contains("(content_filter)") {
+            Self::ByContentFilter
+        } else {
+            Self::ByLength
+        })
+    }
+}
+
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
         .lines()
@@ -3833,6 +3853,14 @@ impl Agent {
                 }
             };
             tokio::pin!(dispatch);
+            let reports = ctx.progress.each_report(|mut message| {
+                self.storage.registered_secret_values().mask(&mut message);
+                let _ = event_tx.send(AgentEvent::ToolProgress {
+                    call_id: call.call_id.clone(),
+                    message: self.scan_output(&dispatcher.scan_output_text(&message)),
+                });
+            });
+            tokio::pin!(reports);
             loop {
                 // The stop is looked at first, so a call is never polled on
                 // past a stop it has not been asked about.
@@ -3853,6 +3881,7 @@ impl Agent {
                             result => result?,
                         }
                     }
+                    never = &mut reports => match never {},
                 }
             }
             // Whatever is running the call hears the stop and may still answer

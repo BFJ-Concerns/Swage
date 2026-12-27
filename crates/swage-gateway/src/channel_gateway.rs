@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use swage_core::{GatewayError, Role};
+use swage_core::GatewayError;
 use swage_storage::{
     NewDeliveryRecord, PendingChannelOrigin,
     model::{ChannelInboundMessage, NewSession},
@@ -28,6 +28,8 @@ use swage_storage::{
 
 use crate::state::AppState;
 use crate::thread_selection::resolve_thread_for_session;
+
+pub(crate) mod reply;
 
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -218,8 +220,7 @@ async fn handle_inbound(
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    // Refused now rather than once the reply has nowhere to go.
-    resolve_delivery_targets(
+    let targets = resolve_delivery_targets(
         Some(&origin),
         DeliveryRoutingRequest {
             home_target: routing
@@ -241,17 +242,15 @@ async fn handle_inbound(
     let reply_to = vec![ReplyDestination::Chat(ReplyChat {
         linked: linked_session_of(state, &chat).await? == Some(session_id),
         chat,
-        routing: routing.clone(),
+        routing,
     })];
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
-        let mut input = crate::turn::TurnInput::text(&text);
-        input.delivery_targets = stored_destinations(&reply_to)?;
-        run_channel_turn(state, session_id, input).await
+        answer_message(state, session_id, text.clone(), &reply_to, &targets).await
     };
-    let answered = match result {
-        Ok(answered) => answered,
+    let reply = match result {
+        Ok(reply) => reply,
         Err(GatewayError::TurnInProgress { .. }) => {
             let queued = crate::turn_queue::queue_input_with_attribution(
                 state,
@@ -272,28 +271,21 @@ async fn handle_inbound(
                 queued: Some(queued),
                 delivered_to: Vec::new(),
                 response: String::new(),
+                answered: false,
             });
         }
         Err(error) => return Err(error),
     };
-    let targets = deliver_channel_response(
-        state,
-        session_id,
-        DeliveryAttribution {
-            turn_id: answered.turn_id,
-            ..DeliveryAttribution::default()
-        },
-        &origin,
-        routing,
-        &answered.response,
-    )
-    .await?;
-
+    let (delivered_to, response, answered) = match reply {
+        Some(reply) => (targets, reply.text, reply.answered),
+        None => (Vec::new(), String::new(), false),
+    };
     Ok(ChannelInboundResponse {
         queued: None,
         session_id,
-        delivered_to: targets,
-        response: answered.response,
+        delivered_to,
+        response,
+        answered,
     })
 }
 
@@ -469,26 +461,6 @@ async fn configured_home_target(
                 origin.conversation
             ))
         })
-}
-
-async fn deliver_channel_response(
-    state: &AppState,
-    session_id: Uuid,
-    attribution: DeliveryAttribution,
-    origin: &ChannelOrigin,
-    routing: DeliveryRoutingRequest,
-    response: &str,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let configured_home_target = configured_home_target(state, origin).await?;
-    let targets = resolve_delivery_targets(
-        Some(origin),
-        DeliveryRoutingRequest {
-            home_target: routing.home_target.or(configured_home_target),
-            ..routing
-        },
-    )?;
-    deliver_to_targets(state, session_id, attribution, &targets, response).await?;
-    Ok(targets)
 }
 
 pub async fn drain_channel_queue(state: AppState) {
@@ -697,6 +669,25 @@ async fn linked_session_of(
         .and_then(|link| link.session_id))
 }
 
+/// Where the reply to a queued input goes.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyTargets {
+    /// What is sent whatever came of the turn.
+    pub(crate) replied: Vec<DeliveryTarget>,
+    /// Where the schedules behind the input send their output, which only a
+    /// written reply is.
+    pub(crate) output: Vec<DeliveryTarget>,
+}
+
+/// Whether `input` goes on with work begun earlier, so that where its reply
+/// goes is asked again as it is sent.
+pub(crate) fn goes_on(input: &swage_storage::turn_input_account::QueuedInputSource) -> bool {
+    matches!(
+        input.origin,
+        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
+    )
+}
+
 /// Where the reply to `input`, answered by the turn `turn_id` of
 /// `conversation`, goes now.
 ///
@@ -708,11 +699,8 @@ pub(crate) async fn reply_targets(
     conversation: Uuid,
     turn_id: Uuid,
     input: swage_storage::turn_input_account::QueuedInputSource,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let goes_on = matches!(
-        input.origin,
-        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
-    );
+) -> Result<ReplyTargets, GatewayError> {
+    let goes_on = goes_on(&input);
     let mut destinations = input
         .delivery_targets
         .into_iter()
@@ -780,12 +768,16 @@ pub(crate) async fn reply_targets(
         .and_then(|queue| queue.turn_options)
         .map(|options| options.resume_schedules)
         .unwrap_or_default();
+    let mut output = Vec::new();
     for schedule in schedules {
         for target in crate::schedule::output_targets(state, schedule).await? {
-            push_unique_target(&mut targets, target);
+            push_unique_target(&mut output, target);
         }
     }
-    Ok(targets)
+    Ok(ReplyTargets {
+        replied: targets,
+        output,
+    })
 }
 
 /// The chats whose messages, among `messages`, the turn `turn_id` answers.
@@ -808,47 +800,85 @@ pub(crate) async fn chats_answered(
     Ok(chats)
 }
 
-/// What a channel's immediate turn answered, with the turn that answered
-/// it: a delivery of the response records that turn as its origin.
-struct ChannelTurnAnswer {
-    turn_id: Option<Uuid>,
-    response: String,
+/// Run a chat's message as a turn of its own and send `targets` what came
+/// of that turn. `None` where the answer is still to come from the turn that
+/// carries the work on after a restart.
+async fn answer_message(
+    state: &AppState,
+    session_id: Uuid,
+    text: String,
+    reply_to: &[ReplyDestination],
+    targets: &[DeliveryTarget],
+) -> Result<Option<reply::Reply>, GatewayError> {
+    let _sending = state.sends.token();
+    let ended = run_channel_turn(state, session_id, text, reply_to).await?;
+    let reply = match &ended {
+        Some(turn) => reply::Reply::of(state, turn).await,
+        None => Some(reply::Reply::conversation_deleted()),
+    };
+    if let Some(reply) = &reply {
+        deliver_to_targets(
+            state,
+            // Deleting a conversation takes its turns with it, so a record
+            // of what is sent then can name neither.
+            ended.as_ref().map(|_| session_id),
+            DeliveryAttribution {
+                schedule_run: None,
+                turn_id: ended.as_ref().map(|turn| turn.id),
+            },
+            targets,
+            &reply.text,
+        )
+        .await?;
+    }
+    Ok(reply)
 }
 
+/// Run the message and return its turn as it ended: `None` where the
+/// conversation was deleted meanwhile.
 async fn run_channel_turn(
     state: &AppState,
     session_id: Uuid,
-    input: crate::turn::TurnInput,
-) -> Result<ChannelTurnAnswer, GatewayError> {
-    let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    Box::pin(crate::turn::process_turn_with_existing_turn(
+    text: String,
+    reply_to: &[ReplyDestination],
+) -> Result<Option<swage_storage::Turn>, GatewayError> {
+    let input = crate::turn::TurnInput::text(&text);
+    let (turn, mut owner) = crate::turn::claim_message_turn(
         state,
         session_id,
-        Some(thread.id),
+        None,
+        &input,
+        swage_storage::model::TurnAttribution {
+            delivery_targets: stored_destinations(reply_to)?,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|refusal| refusal.into_error(session_id))?;
+    let settlement = owner.observe_settlement();
+    let result = Box::pin(crate::turn::process_turn_with_existing_turn(
+        state,
+        session_id,
+        Some(turn.thread_id),
         input,
         None,
         None,
         None,
         None,
-        crate::turn::TurnAuthority::New(None),
+        crate::turn::TurnAuthority::Owned(owner),
         crate::turn::TurnAttendance::Unattended,
     ))
-    .await?;
-
-    let messages = state.storage.list_messages_by_thread(thread.id).await?;
-    messages
-        .into_iter()
-        .rev()
-        .find(|message| message.role == Role::Assistant)
-        .map(|message| ChannelTurnAnswer {
-            turn_id: message.turn_id,
-            response: message.content,
-        })
-        .ok_or_else(|| {
-            GatewayError::ValidationError(
-                "channel turn completed without assistant response".into(),
-            )
-        })
+    .await;
+    match settlement.await {
+        Ok(ended) => Ok(ended),
+        Err(_) => {
+            result?;
+            Err(GatewayError::RuntimeError(format!(
+                "channel turn {} lost its owner before settlement",
+                turn.id
+            )))
+        }
+    }
 }
 
 pub fn resolve_delivery_targets(
@@ -1204,6 +1234,9 @@ fn parse_delivery_target(target: serde_json::Value) -> Option<DeliveryTarget> {
 }
 
 #[cfg(test)]
+mod reply_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1466,9 +1499,9 @@ mod tests {
         }
     }
 
-    /// A chat whose queued message is refused at admission is not sent the
-    /// reply the rest of its batch got, and its inbox row names the refused
-    /// turn that presented it.
+    /// A chat whose queued message is refused at admission is told so, and
+    /// not sent the reply the rest of its batch got. Its inbox row names the
+    /// refused turn that presented it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_channel_message_is_not_sent_its_batchs_reply() {
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -1562,22 +1595,33 @@ mod tests {
             .unwrap()
             .expect("the admitted message runs");
 
-        let delivered: Vec<DeliveryTarget> = state
+        let mut delivered: Vec<(DeliveryTarget, String)> = state
             .storage
             .list_delivery_records()
             .await
             .unwrap()
-            .iter()
-            .map(|record| serde_json::from_value(record.target.clone()).unwrap())
+            .into_iter()
+            .map(|record| {
+                (
+                    serde_json::from_value(record.target).unwrap(),
+                    record.content,
+                )
+            })
             .collect();
-        assert_eq!(
-            delivered,
-            [DeliveryTarget::Channel {
-                integration: ExternalChannelIntegration::DevDm,
-                account: "account".into(),
-                conversation: "one".into()
-            }],
-            "only the admitted message's chat is sent the reply"
+        delivered.sort_by_key(|(_, content)| content.starts_with("No answer"));
+        let chat = |conversation: &str| DeliveryTarget::Channel {
+            integration: ExternalChannelIntegration::DevDm,
+            account: "account".into(),
+            conversation: conversation.into(),
+        };
+        assert_eq!(delivered.len(), 2, "{delivered:?}");
+        assert_eq!(delivered[0], (chat("one"), "shared reply".into()));
+        assert_eq!(delivered[1].0, chat("two"));
+        assert!(
+            delivered[1]
+                .1
+                .starts_with("No answer came to your message. It was not let through:"),
+            "{delivered:?}"
         );
         let presented = state
             .storage
@@ -2344,7 +2388,7 @@ mod tests {
         .await;
         let running = tokio::spawn({
             let state = state.clone();
-            async move { run_channel_turn(&state, session_id, "Sort the entries".into()).await }
+            async move { run_channel_turn(&state, session_id, "Sort the entries".into(), &[]).await }
         });
 
         crate::test_support::open_half_written_turn(&state, session_id).await;
@@ -2364,14 +2408,13 @@ mod tests {
         ])
         .await;
 
-        let answered = run_channel_turn(&state, session_id, "Channel hello".into())
+        let ended = run_channel_turn(&state, session_id, "Channel hello".into(), &[])
             .await
             .expect("channel turn should complete");
 
-        assert_eq!(answered.response, "Channel answer");
-        assert!(
-            answered.turn_id.is_some(),
-            "the answer names the turn that produced it"
+        assert_eq!(
+            ended.unwrap().assistant_response.as_deref(),
+            Some("Channel answer")
         );
         let thread = state
             .storage

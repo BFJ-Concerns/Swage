@@ -134,7 +134,7 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      force for turns that start after it: a session keeps a model or an effort chosen for it, \
      so that a new default model reaches only conversations opened after the change and a \
      new Light work model only light work started after it, \
-     while a change to `effort`, `reasoning_replay`, `accepts_supplied_reasoning`, \
+     while a change to `effort`, `instruction_layout`, `reasoning_replay`, `accepts_supplied_reasoning`, \
      `drops_earlier_reasoning`, `reads_images` or `supports_tools` reaches every session on the \
      model from its next turn, and a change to `effort_change_costs_cache` governs every change \
      of effort made after it. It is written to \
@@ -169,6 +169,7 @@ pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
         "provider",
         "model",
         "default_effort",
+        "instruction_layout",
         "reasoning_replay",
         "accepts_supplied_reasoning",
         "drops_earlier_reasoning",
@@ -189,7 +190,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every provider and its models, including switched-off models, and the installation's default and Light work models. For update, give `provider`, `model` and at least one setting. You can change `effort`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `several_tool_calls`, `make_default` or `make_light_work`. If any change is refused, none is applied."
+                "description": "Use list alone to read every provider and its models, including switched-off models, and the installation's default and Light work models. For update, give `provider`, `model` and at least one setting. You can change `effort`, `default_effort`, `instruction_layout`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `effort_change_costs_cache`, `reads_images`, `supports_tools`, `several_tool_calls`, `make_default` or `make_light_work`. If any change is refused, none is applied."
             },
             "provider": {
                 "type": "string",
@@ -203,6 +204,11 @@ pub(super) fn parameters() -> Value {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
                 "description": "For update, choose the starting effort for sessions on this model that have no effort of their own. Use `effort` to declare the control the model accepts. `model_list` shows which levels it serves as requested. If the control after the update is `off_only`, Swage refuses a new default other than `off`. With `switch`, `off` turns reasoning off and every other level turns it on at the model's own depth. With named levels or a budget, an unsupported level falls back to the next lower reasoning level or, failing that, the lowest. Only an explicit `off` can turn reasoning off. An empty list means the model takes no effort setting and Swage refuses any new default. Null clears the model's default. The provider's listed default then applies where supported. A listed on/off default applies only to a switch. With no default or session choice, requests carry no effort setting."
+            },
+            "instruction_layout": {
+                "type": ["string", "null"],
+                "enum": ["auto", "single_system", "in_user_message", null],
+                "description": "How Chat Completions sends this model its instructions. auto sends separate system messages and combines them if the server refuses several. single_system always combines them in one system message. in_user_message puts them before the conversation in a user message for templates without a system role. Null clears the setting. The layout in force is null on other APIs."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
@@ -269,6 +275,7 @@ pub(super) fn parameters() -> Value {
                 "required": ["provider", "model"],
                 "anyOf": [
                     { "required": ["default_effort"] },
+                    { "required": ["instruction_layout"] },
                     { "required": ["reasoning_replay"] },
                     { "required": ["accepts_supplied_reasoning"] },
                     { "required": ["drops_earlier_reasoning"] },

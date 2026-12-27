@@ -43,6 +43,15 @@ pub(super) struct TurnProjection<'a> {
     pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
 }
 
+/// How a provider failure's wording opens, before the model's name.
+const PROVIDER_FAILURE_OPENING: &str = "Model ";
+
+/// Whether a turn's recorded failure is one its model's provider gave, as
+/// [`TurnFailureWording`] words it.
+pub(crate) fn is_provider_failure(failure: &str) -> bool {
+    failure.starts_with(PROVIDER_FAILURE_OPENING)
+}
+
 /// How a turn's failure is worded where the person reads it and where the
 /// turn's record keeps it: one wording, so the explanation the runtime
 /// records before it marks the turn failed is the one the view shows.
@@ -71,8 +80,8 @@ impl TurnFailureWording {
             return message;
         }
         match &self.provider_route {
-            Some(route) => format!("Model {model_name}: {route}: {message}"),
-            None => format!("Model {model_name}: {message}"),
+            Some(route) => format!("{PROVIDER_FAILURE_OPENING}{model_name}: {route}: {message}"),
+            None => format!("{PROVIDER_FAILURE_OPENING}{model_name}: {message}"),
         }
     }
 }
@@ -236,6 +245,7 @@ pub(super) async fn project_agent_events<T>(
                 | AgentEvent::Reasoning { .. }
                 | AgentEvent::Token { .. }
                 | AgentEvent::ToolStart { .. }
+                | AgentEvent::ToolProgress { .. }
         ) {
             activity_tracker.record_activity();
         }
@@ -709,6 +719,7 @@ pub(super) async fn project_agent_events<T>(
             | AgentEvent::Reasoning { .. }
             | AgentEvent::Token { .. }
             | AgentEvent::ToolStart { .. }
+            | AgentEvent::ToolProgress { .. }
             | AgentEvent::ToolEnd { .. }
             | AgentEvent::OutputSchemaRetry { .. }
             | AgentEvent::ProviderRetryStarted { .. }

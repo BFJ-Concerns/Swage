@@ -66,6 +66,17 @@ pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secret
     }
 }
 
+pub(crate) fn mask_conversation_search(
+    response: &mut swage_protocol::client::conversation::ConversationSearchResponse,
+    secrets: &[String],
+) {
+    for hit in &mut response.matches {
+        mask_record_text(&mut hit.excerpt, secrets);
+        mask_record_text(&mut hit.agent_id, secrets);
+        mask_optional_text(&mut hit.tool, secrets);
+    }
+}
+
 pub(crate) fn mask_thread_detail(response: &mut ConversationThreadDetail, secrets: &[String]) {
     mask_messages(&mut response.messages, secrets);
     for message in &mut response.queued {
@@ -100,7 +111,7 @@ fn mask_messages(messages: &mut [MessageView], secrets: &[String]) {
     }
 }
 
-fn mask_message(message: &mut MessageView, secrets: &[String]) {
+pub(crate) fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_record_text(&mut message.content, secrets);
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);

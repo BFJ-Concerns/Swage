@@ -46,6 +46,11 @@ async fn mask_event_references(
             parent_call_id,
             ..
         }
+        | ServerEvent::ToolProgress {
+            call_id,
+            parent_call_id,
+            ..
+        }
         | ServerEvent::ToolEnd {
             call_id,
             parent_call_id,
@@ -82,7 +87,10 @@ async fn mask_event_references(
 fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
     match event {
         ServerEvent::ToolPreparing { tool: content, .. }
-        | ServerEvent::ToolArguments { content, .. } => {
+        | ServerEvent::ToolArguments { content, .. }
+        | ServerEvent::ToolProgress {
+            message: content, ..
+        } => {
             mask_record_text(content, secrets);
         }
         ServerEvent::ToolStart {

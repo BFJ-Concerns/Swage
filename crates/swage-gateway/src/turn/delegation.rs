@@ -808,6 +808,7 @@ impl GatewayDelegatedContextAssembler {
             context_program: context_program.account,
             succession,
             hooks: hook_account,
+            steps: active_graph.graph.added_steps(),
             branches: Vec::new(),
         });
         super::redact_report_texts(&self.state, &mut assembly_report).await;

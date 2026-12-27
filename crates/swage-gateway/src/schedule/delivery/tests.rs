@@ -147,6 +147,28 @@ async fn restarted(fixture: &Fixture) -> AppState {
     )
 }
 
+fn an_agent() -> RouteCaller {
+    RouteCaller::from(AgentCaller {
+        tool: "schedule",
+        session_id: Uuid::new_v4(),
+        agent_id: "gateway".into(),
+        policy: None,
+        turn_id: None,
+        reply_control: None,
+    })
+}
+
+async fn has_stopped_sending(state: &AppState, run: Uuid) {
+    let settled = async {
+        while is_sending(state, run) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), settled)
+        .await
+        .unwrap();
+}
+
 /// Three messages' worth, of characters that take several bytes.
 fn long_output() -> [String; 3] {
     ["é".repeat(4096), "ü".repeat(4096), "end".into()]
@@ -187,7 +209,8 @@ async fn a_long_message_goes_on_from_the_part_that_was_refused() {
         "{words}"
     );
 
-    let again = async || send_run_again(&fixture.state, id, run.id, RouteCaller::PERSON).await;
+    let again =
+        async || send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON).await;
     again().await.unwrap_err();
     let done = again().await.unwrap();
     assert_eq!(done.state, ScheduleRunState::Completed);
@@ -207,7 +230,7 @@ async fn a_part_with_no_answer_is_uncertain_and_the_parts_before_it_are_not_sent
     let run = fixture.run(id).await;
     assert_eq!(statuses(&run), [Uncertain]);
     assert!(run.deliveries[0].partly_received);
-    send_run_again(&fixture.state, id, run.id, RouteCaller::PERSON)
+    send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(
@@ -228,7 +251,7 @@ async fn a_message_kept_back_until_telegram_names_the_bot_is_known_not_to_have_g
     assert!(telegram.received().is_empty());
 
     *telegram.identity.lock().unwrap() = StatusCode::OK;
-    send_run_again(&fixture.state, id, run.id, RouteCaller::PERSON)
+    send_run_again(&fixture.state, id, run.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(telegram.received(), parts);
@@ -271,7 +294,7 @@ async fn a_gateway_stopped_while_sending_keeps_the_output_and_what_each_destinat
 
     // What was never sent goes first. Only asking again, with nothing else
     // left, repeats the message that may have arrived.
-    let again = async || send_run_again(&state, id, run.id, RouteCaller::PERSON).await;
+    let again = async || send_run_again(&state, id, run.id, None, RouteCaller::PERSON).await;
     let left = again().await.unwrap_err().to_string();
     assert!(left.contains("It may have arrived"), "{left}");
     assert_eq!(slow.received().len(), 1);
@@ -300,7 +323,7 @@ async fn a_message_that_may_have_arrived_waits_while_another_destination_refuses
     let refuses = Destination::new([Status(503), Status(503)]).await;
     let id = schedule(state, "echo report", to(&[&unsure, &refuses])).await;
     let run = fixture.run(id).await;
-    let again = async || send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+    let again = async || send_run_again(state, id, run.id, None, RouteCaller::PERSON).await;
 
     again().await.unwrap_err();
     assert_eq!(statuses(&latest_run(state, id).await), [Uncertain, Failed]);
@@ -380,35 +403,20 @@ async fn stopping_the_agent_that_sends_again_begins_no_further_destination() {
     let second = Destination::new([Status(503)]).await;
     let id = schedule(state, "echo report", to(&[&first, &second])).await;
     let run = fixture.run(id).await;
-    let agent = RouteCaller::from(AgentCaller {
-        tool: "schedule",
-        session_id: Uuid::new_v4(),
-        agent_id: "gateway".into(),
-        policy: None,
-        turn_id: None,
-        reply_control: None,
-    });
     let call = tokio::spawn({
         let state = state.clone();
-        async move { send_run_again(&state, id, run.id, agent).await }
+        async move { send_run_again(&state, id, run.id, None, an_agent()).await }
     });
     first.is_holding().await;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
     first.release.notify_one();
 
-    let settled = async {
-        while is_sending(state, run.id) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), settled)
-        .await
-        .unwrap();
+    has_stopped_sending(state, run.id).await;
     let stopped = latest_run(state, id).await;
     assert_eq!(statuses(&stopped), [Sent, Failed]);
     assert_eq!(second.received().len(), 1);
-    send_run_again(state, id, run.id, RouteCaller::PERSON)
+    send_run_again(state, id, run.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(first.received().len(), 2);
@@ -445,7 +453,7 @@ async fn an_answer_about_a_run_says_what_it_sent_and_whether_its_session_is_ther
         .delete_session(run.session_id.unwrap())
         .await
         .unwrap();
-    let sent = send_run_again(state, id, run.id, RouteCaller::PERSON)
+    let sent = send_run_again(state, id, run.id, None, RouteCaller::PERSON)
         .await
         .unwrap();
     assert_eq!(statuses(&sent), [Sent]);
@@ -483,4 +491,166 @@ async fn each_deletion_of_an_agent_is_told_of_though_no_run_saw_it_restored() {
     delete().await;
     assert_eq!(fixture.run(id).await.deliveries.len(), 1);
     assert_eq!(fixture.run(id).await.deliveries.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_runs_conversation_lets_the_message_under_way_finish_and_sends_no_other() {
+    for (addresses, state_of_run, sent) in [
+        (2, ScheduleRunState::Failed, vec![Sent, Waiting]),
+        // Everybody has the output, so the run did all it was to do.
+        (1, ScheduleRunState::Completed, vec![Sent]),
+    ] {
+        let fixture = fixture(1, |_| {}).await;
+        let state = &fixture.state;
+        let first = Destination::new([Hold]).await;
+        let second = Destination::new([]).await;
+        let mut request = request("true", ScriptFollowUp::WakeAgent);
+        request.script = None;
+        request.routing = Some(to(&[&first, &second][..addresses]));
+        let id = crate::schedule::create_schedule(state, request, ScheduleCreator::User)
+            .await
+            .unwrap()
+            .id;
+        let firing = tokio::spawn({
+            let state = state.clone();
+            async move { crate::schedule::trigger_schedule(&state, id).await }
+        });
+        first.is_holding().await;
+        let session = latest_run(state, id).await.session_id.unwrap();
+        assert!(fixture.storage.delete_session(session).await.unwrap());
+        first.release.notify_one();
+        firing.await.unwrap().unwrap();
+
+        assert_eq!(second.received().len(), 0);
+        let run = latest_run(state, id).await;
+        assert_eq!(statuses(&run), sent);
+        let recorded = state.storage.get_schedule_run(run.id).await.unwrap();
+        assert_eq!(recorded.unwrap().state, state_of_run);
+        if addresses == 2 {
+            let done = send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+                .await
+                .unwrap();
+            assert_eq!(done.state, ScheduleRunState::Completed);
+            assert_eq!(first.received().len(), 1);
+            assert_eq!(second.received().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_begins_no_further_part_and_keeps_those_that_arrived() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([Hold]).await;
+    let (id, [one, two, three]) = with_telegram(&mut fixture, &telegram).await;
+    let firing = tokio::spawn({
+        let state = fixture.state.clone();
+        async move { crate::schedule::trigger_schedule(&state, id).await }
+    });
+    telegram.is_holding().await;
+    let stopping = tokio::spawn({
+        let state = fixture.state.clone();
+        async move {
+            crate::shutdown::shutdown_active_turns(&state).await;
+            state.drain_sends().await;
+        }
+    });
+    let started = async {
+        while !fixture
+            .state
+            .turn_shutdown_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), started)
+        .await
+        .unwrap();
+    telegram.release.notify_one();
+    // Shutdown goes on only once the answer to the part under way is kept.
+    stopping.await.unwrap();
+    firing.await.unwrap().unwrap();
+    assert_eq!(telegram.received(), std::slice::from_ref(&one));
+
+    let mut state = restarted(&fixture).await;
+    state.telegram = fixture.state.telegram.clone();
+    let run = latest_run(&state, id).await;
+    assert_eq!(statuses(&run), [Waiting]);
+    assert!(run.deliveries[0].partly_received);
+    let words = run.error_message.unwrap();
+    assert!(
+        words.contains("The first part of the message arrived")
+            && !words.contains("Nothing has been sent"),
+        "{words}"
+    );
+    let done = send_run_again(&state, id, run.id, None, RouteCaller::PERSON)
+        .await
+        .unwrap();
+    assert_eq!(done.state, ScheduleRunState::Completed);
+    assert_eq!(telegram.received(), [one, two, three]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_agent_that_sends_again_begins_no_further_part() {
+    let mut fixture = fixture(0, |_| {}).await;
+    let telegram = Destination::new([Status(429), Hold]).await;
+    let (id, [one, two, three]) = with_telegram(&mut fixture, &telegram).await;
+    let state = &fixture.state;
+    let run = fixture.run(id).await;
+    let call = tokio::spawn({
+        let state = state.clone();
+        async move { send_run_again(&state, id, run.id, None, an_agent()).await }
+    });
+    telegram.is_holding().await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    telegram.release.notify_one();
+    has_stopped_sending(state, run.id).await;
+
+    let stopped = latest_run(state, id).await;
+    assert_eq!(statuses(&stopped), [Waiting]);
+    assert!(stopped.deliveries[0].partly_received);
+    send_run_again(state, id, run.id, None, RouteCaller::PERSON)
+        .await
+        .unwrap();
+    assert_eq!(
+        telegram.received(),
+        [&one, &one, &two, &three].map(String::clone)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_destination_can_be_sent_to_while_another_keeps_refusing() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let has_it = Destination::new([]).await;
+    let unsure = Destination::new([Status(504)]).await;
+    let refuses = Destination::new([Status(503)]).await;
+    let id = schedule(state, "echo report", to(&[&has_it, &unsure, &refuses])).await;
+    let run = fixture.run(id).await;
+    let next = |run: &wire::ScheduleRun| -> Vec<bool> {
+        run.deliveries.iter().map(|one| one.next_to_send).collect()
+    };
+    assert_eq!(statuses(&run), [Sent, Uncertain, Failed]);
+    assert_eq!(next(&run), [false, false, true]);
+
+    let to_one = async |position| {
+        send_run_again(state, id, run.id, Some(position), RouteCaller::PERSON).await
+    };
+    for (position, why) in [(0, "lacks nothing"), (3, "no destination 3")] {
+        let refused = to_one(position).await.unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
+    // The one asked for has it now, whatever another still lacks.
+    let sent = to_one(1).await.unwrap();
+    assert_eq!(statuses(&sent), [Sent, Sent, Failed]);
+    assert_eq!(sent.state, ScheduleRunState::Failed);
+    assert_eq!(next(&sent), [false, false, true]);
+    assert_eq!(
+        [&has_it, &unsure, &refuses].map(|one| one.received().len()),
+        [1, 2, 1]
+    );
+    let done = to_one(2).await.unwrap();
+    assert_eq!(done.state, ScheduleRunState::Completed);
+    assert_eq!(next(&done), [false, false, false]);
 }

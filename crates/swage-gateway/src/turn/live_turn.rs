@@ -100,6 +100,11 @@ impl LiveTurn {
                 summary: display_summary,
                 began_ms_ago: None,
             },
+            AgentEvent::ToolProgress { call_id, message } => ServerEvent::ToolProgress {
+                call_id,
+                message,
+                parent_call_id: None,
+            },
             AgentEvent::ToolEnd {
                 admitted_as,
                 execution,

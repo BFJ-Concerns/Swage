@@ -39,10 +39,14 @@ async fn sent_to(
     conversation: Uuid,
     queued: impl Into<QueuedInputSource>,
 ) -> Vec<String> {
-    crate::channel_gateway::reply_targets(state, conversation, Uuid::new_v4(), queued.into())
-        .await
-        .unwrap()
+    let targets =
+        crate::channel_gateway::reply_targets(state, conversation, Uuid::new_v4(), queued.into())
+            .await
+            .unwrap();
+    targets
+        .replied
         .into_iter()
+        .chain(targets.output)
         .map(|target| match target {
             swage_protocol::client::delivery::DeliveryTarget::Channel { conversation, .. } => {
                 conversation

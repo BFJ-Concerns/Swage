@@ -610,7 +610,8 @@ async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_
             (&queued[0]).into(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .output;
         assert_eq!(targets.len(), 1, "workflow: {through_a_workflow}");
         assert_eq!(
             serde_json::to_value(&targets[0]).unwrap()["conversation"],

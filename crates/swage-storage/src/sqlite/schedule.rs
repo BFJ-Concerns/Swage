@@ -778,29 +778,17 @@ impl ScheduleStore for SqliteStorage {
         .await
     }
 
-    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO schedule_notices_sent (schedule_id, trouble)
-                 SELECT schedule_id, active_notice FROM schedule_runs
-                 WHERE id = ?1 AND active_notice IS NOT NULL
-                 ON CONFLICT DO NOTHING",
-                params![run_id.to_string()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn begin_schedule_notice(
         &self,
         id: Uuid,
         trouble: ScheduleTrouble,
+        reason: &str,
     ) -> Result<(), StorageError> {
+        let reason = reason.to_owned();
         self.with_conn(move |conn| {
             conn.execute(
-                "UPDATE schedule_runs SET active_notice = ?2 WHERE id = ?1",
-                params![id.to_string(), trouble.to_string()],
+                "UPDATE schedule_runs SET active_notice = ?2, error_message = ?3 WHERE id = ?1",
+                params![id.to_string(), trouble.to_string(), reason],
             )?;
             Ok(())
         })
@@ -926,9 +914,18 @@ pub(super) fn before_conversations_deleted(
 pub(super) const CONVERSATION_DELETED: &str =
     "The conversation this run was working in was deleted.";
 
+/// Whether a row of `schedule_runs` has sent all its output everywhere.
+const ALL_SENT: &str = "(output_text IS NOT NULL
+     AND EXISTS (SELECT 1 FROM schedule_deliveries WHERE run_id = schedule_runs.id)
+     AND NOT EXISTS (SELECT 1 FROM schedule_deliveries
+                     WHERE run_id = schedule_runs.id AND status NOT IN ('sent', 'not_sent')))";
+
 /// End every open run `which` selects, for `reason`: as stopped where its
-/// script was still running, and as failed otherwise. Leave each the
-/// no-delivery entry its history owes, unless its deliveries already account
+/// script was still running, and as failed otherwise. What a run had already
+/// recorded says more than `reason` does: one whose output every destination
+/// has was only yet to be marked completed, and one sending word of its own
+/// failure keeps that failure as why it ended. Leave each the no-delivery
+/// entry its history owes, unless its deliveries already account
 /// for it. The caller's transaction holds both, so neither is there without
 /// the other. `which` is a condition on `schedule_runs`, and `by` its
 /// parameters. Returns how many runs it ended.
@@ -966,14 +963,21 @@ pub(super) fn end_open_runs(
             )?;
         }
         tx.execute(
-            "UPDATE schedule_runs
+            &format!(
+                "UPDATE schedule_runs
              SET state = CASE
                      WHEN script_json IS NOT NULL
                           AND json_extract(script_json, '$.result') IS NULL
                      THEN 'stopped'
+                     WHEN {ALL_SENT} THEN 'completed'
                      ELSE 'failed'
                  END,
-                 error_message = ?2, completed_at = ?3,
+                 error_message = CASE
+                     WHEN {ALL_SENT} THEN NULL
+                     WHEN active_notice IS NOT NULL THEN COALESCE(error_message, ?2)
+                     ELSE ?2
+                 END,
+                 completed_at = ?3,
                  -- A script still running for the run ends with it.
                  script_json = CASE
                      WHEN script_json IS NOT NULL
@@ -981,7 +985,8 @@ pub(super) fn end_open_runs(
                      THEN json_set(script_json, '$.result', 'stopped', '$.ended_at', ?3)
                      ELSE script_json
                  END
-             WHERE id = ?1",
+             WHERE id = ?1"
+            ),
             params![run_id, reason, now],
         )?;
     }
@@ -990,11 +995,13 @@ pub(super) fn end_open_runs(
 
 #[cfg(test)]
 mod tests {
+    use crate::model::NewScheduleDeliveries;
     use crate::model::{
         GateObservation, GateVerdict, NewTopic, ScheduleKind, ScheduleRunTrigger, ScheduleStatus,
         ScriptFollowUp, ScriptResult, SkipReason,
     };
-    use crate::store::{SessionStore, TopicStore};
+    use crate::store::{DeliveryStore, SessionStore, TopicStore};
+    use swage_protocol::client::schedule::RunDeliveryStatus;
 
     use super::*;
 
@@ -1226,64 +1233,164 @@ mod tests {
                 .unwrap()
         );
 
-        let run = storage
-            .create_schedule_run(NewScheduleRun::pending(
-                id,
-                ScheduleRunTrigger::Manual,
-                None,
-            ))
-            .await
-            .unwrap();
-        storage
-            .begin_schedule_notice(run.id, ScriptFailed)
-            .await
-            .unwrap();
-        storage.record_schedule_notice_sent(run.id).await.unwrap();
-        let missing = storage
-            .create_schedule_run(NewScheduleRun {
-                state: ScheduleRunState::Failed,
-                ..NewScheduleRun::pending(id, ScheduleRunTrigger::Manual, None)
-            })
-            .await
-            .unwrap();
-        storage
-            .begin_schedule_notice(missing.id, AgentMissing)
-            .await
-            .unwrap();
-        for retry in [missing.id, run.id, missing.id] {
-            storage.record_schedule_notice_sent(retry).await.unwrap();
-            for trouble in [ScriptFailed, AgentMissing] {
-                assert!(storage.schedule_trouble_told(id, trouble).await.unwrap());
-            }
+        // Word of the trouble gets to the one place it goes.
+        let send_notice = async |run: Uuid| {
+            let mut begun = storage
+                .begin_schedule_deliveries(NewScheduleDeliveries {
+                    run_id: run,
+                    session_id: None,
+                    turn_id: None,
+                    targets: vec![serde_json::json!({ "kind": "webhook", "url": "http://a/" })],
+                    content: "It went wrong".into(),
+                    is_output: false,
+                })
+                .await
+                .unwrap()
+                .remove(0);
+            begun.status = RunDeliveryStatus::Sent;
+            storage
+                .settle_schedule_delivery(&begun, None)
+                .await
+                .unwrap();
+        };
+        let told = async |trouble| storage.schedule_trouble_told(id, trouble).await.unwrap();
+        let mut runs = Vec::new();
+        for trouble in [ScriptFailed, AgentMissing] {
+            let run = storage
+                .create_schedule_run(NewScheduleRun {
+                    state: ScheduleRunState::Failed,
+                    ..NewScheduleRun::pending(id, ScheduleRunTrigger::Manual, None)
+                })
+                .await
+                .unwrap();
+            storage
+                .begin_schedule_notice(run.id, trouble, "why")
+                .await
+                .unwrap();
+            assert!(!told(trouble).await);
+            send_notice(run.id).await;
+            runs.push(run.id);
+        }
+        let [failed, missing] = runs[..] else {
+            unreachable!()
+        };
+        for retry in [missing, failed, missing] {
+            send_notice(retry).await;
+            assert!(told(ScriptFailed).await && told(AgentMissing).await);
         }
         storage
             .clear_schedule_trouble_told(id, AgentMissing)
             .await
             .unwrap();
-        storage
-            .record_schedule_notice_sent(missing.id)
-            .await
-            .unwrap();
-        assert!(
-            !storage
-                .schedule_trouble_told(id, AgentMissing)
-                .await
-                .unwrap()
-        );
-        assert!(
-            storage
-                .schedule_trouble_told(id, ScriptFailed)
-                .await
-                .unwrap()
-        );
+        send_notice(missing).await;
+        assert!(!told(AgentMissing).await && told(ScriptFailed).await);
         storage
             .clear_schedule_trouble_told(id, ScriptFailed)
             .await
             .unwrap();
-        storage.record_schedule_notice_sent(run.id).await.unwrap();
+        send_notice(failed).await;
+        assert!(!told(ScriptFailed).await);
+    }
+
+    /// A run cut off before it could be marked ended is ended by what its
+    /// receipts say.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_cut_off_as_it_ends_is_recovered_from_what_it_had_recorded() {
+        let (storage, topic_id, _) = make_storage_with_session().await;
+        let mut ended = Vec::new();
+        for (is_output, answers) in [
+            (true, [RunDeliveryStatus::Sent, RunDeliveryStatus::NotSent]),
+            (true, [RunDeliveryStatus::Sent, RunDeliveryStatus::Failed]),
+            (true, [RunDeliveryStatus::Sent, RunDeliveryStatus::Sending]),
+            (false, [RunDeliveryStatus::Sent, RunDeliveryStatus::Sent]),
+        ] {
+            let schedule = storage
+                .create_schedule(fresh_schedule(topic_id))
+                .await
+                .unwrap()
+                .id;
+            let run = storage
+                .create_schedule_run(NewScheduleRun::pending(
+                    schedule,
+                    ScheduleRunTrigger::Tick,
+                    None,
+                ))
+                .await
+                .unwrap()
+                .id;
+            if !is_output {
+                storage
+                    .begin_schedule_notice(
+                        run,
+                        crate::model::ScheduleTrouble::ScriptFailed,
+                        "The script failed.",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let begun = storage
+                .begin_schedule_deliveries(NewScheduleDeliveries {
+                    run_id: run,
+                    session_id: None,
+                    turn_id: None,
+                    targets: vec![
+                        serde_json::json!({ "kind": "webhook", "url": "http://a/" }),
+                        serde_json::json!({ "kind": "webhook", "url": "http://b/" }),
+                    ],
+                    content: "said".into(),
+                    is_output,
+                })
+                .await
+                .unwrap();
+            for (mut delivery, answer) in begun.into_iter().zip(answers) {
+                delivery.status = answer;
+                if answer == RunDeliveryStatus::Sending {
+                    assert!(
+                        storage
+                            .record_schedule_progress(&delivery, true)
+                            .await
+                            .unwrap()
+                    );
+                } else {
+                    storage
+                        .settle_schedule_delivery(&delivery, None)
+                        .await
+                        .unwrap();
+                }
+            }
+            ended.push(run);
+        }
+
+        storage
+            .recover_incomplete_schedule_runs("Swage stopped.")
+            .await
+            .unwrap();
+
+        let mut outcomes = Vec::new();
+        for run in &ended {
+            let run = storage.get_schedule_run(*run).await.unwrap().unwrap();
+            outcomes.push((run.state, run.error_message));
+        }
+        assert_eq!(
+            outcomes,
+            [
+                (ScheduleRunState::Completed, None),
+                (ScheduleRunState::Failed, Some("Swage stopped.".into())),
+                (ScheduleRunState::Failed, Some("Swage stopped.".into())),
+                (ScheduleRunState::Failed, Some("The script failed.".into())),
+            ]
+        );
+        // An ended run begins no further part, and one asked for again does.
+        let mut late = storage
+            .list_run_deliveries(ended[1])
+            .await
+            .unwrap()
+            .remove(1);
+        late.status = RunDeliveryStatus::Sending;
+        assert!(!storage.record_schedule_progress(&late, true).await.unwrap());
         assert!(
-            !storage
-                .schedule_trouble_told(id, ScriptFailed)
+            storage
+                .record_schedule_progress(&late, false)
                 .await
                 .unwrap()
         );
@@ -1293,10 +1400,6 @@ mod tests {
     /// one that sent nothing, and a run whose output has arrived is done.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schedules_deliveries_are_read_by_run_and_settle_it() {
-        use crate::model::NewScheduleDeliveries;
-        use crate::store::DeliveryStore;
-        use swage_protocol::client::schedule::RunDeliveryStatus;
-
         let (storage, topic_id, _) = make_storage_with_session().await;
         let schedule = storage
             .create_schedule(fresh_schedule(topic_id))

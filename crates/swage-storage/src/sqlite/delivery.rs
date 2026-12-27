@@ -135,14 +135,20 @@ fn schedule_deliveries(
     .collect()
 }
 
+/// Answers whether there was a delivery to write to: a deleted schedule's
+/// runs are gone with it, and with `while_running` a run that has ended is
+/// left as it is.
 fn write_progress(
     conn: &rusqlite::Connection,
     delivery: &ScheduleDelivery,
-) -> rusqlite::Result<()> {
+    while_running: bool,
+) -> rusqlite::Result<bool> {
     let written = conn.execute(
         "UPDATE schedule_deliveries
          SET status = ?3, received_bytes = ?4, error = ?5, updated_at = ?6
-         WHERE run_id = ?1 AND position = ?2",
+         WHERE run_id = ?1 AND position = ?2
+           AND (NOT ?7 OR EXISTS (SELECT 1 FROM schedule_runs
+                                  WHERE id = ?1 AND state IN ('pending', 'running')))",
         params![
             delivery.run_id.to_string(),
             delivery.position,
@@ -150,12 +156,35 @@ fn write_progress(
             delivery.received_bytes as i64,
             delivery.error,
             Utc::now().to_rfc3339(),
+            while_running,
         ],
     )?;
-    // The schedule was deleted, and its runs with it.
-    if written == 0 {
+    Ok(written > 0)
+}
+
+/// Record how sending `delivery` ended and, where the run was sending word of
+/// its schedule's trouble, that it has been told: once somebody outside the
+/// gateway has that word or may have, or nobody is left to send it to. One
+/// write holds both, so no later run repeats word that got somewhere.
+fn write_ending(
+    tx: &rusqlite::Transaction<'_>,
+    delivery: &ScheduleDelivery,
+) -> rusqlite::Result<()> {
+    if !write_progress(tx, delivery, false)? {
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
+    tx.execute(
+        "INSERT INTO schedule_notices_sent (schedule_id, trouble)
+         SELECT schedule_id, active_notice FROM schedule_runs
+         WHERE id = ?1 AND active_notice IS NOT NULL
+           AND (EXISTS (SELECT 1 FROM schedule_deliveries
+                        WHERE run_id = ?1 AND status IN ('sent', 'uncertain')
+                          AND json_extract(target_json, '$.kind') <> 'local_storage')
+                OR NOT EXISTS (SELECT 1 FROM schedule_deliveries
+                               WHERE run_id = ?1 AND status NOT IN ('sent', 'not_sent')))
+         ON CONFLICT DO NOTHING",
+        [delivery.run_id.to_string()],
+    )?;
     Ok(())
 }
 
@@ -179,15 +208,8 @@ pub(super) fn settle_interrupted_sends(tx: &rusqlite::Transaction<'_>) -> rusqli
     for mut delivery in schedule_deliveries(tx, "status = ?1", "sending")? {
         delivery.status = RunDeliveryStatus::Uncertain;
         delivery.error = Some("Swage stopped before it was answered.".into());
-        write_progress(tx, &delivery)?;
+        write_ending(tx, &delivery)?;
         insert_delivery_record(tx, log_entry(&delivery))?;
-        tx.execute(
-            "INSERT INTO schedule_notices_sent (schedule_id, trouble)
-             SELECT schedule_id, active_notice FROM schedule_runs
-             WHERE id = ?1 AND active_notice IS NOT NULL
-             ON CONFLICT DO NOTHING",
-            [delivery.run_id.to_string()],
-        )?;
     }
     Ok(())
 }
@@ -246,9 +268,13 @@ impl DeliveryStore for SqliteStorage {
         .await
     }
 
-    async fn record_schedule_send(&self, delivery: &ScheduleDelivery) -> Result<(), StorageError> {
+    async fn record_schedule_progress(
+        &self,
+        delivery: &ScheduleDelivery,
+        while_running: bool,
+    ) -> Result<bool, StorageError> {
         let delivery = delivery.clone();
-        self.with_conn(move |conn| write_progress(conn, &delivery))
+        self.with_conn(move |conn| write_progress(conn, &delivery, while_running))
             .await
     }
 
@@ -271,7 +297,7 @@ impl DeliveryStore for SqliteStorage {
                         Some("The gateway could not save the message in its own log.".into());
                 }
             }
-            write_progress(&tx, &delivery)?;
+            write_ending(&tx, &delivery)?;
             if let Some(problem) = problem {
                 let id = delivery.run_id.to_string();
                 let remaining = problem(&schedule_deliveries(&tx, "run_id = ?1", &id)?);

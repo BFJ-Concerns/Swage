@@ -2,4 +2,13 @@
 import type { DeliveryTarget } from "./DeliveryTarget";
 import type { QueuedMessageView } from "./QueuedMessageView";
 
-export type ChannelInboundResponse = { queued?: QueuedMessageView | null, session_id: string, delivered_to: Array<DeliveryTarget>, response: string, };
+export type ChannelInboundResponse = { queued?: QueuedMessageView | null, session_id: string, delivered_to: Array<DeliveryTarget>,
+/**
+ * What was sent: the agent's answer, or word that none came and why.
+ * Empty where nothing was sent yet, as for a queued message.
+ */
+response: string,
+/**
+ * Whether `response` is the agent's answer.
+ */
+answered: boolean, };
