@@ -96,6 +96,8 @@ struct Figures {
     unrecorded: UnrecordedReply,
     /// The turn goes on being charged once its reply is complete.
     more_to_come: bool,
+    /// A total was told with the reply.
+    total_told: bool,
 }
 
 /// A sum that remembers whether everything in it was known.
@@ -324,6 +326,26 @@ pub(crate) fn call_untold(turn: Uuid) {
     program_call(turn, Part::Beside, String::new(), usage, false);
 }
 
+/// Something was charged to the turn, or can have been. Where its total has
+/// been told by then, the turn's record is put right now and not only as the
+/// account closes: Swage may stop before that, and settles no turn again that
+/// has a total.
+pub(crate) async fn correct(turn: Uuid) {
+    let Some(account) = account(turn) else {
+        return;
+    };
+    let cost = {
+        let figures = account.figures();
+        if !figures.total_told {
+            return;
+        }
+        figures.cost()
+    };
+    if let Err(error) = account.storage.update_cost(turn, cost).await {
+        tracing::warn!(turn_id = %turn, %error, "failed to correct a turn's cost");
+    }
+}
+
 pub(super) fn ended(completion: &CompletionAccount) {
     if let Some(call) = &completion.charge {
         call.charge.get_or_init(|| Charge {
@@ -402,7 +424,9 @@ pub(crate) async fn completed(
         if figures.more_to_come {
             return None;
         }
-        (figures.cost().total()?, figures.being_recorded())
+        let total = figures.cost().total()?;
+        figures.total_told = true;
+        (total, figures.being_recorded())
     };
     let recorded = async {
         for call in &being_recorded {

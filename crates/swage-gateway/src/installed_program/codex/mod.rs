@@ -276,6 +276,8 @@ struct Thread {
     /// failed by itself, so how each ended is known once it is known whether
     /// it stopped.
     ended_since: Vec<Heard>,
+    /// Whether the turn has been told that an agent was cut off.
+    said_cut_off: bool,
 }
 
 /// Something Codex said, and whether it had been asked to stop by then.
@@ -412,10 +414,16 @@ impl Thread {
                 .iter()
                 .map(|piece| items::cut_off(piece, is_stopped(&piece.thread_id, turns))),
         );
-        if turns.any_agent_cut_off() {
-            rest.push(Heard::AgentCutOff);
-        }
+        self.tell_of_a_cut_off(turns, &mut |heard| rest.push(heard));
         rest
+    }
+
+    /// Tell the turn, once, where an agent has been cut off, now that all
+    /// that Codex has said is taken in.
+    fn tell_of_a_cut_off(&mut self, turns: &CodexTurns, tell: &mut dyn FnMut(Heard)) {
+        if turns.any_agent_cut_off() && !std::mem::replace(&mut self.said_cut_off, true) {
+            tell(Heard::AgentCutOff);
+        }
     }
 }
 
@@ -444,7 +452,11 @@ async fn stop_all(
             loop {
                 tokio::select! {
                     _ = &mut stopping => break,
-                    Some(event) = thread.events.recv() => thread.take(event, turns, tell),
+                    Some(event) = thread.events.recv() => {
+                        thread.take(event, turns, tell);
+                        thread.catch_up(turns, tell);
+                        thread.tell_of_a_cut_off(turns, tell);
+                    }
                 }
             }
         }
@@ -710,6 +722,7 @@ impl<'a> Codex<'a> {
             held: Vec::new(),
             stop_asked: false,
             ended_since: Vec::new(),
+            said_cut_off: false,
         })
     }
 

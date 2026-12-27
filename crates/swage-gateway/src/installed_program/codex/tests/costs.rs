@@ -400,3 +400,31 @@ async fn calls_told_as_codex_is_stopped_are_on_record_if_swage_goes_first() {
         ]
     );
 }
+
+/// A turn's total is told with its reply. An agent heard of only after that
+/// leaves the turn without one, also where Swage is gone before the agent has
+/// stopped.
+#[tokio::test]
+async fn a_total_is_taken_back_for_an_agent_heard_of_after_it() {
+    let mut events = vec![agent_starts()[0].clone()];
+    events.push(took("fake-thread", "fake-turn", 10));
+    events.extend(successful_turn_notifications());
+    let ran = Scripted {
+        price: Some(a_microcent_a_token()),
+        gone_after: Some(std::time::Duration::from_millis(500)),
+        ..Scripted::new(json!({"keepOpen":true,"steps":[
+            opening(),
+            turn_sending(events),
+            saying_first(late_agent(), commands_stopped("fake-thread")),
+            {"anyOrder":[
+                {"receive":{"method":"turn/interrupt","params":{"turnId":"agent-turn"}}},
+                {"receive":{"method":"thread/backgroundTerminals/clean"}},
+            ]},
+        ]}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.turn().await.state, TurnState::Completed);
+    assert_eq!(ran.told_calls().await.len(), 2);
+    assert_eq!(ran.cost().await, (Some(13 + 7003), None));
+}

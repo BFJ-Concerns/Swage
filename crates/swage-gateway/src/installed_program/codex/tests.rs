@@ -4209,6 +4209,7 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         calls: ModelCalls::on("fake-thread", false),
         stop_asked: false,
         ended_since: Vec::new(),
+        said_cut_off: false,
     };
     drop(turns.start(&client, "fake-thread", json!({})));
     let goes_on = stop_all(&turns, Some(&mut thread), &mut drop::<Heard>).await;

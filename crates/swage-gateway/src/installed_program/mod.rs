@@ -1428,8 +1428,12 @@ impl CallsOf {
             Heard::AgentCall { model, usage } => {
                 self.record(state, model.unwrap_or_default(), usage, Part::Beside, true)
                     .await;
+                turn_cost::correct(self.execution.turn_id).await;
             }
-            Heard::AgentCutOff => turn_cost::call_untold(self.execution.turn_id),
+            Heard::AgentCutOff => {
+                turn_cost::call_untold(self.execution.turn_id);
+                turn_cost::correct(self.execution.turn_id).await;
+            }
             heard => return Some(heard),
         }
         None
