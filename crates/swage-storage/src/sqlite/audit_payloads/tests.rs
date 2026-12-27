@@ -485,23 +485,27 @@ async fn audit_events_mask_scalar_metadata_as_values() {
     assert_eq!(storage.list_audit_events().await.unwrap().len(), 3);
 }
 
-/// A media type is read from the event's text, so a registered value it
-/// spells once its escapes are read is masked there as well.
+/// An escaped media type must be hidden in both the event and its
+/// payload reference. Reassembling the URL must keep the body intact.
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_payload_media_types_are_masked() {
     let storage = SqliteStorage::in_memory().unwrap();
     storage
         .registered_secret_values()
         .replace(vec!["prefix/token".into()]);
-    let metadata = json!(format!(
-        "report: data:prefix\\/token;base64,{}",
-        STANDARD.encode(vec![4; MIN_PAYLOAD_BYTES])
-    ));
+    let body = STANDARD.encode(vec![4; MIN_PAYLOAD_BYTES]);
+    let metadata = json!(format!("report: data:prefix\\/token;base64,{body}"));
     let created = storage
-        .create_audit_event(event("typed", None, metadata.clone()))
+        .create_audit_event(event("typed", None, metadata))
         .await
         .unwrap();
-    assert_eq!(created.metadata, metadata);
+    let masked = json!(format!("report: data:[REDACTED_SECRET];base64,{body}"));
+    assert_eq!(created.metadata, masked);
+    storage.registered_secret_values().replace(Vec::new());
+    assert_eq!(
+        storage.list_audit_events().await.unwrap()[0].metadata,
+        masked
+    );
     let media_type: String = storage
         .with_conn(|conn| {
             conn.query_row("SELECT media_type FROM audit_payload_refs", [], |row| {

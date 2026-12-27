@@ -813,6 +813,20 @@ pub enum ProviderProtocol {
     Plugin,
 }
 
+impl ProviderProtocol {
+    /// Where a key goes when the provider has no explicit Base URL.
+    /// Installed programs and plugin adapters have no default address.
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::OpenAiResponses => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Google => "https://generativelanguage.googleapis.com",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Codex | Self::Antigravity | Self::ClaudeSubscription | Self::Plugin => "",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct ProviderSettings {
@@ -833,6 +847,11 @@ pub struct ProviderSettings {
     pub api_key_secret_ref: Option<String>,
     pub api_key_env: Option<String>,
     pub has_credential: bool,
+    /// When the stored key last changed, so a page can recognise a
+    /// replacement even when the reference stayed the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub key_updated_at: Option<String>,
     pub command: Option<String>,
     /// A plugin adapter addressed as `providers.<function>` or `<plugin>/<provider>`.
     #[serde(default)]
@@ -1330,6 +1349,10 @@ pub struct SettingsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
+    /// Stored key change times as read by the page, by provider.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub key_updates: HashMap<String, String>,
     pub default_provider: String,
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
