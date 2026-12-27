@@ -317,7 +317,7 @@ async fn a_shutdown_waits_for_the_chat_to_be_told() {
 async fn recorded_turn(state: &AppState) -> Turn {
     let session_id = chats_session(state).await;
     let input = crate::turn::TurnInput::text("Hello");
-    crate::turn::create_person_turn(state, session_id, None, &input)
+    crate::turn::create_person_turn(state, session_id, None, &input, crate::turn::Limits::NONE)
         .await
         .unwrap()
 }

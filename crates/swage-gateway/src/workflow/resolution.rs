@@ -8,10 +8,11 @@
 
 use serde_json::Value;
 use swage_config::skill::SkillDefinition;
+use swage_core::GatewayError;
 use swage_storage::{NewAuditEvent, WorkflowScriptRecord};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::{state::AppState, turn::Limits};
 
 pub(super) const CARRIED_WORKFLOW_ID_DOMAIN: &[u8] = b"swage skill carried workflow";
 
@@ -32,6 +33,8 @@ pub(super) struct EffectiveWorkflow {
     pub(super) carrying_skill: Option<String>,
     pub(super) argument_schema: Option<Value>,
     pub(super) task: Option<String>,
+    /// The limits of the agents that saved it, as they are stored.
+    pub(super) limits_handed_on: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -42,6 +45,11 @@ pub(super) struct InlineWorkflowIdentity {
 }
 
 impl EffectiveWorkflow {
+    /// What its runs are held to, whoever starts them.
+    pub(super) fn limits(&self) -> Result<Limits, GatewayError> {
+        Limits::from_stored(self.limits_handed_on.as_ref())
+    }
+
     pub(super) fn inline_identity(&self) -> Option<InlineWorkflowIdentity> {
         // Immutable workflows — skill-carried ones — keep their source inline
         // rather than in the authored-version tables.
@@ -82,6 +90,7 @@ impl EffectiveWorkflow {
             carrying_skill: Some(skill.name.clone()),
             argument_schema: meta.argument_schema,
             task: meta.task,
+            limits_handed_on: None,
         })
     }
 }
@@ -275,6 +284,7 @@ async fn authored_workflow(
         carrying_skill: None,
         argument_schema: meta.argument_schema,
         task: meta.task,
+        limits_handed_on: record.limits_handed_on,
     })
 }
 

@@ -16,6 +16,7 @@ describe("what waits for a yes, in words", () => {
     ["administrator", "Run commands as an administrator"],
     ["private", "Open private keys, stored logins or Swage’s own data"],
     ["unconfined", "Run something outside Swage's limits"],
+    ["folder:/srv/a::b", "Read and write /srv/a::b"],
     ["something:else", "something:else"],
   ])("%s", (entry, words) => expect(waitsWords(entry)).toBe(words));
 });
@@ -26,7 +27,6 @@ describe("what waits in a new session", () => {
     expect(waitsUnder("workspace", listed)).toEqual([ALWAYS_WAITS, ...listed.map(waitsWords)]);
     expect(waitsUnder("unrestricted_but_asks", listed)).toHaveLength(3);
     expect(waitsUnder("unrestricted", listed)).toEqual([ALWAYS_WAITS]);
-    expect(waitsUnder("read_only", listed)).toEqual([ALWAYS_WAITS]);
   });
 });
 
@@ -57,5 +57,20 @@ describe("the list in Settings", () => {
     choose("private");
     button("Add").click();
     expect(onChange).toHaveBeenCalledWith(["administrator", "private"]);
+  });
+
+  it.each([
+    ["folder", "A folder: which one", "/home/me/accounts"],
+    ["site", "A website: which one", "example.org"],
+    ["service", "A service on this machine: which one", "/run/example.sock"],
+  ])("adds a %s by which one it is", (kind, label, which) => {
+    const onChange = open([]);
+    choose(kind);
+    expect(button("Add").disabled).toBe(true);
+    const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+    input.value = ` ${which} `;
+    flushSync(() => input.dispatchEvent(new Event("input", { bubbles: true })));
+    button("Add").click();
+    expect(onChange).toHaveBeenCalledWith([`${kind}:${which}`]);
   });
 });

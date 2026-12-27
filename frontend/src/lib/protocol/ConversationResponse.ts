@@ -21,6 +21,11 @@ agent_display_name: string, selected_model_id?: string | null,
  */
 permission_preset: PermissionPreset,
 /**
+ * Whether what the session's agent would change waits for the person's
+ * yes.
+ */
+ask_before_changes: boolean,
+/**
  * The effort chosen for the session, which its turns ask for; absent,
  * each turn takes its model's default effort.
  */

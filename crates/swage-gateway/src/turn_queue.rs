@@ -121,11 +121,13 @@ pub(crate) async fn queue_input_with_options(
         attendance,
         Vec::new(),
         found_holding,
+        crate::turn::Limits::NONE,
     )
     .await
 }
 
-/// Join the shared queue with durable automation or inbox attribution.
+/// Join the shared queue with durable automation or inbox attribution, and
+/// with the limits the turn the message becomes is held to.
 /// `found_holding` is the turn the caller found holding the session when it
 /// chose to queue, if any (`queue_arrival`). The row's commit and
 /// its announcement run on a task of their own, so a caller whose request
@@ -144,6 +146,7 @@ pub(crate) async fn queue_input_with_attribution(
     attendance: QueueAttendance,
     delivery_targets: Vec<crate::channel_gateway::ReplyDestination>,
     found_holding: Option<Uuid>,
+    limits: crate::turn::Limits,
 ) -> Result<QueuedMessageView, GatewayError> {
     let input = NewQueuedTurnInput {
         requested_model,
@@ -160,6 +163,7 @@ pub(crate) async fn queue_input_with_attribution(
         attachments: attachment_records(&input.attachments),
         schedule_run_id,
         channel_message_ids,
+        limits_handed_on: limits.stored(),
     };
     let state = state.clone();
     tokio::spawn(async move {
@@ -1724,6 +1728,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -2751,7 +2756,13 @@ mod tests {
             .unwrap();
         let mut snapshot = std::pin::pin!(state.turn_ownership.held());
         assert!(futures::poll!(&mut snapshot).is_pending());
-        let mut submission = std::pin::pin!(accept_submission(state.clone(), request, id, true));
+        let mut submission = std::pin::pin!(accept_submission(
+            state.clone(),
+            request,
+            id,
+            true,
+            crate::turn::Limits::NONE,
+        ));
         assert!(futures::poll!(&mut submission).is_pending());
         state
             .turn_shutdown_started
@@ -3133,6 +3144,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();

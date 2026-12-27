@@ -5,6 +5,7 @@ use swage_storage::NewTurn;
 
 use crate::state::AppState;
 use crate::thread_selection::resolve_thread_for_session;
+use crate::turn::Limits;
 use crate::turn::ownership::OwnedTurn;
 use crate::turn::{TurnAuthority, TurnInput};
 
@@ -31,10 +32,21 @@ pub async fn create_placeholder_turn(
     agent_id: &str,
     message: &str,
 ) -> Result<Uuid, GatewayError> {
+    create_placeholder_turn_within(state, session_id, agent_id, message, &Limits::NONE).await
+}
+
+/// A placeholder turn for work that came with `limits`.
+pub(crate) async fn create_placeholder_turn_within(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+    limits: &Limits,
+) -> Result<Uuid, GatewayError> {
     if state.turn_ownership.session(session_id).is_held().await {
         return Err(GatewayError::TurnInProgress { session_id });
     }
-    record_placeholder(state, session_id, agent_id, message).await
+    record_placeholder(state, session_id, agent_id, message, limits).await
 }
 
 /// Hold the session from the moment the placeholder is recorded so Stop
@@ -51,7 +63,7 @@ pub(crate) async fn claim_placeholder_turn(
         .claim()
         .await
         .ok_or(GatewayError::TurnInProgress { session_id })?;
-    let turn_id = record_placeholder(state, session_id, agent_id, message).await?;
+    let turn_id = record_placeholder(state, session_id, agent_id, message, &Limits::NONE).await?;
     Ok(claim.start(turn_id, tokio_util::sync::CancellationToken::new()))
 }
 
@@ -60,6 +72,7 @@ async fn record_placeholder(
     session_id: Uuid,
     agent_id: &str,
     message: &str,
+    limits: &Limits,
 ) -> Result<Uuid, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let existing_turns = state.storage.list_turns_by_thread(thread.id).await?;
@@ -79,6 +92,7 @@ async fn record_placeholder(
             },
             swage_storage::model::TurnAttribution {
                 automation_owned: true,
+                limits_handed_on: limits.stored(),
                 ..Default::default()
             },
         )

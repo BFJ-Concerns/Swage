@@ -38,8 +38,10 @@ impl Tool for FileWriteTool {
          `content`. With `append` the content is added to the end of the file instead. \
          Directories missing from the path are created. To change part of a file and keep \
          the rest, `file_edit` replaces only the text it is given. The result says how many \
-         bytes were written and, where a file was replaced, how many it held before. A path \
-         inside a folder attached read-only is refused."
+         bytes were written and, where a file was replaced, how many it held before.\n\n\
+         A path says where the file goes and does not open its folder, since a path is easily \
+         mistaken. For a file outside the folders you have, name its folder in `needs` as well; \
+         the folder need not exist yet. A path inside a folder attached read-only is refused."
     }
 
     fn parameters(&self) -> Value {
@@ -52,7 +54,7 @@ impl Tool for FileWriteTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file to write: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach."
+                    "description": "The file to write: relative to the session's working directory, or absolute."
                 },
                 "append": {
                     "type": "boolean",
@@ -61,7 +63,8 @@ impl Tool for FileWriteTool {
                 "content": {
                     "type": "string",
                     "description": "The text to write, exactly as the file should hold it."
-                }
+                },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "required": ["path", "content"]
         })

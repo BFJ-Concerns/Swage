@@ -100,7 +100,7 @@ describe("offered answers", () => {
     });
     flushSync();
     expect(labels()).toEqual(["Allow", "Don’t allow"]);
-    expect(reaches()).toEqual(["just this once", "for this conversation", "for every agent, everywhere"]);
+    expect(reaches()).toEqual(["until the agent has finished this turn", "for this conversation", "for every agent, everywhere"]);
   });
 
   it("says what a yes for longer than this once allows, beyond the call shown", () => {
@@ -141,7 +141,7 @@ describe("offered answers", () => {
     flushSync();
     expect(reaches()).toEqual([
       "every time this schedule runs",
-      "just this once",
+      "until the agent has finished this turn",
       "for this conversation",
       "for this topic",
       "for this task, whoever does it",

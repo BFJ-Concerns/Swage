@@ -7,4 +7,9 @@ import type { PermissionPreset } from "./PermissionPreset";
  * confirms it, answered like any other through `/api/approvals`, and the
  * switch is made when the person allows it.
  */
-export type SwitchPermissionPresetRequest = { preset: PermissionPreset, };
+export type SwitchPermissionPresetRequest = { preset: PermissionPreset,
+/**
+ * Whether what the agent would change waits for the person's yes after
+ * the switch. Absent means it does not.
+ */
+ask_before_changes?: boolean | null, };

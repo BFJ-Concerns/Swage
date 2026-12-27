@@ -34,7 +34,8 @@ pub mod fixtures;
 pub use agent::Agent;
 pub use agent::CutShort;
 pub use agent::hosted_turn::{
-    ActionReview, HostedToolResult, HostedTurn, OwnCall, OwnCallEnd, ProposedAction,
+    ActionReview, HostedToolResult, HostedTurn, NO_LONGER_WANTED, OwnCall, OwnCallEnd,
+    ProposedAction,
 };
 pub use approval::{ApprovalChannelRegistrar, ApprovalDecision};
 pub use builder::AgentBuilder;

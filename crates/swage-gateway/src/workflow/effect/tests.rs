@@ -482,6 +482,7 @@ async fn resume_substitutes_completed_delivery_without_posting_again() {
             ),
             captured_sources_grant: false,
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");
@@ -562,6 +563,7 @@ async fn a_delivery_after_a_resume_takes_the_next_sequence() {
             ),
             captured_sources_grant: false,
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("script");

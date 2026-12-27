@@ -17,8 +17,28 @@ const REACH: Record<AnswerScope, string> = {
   everywhere: "for every agent, everywhere",
 };
 
-export function reachWords(scope: AnswerScope): string {
-  return REACH[scope];
+/** How long a yes for `scope` to `subject` lasts, or whom it is for. */
+export function reachWords(scope: AnswerScope, subject: QuestionSubject): string {
+  return (scope === "once" ? onceWords(subject) : null) ?? REACH[scope];
+}
+
+/** What a yes for this once comes to where it is more than one act: a login is
+ *  given to the whole command, and a place is open for as long as the agent
+ *  works in it. */
+function onceWords(subject: QuestionSubject): string | null {
+  const untilDone = "until the agent has finished this turn";
+  if (subject.kind === "location") return untilDone;
+  if (subject.kind !== "resource") return null;
+  switch (subject.resource.item.kind) {
+    case "login":
+      return "for this command";
+    case "folder":
+    case "site":
+    case "local_service":
+      return untilDone;
+    default:
+      return null;
+  }
 }
 
 /** The two answers to a question about `subject`, and each while it is on
@@ -97,7 +117,7 @@ export function allowedWords(subject: QuestionSubject): string {
     case "sign_in":
       return `Use ${subject.site} yourself when an agent asks`;
     case "unrestricted":
-      return "Switch a session to unrestricted without confirming";
+      return "Switch a session to no limits without confirming";
   }
 }
 
@@ -106,7 +126,7 @@ export function allowedWords(subject: QuestionSubject): string {
 export function standingYesWords(subject: QuestionSubject, scope: AnswerScope): string | null {
   if (scope === "once") return null;
   const allows = subject.kind === "tool_call" ? `Run ${toolCallWords(subject)}, whatever it is given` : allowedWords(subject);
-  return `Allows, ${reachWords(scope)}: ${allows}`;
+  return `Allows, ${reachWords(scope, subject)}: ${allows}`;
 }
 
 /** Where a remembered answer applies, in a line of the list. `topicName`,

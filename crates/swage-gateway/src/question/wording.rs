@@ -467,11 +467,20 @@ async fn operation_words(
         "switch_permission_preset" => {
             let preset = serde_json::from_value::<PermissionPreset>(body["preset"].clone())
                 .map_or_else(|_| "another setting".to_owned(), preset_words);
-            format!("set {} to {preset}", conversation(&path["id"]).await)
+            let asking = if body["ask_before_changes"] == true {
+                "It asks you before it changes anything."
+            } else {
+                "It does not ask you before each change."
+            };
+            format!(
+                "set {} to {preset}\n\n{asking}",
+                conversation(&path["id"]).await
+            )
         }
         "change_settings" => format!(
-            "change these settings\n\n{}",
-            setting_lines(&settings_labels::SETTINGS_DOCUMENT, &body["change"])
+            "change these settings\n\n{}{}",
+            setting_lines(&settings_labels::SETTINGS_DOCUMENT, &body["change"]),
+            billing_words(&body["change"])
         ),
         "save_provider_wrappers" => {
             let plugins: Vec<_> = body["wrappers"]
@@ -504,22 +513,38 @@ async fn operation_words(
     }
 }
 
+/// What the turns of each provider would be billed to once `change` says
+/// whether its program may work on whatever it is set up with.
+fn billing_words(change: &Value) -> String {
+    let providers = change["providers"].as_object().into_iter().flatten();
+    providers
+        .filter_map(|(id, provider)| Some((id, provider.get("program_setup")?)))
+        .map(|(id, chosen)| {
+            let id = quoted(id);
+            if chosen == true {
+                format!(
+                    "\n\nThe turns of {id} would then run on whatever its program is set up with \
+                     on this computer, such as a gateway, an API key or a cloud account, and be \
+                     billed there and not to your plan."
+                )
+            } else {
+                format!("\n\nThe turns of {id} would then be billed to your plan, or not run.")
+            }
+        })
+        .collect()
+}
+
 /// How freely each preset lets an agent work, as a person reads it.
 fn preset_words(preset: PermissionPreset) -> String {
-    match preset {
-        PermissionPreset::ReadOnly => "read only: it changes nothing",
-        PermissionPreset::Workspace => "strict: it has what you gave it and asks for the rest",
-        PermissionPreset::TakesWhatItNeeds => {
-            "take what it needs: it asks only for what is on your list"
-        }
+    let then = match preset {
+        PermissionPreset::Workspace => "it asks you for the rest",
+        PermissionPreset::TakesWhatItNeeds => "it asks you only for what is on your list",
         PermissionPreset::UnrestrictedButAsks => {
-            "unrestricted, but still asking for what is on your list"
+            "it runs commands outside the sandbox and asks you only for what is on your list"
         }
-        PermissionPreset::Unrestricted => {
-            "unrestricted: it asks nothing and runs commands outside the sandbox"
-        }
-    }
-    .to_owned()
+        PermissionPreset::Unrestricted => "it asks nothing and runs commands outside the sandbox",
+    };
+    format!("“{}”, where {then}", preset.describe())
 }
 
 async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -> String {
@@ -548,8 +573,16 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
             "permission_preset" => {
                 let preset = serde_json::from_value::<PermissionPreset>(value.clone())
                     .map_or_else(|_| "as they would otherwise be".to_owned(), preset_words);
-                lines.push(format!("- new conversations start {preset}"));
+                lines.push(format!("- new conversations start with {preset}"));
             }
+            "ask_before_changes" if value.is_boolean() => lines.push(
+                if value == true {
+                    "- new conversations ask you before an agent changes anything"
+                } else {
+                    "- new conversations do not ask you before each change"
+                }
+                .to_owned(),
+            ),
             "local_sockets" if value.as_array().is_some_and(|given| !given.is_empty()) => {
                 lines.extend(value.as_array().into_iter().flatten().map(socket_words));
             }

@@ -10,7 +10,7 @@ use swage_tool::{
 };
 
 use super::super::tests::{
-    asked_about_and_refused_when_read_only, context, resource_tool, sqlite_state_with_session,
+    asked_about_and_explained_unasked, context, resource_tool, sqlite_state_with_session,
     told_to_read_settings_again,
 };
 
@@ -48,8 +48,8 @@ fn an_operation_that_goes_past_the_sandbox_admits() {
 }
 
 #[test]
-fn listing_folders_is_asked_about_and_refused_in_a_read_only_session() {
-    asked_about_and_refused_when_read_only("topic", "list_directories");
+fn listing_folders_is_asked_about_and_explained_unasked() {
+    asked_about_and_explained_unasked("topic", "list_directories");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -500,6 +500,7 @@ fn a_folder_waits_for_the_persons_yes() {
     for operation in ["attach_topic_workspace", "relink_topic_workspace"] {
         let checked = SessionPolicy {
             preset: PermissionPreset::Workspace,
+            ask_before_changes: false,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,

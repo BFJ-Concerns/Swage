@@ -100,57 +100,6 @@ impl swage_tool::tool::Tool for WriteFileTool {
     }
 }
 
-/// Reads a path only once the context grants it; otherwise asks for the
-/// location, as the native file tools do.
-struct OutsideReadTool;
-
-#[async_trait]
-impl swage_tool::tool::Tool for OutsideReadTool {
-    fn name(&self) -> &str {
-        "outside_read"
-    }
-
-    fn description(&self) -> &str {
-        "Reads a file outside the workspace (mock for judge testing)."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": { "type": "string" },
-                "justification": { "type": "string" }
-            },
-            "required": ["path"]
-        })
-    }
-
-    async fn execute(
-        &self,
-        params: Value,
-        ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<Value, swage_core::ToolError> {
-        let path = params["path"].as_str().unwrap_or_default().to_owned();
-        if ctx
-            .allowed_paths()
-            .iter()
-            .any(|granted| granted.to_str() == Some(path.as_str()))
-        {
-            Ok(json!({ "read": path }))
-        } else {
-            Err(swage_core::ToolError::from(swage_core::LocationRequest {
-                name: "outside_read".into(),
-                path,
-                access: swage_protocol::client::question::LocationAccess::Read,
-                holds: None,
-                within_private: None,
-                timeout_secs: None,
-                timeout_policy: None,
-            }))
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mock provider — streams tool calls and text responses
 // ---------------------------------------------------------------------------
@@ -398,14 +347,14 @@ fn config_with_judge(judge_model: &str) -> ResolvedConfig {
 
 /// Two rounds: the model reads a file outside its grants (with a reason),
 /// then replies with whatever it was told.
-fn outside_read_rounds() -> Vec<Vec<StreamChunk>> {
+fn outside_read_rounds(plan: &std::path::Path) -> Vec<Vec<StreamChunk>> {
     vec![
         vec![
             StreamChunk::ToolUse {
                 call_id: "rest-outside".into(),
-                name: "outside_read".into(),
+                name: "file_read".into(),
                 arguments: json!({
-                    "path": "/srv/notes/plan.md",
+                    "path": plan,
                     "justification": "the plan the task is about"
                 }),
             },
@@ -424,6 +373,14 @@ fn outside_read_rounds() -> Vec<Vec<StreamChunk>> {
     ]
 }
 
+/// A plan kept in a folder no session has.
+fn plan_outside() -> (tempfile::TempDir, std::path::PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let plan = folder.path().canonicalize().unwrap().join("plan.md");
+    std::fs::write(&plan, "the plan").unwrap();
+    (folder, plan)
+}
+
 /// An unattended REST turn that made the outside read, and how it settled.
 struct UnattendedRead {
     address: SocketAddr,
@@ -437,7 +394,9 @@ async fn unattended_outside_read(provider: MockProvider, config: ResolvedConfig)
     let (_router, address, storage) = start_test_server_with_tools(
         provider,
         config,
-        vec![Arc::new(OutsideReadTool) as Arc<dyn swage_tool::tool::Tool>],
+        vec![Arc::new(swage_gateway::tool::file_read::FileReadTool {
+            max_output_bytes: 64 * 1024,
+        }) as Arc<dyn swage_tool::tool::Tool>],
     )
     .await;
     let (status, conversation) =
@@ -504,8 +463,9 @@ async fn unattended_outside_read(provider: MockProvider, config: ResolvedConfig)
 #[tokio::test(flavor = "multi_thread")]
 async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_without_a_judge() {
     let _guard = SwageHomeGuard::isolate();
+    let (folder, plan) = plan_outside();
     let read = unattended_outside_read(
-        MockProvider::new([outside_read_rounds(), outside_read_rounds()].concat()),
+        MockProvider::new([outside_read_rounds(&plan), outside_read_rounds(&plan)].concat()),
         config_with_judge(""),
     )
     .await;
@@ -521,7 +481,7 @@ async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_wi
         question["prompt"]
             .as_str()
             .unwrap()
-            .contains("/srv/notes/plan.md"),
+            .contains(folder.path().canonicalize().unwrap().to_str().unwrap()),
         "{question}"
     );
     let (status, answered) = live_http_json(
@@ -561,6 +521,7 @@ async fn unattended_rest_turn_leaves_an_out_of_grant_location_with_the_person_wi
 #[tokio::test(flavor = "multi_thread")]
 async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() {
     let _guard = SwageHomeGuard::isolate();
+    let (_folder, plan) = plan_outside();
     let UnattendedRead {
         status,
         judgements,
@@ -568,7 +529,7 @@ async fn unattended_rest_turn_runs_an_out_of_grant_location_the_judge_allowed() 
         ..
     } = unattended_outside_read(
         MockProvider::with_completion_reply(
-            outside_read_rounds(),
+            outside_read_rounds(&plan),
             r#"{"decision": "allow", "reason": "the task names this plan"}"#,
         ),
         config_with_judge("judge-model"),

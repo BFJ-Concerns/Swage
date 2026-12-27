@@ -46,11 +46,10 @@ async fn says_yes_until_the_turn_ends(
     }
 }
 
-/// Someone who can only speak to a read-only conversation gets it out of
-/// read-only by asking its agent and saying yes; everything else that would
-/// change something is refused as before.
+/// Someone who can only speak to a conversation that asks before every change
+/// has it stop asking by telling its agent and saying yes, once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_read_only_conversation_is_let_out_by_the_persons_yes() {
+async fn a_conversation_that_asks_before_changes_stops_by_the_persons_yes() {
     use swage_protocol::client::permission::PermissionPreset;
 
     let home = SwageHomeGuard::new();
@@ -80,11 +79,6 @@ async fn a_read_only_conversation_is_let_out_by_the_persons_yes() {
     let provider = Arc::new(MultiRoundMockProvider::new(vec![
         vec![
             call(
-                "another",
-                "conversation",
-                json!({"operation": "create_conversation"}),
-            ),
-            call(
                 "loosen",
                 "conversation",
                 json!({
@@ -103,7 +97,8 @@ async fn a_read_only_conversation_is_let_out_by_the_persons_yes() {
         ],
     ]));
     let config = swage_config::ResolvedConfig {
-        permission_preset: PermissionPreset::ReadOnly,
+        permission_preset: PermissionPreset::Workspace,
+        ask_before_changes: true,
         ..Default::default()
     };
     let dispatcher =
@@ -138,25 +133,23 @@ async fn a_read_only_conversation_is_let_out_by_the_persons_yes() {
     turn.unwrap();
 
     let [question] = allowed.as_slice() else {
-        panic!("only the switch is asked about: {allowed:?}");
+        panic!("the switch is asked about once: {allowed:?}");
     };
     assert!(question.contains("this conversation"), "{question}");
+    assert!(
+        question.contains("does not ask you before each change"),
+        "{question}"
+    );
     let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].id;
     let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
-    let status = |id: &str| {
-        let call = calls.iter().find(|call| call.call_id == id).unwrap();
-        (call.status.clone(), call.result.clone())
-    };
-    let (_, refused) = status("another");
-    assert!(refused.unwrap().contains("read-only"));
-    assert_eq!(status("loosen").0.as_deref(), Some("success"));
+    let status = &calls[0].status;
+    assert_eq!(status.as_deref(), Some("success"));
     let now = crate::permission_preset::read(&state, session.id)
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(now).unwrap(),
-        json!({"status": "current", "preset": "workspace"})
-    );
+    let now = serde_json::to_value(now).unwrap();
+    assert_eq!(now["preset"], "workspace");
+    assert_eq!(now["ask_before_changes"], false, "{now}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -274,7 +267,7 @@ async fn configuration_bundle_changes_a_topic_and_leaves_the_sessions_preset_to_
         StreamChunk::ToolUse {
             call_id: "tighten".into(),
             name: "security_settings".into(),
-            arguments: json!({"action": "save", "scope": "session", "permission_preset": "read_only"}),
+            arguments: json!({"action": "save", "scope": "session", "ask_before_changes": true}),
         },
         StreamChunk::ToolUse {
             call_id: "later".into(),

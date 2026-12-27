@@ -129,6 +129,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
             turn_id: Some(turn.id),
             call_hook: None,
             conversation_position: None,
+            handed_on: None,
         },
     )
     .await
@@ -210,6 +211,7 @@ async fn a_controls_invoker_shares_its_completions_and_checks_but_no_other_calls
         session_id: acting,
         agent_id: "gateway".into(),
         turn_id: None,
+        access: None,
         reply_control: None,
     }
     .into();

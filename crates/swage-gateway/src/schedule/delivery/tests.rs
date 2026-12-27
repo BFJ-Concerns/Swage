@@ -153,6 +153,7 @@ fn an_agent() -> RouteCaller {
         session_id: Uuid::new_v4(),
         agent_id: "gateway".into(),
         turn_id: None,
+        access: None,
         reply_control: None,
     })
 }

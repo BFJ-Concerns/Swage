@@ -63,6 +63,11 @@ const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
 #[cfg(test)]
 const THE_PERSONS_ALONE: &[(&str, &str)] = &[
     (
+        "answer_setup",
+        "A new install asks the person how its agents run, and an agent's \
+         answer would leave them unasked.",
+    ),
+    (
         "store_requested_login",
         "The person enters the login in a box of Swage's own so that no model has it. \
          An agent with the value in hand stores it with `create_secret`.",

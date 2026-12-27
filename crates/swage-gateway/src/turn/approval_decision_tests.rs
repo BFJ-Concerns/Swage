@@ -1499,7 +1499,7 @@ async fn a_marked_login_is_asked_about_before_it_is_entered() {
     let statuses: Vec<_> = calls.iter().map(|call| call.status.as_deref()).collect();
     assert_eq!(
         statuses,
-        [Some("error"), Some("success"), Some("success")],
+        [Some("rejected"), Some("success"), Some("success")],
         "{calls:?}"
     );
 }

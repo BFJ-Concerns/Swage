@@ -68,7 +68,7 @@ impl Tool for FileListTool {
                 "offset_bytes": {"type":"integer", "minimum":0, "description":"Use the previous listing’s next_offset_bytes with the same path and glob. Omit to start at the beginning."},
                 "path": {
                     "type": "string",
-                    "description": "The directory to list: relative to the session's working directory, or absolute for one elsewhere the session has been allowed to reach. Defaults to the working directory."
+                    "description": "The directory to list: relative to the session's working directory, or absolute. Where reading there waits for the person's yes, the call itself asks them. Defaults to the working directory."
                 }
             },
             "additionalProperties": false

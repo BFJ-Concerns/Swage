@@ -652,7 +652,7 @@ impl ApprovalStore for SqliteStorage {
                         (ApprovalState::Approved, reason)
                     }
                     SessionQuestionDecision::AllowPreset {
-                        preset,
+                        choice,
                         remember,
                         reason,
                     } => {
@@ -660,9 +660,11 @@ impl ApprovalStore for SqliteStorage {
                             store_remembered_answer(tx, answer, Some(id))?;
                         }
                         tx.execute(
-                            "UPDATE sessions SET permission_preset = ?1 WHERE id = ?2",
+                            "UPDATE sessions SET permission_preset = ?1, ask_before_changes = ?2 \
+                             WHERE id = ?3",
                             params![
-                                super::session::preset_column(preset),
+                                super::session::preset_column(choice.preset),
+                                choice.ask_before_changes,
                                 session_id.to_string()
                             ],
                         )?;

@@ -611,7 +611,7 @@ runtime_settings! {
     /// not cover — alone in an unattended turn, and first in an attended one,
     /// where the person takes the cases it is not sure of.
     section judge in "automation" as JudgeConfig / PartialJudgeConfig {
-        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests are refused.
+        /// The model that answers for a request an unattended session's grants do not cover — a file outside its granted locations — allowing or refusing it with a reason. Choose a model from the catalogue; leave empty for no judge, and such requests wait for your answer.
         model: String = String::new() => {
             label: "Judge model",
             levels: [Global],

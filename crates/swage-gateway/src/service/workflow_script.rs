@@ -27,6 +27,7 @@ use swage_storage::{NewWorkflowScript, WorkflowScriptRecord};
 
 use crate::config_change::{ConfigChange, record_config_change};
 use crate::state::AppState;
+use crate::turn::Limits;
 
 /// The outcome a mutation surface reports: which script changed and a
 /// human-readable account of what happened. The full record is the audit
@@ -50,6 +51,8 @@ pub struct WorkflowScriptDraft {
     pub captured_sources_grant: bool,
     /// The conversation authoring the script, when a model is authoring it.
     pub authoring_session_id: Option<Uuid>,
+    /// What the script's runs are held to: the limits of the agent saving it.
+    pub(crate) limits: Limits,
 }
 
 /// What an update changes; every field absent leaves the script alone.
@@ -64,6 +67,10 @@ pub struct WorkflowScriptEdit {
     /// it began; it is never cleared here, only by an operator re-creating
     /// the script through the operator surface.
     pub authoring_session_id: Option<Uuid>,
+    /// The limits of the agent making the change, which hold the script's
+    /// runs from then on beside those it kept already. A person's change
+    /// lifts them.
+    pub(crate) limits: Limits,
 }
 
 /// Create a new saved workflow script in a topic, recorded.
@@ -96,6 +103,7 @@ pub async fn create_workflow_script(
             delivery_grant: draft.delivery_grant,
             captured_sources_grant: draft.captured_sources_grant,
             authoring_session_id: draft.authoring_session_id,
+            limits_handed_on: draft.limits.stored(),
         })
         .await
         .map_err(GatewayError::from)?;
@@ -172,10 +180,16 @@ pub async fn update_workflow_script(
     let prior_version = head_version(state, id).await?;
     let prior = Some(snapshot(&record, prior_version));
 
+    let limits = edit
+        .limits
+        .after_changing(Limits::from_stored(record.limits_handed_on.as_ref())?)
+        .stored();
+
     if description.is_some()
         || edit.delivery_grant.is_some()
         || edit.captured_sources_grant.is_some()
         || edit.authoring_session_id.is_some()
+        || limits != record.limits_handed_on
     {
         state
             .storage
@@ -185,6 +199,7 @@ pub async fn update_workflow_script(
                 edit.delivery_grant,
                 edit.captured_sources_grant,
                 edit.authoring_session_id,
+                Some(limits),
             )
             .await
             .map_err(GatewayError::from)?;
@@ -259,6 +274,7 @@ pub async fn save_workflow_script(
                     delivery_grant: draft.delivery_grant,
                     captured_sources_grant: Some(draft.captured_sources_grant),
                     authoring_session_id: draft.authoring_session_id,
+                    limits: draft.limits,
                 },
                 source_surface,
                 session_id,
@@ -382,6 +398,7 @@ mod tests {
             delivery_grant: None,
             captured_sources_grant: Default::default(),
             authoring_session_id: None,
+            limits: Limits::NONE,
         }
     }
 
@@ -456,6 +473,7 @@ mod tests {
                 change.script_id,
                 None,
                 Some(serde_json::json!({"targets": ["webhook"]})),
+                None,
                 None,
                 None,
             )
@@ -691,6 +709,7 @@ mod tests {
                 operator.script_id,
                 None,
                 Some(serde_json::json!({"targets": ["webhook"]})),
+                None,
                 None,
                 None,
             )

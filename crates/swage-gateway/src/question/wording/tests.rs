@@ -271,11 +271,15 @@ async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
     let call = json!({
         "action": "save",
         "scope": "install",
-        "waits_for_yes": ["unconfined", "private"],
+        "waits_for_yes": ["unconfined", "private", "folder:/srv/accounts"],
     });
     let question = asked(&gateway, limits, ("security_settings", call)).await;
     assert!(
         question.contains("agents no longer ask you before they use administrator rights"),
+        "{question}"
+    );
+    assert!(
+        question.contains("agents ask you before they read and change /srv/accounts"),
         "{question}"
     );
     assert!(!question.contains("outside Swage"), "{question}");
@@ -338,4 +342,24 @@ async fn clearing_an_agents_limits_says_that_it_gives_every_tool() {
         "{question}"
     );
     assert!(!question.contains("otherwise"), "{question}");
+}
+
+/// Whether a provider's program may work on whatever it is set up with
+/// decides what its turns are billed to, which the setting's name leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_to_what_turns_are_billed_to_says_what_that_is() {
+    let gateway = started().await;
+    for (chosen, billed) in [
+        (json!(true), "not to your plan"),
+        (json!(null), "billed to your plan"),
+    ] {
+        let change = json!({
+            "operation": "change_settings",
+            "body": {"change": {"providers": {"claude": {"program_setup": chosen}}}},
+        });
+        let question = asked(&gateway, tool("settings"), ("settings", change)).await;
+        for part in ["“claude”", billed] {
+            assert!(question.contains(part), "{question}");
+        }
+    }
 }

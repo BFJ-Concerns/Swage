@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::channel_gateway::ReplyDestination;
 use crate::state::AppState;
+use crate::turn::Limits;
 
 /// As deep as a worker's helper of a worker goes. A longer chain is a fault in
 /// the stored origins.
@@ -145,6 +146,7 @@ pub(crate) async fn take_up(
         return Ok(());
     };
     options.resume_schedules.extend_from_slice(schedules);
+    let limits = limits_of(state, turn.as_ref(), schedules).await?;
     let (attended, mut delivery_targets) = match turn {
         Some(turn) => {
             options
@@ -196,6 +198,7 @@ pub(crate) async fn take_up(
         attachments: Vec::new(),
         schedule_run_id: None,
         channel_message_ids: Vec::new(),
+        limits_handed_on: limits.stored(),
     };
     let found_holding = state.turn_ownership.session(conversation).holder().await;
     let state = state.clone();
@@ -428,6 +431,25 @@ pub(crate) async fn keep_limits(
         }
     }
     keep(state, Some(conversation), TURN, turn, &behind).await
+}
+
+/// The limits that the work an answer goes on with came with: those of `turn`,
+/// or of the schedules whose script asked outside any turn.
+async fn limits_of(
+    state: &AppState,
+    turn: Option<&Turn>,
+    schedules: &[Uuid],
+) -> Result<Limits, GatewayError> {
+    if let Some(turn) = turn {
+        return Limits::from_stored(turn.attribution.limits_handed_on.as_ref());
+    }
+    let mut limits = Limits::NONE;
+    for id in schedules {
+        if let Some(schedule) = state.storage.get_schedule(*id).await? {
+            limits = limits.within(Limits::from_stored(schedule.limits_handed_on.as_ref())?);
+        }
+    }
+    Ok(limits)
 }
 
 /// Whether a person attended the turn, and where its reply went: as the

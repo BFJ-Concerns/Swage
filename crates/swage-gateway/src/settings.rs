@@ -1432,11 +1432,26 @@ fn refuse_what_an_agent_may_not_reach(
                 .cloned()
         };
         if held_in(document) != held_in(changed) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `{}`: it lets the gateway act on its own host past what \
-                 holds a turn back. The person sets it in the gateway's `config.toml`.",
-                path.join(".")
-            )));
+            let setting = path.join(".");
+            return Err(ApiError::validation(
+                if setting == "tools.browser.allow_hosts" {
+                    // A security check, so the grant that changes it is the one
+                    // that changes the others.
+                    format!(
+                        "Nothing was saved, because this change would alter `{setting}`, the sites \
+                         the browser opens without asking. That list is changed with the \
+                         `security_settings` tool, as `browser_hosts`. If you do not have that \
+                         tool, tell the person which site they want added or removed: they can do \
+                         it in Settings, under Security, or give you the tool."
+                    )
+                } else {
+                    format!(
+                        "An agent cannot change `{setting}`: it lets the gateway act on its own host \
+                     past what holds a turn back. The person sets it in the gateway's \
+                     `config.toml`."
+                    )
+                },
+            ));
         }
     }
     refuse_credentials_an_agent_does_not_hold(document, change)
@@ -1477,13 +1492,6 @@ fn refuse_credentials_an_agent_does_not_hold(
             )));
         }
         let held = &document["providers"][id.as_str()];
-        let chosen = |provider: &Value| provider["program_setup"].as_bool().unwrap_or_default();
-        if entry.contains_key("program_setup") && chosen(&json!(entry)) != chosen(held) {
-            return Err(ApiError::validation(format!(
-                "An agent cannot change `program_setup` on provider '{id}': it decides what the \
-                 program's turns are billed to. Ask the person to choose it on the Providers page."
-            )));
-        }
         let holds_a_credential = HELD_CREDENTIAL_FIELDS
             .into_iter()
             .chain(["api_key"])
@@ -6347,6 +6355,68 @@ max_tokens = 256
         );
     }
 
+    /// The sites the browser opens without asking are changed under Security.
+    /// A Tools page that was open meanwhile holds the list as it was, and its
+    /// own save does not bring a removed site back.
+    #[tokio::test]
+    async fn a_stale_tools_page_brings_no_removed_browser_site_back() {
+        use swage_protocol::client::security_settings::{
+            SaveSecuritySettingsRequest, SettingsScope,
+        };
+
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone() as std::sync::Arc<dyn swage_storage::store::Storage>,
+            storage as std::sync::Arc<dyn swage_storage::store::TopicStore>,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let list = async |hosts: &[&str]| {
+            crate::security_settings::save_security_settings(
+                &state,
+                SettingsScope::Install,
+                SaveSecuritySettingsRequest {
+                    browser_hosts: Some(Some(hosts.iter().map(|host| host.to_string()).collect())),
+                    ..Default::default()
+                },
+                ConfigChangeCaller::OPERATOR_HTTP,
+            )
+            .await
+            .expect("the security save");
+        };
+        save_settings(&state, succession_settings_request(None))
+            .await
+            .expect("the catalogue is saved");
+        list(&["wiki.test", "bank.test"]).await;
+        let read = load_settings(&state).await.unwrap();
+        let mut read_tools = serde_json::to_value(&read.runtime).unwrap()["tools"].take();
+        read_tools
+            .as_object_mut()
+            .unwrap()
+            .remove("require_approval");
+
+        list(&["wiki.test"]).await;
+
+        let mut request = serde_json::to_value(saved_document(&read)).unwrap();
+        request["tools"] = read_tools.clone();
+        request["tools"]["max_identical_failures"] = json!(5);
+        request["runtime_baseline"] = json!({ "tools": read_tools });
+        let saved = save_settings(&state, serde_json::from_value(request).unwrap())
+            .await
+            .expect("the page's edit is saved");
+
+        assert_eq!(saved.runtime.tools.max_identical_failures, 5);
+        assert_eq!(saved.runtime.tools.browser.allow_hosts, ["wiki.test"]);
+        let running = state.active_config().runtime.tools.browser.allow_hosts;
+        assert_eq!(running, ["wiki.test"]);
+        let kept = swage_config::load_running_config_from(home.path()).expect("the file loads");
+        assert_eq!(kept.runtime.tools.browser.allow_hosts, ["wiki.test"]);
+    }
+
     /// A yes to an address holds for the address the person was shown: a
     /// page that read an older address than the gateway now holds changes
     /// nothing, and one that read the address held is taken.
@@ -6463,6 +6533,47 @@ max_tokens = 256
             held_otherwise(&document, &read(json!({"voice": null}))),
             None
         );
+    }
+
+    /// A Tools page read before a site was taken off the browser's list,
+    /// under Security, saves what was changed on it and no more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_page_left_open_brings_back_no_site_removed_under_security() {
+        use crate::security_settings::save_security_settings;
+        use swage_protocol::client::security_settings::{
+            SaveSecuritySettingsRequest, SettingsScope,
+        };
+
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(
+            &home,
+            "[tools.browser]\nallow_hosts = ['wiki.example.org', 'bank.example.org']\n",
+        );
+        let read = state.active_config().runtime.tools;
+        let kept: SaveSecuritySettingsRequest =
+            serde_json::from_value(json!({ "browser_hosts": ["wiki.example.org"] })).unwrap();
+        save_security_settings(
+            &state,
+            SettingsScope::Install,
+            kept,
+            ConfigChangeCaller::OPERATOR_HTTP,
+        )
+        .await
+        .unwrap();
+
+        let mut edited = read.clone();
+        edited.shell_timeout_secs += 1;
+        let mut request = succession_settings_request(None);
+        request.runtime_baseline =
+            Some(serde_json::from_value(json!({ "tools": tools_update(read) })).unwrap());
+        request.runtime.tools = Some(tools_save(edited.clone()));
+        save_settings(&state, request).await.unwrap();
+
+        let restarted = swage_config::load_running_config_from(home.path()).unwrap();
+        for tools in [state.active_config().runtime.tools, restarted.runtime.tools] {
+            assert_eq!(tools.browser.allow_hosts, ["wiki.example.org"]);
+            assert_eq!(tools.shell_timeout_secs, edited.shell_timeout_secs);
+        }
     }
 
     #[test]

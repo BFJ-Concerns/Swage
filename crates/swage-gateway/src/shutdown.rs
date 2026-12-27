@@ -681,6 +681,7 @@ async fn resume_delegating_parent(
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids,
+                limits_handed_on: parent.attribution.limits_handed_on.clone(),
             },
         )
         .await?;
@@ -1085,6 +1086,7 @@ mod tests {
                 attachments: Vec::new(),
                 schedule_run_id: None,
                 channel_message_ids: Vec::new(),
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1708,6 +1710,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids: Vec::new(),
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -1959,6 +1962,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
@@ -2058,6 +2062,7 @@ mod tests {
             attachments: Vec::new(),
             schedule_run_id: None,
             channel_message_ids: vec![rows[0].id],
+            limits_handed_on: Some(serde_json::json!({"preset": "workspace"})),
         };
         storage.enqueue_turn_input(input).await.unwrap();
         let original = storage
@@ -2162,6 +2167,11 @@ mod tests {
         assert_eq!(
             continued.channel_origins, original.channel_origins,
             "the continuation's reply must reach the originating chat"
+        );
+        assert!(original.turn.attribution.limits_handed_on.is_some());
+        assert_eq!(
+            continued.turn.attribution.limits_handed_on, original.turn.attribution.limits_handed_on,
+            "the continuation is held to the limits its work came with"
         );
         let linked = storage
             .list_channel_messages_by_turn(continued.turn.id)
@@ -2542,6 +2552,7 @@ mod tests {
                     attachments: Vec::new(),
                     schedule_run_id: None,
                     channel_message_ids: Vec::new(),
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();

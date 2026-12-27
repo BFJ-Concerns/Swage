@@ -727,8 +727,9 @@ pub struct BrowserHost {
     own_port: OwnPort,
     /// The pages the person is using themselves.
     with_person: Mutex<person::PersonPages>,
-    /// The hosts whose pages the person handed to each session's agent. No
-    /// preset decided them, so a change of preset leaves them.
+    /// The hosts whose pages the person handed to each session's agent, which
+    /// are among what they allowed that session
+    /// ([`crate::question::SessionAnswers::load`]).
     given_sites: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
@@ -954,8 +955,7 @@ impl BrowserHost {
     /// neither configured nor decided waits, unsent, for the answer. Hosts
     /// decided before are kept only for a hold that is not `fresh` and runs
     /// under the same call `policy` that decided them, so a changed preset
-    /// or attendance decides every site again. A host the person handed a page
-    /// back on ([`Self::give_site`]) is decided under every hold.
+    /// or attendance decides every site again.
     pub fn hold_sites(
         &self,
         session_id: &str,
@@ -964,7 +964,7 @@ impl BrowserHost {
         policy: TurnCallPolicy,
     ) -> SiteHold {
         let mut authorities = self.sites.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut hosts, mut set_aside) = match authorities.remove(session_id) {
+        let (hosts, set_aside) = match authorities.remove(session_id) {
             Some(SiteAuthority::Decided {
                 hosts,
                 policy: decided_under,
@@ -978,15 +978,6 @@ impl BrowserHost {
             }
             _ => (HashSet::new(), HashSet::new()),
         };
-        if let Some(given) = self
-            .given_sites
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-        {
-            set_aside.retain(|host| !given.contains(host));
-            hosts.extend(given.iter().cloned());
-        }
         authorities.insert(
             session_id.to_string(),
             SiteAuthority::Decided {
@@ -1022,16 +1013,48 @@ impl BrowserHost {
         }
     }
 
-    /// The person handed `session_id`'s agent a page on `host`, so it may open
-    /// that host, whatever its preset would decide, until the person forgets
-    /// their answer about it. The address checks still apply.
-    fn give_site(&self, session_id: &str, host: String) {
+    /// The person handed `session_id`'s agent a page on `host`, which allows
+    /// that session the host, whatever its preset would decide, until the
+    /// person forgets their answer about it.
+    pub(crate) fn give_site(&self, session_id: &str, host: String) {
         self.given_sites
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(session_id.to_owned())
             .or_default()
             .insert(host);
+    }
+
+    /// The hosts whose pages the person handed to `session_id`'s agent.
+    pub(crate) fn given_sites(&self, session_id: &str) -> Vec<String> {
+        self.given_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .map(|hosts| hosts.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Reconsider, in every session, each host `forgotten` says so of.
+    pub(crate) fn forget_sites_among(&self, forgotten: impl Fn(&str) -> bool) {
+        for given in (self.given_sites.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            given.retain(|host| !forgotten(host));
+        }
+        for authority in (self.sites.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            if let SiteAuthority::Decided {
+                hosts, generation, ..
+            } = authority
+            {
+                hosts.retain(|host| !forgotten(host));
+                *generation = Arc::new(());
+            }
+        }
     }
 
     /// Reconsider a forgotten host in the affected sessions on their next hop.
@@ -1177,7 +1200,8 @@ impl BrowserTurn {
         receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
-        self.ensure_navigation_is_allowed(&parsed).await?;
+        self.ensure_navigation_is_allowed(&parsed, matches!(sites, SiteDecisions::Ask { .. }))
+            .await?;
 
         let (process, reservation) = {
             let mut state = self.host.lifecycle.lock().await;
@@ -2313,18 +2337,24 @@ impl BrowserTurn {
         self.host.install_site_decisions(&self.session_id, sites)
     }
 
-    async fn ensure_navigation_is_allowed(&self, url: &Url) -> Result<(), ToolError> {
+    /// `decided` says that the page's sites are each decided for a run as
+    /// they are opened. One a run has is opened wherever it leads, but for
+    /// the gateway itself.
+    async fn ensure_navigation_is_allowed(
+        &self,
+        url: &Url,
+        decided: bool,
+    ) -> Result<(), ToolError> {
         if let Some(message) = self.host.own_port.refusal(url).await {
             return Err(ToolError::ExecutionFailed {
                 name: "browser_navigate".into(),
                 message,
             });
         }
-        if let Some(host) = url.host_str()
-            && self
-                .allow_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+        if decided
+            || url
+                .host_str()
+                .is_some_and(|host| self.host_configured(host))
         {
             return Ok(());
         }
@@ -3008,7 +3038,7 @@ impl Hop {
         {
             None | Some(SiteAuthority::Open) => HopAuthority::Check,
             Some(SiteAuthority::Decided { hosts, .. }) if hosts.contains(&host) => {
-                HopAuthority::Check
+                return None;
             }
             Some(SiteAuthority::Decided {
                 asker: Some(asker),
@@ -3059,6 +3089,7 @@ impl Hop {
                         {
                             hosts.insert(host.clone());
                         }
+                        return None;
                     }
                     Some(SiteAnswer::Refused(reason)) => {
                         return stopped(SiteRefusal::Rejected(reason));
@@ -4142,6 +4173,7 @@ pub(crate) mod tests {
             TurnCallPolicy {
                 session: SessionPolicy {
                     preset,
+                    ask_before_changes: false,
                     sandbox_enabled: true,
                     skip_questions: false,
                     allow_unanswered_unattended: false,
@@ -4486,75 +4518,6 @@ pub(crate) mod tests {
             assert!(
                 idle.decide(PAGE).await.is_some(),
                 "a site decided under another policy is not kept"
-            );
-        }
-
-        /// The person handed the agent a page on the site, which no preset
-        /// decided and none takes away. Other sites are decided as before.
-        #[tokio::test]
-        async fn a_site_handed_back_opens_unasked_whatever_the_preset() {
-            let root = tempfile::tempdir().unwrap();
-            let browser = host(root.path());
-            let host = host_of(PAGE).unwrap();
-            let refuses = || Err("refused".to_owned());
-            let read_only = policy(PermissionPreset::ReadOnly, TurnAttendance::Unattended);
-            let workspace = policy(PermissionPreset::Workspace, TurnAttendance::Attended);
-
-            assert_eq!(
-                hop(&browser, "page", read_only, refuses()).await,
-                (false, 1)
-            );
-            browser.give_site("page", host.clone());
-            for policy in [read_only, workspace, read_only] {
-                assert_eq!(hop(&browser, "page", policy, refuses()).await, (true, 0));
-                browser.forget_sites("page");
-            }
-            let (asker, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let mut hold = browser.hold_sites("page", asker, true, workspace);
-            hold.keep(&host);
-            hold.left_kept(Some("elsewhere.example"));
-            let decider = |session: &str| Hop {
-                gate: Arc::new(std::sync::Mutex::new(SiteGate::default())),
-                session_id: session.into(),
-                authorities: Arc::clone(&browser.sites),
-                registered_secrets: browser.registered_secrets.clone(),
-                own_port: browser.own_port.clone(),
-            };
-            assert!(decider("page").decide(PAGE).await.is_none());
-            assert!(requests.try_recv().is_err(), "nobody is asked");
-            drop(hold);
-
-            assert_eq!(
-                hop(&browser, "another", workspace, refuses()).await,
-                (false, 1),
-                "another session's agent was given nothing"
-            );
-            browser.give_site("elsewhere", "example.org".into());
-            assert_eq!(
-                hop(&browser, "elsewhere", workspace, refuses()).await,
-                (false, 1),
-                "one website was given, and no other"
-            );
-            browser.give_site("page", "192.168.1.1".into());
-            let (asker, _requests) = tokio::sync::mpsc::unbounded_channel();
-            let _hold = browser.hold_sites("page", asker, false, workspace);
-            let refused = decider("page").decide("http://192.168.1.1/").await;
-            assert!(
-                matches!(
-                    refused,
-                    Some(StoppedNavigation {
-                        refusal: SiteRefusal::Rejected(_),
-                        ..
-                    })
-                ),
-                "an address on the gateway's own network needs allow_hosts"
-            );
-            drop(_hold);
-
-            browser.forget_site(&host, Some("page"));
-            assert_eq!(
-                hop(&browser, "page", workspace, refuses()).await,
-                (false, 1)
             );
         }
 

@@ -12,7 +12,7 @@ use swage_python::{PythonWorkerError, PythonWorkerRuntime, WorkerBoundary, Worke
 
 use crate::tool_executor::PythonBoundary;
 use swage_storage::store::Storage;
-use swage_tool::context::{ToolContext, serialise_tool_context};
+use swage_tool::context::ToolContext;
 
 use super::Tool;
 use super::program_output::{Capture, Printout};
@@ -92,12 +92,11 @@ impl Tool for PythonExecuteTool {
          bytes are saved at `stdout_artifact_path`.\n\n\
          The program starts in the session's working directory \
          and runs as a `shell` command would: unless the operator has lifted the sandbox, it \
-         can change files under the working directory and little outside it, and it reaches \
-         the network only as far as the operator lets sandboxed commands reach it. A command \
+         can change files only in the session's own folders and those named in `needs`, and it \
+         reaches the network only as far as the operator lets sandboxed commands reach it. A command \
          it starts can fetch a stored login with `swage-login NAME`, as `shell` describes, and \
-         `refused` in the result says which login was not given and why. A login that waits \
-         for the person's yes has to be named by a `shell` call, so sign in with that one from \
-         there. The `swage` module, already in scope, calls the session's other tools from inside the \
+         `refused` in the result says which login was not given and why. The \
+         `swage` module, already in scope, calls the session's other tools from inside the \
          program. Each of its functions makes one call to the tool it is named for and returns \
          that tool's result object, the same fields a direct call gives: \
          `swage.read_file(path)`, `swage.write_file(path, content)`, \
@@ -105,7 +104,11 @@ impl Tool for PythonExecuteTool {
          `swage.search_files(pattern, path=\".\")`, `swage.shell(command, timeout_secs=None)`, \
          `swage.fetch_url(url)` and `swage.web_search(query)`. Each also takes its tool's \
          optional arguments as keyword arguments of the same names, `justification` among \
-         them where the tool has one. A tool call that fails raises `swage.ToolError`. Its \
+         them where the tool has one. They take no `needs`: name what the program's tool calls \
+         need in this call's own `needs`, which gives it to them too, except that `unconfined`, \
+         and a login that waits for the person's yes, are for the program and the commands it \
+         starts itself and not for a command it runs with `swage.shell`. A tool call that \
+         fails raises `swage.ToolError`. Its \
          `result` holds what the tool returned with the failure, which for a `shell` command \
          that failed or was cut off is the command's result with the output it had written, \
          and is `None` where the tool returned nothing. Where one tool call is all that is \
@@ -127,7 +130,8 @@ impl Tool for PythonExecuteTool {
                 "code": {
                     "type": "string",
                     "description": "The program's source. It prints whatever should come back."
-                }
+                },
+                (swage_tool::run_access::NEEDS): swage_tool::run_access::needs_schema()
             },
             "required": ["code"]
         })
@@ -190,20 +194,13 @@ impl Tool for PythonExecuteTool {
                 parent_call_id: parent_call_id.to_string(),
                 storage: Arc::clone(&self.storage),
             }),
-            Some(ToolInvocation::Turn(turn_id)) => Box::new(
-                NestedToolRuntime::new(
-                    Arc::clone(&execution.dispatcher),
-                    gateway_ctx.ws_tx().clone(),
-                    Arc::clone(&self.storage),
-                    *turn_id,
-                    parent_call_id.to_string(),
-                    serialise_tool_context(ctx),
-                )
-                .with_app_state(gateway_ctx.app_state().cloned())
-                .with_questions(ctx.questions())
-                .with_call_progress(ctx.call_progress().cloned()),
-            ),
-            None => {
+            Some(ToolInvocation::Turn(turn_id)) => Box::new(NestedToolRuntime::for_call(
+                gateway_ctx,
+                Arc::clone(&execution.dispatcher),
+                *turn_id,
+                parent_call_id.to_string(),
+            )),
+            Some(ToolInvocation::ScheduleRun(_)) | None => {
                 return Err(ToolError::ExecutionFailed {
                     name: self.name().to_owned(),
                     message: "python_execute runs within a turn or a reply action".to_string(),
@@ -246,11 +243,13 @@ impl Tool for PythonExecuteTool {
                 message: error.to_string(),
             })?;
 
-        if policy.is_none() {
-            lease
-                .worker_mut()
-                .set_program_environment(ctx.program_environment());
-        }
+        // The sandbox's policy has the first of these already.
+        let mut environment = match &policy {
+            None => ctx.program_environment().to_vec(),
+            Some(_) => Vec::new(),
+        };
+        environment.extend_from_slice(ctx.call_environment());
+        lease.worker_mut().set_program_environment(&environment);
 
         let mut attended = ctx.call_stop().map(|stop| stop.attend());
         let mut printout = Printout {

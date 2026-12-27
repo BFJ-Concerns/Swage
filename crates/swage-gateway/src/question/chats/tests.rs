@@ -245,3 +245,23 @@ async fn a_chat_is_told_how_much_a_longer_yes_allows() {
     let text = as_text(&question);
     assert!(text.contains("every later"), "{text}");
 }
+
+/// A login is given to the command that asked, and a folder is open until the
+/// agent has finished, so a yes for once says which it is.
+#[test]
+fn a_yes_for_once_says_how_long_it_lasts() {
+    let words = |name: &str| {
+        let resource = name.parse().unwrap();
+        lasts(AnswerScope::Once, &QuestionSubject::for_resource(&resource))
+    };
+    let until_done = "until the agent has finished this turn";
+    for (name, expected) in [
+        ("login:Bank", "for this command"),
+        ("folder:/srv/notes", until_done),
+        ("service:/run/engine.sock", until_done),
+        ("tool:mail", "for this one time"),
+        ("administrator", "for this one time"),
+    ] {
+        assert_eq!(words(name), expected, "{name}");
+    }
+}

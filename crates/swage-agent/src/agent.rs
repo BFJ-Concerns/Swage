@@ -15,9 +15,11 @@ use swage_core::{
     extract_tool_result_metadata, tool_result_reference,
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
+use swage_protocol::client::question::QuestionOwner;
+use swage_protocol::client::resource::{RefusedBecause, Resource, ResourceItem, Standing};
 use swage_provider::LlmProvider;
 use swage_safety::LeakDetector;
-use swage_storage::{NewToolCall, NewTurn, Storage, ThreadState, TurnState};
+use swage_storage::{Decision, NewToolCall, NewTurn, Storage, ThreadState, TurnState};
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::output::ToolOutput;
 
@@ -147,8 +149,12 @@ mod tests {
             });
             serde_json::from_str::<serde_json::Value>(&told).unwrap()
         };
-        assert_eq!(lacking(RefusedBecause::Waiting)["waiting"], waiting);
-        assert!(lacking(RefusedBecause::Declined).get("waiting").is_none());
+        let says_it_waits = |because| {
+            let told = &lacking(because)[swage_tool::run_access::ABOUT_REFUSED];
+            told.as_str().unwrap().contains(&waiting)
+        };
+        assert!(says_it_waits(RefusedBecause::Waiting));
+        assert!(!says_it_waits(RefusedBecause::Declined));
     }
 
     #[test]
@@ -350,6 +356,35 @@ mod approval_tests {
             "an unattended turn's reach beyond its grants is never waved through"
         );
         assert!(unattended.routes_reach_to_judge());
+    }
+
+    #[test]
+    fn asking_before_changes_skips_no_question_and_puts_no_judge_in_the_persons_place() {
+        use swage_protocol::client::permission::PermissionPreset;
+
+        let scope_of = |preset, ask_before_changes, attended| {
+            TurnApprovalScope::for_choice(
+                Vec::new(),
+                swage_protocol::client::permission::PermissionChoice {
+                    preset,
+                    ask_before_changes,
+                },
+                true,
+                attended,
+            )
+        };
+        let scope = |ask, attended| scope_of(PermissionPreset::Workspace, ask, attended);
+        assert!(scope(false, true).passes_hook_review(&shell_question()));
+        for attended in [true, false] {
+            assert!(!scope(true, attended).passes_hook_review(&shell_question()));
+            for preset in [PermissionPreset::Workspace, PermissionPreset::Unrestricted] {
+                let asks = |ask| {
+                    scope_of(preset, ask, attended).asks_for_a_tool(&shell_question(), attended)
+                };
+                assert!(asks(true), "{preset:?}, attended: {attended}");
+                assert!(!asks(false), "{preset:?}, attended: {attended}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1764,9 +1799,9 @@ fn asks_about_the_limits(asked: &QuestionSubject) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct TurnApprovalScope {
     bypasses_permissions: bool,
-    /// A read-only session reaches nothing nobody has answered for, and asks
-    /// nobody.
-    refuses_reach: bool,
+    /// The session asks before changes: the person is asked, however freely
+    /// it runs otherwise, and no judge decides in their place.
+    asks_before_changes: bool,
     unattended: bool,
     allowed: Vec<QuestionSubject>,
     /// The answers given for one time that the call being judged has taken
@@ -1816,30 +1851,30 @@ impl TurnApprovalScope {
         self.bypasses_permissions = true;
     }
 
-    fn refuse_reach(&mut self) {
-        self.refuses_reach = true;
-    }
-
-    /// The scope a turn of a session under `preset` starts with. Skipping
-    /// permissions relaxes asking as unrestricted does, but never opens a
-    /// read-only session.
-    fn for_preset(
+    /// The scope a turn of a session under `choice` starts with. Skipping
+    /// permissions relaxes asking as unrestricted does, but never in a
+    /// session that asks before changes. That the calls it asks about are
+    /// asked about every time is the dispatcher's to say
+    /// (`ToolDispatcher::asks_each_time`).
+    fn for_choice(
         allowed: Vec<QuestionSubject>,
-        preset: swage_protocol::client::permission::PermissionPreset,
+        choice: swage_protocol::client::permission::PermissionChoice,
         skip_permissions: bool,
         attended: bool,
     ) -> Self {
         use swage_protocol::client::permission::PermissionPreset;
         let mut scope = Self::starting_with(allowed);
-        match preset {
-            PermissionPreset::ReadOnly => scope.refuse_reach(),
+        match choice.preset {
             PermissionPreset::Unrestricted => scope.bypass_permissions(),
-            PermissionPreset::Workspace if skip_permissions => scope.bypass_permissions(),
+            PermissionPreset::Workspace if skip_permissions && !choice.ask_before_changes => {
+                scope.bypass_permissions();
+            }
             // A file tool asks about each place outside the run's own.
             PermissionPreset::Workspace
             | PermissionPreset::TakesWhatItNeeds
             | PermissionPreset::UnrestrictedButAsks => {}
         }
+        scope.asks_before_changes = choice.ask_before_changes;
         if !attended && !scope.bypasses_permissions {
             scope.mark_unattended();
         }
@@ -1918,20 +1953,20 @@ impl TurnApprovalScope {
     }
 
     /// A hook's request that a call be reviewed is passed without a prompt
-    /// where the call is already allowed, or where the preset permits
-    /// observations without questions. The review the dispatcher itself
-    /// pauses a call for is passed only where the call is allowed.
+    /// where the call is already allowed. The review the dispatcher itself
+    /// pauses a call for is passed only there too.
     fn passes_hook_review(&self, asked: &QuestionSubject) -> bool {
-        self.refuses_reach || self.allows(asked)
+        self.allows(asked)
     }
 
     /// Whether a tool's question about `asked` is put to the person of an
-    /// `attended` turn. A session that bypasses permissions is asked for none
+    /// `attended` turn. A session that asks for no permission is asked for none
     /// but that to change what holds agents. A step only the person can take
     /// is no permission: they are asked to take it whatever the session may
     /// do by itself.
     pub(crate) fn asks_for_a_tool(&self, asked: &QuestionSubject, attended: bool) -> bool {
-        !self.bypasses_permissions
+        self.asks_before_changes
+            || !self.bypasses_permissions
             || asks_about_the_limits(asked)
             || attended && matches!(asked, QuestionSubject::SignIn { .. })
     }
@@ -2475,6 +2510,12 @@ impl Agent {
             updated_messages.extend(tool_messages);
             llm_request = CompletionRequest {
                 messages: updated_messages,
+                // A tool the run took in this round is offered from the next.
+                tool_definitions: self
+                    .tool_dispatcher
+                    .as_ref()
+                    .map(ToolDispatcher::tool_definitions)
+                    .unwrap_or_default(),
                 ..llm_request
             };
         }
@@ -3686,7 +3727,7 @@ fn tool_dispatch_result(
             let mut result: ToolDispatchResult = (
                 format_tool_error_for_model(&error),
                 true,
-                "error".to_string(),
+                failed_status(&error).to_string(),
             )
                 .into();
             result.execution = error.execution();
@@ -3695,6 +3736,30 @@ fn tool_dispatch_result(
     }
 }
 
+/// The status of a call that failed with `error`. One refused for what it
+/// lacked reads as a call refused by its own question does.
+fn failed_status(error: &swage_core::ToolError) -> &'static str {
+    use swage_protocol::client::resource::RefusedBecause;
+
+    let swage_core::ToolError::ResourceRefused { refusal, .. } = error else {
+        return "error";
+    };
+    let because = |reason| {
+        refusal
+            .lacks
+            .iter()
+            .any(|lacked| lacked.because == Some(reason))
+    };
+    if because(RefusedBecause::Declined) {
+        "rejected"
+    } else if because(RefusedBecause::Unanswered) {
+        "expired"
+    } else if because(RefusedBecause::Waiting) {
+        "waiting"
+    } else {
+        "refused"
+    }
+}
 /// Render a tool failure exactly as it will appear in the model's next message.
 ///
 /// Tool implementations may use this boundary to verify that actionable error
@@ -3757,20 +3822,16 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
                 _ => format!("{refused} It gave no reason."),
             }
         }
-        // Data, whole, in the field a command's result carries the same
+        // Data, whole, in the fields a command's result carries the same
         // refusal in, so the model learns one form.
         ToolError::ResourceRefused { refusal, .. } => {
-            use swage_protocol::client::resource::RefusedBecause;
-            use swage_tool::{question::QuestionError, run_access};
-            let mut told = serde_json::json!({ run_access::REFUSED: refusal });
-            if refusal
-                .lacks
-                .iter()
-                .any(|lacked| lacked.because == Some(RefusedBecause::Waiting))
-            {
-                told[run_access::WAITING] = QuestionError::Waiting.to_string().into();
-            }
-            told.to_string()
+            use swage_tool::run_access::{ABOUT_REFUSED, REFUSED, about_refused};
+
+            serde_json::json!({
+                REFUSED: refusal,
+                ABOUT_REFUSED: about_refused(refusal, false),
+            })
+            .to_string()
         }
         // Whole, and with no word of trying again: the question is asked.
         ToolError::WaitsForYes { told, .. } => format!("{told}."),
@@ -4025,41 +4086,102 @@ impl Agent {
         })
     }
 
-    /// Record reach the session allowed without a question, before it runs:
-    /// a location nobody answered for, reached because the session asks
-    /// nothing. A failed write refuses the request.
-    async fn record_unanswered_reach(
+    /// Record what was decided about what `subject` asks for, in the one form
+    /// such a decision takes wherever it is made. A failed write refuses the
+    /// request.
+    pub(crate) async fn record_decision(
         &self,
         execution: &TurnExecutionContext,
-        call: &ToolCall,
+        tool: &str,
+        call_id: Option<&str>,
         subject: &QuestionSubject,
+        decision: &Decision,
     ) -> Result<(), AgentError> {
-        let reached = match subject {
-            QuestionSubject::Location { path, access } => format!("{access} {path}"),
-            other => format!("{other:?}"),
-        };
-        self.storage
-            .create_audit_event(swage_storage::NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Some(execution.session_id),
-                entity_kind: "turn".into(),
-                entity_id: execution.turn_id.to_string(),
-                event_kind: "reach_allowed_unanswered".into(),
-                summary: format!(
-                    "{} allowed to {reached} without a question, under the {} preset",
-                    call.name,
-                    self.config.permission_preset.describe()
-                ),
-                metadata: serde_json::json!({
-                    "tool": call.name,
-                    "call_id": call.call_id,
-                    "subject": subject,
-                    "preset": self.config.permission_preset,
-                    "skip_permissions": self.config.skip_permissions,
-                }),
+        // A question about one act, such as loading a skill, is recorded
+        // against the tool whose call it is.
+        let resource = subject.resource().unwrap_or_else(|| {
+            Resource::here(ResourceItem::Tool {
+                name: tool.to_owned(),
             })
+        });
+        self.storage
+            .create_audit_event(
+                swage_storage::ResourceDecision {
+                    session_id: Some(execution.session_id),
+                    owner: QuestionOwner::Turn(execution.turn_id).into(),
+                    tool,
+                    call_id,
+                    resource: Some(&resource),
+                    standing: match decision {
+                        Decision::Had => Standing::Has,
+                        _ => Standing::MustAsk,
+                    },
+                    decision,
+                    permission: self.config.permission_choice(),
+                    limits_handed_on: None,
+                }
+                .into(),
+            )
             .await?;
         Ok(())
+    }
+
+    /// Put a question about a call to the person, through
+    /// [`Self::handle_approval_gate`], and record that it was asked and what
+    /// came of it. A question a tool asks for itself is recorded by whoever
+    /// asked it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn ask_about_call(
+        &self,
+        execution: &TurnExecutionContext,
+        call_id: Option<&str>,
+        subject: QuestionSubject,
+        tool: &str,
+        arguments: &Value,
+        prompt: String,
+        context: Option<Value>,
+        timer: Option<swage_core::QuestionTimer>,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        approval_scope: &mut TurnApprovalScope,
+    ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
+        use crate::approval::ApprovalGateOutcome;
+
+        self.record_decision(execution, tool, call_id, &subject, &Decision::Asked)
+            .await?;
+        let outcome = self
+            .handle_approval_gate(
+                execution,
+                subject.clone(),
+                Some(tool.to_owned()),
+                Some(arguments.clone()),
+                None,
+                prompt,
+                context,
+                timer,
+                event_tx,
+                cancel_token,
+                approval_scope,
+            )
+            .await?;
+        let decision = match &outcome {
+            ApprovalGateOutcome::Approved { scope, .. } => Decision::Allowed(*scope),
+            ApprovalGateOutcome::Rejected { .. } => {
+                Decision::Refused(Some(RefusedBecause::Declined))
+            }
+            ApprovalGateOutcome::Expired { .. } | ApprovalGateOutcome::TimedOut => {
+                Decision::Refused(Some(RefusedBecause::Unanswered))
+            }
+            ApprovalGateOutcome::Waiting { .. } => Decision::Refused(Some(RefusedBecause::Waiting)),
+            ApprovalGateOutcome::NobodyToAsk { .. } => {
+                Decision::Refused(Some(RefusedBecause::NobodyToAsk))
+            }
+            // The turn was stopped with the question open.
+            ApprovalGateOutcome::Interrupted => return Ok(outcome),
+        };
+        self.record_decision(execution, tool, call_id, &subject, &decision)
+            .await?;
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4115,8 +4237,14 @@ impl Agent {
 
         if let Some(root) = approval_scope.location_root(&subject, within_private.as_deref()) {
             if approval_scope.reached_unanswered(&subject) {
-                self.record_unanswered_reach(execution, action, &subject)
-                    .await?;
+                self.record_decision(
+                    execution,
+                    &action.name,
+                    Some(&call.call_id),
+                    &subject,
+                    &Decision::Had,
+                )
+                .await?;
             }
             // The call runs through the root that grants it, which opens no
             // private place the person has not answered for.
@@ -4138,16 +4266,6 @@ impl Agent {
                 .await;
         }
 
-        if approval_scope.refuses_reach {
-            let result: ToolDispatchResult = (
-                crate::judge::read_only_location_feedback(&action.name, &path, access.as_str()),
-                true,
-                "refused".to_string(),
-            )
-                .into();
-            return Ok(result);
-        }
-
         let reach = crate::judge::RequestedReach::Location {
             path: path.clone(),
             access: access.to_string(),
@@ -4157,7 +4275,7 @@ impl Agent {
         let judge = self
             .request_judge
             .as_ref()
-            .filter(|judge| judge.is_configured());
+            .filter(|judge| judge.is_configured() && !approval_scope.asks_before_changes);
         let Some(judge) = judge else {
             return self
                 .ask_person_for_location(
@@ -4188,7 +4306,16 @@ impl Agent {
             || approval_scope.routes_reach_to_judge()
             || (judgement.confident && judgement.verdict != crate::judge::JudgeVerdict::Unavailable)
         {
-            if judgement.verdict != crate::judge::JudgeVerdict::Allowed {
+            let allowed = judgement.verdict == crate::judge::JudgeVerdict::Allowed;
+            self.record_decision(
+                execution,
+                &action.name,
+                Some(&call.call_id),
+                &subject,
+                &Decision::Judged { allowed },
+            )
+            .await?;
+            if !allowed {
                 let result: ToolDispatchResult = (
                     crate::judge::refused_feedback(&action.name, &reach, &judgement),
                     true,
@@ -4257,12 +4384,12 @@ impl Agent {
         use crate::approval::ApprovalGateOutcome;
 
         match self
-            .handle_approval_gate(
+            .ask_about_call(
                 execution,
+                Some(&call.call_id),
                 subject,
-                Some(action.name.clone()),
-                Some(action.arguments.clone()),
-                None,
+                &action.name,
+                &action.arguments,
                 prompt,
                 None,
                 timer,
@@ -4295,6 +4422,9 @@ impl Agent {
             }
             ApprovalGateOutcome::Waiting { feedback } => {
                 Ok((feedback, true, "waiting".to_string()).into())
+            }
+            ApprovalGateOutcome::NobodyToAsk { feedback } => {
+                Ok((feedback, true, "refused".to_string()).into())
             }
             ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
             ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
@@ -4676,7 +4806,9 @@ impl Agent {
                 };
                 // The question is about the subject the dispatcher gave
                 // the paused call, never one made here from its name.
-                if approval_scope.allows(&subject) {
+                if approval_scope.allows(&subject)
+                    && !dispatcher.asks_each_time(&subject, &gated_name, &gated_arguments)
+                {
                     match self
                         .race_tool_dispatch(
                             dispatcher,
@@ -4747,12 +4879,12 @@ impl Agent {
                     .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
                     .await;
                 match self
-                    .handle_approval_gate(
+                    .ask_about_call(
                         execution,
+                        Some(&call.call_id),
                         subject,
-                        Some(gated_name.clone()),
-                        Some(gated_arguments.clone()),
-                        None,
+                        &gated_name,
+                        &gated_arguments,
                         prompt,
                         None,
                         timer,
@@ -4835,6 +4967,9 @@ impl Agent {
                     }
                     ApprovalGateOutcome::Waiting { feedback } => {
                         Ok((feedback, true, "waiting".to_string()).into())
+                    }
+                    ApprovalGateOutcome::NobodyToAsk { feedback } => {
+                        Ok((feedback, true, "refused".to_string()).into())
                     }
                     ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
                     ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
@@ -5086,12 +5221,11 @@ impl Agent {
 impl Agent {
     /// What a turn's gates pass before anything is asked in it. The
     /// session's preset, or permissions skipped at the gateway, may
-    /// pre-approve every gate; a read-only session refuses reach instead.
-    /// None changes dispatcher grant decisions.
+    /// pre-approve every gate. None changes dispatcher grant decisions.
     fn starting_approval_scope(&self) -> TurnApprovalScope {
-        TurnApprovalScope::for_preset(
+        TurnApprovalScope::for_choice(
             self.config.remembered_answers.clone(),
-            self.config.permission_preset,
+            self.config.permission_choice(),
             self.config.skip_permissions,
             self.config.approval_prompts_enabled,
         )
@@ -5335,7 +5469,7 @@ impl Agent {
                     },
                     QuestionError::Expired
                     | QuestionError::Unavailable
-                    | QuestionError::UnsupportedSubject => ApprovalGateOutcome::Rejected {
+                    | QuestionError::UnsupportedSubject => ApprovalGateOutcome::NobodyToAsk {
                         feedback: "This needs the user's yes, and they cannot be asked from \
                                    here. It did not run, no question is waiting, and the same \
                                    call would be refused again. Leave it undone, by any other \
@@ -5359,7 +5493,14 @@ impl Agent {
             .map(|timer| timer.policy.clone())
             .unwrap_or_default();
 
-        let offered = subject.offered_scopes(&self.question_place(execution));
+        let mut offered = subject.offered_scopes(&self.question_place(execution));
+        // An answer nothing would keep is not offered.
+        if let (Some(dispatcher), Some(name), Some(arguments)) =
+            (&self.tool_dispatcher, &tool_name, &tool_arguments)
+            && dispatcher.asks_each_time(&subject, name, arguments)
+        {
+            offered.retain(swage_protocol::client::question::AnswerScope::is_once);
+        }
 
         // 1. Register the oneshot channel and transition the turn to
         // AwaitingApproval before the question is stored: whoever reads it
@@ -6454,9 +6595,9 @@ mod judge_seam_tests {
 
         // A session that asks nothing reaches both, and records each.
         let (mut agent, execution, storage) = unattended_fixture(None).await;
-        let scope = TurnApprovalScope::for_preset(
+        let scope = TurnApprovalScope::for_choice(
             Vec::new(),
-            swage_protocol::client::permission::PermissionPreset::Unrestricted,
+            swage_protocol::client::permission::PermissionPreset::Unrestricted.into(),
             false,
             false,
         );
@@ -6465,7 +6606,7 @@ mod judge_seam_tests {
         let reached = storage
             .list_audit_events_filtered(swage_storage::AuditEventFilter {
                 session_id: Some(execution.session_id),
-                event_kind: Some("reach_allowed_unanswered".into()),
+                event_kind: Some("resource_decided".into()),
                 ..Default::default()
             })
             .await
@@ -6509,13 +6650,17 @@ mod judge_seam_tests {
     /// where nobody attends nobody is asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_step_only_the_person_can_take_is_asked_of_them_whatever_the_session_may_do() {
-        use swage_protocol::client::permission::PermissionPreset;
-        for (preset, skip_permissions, asks_permission) in [
-            (PermissionPreset::ReadOnly, false, true),
-            (PermissionPreset::Workspace, false, true),
-            (PermissionPreset::Workspace, true, false),
-            (PermissionPreset::Unrestricted, false, false),
+        use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
+        for (preset, ask_before_changes, skip_permissions, asks_permission) in [
+            (PermissionPreset::Workspace, true, false, true),
+            (PermissionPreset::Workspace, false, false, true),
+            (PermissionPreset::Workspace, false, true, false),
+            (PermissionPreset::Unrestricted, false, false, false),
         ] {
+            let choice = PermissionChoice {
+                preset,
+                ask_before_changes,
+            };
             for attended in [true, false] {
                 let (mut agent, execution, _storage) = unattended_fixture(None).await;
                 Arc::make_mut(&mut agent.config).approval_prompts_enabled = attended;
@@ -6548,11 +6693,11 @@ mod judge_seam_tests {
                     ),
                 ] {
                     let case =
-                        format!("{preset:?}, skipping {skip_permissions}, {attended}: {subject:?}");
+                        format!("{choice:?}, skipping {skip_permissions}, {attended}: {subject:?}");
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                    let mut scope = TurnApprovalScope::for_preset(
+                    let mut scope = TurnApprovalScope::for_choice(
                         Vec::new(),
-                        preset,
+                        choice,
                         skip_permissions,
                         attended,
                     );

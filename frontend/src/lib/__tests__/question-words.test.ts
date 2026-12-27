@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowedWords, answerWords, rememberedForWords, standingYesWords } from "../question-words";
+import { allowedWords, answerWords, reachWords, rememberedForWords, standingYesWords } from "../question-words";
 
 describe("the words for a question about a tool call", () => {
   it("names a trusted skill and where it is kept", () => {
@@ -60,6 +60,17 @@ describe("the words for an answer", () => {
     expect(standingYesWords({ kind: "location", path: "/srv/notes", access: "read" }, "everywhere")).toBe(
       "Allows, for every agent, everywhere: Read /srv/notes",
     );
+  });
+
+  it("says how long a yes for this once lasts", () => {
+    const login = { kind: "resource" as const, resource: { item: { kind: "login" as const, name: "Bank" } } };
+    const service = { kind: "resource" as const, resource: { item: { kind: "local_service" as const, path: "/run/x.sock" } } };
+    const untilDone = "until the agent has finished this turn";
+    expect(reachWords("once", { kind: "tool_call", tool: "shell" })).toBe("just this once");
+    expect(reachWords("once", login)).toBe("for this command");
+    expect(reachWords("once", { kind: "location", path: "/srv/notes", access: "write" })).toBe(untilDone);
+    expect(reachWords("once", service)).toBe(untilDone);
+    expect(reachWords("session", login)).toBe("for this conversation");
   });
 
   it("lists everything a schedule was allowed at once", () => {

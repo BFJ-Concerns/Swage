@@ -9,6 +9,7 @@
 
 use swage_core::GatewayError;
 use swage_protocol::client::question::{AnswerScope, QuestionOwner, QuestionSubject};
+use swage_protocol::client::resource::ResourceItem;
 use swage_storage::{ApprovalRequest, ApprovalState};
 use uuid::Uuid;
 
@@ -137,7 +138,7 @@ fn as_text(question: &ApprovalRequest) -> String {
     }
     let mut text = format!("{}\n\nReply “allow” or “don’t allow”.", question.prompt);
     if question.offered.len() > 1 {
-        text.push_str(&format!(" {}", ways_to_allow(&question.offered)));
+        text.push_str(&format!(" {}", ways_to_allow(question)));
         if let Some(more) = allowed_for_longer(&question.subject) {
             text.push_str(&format!(
                 " Unless it is just this once, a yes also allows {more}."
@@ -148,11 +149,11 @@ fn as_text(question: &ApprovalRequest) -> String {
 }
 
 /// How far each yes in words reaches, where a question offers these.
-pub(super) fn ways_to_allow(offered: &[AnswerScope]) -> String {
-    let [plain, others @ ..] = offered else {
+pub(super) fn ways_to_allow(question: &ApprovalRequest) -> String {
+    let [plain, others @ ..] = question.offered.as_slice() else {
         return String::new();
     };
-    let plain = format!("“Allow” is {}.", reaches(*plain));
+    let plain = format!("“Allow” is {}.", lasts(*plain, &question.subject));
     if others.is_empty() {
         return plain;
     }
@@ -200,7 +201,23 @@ pub(super) fn said_for(scope: AnswerScope) -> &'static str {
     }
 }
 
-/// How far a yes reaches, told to the person.
+/// How far a yes to `subject` reaches, told to the person. For this once can
+/// be more than one act: a login is given to the whole command, and a place
+/// is open for as long as the agent works in it.
+fn lasts(scope: AnswerScope, subject: &QuestionSubject) -> &'static str {
+    let once = scope.is_once().then(|| subject.resource()).flatten();
+    match once.map(|resource| resource.item) {
+        Some(ResourceItem::Login { .. }) => "for this command",
+        Some(
+            ResourceItem::Folder { .. }
+            | ResourceItem::Site { .. }
+            | ResourceItem::LocalService { .. },
+        ) => "until the agent has finished this turn",
+        _ => reaches(scope),
+    }
+}
+
+/// How far a yes reaches.
 pub(crate) fn reaches(scope: AnswerScope) -> &'static str {
     match scope {
         AnswerScope::Once => "for this one time",
@@ -259,7 +276,8 @@ pub(crate) fn taken(answered: &Answered) -> String {
         };
     }
     let what = if answered.allowed {
-        format!("Allowed, {}.", reaches(answered.scope))
+        let lasts = lasts(answered.scope, &answered.question.subject);
+        format!("Allowed, {lasts}.")
     } else {
         "Not allowed. Nothing was done.".to_owned()
     };

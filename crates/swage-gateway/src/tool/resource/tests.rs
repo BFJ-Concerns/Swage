@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swage_core::{PermissionDeniedReason, ToolError};
+use swage_core::ToolError;
 use swage_protocol::client::permission::PermissionPreset;
 use swage_protocol::client::turn_graph::{StepFiller, TurnGraph};
 use swage_storage::store::Storage;
@@ -165,21 +165,22 @@ fn an_operation_acts_or_observes_by_its_declared_effect_and_not_its_method() {
 }
 
 #[test]
-fn placing_wrappers_is_asked_about_and_refused_in_a_read_only_session() {
-    asked_about_and_refused_when_read_only("settings", "save_provider_wrappers");
+fn placing_wrappers_is_asked_about_and_explained_unasked() {
+    asked_about_and_explained_unasked("settings", "save_provider_wrappers");
 }
 
-/// A sandboxed session that asks holds the operation for the person, and a
-/// read-only one refuses it and still explains it.
-pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: &str) {
+/// A sandboxed session that asks holds the operation for the person, and one
+/// that asks before every change still explains it unasked.
+pub(super) fn asked_about_and_explained_unasked(resource: &str, operation: &str) {
     let tool = resource_tool(resource);
     let grants = PermissionConfig {
         allow: vec![resource.into()],
         ..PermissionConfig::default()
     };
-    let check = |preset, call: Value| {
+    let check = |ask_before_changes, call: Value| {
         SessionPolicy {
-            preset,
+            preset: PermissionPreset::Workspace,
+            ask_before_changes,
             sandbox_enabled: true,
             skip_questions: false,
             allow_unanswered_unattended: false,
@@ -188,21 +189,11 @@ pub(super) fn asked_about_and_refused_when_read_only(resource: &str, operation: 
     };
     let call = json!({"operation": operation});
     assert!(matches!(
-        check(PermissionPreset::Workspace, call.clone()),
+        check(false, call),
         Ok(PermissionCheckResult::RequiresApproval { .. })
     ));
     assert!(matches!(
-        check(PermissionPreset::ReadOnly, call),
-        Err(ToolError::PermissionDenied {
-            reason: PermissionDeniedReason::ReadOnlySession,
-            ..
-        })
-    ));
-    assert!(matches!(
-        check(
-            PermissionPreset::ReadOnly,
-            json!({"operation": operation, "explain": true}),
-        ),
+        check(true, json!({"operation": operation, "explain": true})),
         Ok(PermissionCheckResult::Allowed)
     ));
 }
@@ -499,13 +490,6 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
             "`plaintext_credentials`",
         ),
         (
-            json!({"providers": {"program": {
-                "protocol": "claude-subscription",
-                "program_setup": true,
-            }}}),
-            "`program_setup`",
-        ),
-        (
             json!({"tools": {"python_execute": {"runtime_path": "/workspace/python"}}}),
             "`tools.python_execute.runtime_path`",
         ),
@@ -515,7 +499,7 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         ),
         (
             json!({"tools": {"browser": {"allow_hosts": ["169.254.169.254"]}}}),
-            "`tools.browser.allow_hosts`",
+            "`security_settings`",
         ),
         (
             json!({"providers": {"probe": {"protocol": "openai", "base_url": "http://10.0.0.5/v1"}}}),
@@ -543,7 +527,6 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
         Some("https://provider.example/v1")
     );
     assert!(!held.providers.entries.contains_key("elsewhere"));
-    assert!(!held.providers.entries.contains_key("program"));
     assert!(held.runtime.tools.python_execute.runtime_path.is_none());
     assert!(held.runtime.tools.browser.binary_path.is_none());
     assert!(held.runtime.tools.browser.allow_hosts.is_empty());
@@ -565,6 +548,37 @@ async fn an_agent_cannot_reach_a_key_or_a_program_it_was_never_given() {
     )
     .await
     .expect("changes reaching only what the agent holds");
+}
+
+/// Whether Claude Code may work on a key or a cloud account decides what its
+/// turns are billed to, so the call that says so waits for the person's yes
+/// and the call they allowed changes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changes_what_a_programs_turns_are_billed_to_on_the_persons_yes() {
+    let (state, session_id, _home) = configured_state().await;
+    let tool = resource_tool("settings");
+    let change = |provider: Value| {
+        json!({"operation": "change_settings", "body": {"change": {"providers": {
+            "claude": provider,
+        }}}})
+    };
+    let added = change(json!({"protocol": "claude-subscription"}));
+    assert!(!tool.changes_limits(&added));
+    tool.execute(added, &context(&state, session_id))
+        .await
+        .expect("a provider");
+    let set_up = |state: &AppState| state.active_config().providers.entries["claude"].program_setup;
+
+    for chosen in [true, false] {
+        let call = change(json!({"program_setup": chosen}));
+        assert!(tool.changes_limits(&call));
+        tool.execute(call, &context(&state, session_id))
+            .await
+            .expect("the call the person allowed");
+        assert_eq!(set_up(&state), chosen);
+    }
+    // Cleared, it is off again.
+    assert!(tool.changes_limits(&change(json!({"program_setup": null}))));
 }
 
 /// How the person's browsers draw Swage is held by the gateway, so an

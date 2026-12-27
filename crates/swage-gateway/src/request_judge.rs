@@ -2,7 +2,7 @@
 //!
 //! A tool request beyond the session's grants goes to a [`RequestJudge`].
 //! The agent runtime uses confidence to decide whether an attended request
-//! needs the person; unattended requests fail closed without an allow.
+//! needs the person; an unattended one goes ahead only on an allow.
 //! This is the gateway's judge: it
 //! consults the model the `[judge]` settings section names, through the
 //! active provider, with one capped completion and no tools, and reads a

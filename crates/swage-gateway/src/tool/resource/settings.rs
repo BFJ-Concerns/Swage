@@ -37,13 +37,14 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
         to attach on the Providers page, and a key in an environment variable is theirs to name \
         in `config.toml`; a provider holding either keeps its endpoint and its \
         `plaintext_credentials` policy unless they change them. A provider's program and \
-        sign-in directory, the Python interpreter and the browser executable the gateway runs, \
-        and the hosts its browser may reach beyond the defaults, are theirs to set in \
-        `config.toml`: no page sets them, except Claude Code's program, which the Providers \
-        page sets. An address given to a provider or the search backend \
-        is public, or one the person has already given such a service. A change is checked as \
-        the Settings page checks a save, and one that is refused says which setting and \
-        why.\n\n\
+         sign-in directory, and the Python interpreter and the browser executable the gateway \
+         runs, are theirs to set in `config.toml`: no page sets them, except Claude Code's \
+         program, which the Providers page sets. The sites the browser opens \
+        without asking, which `get_settings` shows as `tools.browser.allow_hosts`, are \
+        `security_settings`'s to change, as `browser_hosts`. An address given to a provider or \
+        the search backend is public, or one the person has already given such a service. A \
+        change is checked as the Settings page checks a save, and one that is refused says \
+        which setting and why.\n\n\
         The wrappers around provider calls are a list of their own, outside `get_settings`. A \
         wrapper is a plugin's: every request the gateway sends a model provider passes through \
         each one in the list's order, the reply passes back in reverse, and a wrapper can \
@@ -100,9 +101,18 @@ pub(super) const SETTINGS: ResourceRoutes = ResourceRoutes {
     // every later provider call, whether or not the plugin is enabled.
     admits: &["save_provider_wrappers"],
     limits: |operation, call| {
-        operation == "change_settings" && changes_what_holds_agents(&call["body"]["change"])
+        let change = &call["body"]["change"];
+        operation == "change_settings"
+            && (changes_what_holds_agents(change) || changes_what_turns_are_billed_to(change))
     },
 };
+
+/// Whether `change` says if a provider's program may work on whatever it is
+/// set up with, such as a key or a cloud account.
+fn changes_what_turns_are_billed_to(change: &serde_json::Value) -> bool {
+    (change["providers"].as_object().into_iter().flatten())
+        .any(|(_, provider)| provider.get("program_setup").is_some())
+}
 
 /// Whether `change` touches the settings that hold agents: which tools they
 /// may call and are asked about, when a question gives up waiting, and what

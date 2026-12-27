@@ -78,6 +78,7 @@ impl Fixture {
             session_id: self.session_id,
             agent_id: self.agent_id.as_str().into(),
             turn_id: None,
+            access: None,
             reply_control: None,
         }
         .into()

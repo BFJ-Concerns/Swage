@@ -47,7 +47,6 @@ deny = ["shell", "python_execute"]
 ```
 
 `enabled = false` alone leaves commands free to read and change the data root;
-turns record `sandbox_disabled`. The install's `deny` holds for every turn. A
-`read_only` `permission_preset` does not replace it (a session's preset can be
-switched, and a topic's own replaces it), nor does `require_approval` (it
+turns record `sandbox_disabled`. The install's `deny` holds for every turn. `ask_before_changes = true` does not replace it (the person can switch it off
+or allow a call, and a topic's own `permission_preset` replaces it), nor does `require_approval` (it
 pauses attended turns only).

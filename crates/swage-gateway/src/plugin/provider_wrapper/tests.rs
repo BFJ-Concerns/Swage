@@ -910,6 +910,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         tool: "settings",
         session_id: session.id,
         turn_id: None,
+        access: None,
         agent_id: "assistant".into(),
         reply_control: None,
     });

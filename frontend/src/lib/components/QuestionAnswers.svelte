@@ -48,12 +48,12 @@
       <span class="sr-only">How far your yes reaches</span>
       <select class="input" value={scope} disabled={held} onchange={(event) => { chosen = event.currentTarget.value as AnswerScope; }}>
         {#each offered as option (option)}
-          <option value={option}>{reachWords(option)}</option>
+          <option value={option}>{reachWords(option, subject)}</option>
         {/each}
       </select>
     </label>
   {:else if scope && scope !== "once"}
-    <span class="only">{reachWords(scope)}</span>
+    <span class="only">{reachWords(scope, subject)}</span>
   {/if}
   {#if onDeny}
     <button

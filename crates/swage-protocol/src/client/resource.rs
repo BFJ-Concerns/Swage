@@ -72,7 +72,8 @@ pub enum ResourceItem {
     },
     /// Something a person can change in Swage.
     Setting { name: String },
-    /// A site the browser opens, by its host name in lower case.
+    /// A site, by its host name in lower case. `*.example.org` is that
+    /// site and every one beneath it.
     Site { host: String },
     /// A service listening on this machine, by the path of its socket or of
     /// a folder of sockets.
@@ -202,6 +203,14 @@ impl ResourceItem {
             (Self::LocalService { path }, Self::LocalService { path: asked }) => {
                 Path::new(asked).starts_with(path)
             }
+            (Self::Site { host }, Self::Site { host: asked }) => {
+                host == asked
+                    || host.strip_prefix("*.").is_some_and(|above| {
+                        asked
+                            .strip_suffix(above)
+                            .is_some_and(|below| below.is_empty() || below.ends_with('.'))
+                    })
+            }
             (Self::Login { id: Some(id), .. }, Self::Login { id: asked, .. }) => {
                 Some(id) == asked.as_ref()
             }
@@ -252,7 +261,8 @@ impl fmt::Display for Resource {
 /// Text that names no resource.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "`{0}` names nothing: a name is its kind, a colon and which one, such as `folder:/srv/notes`"
+    "a name is `folder:` or `folder.read:` and a path, `site:` and a host, `service:` and a \
+     socket's path, `tool:` and a tool's name, or `unconfined`, and this is none of them: `{0}`"
 )]
 pub struct UnreadableName(pub String);
 
@@ -353,8 +363,9 @@ pub enum UnreadableWaitsForYes {
     )]
     Login(String),
     #[error(
-        "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined` and \
-         `private`"
+        "`{0}` cannot be made to wait for a yes: the list holds `administrator`, `unconfined`, \
+         `private`, and a folder, site or service of this machine as `folder:<absolute path>`, \
+         `site:<host>` or `service:<absolute path of its socket>`"
     )]
     NotHeld(String),
 }
@@ -375,8 +386,25 @@ impl FromStr for WaitsForYes {
             (None, ResourceItem::Administrator | ResourceItem::Unconfined) => {
                 Ok(Self::Resource(resource))
             }
-            // Nothing asks about these where an agent has them already, and
-            // an entry would say that something does.
+            // Each of these is closed to an agent that has it already, for
+            // reading and writing alike. The whole machine is no one folder.
+            (
+                None,
+                ResourceItem::Folder {
+                    path,
+                    access: LocationAccess::Write,
+                }
+                | ResourceItem::LocalService { path },
+            ) if path.starts_with("~/")
+                || (path.starts_with('/') && !path.trim_matches('/').is_empty()) =>
+            {
+                Ok(Self::Resource(resource))
+            }
+            (None, ResourceItem::Site { host }) if !host.contains(['/', ' ']) => {
+                Ok(Self::Resource(resource))
+            }
+            // An entry would say that something asks about these, and nothing
+            // does.
             _ => Err(UnreadableWaitsForYes::NotHeld(text.to_owned())),
         }
     }
@@ -410,7 +438,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             listed
         );
-        for name in listed {
+        let named = [
+            "folder:/srv/notes",
+            "site:example.org",
+            "service:/run/docker.sock",
+        ];
+        for name in listed.into_iter().chain(named) {
             let read: WaitsForYes = serde_json::from_value(name.into()).unwrap();
             assert_eq!(serde_json::to_value(read).unwrap(), name);
         }
@@ -420,11 +453,14 @@ mod tests {
         assert!(login.to_string().contains("under Logins"), "{login}");
         for name in [
             "notes",
-            "folder:/srv/notes",
+            "folder:/",
+            "folder:notes",
+            "folder.read:/srv/notes",
             "setting:voice",
-            "site:example.org",
-            "service:/run/docker.sock",
+            "site:https://example.org/",
+            "service:docker.sock",
             "desktop::administrator",
+            "desktop::folder:/srv/notes",
         ] {
             assert!(name.parse::<WaitsForYes>().is_err(), "{name}");
         }
@@ -488,6 +524,14 @@ mod tests {
         assert!(!notes.covers(&named("service:/srv/notes")));
         assert!(named("service:/run/app").covers(&named("service:/run/app/a.sock")));
         assert!(!named("administrator").covers(&named("unconfined")));
+        let sites = named("site:*.example.org");
+        for (site, covered) in [
+            ("site:example.org", true),
+            ("site:mail.example.org", true),
+            ("site:badexample.org", false),
+        ] {
+            assert_eq!(sites.covers(&named(site)), covered, "{site}");
+        }
     }
 
     #[test]

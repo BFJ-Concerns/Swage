@@ -336,13 +336,13 @@ async fn runs_as(
         .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
     let config = crate::turn::load_session_config(state, &topic.location(), &agent_id)?;
     let theirs = match &continued {
-        Some(session) => crate::permission_preset::session_preset(state, session).await?,
-        None => config.permission_preset,
+        Some(session) => crate::permission_preset::session_choice(state, session).await?,
+        None => config.permission_choice(),
     };
     // Its runs are held to the conversation that makes it and to whatever
     // holds that one (`crate::permission_preset::limit_of`).
     let behind = crate::work_behind::of_session(state, session_id).await?;
-    let preset = crate::permission_preset::for_session_opened_by(state, theirs, &behind).await?;
+    let runs = crate::permission_preset::for_session_opened_by(state, theirs, &behind).await?;
     let place = QuestionPlace {
         // What was allowed the conversation that makes the schedule was not
         // allowed a run with a session of its own.
@@ -354,7 +354,7 @@ async fn runs_as(
         turn_id: None,
     };
     let mut access = RunAccess {
-        preset,
+        preset: runs.preset,
         asks: crate::turn::access::waits_for_a_yes(state, &config),
         ..RunAccess::default()
     };

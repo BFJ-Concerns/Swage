@@ -641,6 +641,7 @@ async fn a_check_an_agent_asks_for_is_listed_with_the_work_that_set_it_going() {
             session_id: asked,
             agent_id: "gateway".into(),
             turn_id: Some(turn),
+            access: None,
             reply_control: None,
         }
         .into(),

@@ -45,6 +45,7 @@ async fn sandbox_degradation_approval_uses_resolved_hitl_settings() {
                 prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
                 context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
                 cancel_token: &cancel_token,
+                handed_on: None,
             },
         )
         .await
@@ -134,6 +135,7 @@ async fn running_unsandboxed_is_not_asked_again_in_a_session_that_allowed_it() {
             prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
             context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
             cancel_token: &CancellationToken::new(),
+            handed_on: None,
         },
     )
     .await
@@ -177,6 +179,7 @@ async fn sandbox_degradation_rejection_refuses_the_attended_fallback() {
                 prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
                 context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
                 cancel_token: &cancel_token,
+                handed_on: None,
             },
         )
         .await
@@ -238,6 +241,7 @@ async fn sandbox_degradation_approval_preserves_cancelled_wait() {
                 prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
                 context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
                 cancel_token: &cancel_for_task,
+                handed_on: None,
             },
         )
         .await
@@ -300,6 +304,7 @@ async fn sandbox_degradation_timeout_interrupts_and_cleans_channel() {
                 prompt: "Sandbox setup failed. Approve unsandboxed execution?".to_string(),
                 context: serde_json::json!({ "degradation": "unsandboxed_execution" }),
                 cancel_token: &cancel_token,
+                handed_on: None,
             },
         )
         .await
@@ -391,6 +396,7 @@ async fn the_question_can_be_answered_as_soon_as_it_is_stored() {
             prompt: "Approve unsandboxed execution?".into(),
             context: serde_json::json!({}),
             cancel_token: &cancel_token,
+            handed_on: None,
         },
     );
     let answered = async {

@@ -260,6 +260,7 @@ async fn reporting_schedule(state: &AppState) -> swage_storage::Schedule {
             script: None,
             next_run_at: None,
             last_run_at: None,
+            limits_handed_on: None,
         })
         .await
         .unwrap()
@@ -370,6 +371,48 @@ async fn ask_in(state: &AppState, session_id: Uuid, turn_id: Uuid) -> Uuid {
     .await
     .unwrap()
     .id
+}
+
+/// Work another agent sent to the conversation goes on, once a login is there,
+/// as held as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_goes_on_within_the_limits_the_asking_work_came_with() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let limits = Limits::of(swage_tool::run_access::RunAccess::default()).stored();
+    for limits in [limits, None] {
+        let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            &*state.storage,
+            conversation,
+            None,
+        )
+        .await
+        .unwrap();
+        let asking = state
+            .storage
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: FIXTURE_AGENT_ID.into(),
+                    state: TurnState::Completed,
+                    user_input: Some("work".into()),
+                    parent_turn_id: None,
+                },
+                swage_storage::model::TurnAttribution {
+                    limits_handed_on: limits.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let id = ask_in(&state, conversation, asking.id).await;
+        hold(&state, conversation).await;
+        crate::login::request::decline(&state, id).await.unwrap();
+        assert_eq!(
+            waiting(&state, conversation).await[0].limits_handed_on,
+            limits
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -549,6 +592,7 @@ async fn check_mixed_batch(refused: MessageOrigin) {
             },
             Vec::new(),
             None,
+            crate::turn::Limits::NONE,
         )
         .await
         .unwrap();

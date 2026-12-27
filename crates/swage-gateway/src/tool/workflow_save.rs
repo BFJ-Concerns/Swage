@@ -23,6 +23,7 @@ use uuid::Uuid;
 use swage_core::{GatewayError, ToolError};
 use swage_tool::context::ToolContext;
 
+use crate::config_change::AgentCaller;
 use crate::service::{WorkflowScriptDraft, WorkflowScriptEdit};
 use crate::state::AppState;
 use crate::tool::Tool;
@@ -160,6 +161,9 @@ impl Tool for WorkflowSaveTool {
             .map_err(failed)?
             .ok_or_else(|| failed("the calling session no longer exists"))?;
 
+        let limits = AgentCaller::from_tool(WORKFLOW_SAVE_TOOL, ctx)?
+            .limits()
+            .await;
         let change = match action {
             "save" => {
                 crate::service::save_workflow_script(
@@ -172,6 +176,7 @@ impl Tool for WorkflowSaveTool {
                         delivery_grant: None,
                         captured_sources_grant: Default::default(),
                         authoring_session_id: Some(session_id),
+                        limits,
                     },
                     WORKFLOW_SAVE_TOOL,
                     Some(session_id),
@@ -200,6 +205,7 @@ impl Tool for WorkflowSaveTool {
                         delivery_grant: None,
                         captured_sources_grant: Some(false),
                         authoring_session_id: Some(session_id),
+                        limits,
                     },
                     WORKFLOW_SAVE_TOOL,
                     Some(session_id),
@@ -447,6 +453,7 @@ mod tests {
                 Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
                 None,
                 None,
+                None,
             )
             .await
             .expect("an operator-side column write");
@@ -489,7 +496,7 @@ mod tests {
             .next()
             .expect("saved workflow");
         storage
-            .update_workflow_script(script.id, None, None, Some(true), None)
+            .update_workflow_script(script.id, None, None, Some(true), None, None)
             .await
             .expect("operator grants the store read");
         let updated = WorkflowSaveTool
@@ -640,6 +647,7 @@ mod tests {
                 delivery_grant: None,
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits: crate::turn::Limits::NONE,
             },
             "operator_http",
             None,
@@ -667,6 +675,7 @@ mod tests {
                 operator.script_id,
                 None,
                 Some(json!({"targets": [{"kind": "webhook", "url": "https://example.invalid/"}]})),
+                None,
                 None,
                 None,
             )
@@ -702,6 +711,7 @@ mod tests {
                 delivery_grant: Some(grant.clone()),
                 captured_sources_grant: Default::default(),
                 authoring_session_id: None,
+                limits: crate::turn::Limits::NONE,
             },
             "operator_http",
             None,

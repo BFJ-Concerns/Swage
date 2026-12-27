@@ -23,4 +23,4 @@ access_gate?: AccessGateMode | null | null, permission_preset?: PermissionPreset
 /**
  * The whole list, in place of the one stored.
  */
-waits_for_yes?: Array<string> | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, };
+waits_for_yes?: Array<string> | null, ask_before_changes?: boolean | null | null, local_sockets?: Array<string> | null | null, egress_hosts?: Array<string> | null | null, browser_hosts?: Array<string> | null | null, };

@@ -198,6 +198,7 @@ pub(crate) fn build_agent_config_with_workspace(
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
     agent_config.question_timers = config.runtime.hitl.clone();
     agent_config.permission_preset = config.permission_preset;
+    agent_config.ask_before_changes = config.ask_before_changes;
     if !config.default_model_id().is_empty() {
         agent_config.model_id = Some(config.default_model_id().to_string());
     }
@@ -299,6 +300,8 @@ pub(crate) fn with_drawn_short_replies(
     config
 }
 
+/// How an agent is set up to work in `topic`, on work held by `handed_on`, and
+/// the folder it works in.
 pub(crate) async fn build_agent_config_for_topic_workspace(
     state: &AppState,
     agent_id: String,
@@ -308,10 +311,12 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
     answers: &crate::question::SessionAnswers,
+    handed_on: Option<&super::HandedOn>,
 ) -> (AgentConfig, ResolvedToolRoot) {
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
-            .await;
+            .await
+            .within(handed_on);
     let scratch = session_tool_output_directory(
         &state.config_root,
         &topic.location(),
@@ -319,7 +324,8 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
         session_metadata,
     );
     let (tool_root, mut allowed_paths) = workspace_with_scratch(&workspace_policy, scratch.clone());
-    append_remembered_write_locations(&mut allowed_paths, answers, None);
+    let answers = answers.clone().within(handed_on);
+    append_remembered_write_locations(&mut allowed_paths, &answers, None);
     let mut agent_config =
         build_agent_config_with_workspace(agent_id, config, None, &tool_root, allowed_paths);
     agent_config.remembered_answers = answers.subjects();
@@ -489,7 +495,10 @@ pub(super) fn agent_workspace_from_policy(
 /// a location allowed for writing joins them. A location allowed for
 /// reading alone stays outside: a call that reads it is passed at the
 /// turn's own gate, which knows the access asked, and a call that writes to
-/// it raises the question again (`AgentConfig::remembered_answers`).
+/// it raises the question again (`AgentConfig::remembered_answers`). The
+/// home folder stays outside too: an allowed path is open whole, and a yes for
+/// the home opens what programs keep there. Each call has it beside them
+/// (`TurnAccess::settle_places`).
 pub(super) fn append_remembered_write_locations(
     allowed_paths: &mut Vec<PathBuf>,
     answers: &crate::question::SessionAnswers,
@@ -498,8 +507,12 @@ pub(super) fn append_remembered_write_locations(
     if worker_placement_metadata_present(session_metadata) {
         return;
     }
+    let home = super::home_folder();
     for (path, access) in answers.locations() {
-        if access == LocationAccess::Write && !allowed_paths.contains(&path) {
+        if access == LocationAccess::Write
+            && home.as_ref() != Some(&super::dispatcher::sandbox_path(&path))
+            && !allowed_paths.contains(&path)
+        {
             allowed_paths.push(path);
         }
     }
@@ -2717,6 +2730,7 @@ mod tests {
         let policy = |preset, skip_questions, sandboxed| TurnCallPolicy {
             session: SessionPolicy {
                 preset,
+                ask_before_changes: false,
                 sandbox_enabled: sandboxed,
                 skip_questions,
                 allow_unanswered_unattended: skip_questions,

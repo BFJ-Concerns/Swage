@@ -123,7 +123,7 @@ async fn delegated_read_only_location_approval_allows_read_and_refuses_write() {
     )
     .await;
 
-    let outcome = GatewayDelegationHandler::new(state.clone())
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "agent-b",
             "Exercise read-only placement",
@@ -301,7 +301,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
 
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "agent-b",
             "Delegate once more",
@@ -360,7 +360,7 @@ async fn task_scoped_delegate_keeps_its_permission_bound_when_delegating_again()
         .expect("list nested tool calls");
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].tool, "file_write");
-    assert_eq!(calls[0].status.as_deref(), Some("error"));
+    assert_eq!(calls[0].status.as_deref(), Some("waiting"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -479,7 +479,7 @@ async fn placed_delegate_keeps_exact_read_only_authority_when_delegating_again()
     .with_worktree_root(fixture.path().join("worker-worktrees"))
     .with_test_sandbox();
 
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "agent-b",
             "Delegate once more",
@@ -639,7 +639,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     let wait_worktree = worktree_root
         .join(wait_owner_id.to_string())
         .join("worker-0");
-    let wait_outcome = GatewayDelegationHandler::new(state.clone())
+    let wait_outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Write only in an isolated worktree and wait",
@@ -684,7 +684,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
     );
 
     storage.require_result_working_directory();
-    let outcome = GatewayDelegationHandler::new(state.clone())
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Write only in an isolated worktree",
@@ -792,7 +792,7 @@ async fn delegate_worktree_provisions_isolated_cwd_and_records_resolved_placemen
         !repo.join("delegated-marker").exists(),
         "delegate writes must not touch the source repository"
     );
-    let failed_outcome = GatewayDelegationHandler::new(state.clone())
+    let failed_outcome = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             "gateway",
             "Fail after isolated worktree placement",
@@ -934,7 +934,7 @@ async fn delegated_child_names_parent_selected_non_default_workspace() {
         None,
         root.path().to_path_buf(),
     );
-    let outcome = GatewayDelegationHandler::new(state)
+    let outcome = GatewayDelegationHandler::unlimited_for_tests(state)
         .handle_delegation(
             "delegate",
             "work in the selected workspace",
@@ -1056,7 +1056,7 @@ async fn a_placement_replaced_by_a_link_is_not_handed_to_another_worker() {
         |call: &'static str,
          cwd: Option<String>,
          isolation: Option<swage_protocol::client::workflow::WorkerIsolation>| {
-            let handler = GatewayDelegationHandler::new(state.clone());
+            let handler = GatewayDelegationHandler::unlimited_for_tests(state.clone());
             async move {
                 handler
                     .handle_delegation(
@@ -1123,4 +1123,104 @@ async fn a_placement_replaced_by_a_link_is_not_handed_to_another_worker() {
     .expect_err("the named worker's own directory")
     .to_string();
     assert!(error.contains("now leads to"), "{error}");
+}
+
+/// The conversation has the repository, and the agent whose work this is may
+/// not read it: a worktree would be a copy of it to read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_gets_a_worktree_only_of_what_its_sender_may_read() {
+    use swage_protocol::client::{permission::PermissionPreset, workflow::WorkerIsolation};
+
+    let fixture = tempfile::tempdir().expect("worktree fixture");
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir(&repo).expect("repository directory");
+    init_test_git_repository(&repo);
+    let storage = Arc::new(MockStorage::new());
+    let topic = storage.general_scope().await.expect("default topic");
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic.id,
+            label: "worktree source".into(),
+            path: repo.to_string_lossy().into_owned(),
+            permissions: vec!["read".into(), "write".into()],
+            is_trusted: true,
+        })
+        .await
+        .expect("grant worktree source");
+    let session = storage
+        .create_session(NewSession {
+            active_workspace_attachment_id: Some(attachment.id),
+            ..new_session(topic.id)
+        })
+        .await
+        .expect("create session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create thread");
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create turn");
+    let provider = MultiRoundMockProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "done".into(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]]);
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        fixture.path().join("swage-home"),
+    )
+    .with_worktree_root(fixture.path().join("worker-worktrees"));
+
+    for (runs, made) in [
+        (PermissionPreset::Workspace, false),
+        (PermissionPreset::TakesWhatItNeeds, true),
+    ] {
+        let access = crate::turn::TurnAccess::for_tests(&state, session.id, runs);
+        let call = format!("under {runs:?}");
+        let answer = GatewayDelegationHandler::new(state.clone(), Arc::new(access))
+            .handle_delegation(
+                "gateway",
+                "look at it",
+                None,
+                None,
+                Some(repo.to_string_lossy().into_owned()),
+                Some(WorkerIsolation::Worktree),
+                None,
+                Some("reviewer"),
+                DispatchContextComposition::default(),
+                &call,
+                "gateway",
+                turn.id,
+                topic.id,
+                CancellationToken::new(),
+                DelegateCompletionMode::Wait,
+                false,
+            )
+            .await;
+        assert_eq!(answer.is_ok(), made, "{:?}", answer.err());
+        let owner = delegate_worktree_owner(turn.id, &call);
+        let worktrees = state.worktree_host.list_owner(owner).await;
+        assert_eq!(worktrees.len(), usize::from(made), "{call}");
+    }
 }

@@ -95,7 +95,7 @@ impl AgentBuilder {
     /// Who answers for a request beyond the session's grants (crate::judge):
     /// alone when no person is watching, and first when one is, the person
     /// taking the cases it is not sure of. Without one, such a request in an
-    /// unattended turn fails closed.
+    /// unattended turn is left with the person.
     pub fn request_judge(mut self, judge: crate::judge::SharedRequestJudge) -> Self {
         self.request_judge = Some(judge);
         self

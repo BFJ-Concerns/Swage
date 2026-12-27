@@ -8,8 +8,12 @@ use swage_storage::{
     SecretStore, SessionStore, SkipReason, SqliteStorage, Storage, TopicStore,
 };
 
+use swage_protocol::client::permission::{PermissionChoice, PermissionPreset};
+use swage_tool::run_access::RunAccess;
+
 use super::*;
-use crate::test_support::CapturingMultiRoundProvider;
+use crate::test_support::{ASKS_BEFORE_CHANGES, CapturingMultiRoundProvider};
+use crate::turn::Limits;
 
 /// What the shell tool gives for a script that ended by itself.
 fn ended(code: i32, output: &str) -> Result<CommandEnding, GatewayError> {
@@ -115,12 +119,48 @@ fn a_scripts_failure_says_how_it_ended() {
     );
 }
 
+/// A sandboxed script's own errors blame the machine, and whoever reads of the
+/// failure has nothing else to go by.
+#[test]
+fn a_script_swage_kept_from_a_folder_says_so_and_how_to_allow_it() {
+    let failed = |lacks: &[&str]| {
+        let lacks: Vec<_> = lacks
+            .iter()
+            .map(|name| json!({ "name": name, "standing": "can_take" }))
+            .collect();
+        judge(
+            ScriptFollowUp::WakeAgent,
+            Ok(CommandEnding::Ran(json!({
+                "exit_code": 1,
+                "output": "stderr: touch: cannot touch '/srv/a/b': Read-only file system",
+                "refused": { "lacks": lacks, "open": [] },
+            }))),
+        )
+        .problem
+        .unwrap()
+    };
+    assert_eq!(
+        failed(&["folder:/srv/a"]),
+        "It ended with exit status 1. Swage kept it from writing in /srv/a. To allow it, attach \
+         it to the schedule's topic so that agents may change files there, then save the schedule \
+         again."
+    );
+    assert!(failed(&["folder:/srv/a", "folder:/srv/c"]).contains("/srv/a and /srv/c"));
+    assert!(failed(&[]).contains("a folder its output does not name"));
+    let site = failed(&["site:example.org"]);
+    assert!(
+        site.ends_with("Swage kept it from site:example.org."),
+        "{site}"
+    );
+}
+
 #[test]
 fn a_script_that_could_never_run_is_refused_when_it_is_given() {
     let script = |command: &str, timeout_secs| ScheduleScript {
         command: command.into(),
         then: ScriptFollowUp::WakeAgent,
         timeout_secs,
+        needs: Vec::new(),
     };
     validate_script(&script("true", None)).unwrap();
     validate_script(&script("true", Some(MAX_SCRIPT_TIMEOUT_SECS))).unwrap();
@@ -132,6 +172,60 @@ fn a_script_that_could_never_run_is_refused_when_it_is_given() {
         script("true", Some(MAX_SCRIPT_TIMEOUT_SECS + 1)),
     ] {
         validate_script(&refused).unwrap_err();
+    }
+    let needing = |name: &str| ScheduleScript {
+        needs: vec![name.into()],
+        ..script("true", None)
+    };
+    validate_script(&needing("folder:~/notes")).unwrap();
+    let error = validate_script(&needing("/srv/notes")).unwrap_err();
+    assert!(error.to_string().contains("/srv/notes"), "{error}");
+}
+
+/// A script has no model behind it to name what it lacks, so its schedule
+/// names that for it, and a run that cannot have it says what it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_has_what_its_schedule_names_or_none_of_it_runs() {
+    use PermissionPreset::{TakesWhatItNeeds, Workspace};
+
+    let notes = tempfile::tempdir().unwrap();
+    let mark = notes.path().join("ran");
+    let folder = format!("folder:{}", notes.path().canonicalize().unwrap().display());
+    for (preset, name, problem) in [
+        (
+            Workspace,
+            folder.as_str(),
+            Some("you have not allowed this schedule that"),
+        ),
+        (
+            TakesWhatItNeeds,
+            "folder:/no/such/folder",
+            Some("nothing here by that name"),
+        ),
+        (TakesWhatItNeeds, folder.as_str(), None),
+    ] {
+        let fixture = fixture(0, |config| config.permission_preset = preset).await;
+        let mut request = request(
+            &format!("touch '{}'", mark.display()),
+            ScriptFollowUp::DeliverOutput,
+        );
+        request.script.as_mut().unwrap().needs = vec![name.into()];
+        let schedule =
+            crate::schedule::create_schedule(&fixture.state, request, ScheduleCreator::User)
+                .await
+                .unwrap();
+
+        let run = fixture.run(schedule.id).await;
+
+        assert_eq!(mark.exists(), problem.is_none(), "{run:?}");
+        let said = run.script.expect("the run keeps its script").problem;
+        match problem {
+            Some(problem) => {
+                let said = said.expect("why it did not run");
+                assert!(said.contains(name) && said.contains(problem), "{said}");
+            }
+            None => assert_eq!(said, None),
+        }
     }
 }
 
@@ -231,6 +325,7 @@ pub(in crate::schedule) fn request(
             command: command.into(),
             then,
             timeout_secs: None,
+            needs: Vec::new(),
         }),
     }
 }
@@ -524,6 +619,7 @@ async fn a_yes_for_a_schedule_covers_the_script_it_starts_with() {
                 command: command.into(),
                 then: ScriptFollowUp::DeliverOutput,
                 timeout_secs: None,
+                needs: Vec::new(),
             };
             let change = wire::UpdateScheduleRequest {
                 script: Some(wire::ScheduleScriptUpdate::Set(script)),
@@ -538,6 +634,119 @@ async fn a_yes_for_a_schedule_covers_the_script_it_starts_with() {
     }
 }
 
+/// A script is work handed on like the rest of a schedule's run, so an agent
+/// that may not run commands gets none run by leaving one in a script, nor by
+/// starting a schedule the person made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_is_held_to_the_limits_its_run_came_with() {
+    use swage_protocol::client::resource::{Resource, ResourceItem};
+
+    let fixture = fixture(0, |_| {}).await;
+    let of_the_agent = |list: fn(&mut RunAccess) -> &mut Vec<Resource>| {
+        let mut access = RunAccess {
+            preset: PermissionPreset::TakesWhatItNeeds,
+            ..RunAccess::default()
+        };
+        list(&mut access).push(Resource::here(ResourceItem::Tool {
+            name: "shell".into(),
+        }));
+        Limits::of(access)
+    };
+    let topic = fixture.storage.general_scope().await.unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        fixture.storage.as_ref(),
+        swage_storage::fixtures::new_session(topic.id),
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    for (at, policy) in [
+        request("true", ScriptFollowUp::DeliverOutput).session,
+        SessionPolicy::Continuation {
+            session_id: session.id,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (case, made, fired, runs) in [
+            ("nobody limited", Limits::NONE, Limits::NONE, true),
+            (
+                "made where it is refused",
+                of_the_agent(|access| &mut access.refused),
+                Limits::NONE,
+                false,
+            ),
+            (
+                "made where it is asked about",
+                of_the_agent(|access| &mut access.asks),
+                Limits::NONE,
+                false,
+            ),
+            (
+                "fired where it is refused",
+                Limits::NONE,
+                of_the_agent(|access| &mut access.refused),
+                false,
+            ),
+        ] {
+            let mark = dir.path().join(format!("{at}-{case}"));
+            let schedule = crate::schedule::create_schedule_change(
+                &fixture.state,
+                wire::CreateScheduleRequest {
+                    session: policy.clone(),
+                    ..request(
+                        &format!("touch '{}'", mark.display()),
+                        ScriptFollowUp::DeliverOutput,
+                    )
+                },
+                ScheduleCreator::User,
+                "test",
+                None,
+                made,
+            )
+            .await
+            .unwrap();
+            let schedule = crate::schedule::get_schedule(&fixture.state, schedule.id)
+                .await
+                .unwrap();
+            let run = crate::schedule::fire(
+                &fixture.state,
+                schedule,
+                swage_storage::ScheduleRunTrigger::Manual,
+                None,
+                crate::schedule::FiredBy {
+                    limits: fired,
+                    ..crate::schedule::FiredBy::CLOCK
+                },
+            )
+            .await
+            .unwrap()
+            .ended()
+            .await
+            .unwrap();
+
+            assert_eq!(mark.exists(), runs, "{case}: {run:?}");
+            let problem = run.script.expect("the run keeps its script").problem;
+            assert_eq!(problem.is_none(), runs, "{case}: {problem:?}");
+            let decided = fixture.storage.list_audit_events().await.unwrap();
+            let decided = decided.iter().find(|event| {
+                event.event_kind == "resource_decided" && event.entity_id == run.id.to_string()
+            });
+            if case.ends_with("refused") {
+                let decided = decided.expect("what was refused is on the run's record");
+                assert_eq!(decided.entity_kind, "schedule_run");
+                assert_eq!(decided.session_id.is_some(), at == 1);
+                assert_eq!(decided.metadata["decision"], "refused");
+            }
+            if let Some(problem) = problem {
+                assert!(problem.contains("Its agent"), "{case}: {problem}");
+            }
+        }
+    }
+}
+
 /// A script an agent has a schedule run may do no more than the agent may in
 /// the conversation it did that from, whether the schedule opens a
 /// conversation each time or continues one that may do more. An agent that
@@ -545,11 +754,11 @@ async fn a_yes_for_a_schedule_covers_the_script_it_starts_with() {
 /// person's own runs are held by nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
-    use swage_protocol::client::permission::PermissionPreset::{ReadOnly, Unrestricted};
+    use swage_protocol::client::permission::PermissionPreset::{Unrestricted, Workspace};
 
     let fixture = fixture(0, |config| config.permission_preset = Unrestricted).await;
     let topic = fixture.storage.general_scope().await.unwrap().id;
-    let conversation = async |preset| {
+    let conversation = async |choice: PermissionChoice| {
         let id = fixture
             .storage
             .create_session(swage_storage::NewSession {
@@ -561,23 +770,29 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             .id;
         fixture
             .storage
-            .set_session_permission_preset(id, preset)
+            .set_session_permission_preset(id, choice)
             .await
             .unwrap();
         id
     };
-    let held = conversation(ReadOnly).await;
-    let freer = conversation(Unrestricted).await;
-    let agent = || -> RouteCaller {
+    let held = conversation(ASKS_BEFORE_CHANGES).await;
+    let freer = conversation(Unrestricted.into()).await;
+    let agent_in = |session_id, choice| -> RouteCaller {
         crate::config_change::AgentCaller {
             tool: "schedule",
-            session_id: held,
+            session_id,
             agent_id: "gateway".into(),
             turn_id: None,
+            access: Some(Arc::new(crate::turn::TurnAccess::for_tests(
+                &fixture.state,
+                session_id,
+                choice,
+            ))),
             reply_control: None,
         }
         .into()
     };
+    let agent = || agent_in(held, ASKS_BEFORE_CHANGES);
     let marks = tempfile::tempdir().unwrap();
     let fresh = SessionPolicy::Fresh {
         topic_id: None,
@@ -585,9 +800,9 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
     };
     let continuing = SessionPolicy::Continuation { session_id: freer };
 
-    for (case, session, made_in, fired_by, runs) in [
-        ("fresh", fresh.clone(), Some(held), None, false),
-        ("continuing", continuing.clone(), Some(held), None, false),
+    for (case, session, made_by, fired_by, runs) in [
+        ("fresh", fresh.clone(), Some(agent()), None, false),
+        ("continuing", continuing.clone(), Some(agent()), None, false),
         ("fired", fresh.clone(), None, Some(agent()), false),
         (
             "fired-continuing",
@@ -596,12 +811,19 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             Some(agent()),
             false,
         ),
-        ("freer", fresh.clone(), Some(freer), None, true),
+        (
+            "freer",
+            fresh.clone(),
+            Some(agent_in(freer, Unrestricted.into())),
+            None,
+            true,
+        ),
         ("persons", fresh, None, None, true),
         ("persons-continuing", continuing, None, None, true),
     ] {
         let ran = marks.path().join(case);
-        let creator = match made_in {
+        let made_by = made_by.unwrap_or_default();
+        let creator = match made_by.agent() {
             Some(_) => ScheduleCreator::Agent {
                 agent_id: "gateway".into(),
             },
@@ -618,7 +840,10 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             },
             creator,
             "schedule",
-            made_in.map(crate::work_behind::AskedIn::session),
+            made_by
+                .agent()
+                .map(|agent| crate::work_behind::AskedIn::session(agent.session_id)),
+            made_by.limits().await,
         )
         .await
         .map_err(GatewayError::from)
@@ -654,7 +879,12 @@ async fn a_script_keeps_to_the_permissions_of_the_conversation_it_came_from() {
             assert_eq!(run.state, ScheduleRunState::Failed, "{case}");
             assert_eq!(
                 recorded,
-                [json!({ "session_preset": Unrestricted, "preset": ReadOnly })],
+                [json!({
+                    "session_preset": Unrestricted,
+                    "session_asks_before_changes": false,
+                    "preset": Workspace,
+                    "asks_before_changes": true,
+                })],
                 "{case}"
             );
         }
@@ -813,6 +1043,7 @@ impl Fixture {
                     command,
                     then: ScriptFollowUp::DeliverOutput,
                     timeout_secs: None,
+                    needs: Vec::new(),
                 })),
                 ..Default::default()
             },
@@ -886,6 +1117,7 @@ async fn a_running_script_is_stopped_and_its_schedule_stays() {
             command: "true".into(),
             then: ScriptFollowUp::WakeAgent,
             timeout_secs: None,
+            needs: Vec::new(),
         }),
         wire::ScheduleScriptUpdate::Clear,
     ] {
@@ -1360,7 +1592,7 @@ pub(in crate::schedule) fn reader() -> swage_storage::NewAgentDefinition {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_schedule_loses_its_agent_while_the_conversation_is_busy() {
     for (shadowed, scripted) in [(false, false), (true, false), (false, true)] {
-        delete_while_queued(shadowed, scripted).await;
+        Box::pin(delete_while_queued(shadowed, scripted)).await;
     }
 }
 
@@ -1414,6 +1646,7 @@ async fn delete_while_queued(shadowed: bool, scripted: bool) {
                     command: format!("echo done > '{}'", marker.display()),
                     then: ScriptFollowUp::WakeAgent,
                     timeout_secs: None,
+                    needs: Vec::new(),
                 })),
                 ..Default::default()
             },
@@ -1560,6 +1793,7 @@ async fn a_schedule_does_not_run_once_its_agent_is_deleted() {
         command: format!("touch '{}'", ran.display()),
         then: ScriptFollowUp::DeliverOutput,
         timeout_secs: None,
+        needs: Vec::new(),
     })))
     .await
     .unwrap()
@@ -1746,12 +1980,21 @@ async fn run_now_is_remembered_after_a_skipped_script_ages_out() {
                 .create_session(swage_storage::fixtures::new_session(topic.id))
                 .await
                 .unwrap();
-            crate::config_change::AgentCaller::from_tool(
-                "schedule",
-                &swage_tool::context::MockToolContext::new("gateway", session.id.to_string()),
-            )
-            .unwrap()
-            .into()
+            let base = swage_tool::context::MockToolContext::new("gateway", session.id.to_string());
+            let mut context = crate::tool_executor::GatewayToolContext::new(
+                &base,
+                tokio::sync::mpsc::unbounded_channel().0,
+                Arc::clone(&fixture.state.storage),
+            );
+            // An agent that may run commands has the script it starts run.
+            context.access = Some(Arc::new(crate::turn::TurnAccess::for_tests(
+                &fixture.state,
+                session.id,
+                PermissionPreset::Unrestricted,
+            )));
+            crate::config_change::AgentCaller::from_tool("schedule", &context)
+                .unwrap()
+                .into()
         } else {
             RouteCaller::PERSON
         };
@@ -1829,6 +2072,7 @@ async fn deleting_an_agent_during_a_script_reports_the_work_already_done() {
                 command,
                 then: ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: Vec::new(),
             })),
             ..Default::default()
         },
@@ -1871,9 +2115,14 @@ async fn a_destination_edit_checks_what_was_read_both_before_and_after_validatio
         message: Some("Do not partially apply".into()),
         ..Default::default()
     };
-    let (_, validated) = crate::schedule::resolve_update_schedule(state, id, edit.clone())
-        .await
-        .unwrap();
+    let (_, validated) = crate::schedule::resolve_update_schedule(
+        state,
+        id,
+        edit.clone(),
+        crate::turn::Limits::NONE,
+    )
+    .await
+    .unwrap();
     let mut other = to_address("https://example.com/other".into());
     other.store_local_output = true;
     let changed = crate::schedule::update_schedule(
@@ -2039,6 +2288,7 @@ async fn the_opening_includes_a_retry_that_finished_during_the_script() {
                 command,
                 then: ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: Vec::new(),
             })),
             ..Default::default()
         },
@@ -2532,6 +2782,7 @@ async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
             session_id: Uuid::new_v4(),
             agent_id: "gateway".into(),
             turn_id: None,
+            access: None,
             reply_control: None,
         };
         for caller in [RouteCaller::PERSON, agent.into()] {

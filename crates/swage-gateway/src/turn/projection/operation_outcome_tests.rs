@@ -526,7 +526,7 @@ async fn settlement_post_read_rejection_agrees_in_record_event_and_model_result(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settlement_of_an_unattended_turn_keeps_shell_outcomes() {
-    let (storage, turn, events, requests) = operation_outcome_turn_with_config(
+    let (storage, turn, events, requests) = Box::pin(operation_outcome_turn_with_config(
         vec![
             (
                 "before",
@@ -546,7 +546,7 @@ async fn settlement_of_an_unattended_turn_keeps_shell_outcomes() {
         ],
         swage_config::ResolvedConfig::default(),
         TurnAttendance::Unattended,
-    )
+    ))
     .await;
     let calls = storage.list_tool_calls_by_turn(turn).await.unwrap();
     assert_eq!(calls.len(), 3, "each requested command runs exactly once");

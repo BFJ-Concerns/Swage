@@ -1161,6 +1161,17 @@
           "description": "Whether the picker offers it for a new session; a platform agent that\nruns only where the platform runs it is listed but not offered.",
           "type": "boolean"
         },
+        "session_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How a session started as this agent here runs. Absent where its\nconfiguration cannot be read."
+        },
         "skills": {
           "items": {
             "type": "string"
@@ -2609,6 +2620,31 @@
       ],
       "type": "object"
     },
+    "PermissionPreset": {
+      "description": "How freely an agent runs.\n\n`Workspace` is the default for ever, because it is what a setting nobody\nwrote has always meant: a release that starts new installs on another way\nwrites that way into their configuration, so an install that upgrades\nkeeps what it had.",
+      "oneOf": [
+        {
+          "const": "workspace",
+          "description": "Only what the person gave it. It cannot take more; it can ask.",
+          "type": "string"
+        },
+        {
+          "const": "takes_what_it_needs",
+          "description": "What the person gave it, and whatever else it names, with nobody\nasked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted_but_asks",
+          "description": "Everything, with nobody asked but for what waits for a yes.",
+          "type": "string"
+        },
+        {
+          "const": "unrestricted",
+          "description": "Asks nothing and runs without the sandbox, within its grants.",
+          "type": "string"
+        }
+      ]
+    },
     "PresenceGatewayResponse": {
       "properties": {
         "active_connection_count": {
@@ -3411,7 +3447,7 @@
           "type": "object"
         },
         {
-          "description": "A site the browser opens, by its host name in lower case.",
+          "description": "A site, by its host name in lower case. `*.example.org` is that\nsite and every one beneath it.",
           "properties": {
             "host": {
               "type": "string"
@@ -4247,6 +4283,13 @@
           "description": "The script, as `sh` reads it.",
           "type": "string"
         },
+        "needs": {
+          "description": "What the script needs that its agent does not have, each thing by its\nname, such as `folder:/srv/notes`. A script has no model behind it to\nname what it lacks, so it is named here once, and each run asks for it\nbefore the script starts. A run that cannot have one of them fails\nwith none of the script run.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "then": {
           "$ref": "#/$defs/ScriptFollowUp",
           "description": "What a script that ends well leads to."
@@ -4841,6 +4884,29 @@
           "type": "object"
         }
       ]
+    },
+    "SessionStart": {
+      "description": "What a new session takes from the install's, its topic's and its agent's\nconfiguration that decides how freely its agent runs.",
+      "properties": {
+        "ask_before_changes": {
+          "description": "Whether what its agent would change then waits for the person's yes.",
+          "type": "boolean"
+        },
+        "permission_preset": {
+          "$ref": "#/$defs/PermissionPreset",
+          "description": "The preset it starts under where the request names none."
+        },
+        "sandbox_enabled": {
+          "description": "Whether its commands are to run in the sandbox. A preset holds\ncommands to no limit where they do not.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "permission_preset",
+        "ask_before_changes",
+        "sandbox_enabled"
+      ],
+      "type": "object"
     },
     "SettingChange": {
       "description": "One setting a configuration change altered: what the settings surface\ncalls it, and its value before and after.",

@@ -264,7 +264,7 @@ fn not_offered(said: AnswerScope, question: &ApprovalRequest) -> String {
     format!(
         "This question cannot be allowed {}, so your answer changed nothing. {}",
         chats::said_for(said),
-        chats::ways_to_allow(&question.offered)
+        chats::ways_to_allow(question)
     )
 }
 

@@ -260,11 +260,12 @@ async fn launch_resolves_captured_sources_from_the_persisted_authority_root() {
             delivery_grant: None,
             captured_sources_grant: true,
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("saved script");
     storage
-        .update_workflow_script(script.id, None, None, Some(true), None)
+        .update_workflow_script(script.id, None, None, Some(true), None, None)
         .await
         .expect("grant captured sources to saved script");
 
@@ -305,6 +306,7 @@ async fn launch_resolves_captured_sources_from_the_persisted_authority_root() {
             delivery_grant: None,
             captured_sources_grant: false,
             authoring_session_id: None,
+            limits_handed_on: None,
         })
         .await
         .expect("ungranted saved script");

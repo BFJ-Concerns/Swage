@@ -9,8 +9,10 @@
 
 mod confinement;
 mod items;
+mod limits;
 mod requests;
 mod turns;
+mod whole_machine;
 mod work;
 
 use std::collections::HashSet;
@@ -219,7 +221,8 @@ pub(super) struct Codex<'a> {
     reach: Option<Arc<dyn GrantedReach>>,
     /// What Codex may do by itself, settled as the turn began: its sandbox
     /// cannot be changed while one of its turns runs.
-    confinement: Confinement,
+    confinement: Arc<Confinement>,
+    limits: limits::Limits,
     grants: watch::Receiver<u64>,
     /// The change of the grants the confinement was last found to allow for.
     judged: AtomicU64,
@@ -453,7 +456,7 @@ async fn confinement(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
 ) -> Result<Confinement, AgentError> {
-    let reach = match reach {
+    let sandbox = match reach {
         Some(reach) => Some(reach.reach().await.map_err(|error| {
             AgentError::InvalidConfig(format!(
                 "what Codex may reach in this session could not be settled: {error}"
@@ -461,7 +464,9 @@ async fn confinement(
         })?),
         None => None,
     };
-    Confinement::of(turn, reach.as_ref())
+    Confinement::of(turn, sandbox.as_ref(), |tool| {
+        reach.is_some_and(|reach| reach.access().granted_tool_waits(tool))
+    })
 }
 
 /// Codex's own failures, in the turn's terms.
@@ -509,11 +514,12 @@ impl<'a> Codex<'a> {
         // Read before the grants are, so that no change is missed.
         let grants = state.sandbox_grants.changes();
         let judged = AtomicU64::new(*grants.borrow());
-        let confinement = confinement(&request.turn, request.reach.as_deref()).await?;
+        let confinement = Arc::new(confinement(&request.turn, request.reach.as_deref()).await?);
         Ok(Self {
             state,
             turn: &request.turn,
             reach: request.reach.clone(),
+            limits: limits::Limits::new(Arc::clone(&confinement)),
             confinement,
             grants,
             judged,
@@ -689,7 +695,13 @@ impl<'a> Codex<'a> {
                     }
                     // The item was announced before the request about it.
                     let item = thread.work.asked_about(&request.params);
-                    answers.push(requests::ask(task, &thread.client, request, item.as_ref()));
+                    answers.push(requests::ask(
+                        task,
+                        &thread.client,
+                        &self.limits,
+                        request,
+                        item.as_ref(),
+                    ));
                 }
                 Some(ThreadEvent::Notification(notification)) => {
                     self.turns.note(&notification);
@@ -700,6 +712,11 @@ impl<'a> Codex<'a> {
                     if !self.turns.include(params) {
                         tracing::debug!(method = %notification.method, "ignoring a Codex notification of another turn");
                         continue;
+                    }
+                    if let Some(ended) = self.limits.note(&notification) {
+                        let reach = self.reach.as_deref();
+                        limits::explain(&thread.client, self.turn, reach, &self.limits, &ended)
+                            .await;
                     }
                     // Whichever of its agents did it.
                     if let Some(heard) = thread.work.note(&notification).and_then(items::heard) {

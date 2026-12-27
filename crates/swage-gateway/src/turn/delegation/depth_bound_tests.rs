@@ -61,7 +61,7 @@ async fn exercise_delegation_bound(
         .find(|session| session.agent_id == "root")
         .unwrap()
         .id;
-    let result = GatewayDelegationHandler::new(state.clone())
+    let result = GatewayDelegationHandler::unlimited_for_tests(state.clone())
         .handle_delegation(
             if cycle { "a" } else { "child-1" },
             "start chain",

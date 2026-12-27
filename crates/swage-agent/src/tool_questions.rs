@@ -104,6 +104,7 @@ impl Agent {
             ApprovalGateOutcome::Rejected { .. } => Err(QuestionError::Rejected),
             ApprovalGateOutcome::Expired { .. } => Err(QuestionError::Expired),
             ApprovalGateOutcome::Waiting { .. } => Err(QuestionError::Waiting),
+            ApprovalGateOutcome::NobodyToAsk { .. } => Err(QuestionError::Unavailable),
             ApprovalGateOutcome::TimedOut => {
                 // The turn ends here, but the asker hears that nobody
                 // answered rather than finding its question gone: a waiter

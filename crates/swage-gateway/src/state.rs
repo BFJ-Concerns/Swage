@@ -553,6 +553,9 @@ pub struct GatewayState {
     /// Whatever changes a grant in the record calls `changed()` on it, and
     /// every running turn's sandbox follows (turn/sandbox_policy.rs).
     pub(crate) sandbox_grants: crate::turn::SandboxGrants,
+    /// What the person put on the list of what waits for their yes, for the
+    /// turns that were running (turn/access/listed.rs).
+    pub(crate) listed_meanwhile: crate::turn::access::listed::ListedMeanwhile,
     /// Session routing map for external channels.
     pub channel_routes: Arc<AsyncMutex<HashMap<ChannelOrigin, Uuid>>>,
     /// Runtime presence for recent clients and registered devices.
@@ -859,6 +862,7 @@ impl AppState {
             turn_graph,
             skill_switches,
             sandbox_grants: crate::turn::SandboxGrants::default(),
+            listed_meanwhile: Default::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
             presence: Arc::new(AsyncMutex::new(PresenceRuntime::default())),
             devices: Arc::new(AsyncMutex::new(DeviceRuntime::default())),

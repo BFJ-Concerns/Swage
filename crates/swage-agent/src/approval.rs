@@ -103,6 +103,8 @@ pub(crate) enum ApprovalGateOutcome {
     /// The turn goes on without the answer. The question is the session's
     /// now, and whoever answers it later starts the work again.
     Waiting { feedback: String },
+    /// Nobody could be asked, now or later, so nobody said no.
+    NobodyToAsk { feedback: String },
     /// Approval expired before execution and the policy interrupts the turn.
     TimedOut,
     /// The gate was interrupted without a timeout decision.

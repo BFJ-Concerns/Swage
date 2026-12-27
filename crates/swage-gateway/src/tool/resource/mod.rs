@@ -127,7 +127,7 @@ pub(crate) struct ResourceRoutes {
     /// The operations among them that widen what a later turn may reach, as
     /// attaching a folder to a topic does. Each waits for the person's yes,
     /// whether or not this turn is sandboxed or anybody attends it
-    /// ([`CallEffect::Admit`]), and a read-only session refuses it.
+    /// ([`CallEffect::Admit`]).
     pub(crate) admits: &'static [&'static str],
     /// Whether the call, of the operation named, changes what holds agents:
     /// it then waits for the person's yes in every session, by itself each
@@ -236,7 +236,7 @@ pub(crate) fn refusal_of_a_linked_folder(tool: &str, params: &Value) -> Option<S
 /// Whether an operation only reads: it returns what is stored and changes
 /// nothing, as the manifest declares its effect. Listing the machine's
 /// folders changes nothing either, but what it returns is outside the
-/// session's own folders, which a read-only session keeps to.
+/// session's own folders, so a session that asks before changes asks.
 fn reads(route: &Route) -> bool {
     route.effect() == Effect::Reads && route.operation_id != "list_directories"
 }

@@ -155,13 +155,14 @@
       {#if finding.allow_degraded_execution}
         Until then, turns whose sandbox is on fall back to running without
         isolation without asking, unless a topic or agent sets otherwise;
-        Unrestricted sessions skip the sandbox altogether.
+        sessions with No limits skip the sandbox altogether.
       {:else}
-        Until then, unless a topic or agent sets otherwise, attended Workspace
-        turns ask before falling back to running without isolation (allowing
-        once lets later attended Workspace turns in that session do the same),
-        and Read-only, unattended and delegated turns fail without asking;
-        Unrestricted sessions skip the sandbox altogether.
+        Until then, unless a topic or agent sets otherwise, attended turns in a
+        session with Only what you gave it ask before falling back to running
+        without isolation (allowing once lets later attended turns in that
+        session do the same), and turns in the other sessions that use the
+        sandbox, unattended and delegated turns fail without asking; sessions
+        with No limits skip the sandbox altogether.
       {/if}
       For turns using that fallback, Landlock still restricts shell and Python
       writes to the turn's writable folders and blocks them from this gateway

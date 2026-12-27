@@ -22,26 +22,31 @@ pub(super) const CONVERSATION: ResourceRoutes = ResourceRoutes {
         be set aside, a running conversation to be stopped, a conversation to be deleted, \
         moved to another model or run with more or less reasoning, or text to be attached to \
         one or taken out of it. Starting a \
-        conversation here makes an empty one, on the agent, model and effort given or the \
-        topic's defaults. Sending a message to one, and running a plugin's control on a \
+        conversation here makes an empty one, on the agent, model, effort and way of running \
+        given or the topic's defaults. You can give one no freer than this conversation's. \
+        Sending a message to one, and running a plugin's control on a \
         reply, are `conversation_turn`'s. It applies too when they \
         ask for an agent, you or another conversation's, to work more freely or more \
         strictly.\n\n\
         How freely a conversation's agent works is its permission preset, which \
-        `get_permission_preset` reads. From the strictest:\n\
-        - `read_only`: it reads, searches and browses, and changes nothing.\n\
-        - `workspace`, called strict: it has what the person gave it, and asks for anything \
-        else.\n\
-        - `unrestricted`: it has everything, asks for nothing on the person's list of things \
-        that wait for their yes, and runs commands \
-        outside the sandbox.\n\
-        `switch_permission_preset` changes it when the person asks for that, and only then: \
-        do not suggest a freer one as a way past a question or a refusal. The call puts the \
-        change to the person, so you need not ask first, and nothing has changed until they \
-        say yes. That holds under every preset, `read_only` among them. A \
-        change applies from the conversation's next turn, and moving another conversation to a \
-        stricter preset stops the turn it is running. The list, and the preset new \
-        conversations start under, are changed with `security_settings`.\n\n\
+        `get_permission_preset` reads. From the strictest, each with the name the person \
+        sees:\n\
+        - `workspace`, “Only what you gave it”: it has what the person gave it, and asks for \
+        anything else.\n\
+        - `takes_what_it_needs`, “Gets what it needs”: it has anything else for a turn as soon \
+        as it names it, and asks for what is on the person's list of things that wait for their \
+        yes.\n\
+        - `unrestricted_but_asks`, “No limits, but asks about the short list”: it has \
+        everything, and asks only for what is on that list.\n\
+        - `unrestricted`, “No limits”: it has everything, asks for nothing on that list, and \
+        runs commands outside the sandbox.\n\
+        Beside any of them, `ask_before_changes` says whether each change waits for the \
+        person's yes. `switch_permission_preset` changes both when the person asks for that, and \
+        only then: do not suggest a freer way as a way past a question or a refusal. The call \
+        puts the change to the person, so you need not ask first, and nothing has changed until \
+        they say yes. A change applies from the conversation's next turn, and making another \
+        conversation stricter stops the turn it is running. The list, and the way new \
+        conversations run, are changed with `security_settings`.\n\n\
         A branch copies its thread's messages up to the message it is taken from, or up to \
         the one before it where `before` is true, and continues separately from there; the \
         thread it came from is unchanged. Setting a branch aside keeps its messages and stops \

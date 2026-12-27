@@ -28,6 +28,7 @@ use swage_tool::context::ToolContext;
 use crate::config_change::AgentCaller;
 use crate::state::AppState;
 use crate::tool::Tool;
+use crate::turn::Limits;
 use crate::work_behind::{AskedIn, Asker};
 
 // ---------------------------------------------------------------------------
@@ -462,7 +463,9 @@ impl Tool for ScheduleTool {
                     "description": "Optional. Shell text, read by `sh`, that each run starts with, \
                                     before any gate or model. It runs as a shell command of the \
                                     run's own agent, in that agent's working folder and under its \
-                                    permissions, with nobody there to approve anything: whatever \
+                                    permissions. A folder, a website or a local service that the \
+                                    script uses and that agent was not given has to be named in \
+                                    `script_needs`. Nobody is there to approve anything: whatever \
                                     that agent would have to ask for, and the person has not \
                                     allowed this schedule, fails the run.\n\n\
                                     Exit status 0 says the check worked, whether or not it found \
@@ -515,6 +518,31 @@ impl Tool for ScheduleTool {
                                     stopped and the run fails. If never set, it is the agent's \
                                     usual limit for a shell command; on update, null goes back \
                                     to that limit."
+                },
+                "script_needs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "What the script uses that the run's agent was not given, each \
+                                    thing by its name, as in a call's `needs`. The runs are held to \
+                                    your limits as well as that agent's, so name too what that agent \
+                                    has and you were not given.\n\
+                                    - `folder:<path>`: write in a folder and everything inside it. \
+                                    `folder.read:<path>`: only read there. The path is absolute or \
+                                    starts with `~/`, and the folder has to exist before the run.\n\
+                                    - `site:<host>`: a website, by its host name alone.\n\
+                                    - `service:<path>`: a local service, by the path of its socket or \
+                                    of a folder of sockets.\n\
+                                    - `unconfined`: run the script outside Swage's sandbox, where it \
+                                    cannot work inside it.\n\
+                                    The names stay with the schedule, and each run settles them \
+                                    before the script starts, as that agent's own call would. Nobody \
+                                    is there to say yes. So where one waits for the person's yes, as \
+                                    `unconfined` and private folders such as those holding keys \
+                                    usually do, or cannot be had at all, none of the script runs, \
+                                    and the run fails and says which. Name only what the script \
+                                    uses: the folder it is in, and not a wider one.\n\n\
+                                    On update, a list replaces the names the schedule has, an empty \
+                                    list removes them, and leaving this out keeps them."
                 },
                 "remove_script": {
                     "type": "boolean",
@@ -589,16 +617,23 @@ impl Tool for ScheduleTool {
         };
         match action {
             "create" => {
-                self.create(state, &params, ctx.agent_id(), asked_in, ctx.turn_id())
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                let turn_id = ctx.turn_id();
+                self.create(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
                     .await
             }
             "list" => self.list(state).await,
             "update" => {
-                self.update(state, &params, ctx.agent_id(), asked_in, ctx.turn_id())
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                let turn_id = ctx.turn_id();
+                self.update(state, &params, ctx.agent_id(), asked_in, limits, turn_id)
                     .await
             }
             "pause" => self.pause(state, &params, session_id).await,
-            "resume" => self.resume(state, &params, asked_in).await,
+            "resume" => {
+                let limits = limits_of(SCHEDULE_TOOL, ctx).await?;
+                self.resume(state, &params, asked_in, limits).await
+            }
             "remove" => self.remove(state, &params, session_id).await,
             "run_now" => {
                 let caller = AgentCaller::from_tool(SCHEDULE_TOOL, ctx)?;
@@ -624,6 +659,11 @@ impl Tool for ScheduleTool {
     }
 }
 
+/// The limits the calling agent hands on with a schedule's runs.
+async fn limits_of(tool: &'static str, ctx: &dyn ToolContext) -> Result<Limits, ToolError> {
+    Ok(AgentCaller::from_tool(tool, ctx)?.limits().await)
+}
+
 impl ScheduleTool {
     async fn create(
         &self,
@@ -631,6 +671,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         asked_in: AskedIn,
+        limits: Limits,
         turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let message = required_str(SCHEDULE_TOOL, params, "message")?.to_owned();
@@ -663,6 +704,7 @@ impl ScheduleTool {
             creator,
             SCHEDULE_TOOL,
             Some(asked_in),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -713,6 +755,7 @@ impl ScheduleTool {
         params: &Value,
         agent_id: &str,
         asked_in: AskedIn,
+        limits: Limits,
         turn_id: Option<Uuid>,
     ) -> Result<Value, ToolError> {
         let schedule_id = parse_uuid(
@@ -755,6 +798,7 @@ impl ScheduleTool {
             request,
             SCHEDULE_TOOL,
             Some(asked_in),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -817,6 +861,7 @@ impl ScheduleTool {
         state: &AppState,
         params: &Value,
         asked_in: AskedIn,
+        limits: Limits,
     ) -> Result<Value, ToolError> {
         let schedule_id = schedule_id(params)?;
         let schedule = crate::schedule::resume_schedule_change(
@@ -824,6 +869,7 @@ impl ScheduleTool {
             schedule_id,
             SCHEDULE_TOOL,
             Some(asked_in),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(SCHEDULE_TOOL, error))?;
@@ -1188,9 +1234,16 @@ fn build_script(
     let usual_limit = params
         .get("script_timeout_secs")
         .is_some_and(Value::is_null);
+    let needs = given("script_needs")
+        .map(|needs| {
+            serde_json::from_value::<Vec<String>>(needs.clone())
+                .map_err(|_| invalid(SCHEDULE_TOOL, "'script_needs' is a list of names"))
+        })
+        .transpose()?;
     if command.is_none()
         && then.is_none()
         && timeout_secs.is_none()
+        && needs.is_none()
         && !(usual_limit && existing.is_some())
     {
         return Ok(None);
@@ -1199,8 +1252,8 @@ fn build_script(
     else {
         return Err(invalid(
             SCHEDULE_TOOL,
-            "script_then and script_timeout_secs say how a script runs, and the schedule has \
-             none: give one as 'script'",
+            "script_then, script_timeout_secs and script_needs say how a script runs, and the \
+             schedule has none: give one as 'script'",
         ));
     };
     Ok(Some(wire::ScheduleScript {
@@ -1210,9 +1263,13 @@ fn build_script(
             .unwrap_or(wire::ScriptFollowUp::WakeAgent),
         timeout_secs: timeout_secs.or_else(|| {
             existing
+                .as_ref()
                 .filter(|_| !usual_limit)
                 .and_then(|script| script.timeout_secs)
         }),
+        needs: needs
+            .or(existing.map(|script| script.needs))
+            .unwrap_or_default(),
     }))
 }
 
@@ -1355,6 +1412,7 @@ impl Tool for WakeMeLaterTool {
         let delay = parse_delay(WAKE_TOOL, required_str(WAKE_TOOL, &params, "delay")?)?;
         let message = required_str(WAKE_TOOL, &params, "message")?.to_owned();
         let session_id = parse_uuid(WAKE_TOOL, "session", ctx.session_id())?;
+        let limits = limits_of(WAKE_TOOL, ctx).await?;
 
         let wake_at = Utc::now() + delay;
         // A self-wake is a one-shot that continues this very session — the one
@@ -1381,6 +1439,7 @@ impl Tool for WakeMeLaterTool {
                 session_id,
                 asker: Asker::of_tool(ctx),
             }),
+            limits,
         )
         .await
         .map_err(|error| map_change_error(WAKE_TOOL, error))?;
@@ -1401,15 +1460,19 @@ mod tests {
 
     #[test]
     fn a_scripts_parameters_are_read_and_an_update_keeps_what_it_does_not_name() {
-        let script = build_script(&json!({ "script": "./check.sh" }), None)
-            .unwrap()
-            .expect("a script");
+        let script = build_script(
+            &json!({ "script": "./check.sh", "script_needs": ["folder:~/notes"] }),
+            None,
+        )
+        .unwrap()
+        .expect("a script");
         assert_eq!(
             script,
             wire::ScheduleScript {
                 command: "./check.sh".into(),
                 then: wire::ScriptFollowUp::WakeAgent,
                 timeout_secs: None,
+                needs: vec!["folder:~/notes".into()],
             }
         );
 
@@ -1425,6 +1488,7 @@ mod tests {
                 command: "./check.sh".into(),
                 then: wire::ScriptFollowUp::DeliverOutput,
                 timeout_secs: Some(20),
+                needs: vec!["folder:~/notes".into()],
             }
         );
 
@@ -1455,10 +1519,29 @@ mod tests {
             json!({ "script": 7 }),
             json!({ "script": "true", "script_then": "both" }),
             json!({ "script": "true", "script_timeout_secs": -1 }),
+            json!({ "script": "true", "script_needs": "folder:~/notes" }),
             json!({ "script_then": "deliver_output" }),
         ] {
             build_script(&refused, None).expect_err(&refused.to_string());
         }
+    }
+
+    #[test]
+    fn an_agent_is_told_of_every_setting_a_script_takes() {
+        let schema = ScheduleTool.parameters();
+        for name in [
+            "script",
+            "script_then",
+            "script_timeout_secs",
+            "script_needs",
+        ] {
+            let described = schema["properties"][name]["description"].as_str();
+            assert!(described.is_some_and(|text| !text.is_empty()), "{name}");
+        }
+        assert_eq!(
+            schema["properties"]["script_needs"]["items"]["type"],
+            "string"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1500,6 +1583,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1535,6 +1619,7 @@ mod tests {
             session_id,
             agent_id: "gateway".into(),
             turn_id: None,
+            access: None,
             reply_control: None,
         }
     }
@@ -1581,6 +1666,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1668,6 +1754,7 @@ mod tests {
                 script: None,
                 next_run_at: None,
                 last_run_at: None,
+                limits_handed_on: None,
             })
             .await
             .unwrap();
@@ -1789,6 +1876,7 @@ mod tests {
                     script: None,
                     next_run_at: None,
                     last_run_at: None,
+                    limits_handed_on: None,
                 })
                 .await
                 .unwrap();
