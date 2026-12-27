@@ -95,10 +95,10 @@ async fn run(task: &Task<'_>, link: &ToolLink) -> Result<(), Failure> {
         .launcher
         .variable("HOME")
         .map(PathBuf::from)
-        .ok_or_else(|| Failure::NotStarted("the gateway has no home folder set".to_owned()))?
+        .ok_or_else(|| Failure::NotReady("the gateway has no home folder set".to_owned()))?
         .join(PROGRAM_HOME);
     put_settings(&home).map_err(|error| {
-        Failure::NotStarted(format!(
+        Failure::NotReady(format!(
             "its settings for this turn could not be written: {error}"
         ))
     })?;

@@ -54,6 +54,11 @@ pub enum RuntimeEvent {
 pub enum SupervisorError {
     #[error("failed to start Codex App Server: {0}")]
     Spawn(String),
+    #[error("its folder {} could not be made: {error}", folder.display())]
+    Folder {
+        folder: PathBuf,
+        error: std::io::Error,
+    },
     #[error(transparent)]
     Client(#[from] ClientError),
     #[error("Codex App Server restart is temporarily throttled; retry in {retry_after_ms}ms")]
@@ -252,8 +257,10 @@ impl AppServerSupervisor {
         }
 
         let config = self.config();
-        std::fs::create_dir_all(&config.state_dir)
-            .map_err(|error| SupervisorError::Spawn(error.to_string()))?;
+        std::fs::create_dir_all(&config.state_dir).map_err(|error| SupervisorError::Folder {
+            folder: config.state_dir.clone(),
+            error,
+        })?;
         let cli_version = version_of(&config).await;
         let mut command = tokio::process::Command::new(&config.command);
         command

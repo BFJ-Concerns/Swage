@@ -304,19 +304,26 @@ async fn answered<T>(
     program: Program,
     asked: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, String> {
-    let name = program.name();
     match tokio::time::timeout(ANSWER_LIMIT, asked).await {
-        Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(Failure::NotStarted(why))) => Err(format!(
+        Ok(answer) => answer.map_err(|failure| unanswered(program, failure)),
+        Err(_) => Err(format!("{} did not answer in time", program.name())),
+    }
+}
+
+/// Why the program did not answer what the person asked of it outside a turn.
+pub(super) fn unanswered(program: Program, failure: Failure) -> String {
+    let name = program.name();
+    match failure {
+        Failure::NotStarted(why) => format!(
             "{name} could not be started on the computer Swage runs on: {why}. Check that it is installed there"
-        )),
-        Ok(Err(Failure::SignedOut)) => Err(format!("{name} is not signed in")),
-        Ok(Err(Failure::NotOnPlan(how))) => Err(format!(
+        ),
+        Failure::NotReady(why) => format!("Swage could not set {name} up: {why}"),
+        Failure::SignedOut => format!("{name} is not signed in"),
+        Failure::NotOnPlan(how) => format!(
             "{name} is signed in with '{how}' and not with your {}",
             program.plan()
-        )),
-        Ok(Err(Failure::Failed(why))) => Err(format!("{name} did not answer: {why}")),
-        Err(_) => Err(format!("{name} did not answer in time")),
+        ),
+        Failure::Failed(why) => format!("{name} did not answer: {why}"),
     }
 }
 

@@ -1130,6 +1130,21 @@ async fn a_program_nobody_is_signed_in_to_says_what_to_run() {
     );
 }
 
+/// Where it is Swage that could not make ready what the program is handed, the
+/// person is told that and not to see whether the program is installed.
+#[tokio::test]
+async fn what_swage_could_not_make_ready_is_not_blamed_on_a_missing_program() {
+    let session = Session::new(Program::ClaudeCode).await;
+    let data = session.folder.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("program-runs"), "").unwrap();
+    let ran = session.run(vec![user("Hello?")], "Hello?", []).await;
+    let error = ran.result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("could not be written"), "{error}");
+    assert!(!error.contains("installed there"), "{error}");
+    assert_eq!(ran.attempt().outcome, ProviderAttemptOutcome::NotSent);
+}
+
 /// A program signed in with a key or a cloud account works as well as on the
 /// person's plan, and bills them for it, so it is not started on the turn.
 #[tokio::test]

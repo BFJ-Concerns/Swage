@@ -427,7 +427,7 @@ pub(super) fn settings_read(setup: Option<&OwnSetup>) -> Vec<OsString> {
 }
 
 fn unwritten(error: &std::io::Error) -> Failure {
-    Failure::NotStarted(format!(
+    Failure::NotReady(format!(
         "what it needs to start could not be written: {error}"
     ))
 }

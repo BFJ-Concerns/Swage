@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use swage_agent::context::TurnExecutionContext;
 use swage_agent::{AgentError, HostedTurn};
 use swage_codex::{
-    AppServerClient, ClientError, DynamicToolSpec, ServerEvent, ThreadEvent, ThreadEvents,
+    AppServerClient, ClientError, DynamicToolSpec, ServerEvent, SupervisorError, ThreadEvent,
+    ThreadEvents,
 };
 use swage_protocol::client::provider_signin::{
     ProviderAccount, ProviderAccountKind, ProviderSignInState, ProviderSignInStatus, SignInMethod,
@@ -37,8 +38,8 @@ use tokio::sync::{Mutex, watch};
 use self::confinement::{APPROVALS_REVIEWER, Confinement, PROFILE};
 use self::turns::{CodexTurns, GoesOn, NotStarted, why};
 use self::work::Work;
-use super::program::{CallUsage, Failure, Heard, Task, Worker, count};
-use super::{ProgramTurn, record_audit};
+use super::program::{CallUsage, Failure, Heard, Program, Task, Worker, count};
+use super::{ProgramTurn, account, record_audit};
 use crate::state::{AppState, codex_app_server};
 use crate::turn::GrantedReach;
 
@@ -54,7 +55,7 @@ const LATE_START: Duration = Duration::from_secs(10 * 60);
 /// command or folder changed since the last one was started takes effect
 /// here, once the tokens Codex keeps in the folder are among the values kept
 /// out of records.
-async fn client(state: &AppState) -> Result<AppServerClient, String> {
+async fn client(state: &AppState) -> Result<AppServerClient, Failure> {
     let wanted = codex_app_server(&state.active_config(), &state.config_root);
     let supervisor = &state.codex_supervisor;
     if supervisor.differs_from(&wanted).await {
@@ -62,19 +63,30 @@ async fn client(state: &AppState) -> Result<AppServerClient, String> {
             .secret_manager
             .register_codex_auth_store(&wanted.state_dir)
             .await
-            .map_err(|error| format!("its folder could not be taken up: {error}"))?;
+            .map_err(|error| {
+                Failure::NotReady(format!("its folder could not be taken up: {error}"))
+            })?;
         state.secret_manager.refresh_registered_values().await;
         supervisor.reconfigure(wanted).await;
     }
     let running = supervisor
         .ensure_running()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error {
+            SupervisorError::Folder { .. } => Failure::NotReady(error.to_string()),
+            error => Failure::NotStarted(error.to_string()),
+        })?;
     Ok(running.client)
 }
 
+/// [`client`], for what the person asks of Codex outside a turn.
+async fn answering(state: &AppState) -> Result<AppServerClient, String> {
+    let client = client(state).await;
+    client.map_err(|failure| account::unanswered(Program::Codex, failure))
+}
+
 pub async fn sign_in_state(state: &AppState) -> Result<ProviderSignInState, String> {
-    let response = client(state)
+    let response = answering(state)
         .await?
         .request("account/read", json!({"refreshToken":true}))
         .await;
@@ -122,7 +134,7 @@ fn account_billed(account: &Value) -> ProviderAccount {
 
 /// Every model Codex offers.
 pub(super) async fn models(state: &AppState) -> Result<Vec<DiscoveredModel>, String> {
-    let response = client(state)
+    let response = answering(state)
         .await?
         .request("model/list", json!({}))
         .await
@@ -163,8 +175,8 @@ pub async fn start_sign_in(
         SignInMethod::Browser => "chatgpt",
         SignInMethod::DeviceCode => "chatgptDeviceCode",
     };
-    let response = client(state)
-        .await?
+    let client = answering(state).await?;
+    let response = client
         .request("account/login/start", json!({"type":login_type}))
         .await
         .map_err(|error| error.to_string())?;
@@ -199,7 +211,7 @@ pub async fn start_sign_in(
 }
 
 pub async fn sign_out(state: &AppState) -> Result<ProviderSignInState, String> {
-    client(state)
+    answering(state)
         .await?
         .request("account/logout", json!({}))
         .await
@@ -532,7 +544,7 @@ impl<'a> Codex<'a> {
     /// ([`work`]), which is why one is gone on with only where the process
     /// that started it still runs ([`Worker::still_has`]).
     async fn open(&self, task: &Task<'_>) -> Result<Thread, Failure> {
-        let client = client(self.state).await.map_err(Failure::NotStarted)?;
+        let client = client(self.state).await?;
         let mut params = json!({
             "config": self.confinement.config,
             "permissions": PROFILE,

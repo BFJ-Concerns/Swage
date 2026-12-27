@@ -283,6 +283,9 @@ impl CallUsage {
 pub(super) enum Failure {
     /// The program could not be started.
     NotStarted(String),
+    /// Something the program needs could not be made ready for it, whether or
+    /// not it is there to start.
+    NotReady(String),
     /// Nobody is signed in to the program.
     SignedOut,
     /// The program would work on something other than the person's plan,

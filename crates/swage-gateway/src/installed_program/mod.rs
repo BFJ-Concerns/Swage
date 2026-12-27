@@ -129,6 +129,9 @@ impl ProgramTurn {
             Failure::NotStarted(why) => format!(
                 "{name} could not be started on the computer Swage runs on: {why}. Check that it is installed there"
             ),
+            Failure::NotReady(why) => {
+                format!("Swage could not set {name} up for this turn: {why}")
+            }
             Failure::SignedOut => format!(
                 "{name} is not signed in on the computer Swage runs on. {}, then send the message again",
                 sign_in()
