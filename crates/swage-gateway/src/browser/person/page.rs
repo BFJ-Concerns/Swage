@@ -364,6 +364,18 @@ impl PersonPage {
         }
     }
 
+    /// A message can itself be the response to a click or key press.
+    async fn send_input<T>(
+        &self,
+        command: impl Future<Output = Result<T, CdpError>>,
+    ) -> Result<(), PersonPageError> {
+        if self.answer(command).await.is_some() || self.boxes.now().is_some() {
+            Ok(())
+        } else {
+            Err(refused(NOT_ANSWERING))
+        }
+    }
+
     /// Run `use_of_page` until it ends, or the page is no longer the
     /// person's.
     async fn while_open<T>(
@@ -599,13 +611,13 @@ impl PersonPage {
             self.leave_off_typing(&page).await;
         }
         match input {
-            BrowserPageInput::Pointer { phase, x, y } => self.point(&page, phase, x, y).await,
+            BrowserPageInput::Pointer { phase, x, y } => self.point(&page, phase, x, y).await?,
             BrowserPageInput::Scroll { x, y, across, down } => {
                 let mut wheel =
                     DispatchMouseEventParams::new(DispatchMouseEventType::MouseWheel, x, y);
                 wheel.delta_x = Some(across);
                 wheel.delta_y = Some(down);
-                self.point_at(&page, wheel).await;
+                self.point_at(&page, wheel).await?;
             }
             BrowserPageInput::Key {
                 key,
@@ -641,9 +653,10 @@ impl PersonPage {
                 let url = self.address(&address).await?;
                 self.open(url).await;
             }
-            BrowserPageInput::Back => self.go_back(&page).await,
+            BrowserPageInput::Back => self.go_back(&page).await?,
             BrowserPageInput::Reload => {
-                self.answer(page.execute(ReloadParams::default())).await;
+                self.send_input(page.execute(ReloadParams::default()))
+                    .await?;
             }
             BrowserPageInput::ClosePopup => {
                 if page.target_id() != self.page.target_id() {
@@ -652,7 +665,7 @@ impl PersonPage {
             }
             BrowserPageInput::AnswerDialog { id, accept, text } => {
                 self.answer_dialog(id, accept, text).await?;
-                self.let_go().await;
+                self.let_go().await?;
             }
             BrowserPageInput::Resize {
                 width,
@@ -673,21 +686,29 @@ impl PersonPage {
         Ok(())
     }
 
-    async fn point(&self, page: &Page, phase: BrowserPointerPhase, x: f64, y: f64) {
+    async fn point(
+        &self,
+        page: &Page,
+        phase: BrowserPointerPhase,
+        x: f64,
+        y: f64,
+    ) -> Result<(), PersonPageError> {
         use DispatchMouseEventType::{MouseMoved, MousePressed, MouseReleased};
         match phase {
             BrowserPointerPhase::Down => {
                 // It cannot go down twice: the client's word that it was let
                 // go never came.
-                self.let_go().await;
+                self.let_go().await?;
                 // A page expects a pointer to arrive before it presses.
-                self.point_at(page, pointer(MouseMoved, x, y, false)).await;
+                self.point_at(page, pointer(MouseMoved, x, y, false))
+                    .await?;
                 self.now().pressed = Some(Pressed {
                     page: page.clone(),
                     x,
                     y,
                 });
-                self.point_at(page, pointer(MousePressed, x, y, true)).await;
+                self.point_at(page, pointer(MousePressed, x, y, true))
+                    .await?;
             }
             BrowserPointerPhase::Move => {
                 let held = {
@@ -701,37 +722,43 @@ impl PersonPage {
                     held.as_ref().unwrap_or(page),
                     pointer(MouseMoved, x, y, held.is_some()),
                 )
-                .await;
+                .await?;
             }
             BrowserPointerPhase::Up => {
                 // Pressing may have opened a window over the page it was on.
                 let held = self.now().pressed.take();
                 let page = held.as_ref().map_or(page, |held| &held.page);
                 self.point_at(page, pointer(MouseReleased, x, y, false))
-                    .await;
+                    .await?;
             }
         }
+        Ok(())
     }
 
     /// Let go of the pointer's button, where it is still down.
-    async fn let_go(&self) {
+    async fn let_go(&self) -> Result<(), PersonPageError> {
         // Under another message it stays down until that is answered.
         if self.boxes.now().is_some() {
-            return;
+            return Ok(());
         }
         let held = self.now().pressed.take();
         if let Some(Pressed { page, x, y }) = held {
             let release = pointer(DispatchMouseEventType::MouseReleased, x, y, false);
-            self.point_at(&page, release).await;
+            self.point_at(&page, release).await?;
         }
+        Ok(())
     }
 
-    async fn point_at(&self, page: &Page, event: DispatchMouseEventParams) {
-        self.answer(async {
+    async fn point_at(
+        &self,
+        page: &Page,
+        event: DispatchMouseEventParams,
+    ) -> Result<(), PersonPageError> {
+        self.send_input(async {
             let _still = self.drawing.lock().await;
             page.execute(event).await
         })
-        .await;
+        .await
     }
 
     async fn key(&self, page: &Page, name: &str, modifiers: Modifiers) -> Result<(), Stopped> {
@@ -746,7 +773,7 @@ impl PersonPage {
         } else {
             self.leave_off_typing(page).await;
         }
-        self.answer(typing::press(page, key, modifiers)).await;
+        self.send_input(typing::press(page, key, modifiers)).await?;
         if name == "Delete" || modifiers.command() {
             self.now().typed.may_have_changed();
         }
@@ -959,8 +986,8 @@ impl PersonPage {
             Next::Key(key) => key,
         };
         let key = typing::key(key).expect("the keyboard has its named keys");
-        self.answer(typing::press(page, key, Modifiers::default()))
-            .await;
+        self.send_input(typing::press(page, key, Modifiers::default()))
+            .await?;
         Ok(())
     }
 
@@ -1005,13 +1032,11 @@ impl PersonPage {
         self.now().opening = Some(AbortOnDropHandle::new(opening));
     }
 
-    async fn go_back(&self, page: &Page) {
-        let Some(history) = self
+    async fn go_back(&self, page: &Page) -> Result<(), PersonPageError> {
+        let history = self
             .answer(page.execute(GetNavigationHistoryParams::default()))
             .await
-        else {
-            return;
-        };
+            .ok_or_else(|| refused(NOT_ANSWERING))?;
         let before = usize::try_from(history.result.current_index)
             .ok()
             .and_then(|current| current.checked_sub(1))
@@ -1019,9 +1044,11 @@ impl PersonPage {
             // Every page starts empty, which is nowhere to go back to.
             .filter(|entry| entry.url != "about:blank");
         if let Some(before) = before {
-            self.answer(page.execute(NavigateToHistoryEntryParams::new(before.id)))
-                .await;
+            self.send_input(page.execute(NavigateToHistoryEntryParams::new(before.id)))
+                .await?;
+            self.now().problem = None;
         }
+        Ok(())
     }
 
     /// Answer the message numbered `id`.
@@ -1067,6 +1094,8 @@ impl PersonPage {
     /// Whether the page can go back to its agent as it stands: what it is
     /// showing over itself would be lost, or be the agent's to deal with.
     pub(super) async fn may_be_handed_back(&self) -> Result<(), PersonPageError> {
+        // The last input can itself open a window or leave a message.
+        let _acting = self.acting.lock().await;
         let top = self
             .while_open(async { self.on_top().await.map_err(not_answering) })
             .await?;
@@ -1090,8 +1119,11 @@ impl PersonPage {
         idle: Duration,
         give: impl FnOnce(Uuid, String),
     ) -> ClosedPage {
-        self.closed.cancel();
+        if leaving != Leaving::Finished {
+            self.closed.cancel();
+        }
         let _acting = self.acting.lock().await;
+        self.closed.cancel();
         // A box holds up what is asked of the page as it closes.
         // A page may put up another as soon as one is answered, and go on.
         for _ in 0..MOST_ANSWERED {
@@ -1334,7 +1366,8 @@ const MESSAGE_FIRST: &str = "The page showed a message before it had taken all o
      Answer it, then check the page and type what is missing.";
 const WINDOW_CLOSED: &str = "The window closed before it had taken all of what you typed.";
 const MESSAGE_CLOSED: &str = "That message had closed already. Check the page before you go on.";
-const NO_ANSWER_TAKEN: &str = "The page did not take your answer. Try again.";
+const NO_ANSWER_TAKEN: &str =
+    "The page did not confirm your answer. Check the page before you try again.";
 const ANSWER_BEFORE_HANDING_BACK: &str =
     "The website is showing a message. Answer it before you hand the page back.";
 const WINDOW_BEFORE_HANDING_BACK: &str = "The website has opened a window of its own. Finish with \

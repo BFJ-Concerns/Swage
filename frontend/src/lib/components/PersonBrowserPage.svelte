@@ -81,7 +81,10 @@
     if (!next.dialog) parts = { parts: next.parts, missing: next.parts_missing };
     if (address?.sent && next.address !== address.from) address = null;
     // An address that did not open is there to put right.
-    if (next.problem && asked !== null) address ??= { typed: asked, from: next.address, sent: true };
+    if (next.problem && asked !== null) {
+      address ??= { typed: asked, from: next.address, sent: true };
+      asked = null;
+    }
     view = next;
   }
 
@@ -190,6 +193,12 @@
     void act({ kind: "open", address: typed });
   }
 
+  function back(): void {
+    if (address?.sent) address = null;
+    asked = null;
+    void act({ kind: "back" });
+  }
+
   function writeAddress(typed: string): void {
     const from = address && !address.sent ? address.from : view?.address ?? "";
     address = { typed, from, sent: false };
@@ -245,7 +254,7 @@
     <p class="sr-only" role="status">{view ? `The page is now ${view.title || view.address}` : "Opening the page…"}</p>
 
     <form class="address" onsubmit={go}>
-      <button type="button" class="icon-btn" aria-label="Back" title="Back" onclick={() => void act({ kind: "back" })}><Icon name="back" /></button>
+      <button type="button" class="icon-btn" aria-label="Back" title="Back" onclick={back}><Icon name="back" /></button>
       <button type="button" class="icon-btn" aria-label="Reload" title="Reload" onclick={() => void act({ kind: "reload" })}><Icon name="retry" /></button>
       <input
         class="input" type="text" inputmode="url" aria-label="Address"

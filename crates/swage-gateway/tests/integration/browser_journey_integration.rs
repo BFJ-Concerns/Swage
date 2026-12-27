@@ -389,7 +389,10 @@ impl CrossSiteFixture {
             .route(
                 "/pending-input",
                 get(|| async {
-                    Html(r#"<title>Pending input</title><main><button onclick="const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started');">Send</button></main>"#)
+                    Html(r#"<title>Pending input</title><main>
+                        <script>function wait() { const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started'); }</script>
+                        <button onclick="wait()">Send</button>
+                        <label>Name <input oninput="this.oninput=null; wait()"></label></main>"#)
                 }),
             )
             .route(
@@ -4231,6 +4234,54 @@ async fn what_is_typed_for_a_field_goes_to_no_other() {
     pages.host.shutdown().await;
 }
 
+/// The first character has reached the website when the client goes away.
+/// Finish that input before taking the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_already_started_finishes_when_the_client_leaves() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let fixture = CrossSiteFixture::spawn().await;
+    let (_, opened) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"address": fixture.url("/pending-input")}),
+    )
+    .await;
+    let page = opened["id"].as_str().expect("page id");
+    let shown = view_until(&pages.router, page, |view| {
+        part(view, "field", "Name").is_some()
+    })
+    .await;
+    tokio::select! {
+        () = act(&pages.router, page, fill("Name", "Ada")(&shown)) => panic!("the site is still waiting"),
+        () = soon("first key", async {
+            while fixture.landed() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }) => {}
+    }
+    fixture.release_input.notify_one();
+    act(
+        &pages.router,
+        page,
+        json!([{"kind":"text","text":" Lovelace"}]),
+    )
+    .await;
+    let view = view_until(&pages.router, page, |view| {
+        part(view, "field", "Name").is_some_and(|field| field["filled"] == true)
+    })
+    .await;
+    assert_eq!(
+        part(&view, "field", "Name").unwrap()["value"],
+        "Ada Lovelace"
+    );
+    close_page(&pages.router, page, false).await;
+    pages.host.shutdown().await;
+}
+
 /// Typing that a message or a closing window cuts short says how much of it
 /// the page took, so that the rest and no more is typed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4520,6 +4571,34 @@ async fn a_page_is_not_handed_back_from_under_a_window_or_a_message() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let read = agent.snapshot().await.expect("the page is back").output;
     assert!(read.contains("Signed in as Ada"), "{read}");
+    pages.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn back_from_an_address_that_did_not_open_shows_the_site_again() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/boxes").await;
+    let address = pages.site.url("/boxes");
+    view_until(&pages.router, &page, |view| view["address"] == address).await;
+    // Chromium refuses this port without making a request.
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"open","address":"http://127.0.0.1:1/"}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |view| {
+        view["problem"].is_string() && view["address"] != address
+    })
+    .await;
+    act(&pages.router, &page, json!([{"kind":"back"}])).await;
+    let returned = view_until(&pages.router, &page, |view| view["address"] == address).await;
+    assert!(returned["problem"].is_null(), "{returned}");
+    close_page(&pages.router, &page, false).await;
     pages.host.shutdown().await;
 }
 

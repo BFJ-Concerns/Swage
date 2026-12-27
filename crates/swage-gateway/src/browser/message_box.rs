@@ -210,7 +210,7 @@ impl MessageBoxes {
     /// Answer the box numbered `number`, with the `text` entered where it
     /// asks for some. Gives whether it was still there to be answered.
     pub(super) async fn answer(
-        &self,
+        self: &Arc<Self>,
         number: u32,
         accept: bool,
         text: Option<String>,
@@ -230,15 +230,20 @@ impl MessageBoxes {
         };
         let mut answer = HandleJavaScriptDialogParams::new(accept);
         answer.prompt_text = text;
-        let answered = match page.execute(answer).await {
-            Ok(_) => true,
-            // No box is showing.
-            Err(CdpError::Chrome(_)) => false,
-            Err(error) => return Err(error),
-        };
-        // The page may have opened its next one already.
-        self.close(|open| open.number == number);
-        Ok(answered)
+        // Once sent, Chromium can close the box even if the caller
+        // stops waiting. Retire exactly that box with its answer.
+        let boxes = Arc::clone(self);
+        tokio::spawn(async move {
+            let answered = match page.execute(answer).await {
+                Ok(_) => true,
+                Err(CdpError::Chrome(_)) => false,
+                Err(error) => return Err(error),
+            };
+            boxes.close(|open| open.number == number);
+            Ok(answered)
+        })
+        .await
+        .map_err(|error| CdpError::msg(error.to_string()))?
     }
 }
 

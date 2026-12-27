@@ -339,6 +339,10 @@ describe("the page's address", () => {
     give(showing({ stamp: "s3", address: "chrome-error://chromewebdata/", problem: "There is no website at exmaple.org. Check the address." }));
     await vi.waitFor(() => expect(document.body.textContent).toContain("There is no website at exmaple.org"));
     expect(address().value).toBe("exmaple.org");
+
+    document.querySelector<HTMLButtonElement>("[aria-label=Back]")!.click();
+    give(showing({ stamp: "s4", problem: "There is no website at exmaple.org. Check the address." }));
+    await vi.waitFor(() => expect(address().value).toBe("https://example.org/sign-in"));
   });
 
   it("gives way to where the page went", async () => {
