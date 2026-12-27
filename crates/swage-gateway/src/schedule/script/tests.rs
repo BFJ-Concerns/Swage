@@ -711,14 +711,16 @@ impl Fixture {
     }
 
     /// Have `schedule_id` run a script that writes something, leaves a mark
-    /// and would leave another long after a test has ended it.
+    /// and waits for the test to release it before leaving a second mark.
     async fn give_long_script(&self, schedule_id: Uuid) {
         let marks = self.marks(schedule_id);
         let marks = marks.display();
         self.give_script(
             schedule_id,
             format!(
-                "echo half; echo begun >> '{marks}'; sleep 2; echo went-on >> '{marks}'; sleep 120"
+                "echo half; echo begun >> '{marks}'; \
+                 while test -f '{marks}' && ! test -f '{marks}.release'; do sleep 0.1; done; \
+                 echo went-on >> '{marks}'"
             ),
         )
         .await;
@@ -752,10 +754,13 @@ impl Fixture {
 
     /// That nothing of the script went on once its run had ended.
     async fn assert_the_script_is_gone(&self, schedule_id: Uuid) {
-        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
-        let marks = tokio::fs::read_to_string(self.marks(schedule_id))
+        let path = self.marks(schedule_id);
+        // Only a script that survived Stop can see the release file.
+        tokio::fs::write(path.with_extension("release"), b"")
             .await
             .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let marks = tokio::fs::read_to_string(path).await.unwrap();
         assert_eq!(marks, "begun\n");
     }
 }
@@ -819,7 +824,7 @@ async fn a_running_script_is_stopped_and_its_schedule_stays() {
         let running = edited
             .last_script_run
             .expect("original script is still running");
-        assert!(running.script.command.contains("sleep 120"));
+        assert!(running.script.command.contains("echo begun"));
         assert_eq!(running.result, None);
     }
 
