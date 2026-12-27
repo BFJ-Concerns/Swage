@@ -34,6 +34,8 @@
     adapters: readonly ProviderAdapterChoice[]; adapterListing: "loading" | "failed" | "loaded";
     id: string; provider: ProviderSettings; displayName: string; kindLabel: string;
     context: SettingsResponse["context"];
+    lightModel?: string;
+    savedModels: SettingsResponse["models"];
     models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
@@ -53,7 +55,7 @@
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -99,10 +101,16 @@
   // catalogue also knows how a saved, unavailable default was adjusted.
   const effortChoices = $derived.by(() => {
     const choices = { ...modelEffortChoices };
-    for (const [key, draft] of Object.entries(capabilities?.answer.effort_choices ?? {})) {
+    for (const [key, model] of models) {
+      const draft = capabilities?.answer.effort_choices[key];
       const saved = modelEffortChoices[key];
-      const sameLevels = saved?.switch_on === draft.switch_on && saved?.levels.join() === draft.levels.join();
-      choices[key] = sameLevels ? { ...draft, served_default: saved.served_default } : draft;
+      const current = draft ?? saved;
+      if (!current) continue;
+      // The draft reply only knows the listing's default. It cannot say
+      // what happens to a different effort chosen here.
+      const sameDefault = savedModels[key]?.default_effort === model.default_effort;
+      const sameLevels = saved?.switch_on === current.switch_on && saved?.levels.join() === current.levels.join();
+      choices[key] = { ...current, served_default: sameDefault && sameLevels ? saved.served_default : null };
     }
     return choices;
   });
@@ -394,7 +402,7 @@
       {/if}
       {#if discoveryWaiting}<p class="setting-note waiting" role="status">Models will load once these changes are saved.</p>{/if}
       {#if listingError}<p role="alert" class="setting-error">{listingError}</p>{/if}
-      <ProviderModelManagement protocol={provider.protocol} {context} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
+      <ProviderModelManagement protocol={provider.protocol} {context} {lightModel} providerId={id} providerName={displayName} {models} modelEffortChoices={effortChoices} {defaultModel} {automaticDefault} {missingSignIn} canBeChecked={saved && !program && provider.protocol !== "plugin"} listingReadOnItsOwn={!program} supportsReasoningReplay={sendsEarlierReasoning} acceptsSuppliedReasoning={capabilities?.answer.accepts_supplied_reasoning ?? null} dropsEarlierReasoning={capabilities?.answer.drops_earlier_reasoning ?? null} effortChangeCostsCache={capabilities?.answer.effort_change_costs_cache ?? null} carriesImages={capabilities?.answer.carries_images ?? false} readsImages={capabilities?.answer.reads_images ?? null} supportsTools={capabilities?.answer.supports_tools ?? null} {listedCount} {listingNote} {isPersisting} bind:manualModelId {onmanualadd} onremove={onremovemodel} {ondefault} {onrefresh} {nameRefusal} />
 
       <div class="removal">
         {#if confirmingRemoval}
