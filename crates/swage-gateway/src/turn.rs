@@ -1095,14 +1095,16 @@ async fn coordinate_turn(
 
     // What the model has to be asked before it is first used is asked while
     // the turn holds the session, so a Stop reaches the wait.
-    if !matches!(model_from, ModelFrom::Pass(_)) {
+    let discovery_failure = if matches!(model_from, ModelFrom::Pass(_)) {
+        None
+    } else {
         tokio::select! {
-            () = provider_withdrawal.cancelled() => {}
-            () = heap_future::build(|| {
+            () = provider_withdrawal.cancelled() => None,
+            result = heap_future::build(|| {
                 crate::settings::model_check::prepare_selected_model(state, &mut config, Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()))
-            }) => {}
+            }) => result.err(),
         }
-    }
+    };
 
     // A session settles its preset at its first turn, which this one is
     // where the copy read above has none.
@@ -1308,8 +1310,14 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider =
-        heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await;
+    // A failed greeting still leaves the input to be admitted and recorded.
+    // Hooks sharing this provider must not send the key again in the meantime.
+    let hook_provider = match &discovery_failure {
+        Some(error) => crate::startup::unavailable_model(&config, error.clone()),
+        None => {
+            heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await
+        }
+    };
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),
@@ -1698,6 +1706,25 @@ async fn coordinate_turn(
         serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
     ))
     .await;
+
+    if let Some(error) = discovery_failure {
+        let error = AgentError::ProviderFailed(error);
+        return heap_future::build(|| {
+            end_before_runtime(
+                state,
+                session_id,
+                prepared_turn_id,
+                &config,
+                &error,
+                &ws_tx,
+                !reuse_persisted_input,
+                prepared_turn_slot,
+                held,
+                pending_turn_end,
+            )
+        })
+        .await;
+    }
 
     // A placed worker works in the directory it was given, whatever becomes
     // of the topic's folders.

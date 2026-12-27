@@ -162,15 +162,16 @@ impl Finding {
 }
 
 /// Why a request brought no reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Miss {
+    /// No other API or capability request can fix a failed key.
+    Key(ProviderError),
     /// The endpoint will not take the request as it was made.
     Refused { status: u16, words: String },
     /// The endpoint answered with an error of its own, or with something
     /// that is no reply in the API it was asked over.
     Broken(String),
-    /// Nothing was learnt: the endpoint could not be reached, would not
-    /// take the key, or is holding requests back.
+    /// Nothing was learnt: the endpoint could not be reached or is holding requests back.
     Unreached(String),
 }
 
@@ -194,16 +195,17 @@ impl Miss {
             ProviderError::InvalidResponse(words)
             | ProviderError::ProviderAnomaly(words)
             | ProviderError::ModelError { message: words, .. } => Self::Broken(shortened(&words)),
-            ProviderError::Auth { .. } => {
-                Self::Unreached("the provider did not accept the API key".to_owned())
-            }
+            error if error.is_key_failure() => Self::Key(error),
             other => Self::Unreached(shortened(&other.to_string())),
         }
     }
 
-    pub(super) fn words(&self) -> &str {
+    pub(super) fn words(&self) -> String {
         match self {
-            Self::Refused { words, .. } | Self::Broken(words) | Self::Unreached(words) => words,
+            Self::Key(error) => error.to_string(),
+            Self::Refused { words, .. } | Self::Broken(words) | Self::Unreached(words) => {
+                words.clone()
+            }
         }
     }
 }
@@ -475,7 +477,7 @@ pub(super) async fn which_api(
         {
             Ok(greeted) => return Ok(ApiAnswered { api, greeted }),
             // The other API would meet the same, so nothing more is asked.
-            Err(miss @ Miss::Unreached(_)) => return Err(miss),
+            Err(miss @ (Miss::Unreached(_) | Miss::Key(_))) => return Err(miss),
             Err(miss) => {
                 first_miss.get_or_insert(miss);
             }
@@ -527,24 +529,24 @@ impl<'a> Examination<'a> {
         })
     }
 
-    pub(super) async fn answer(&self, questions: Questions) -> CheckedCapabilities {
+    pub(super) async fn answer(&self, questions: Questions) -> Result<CheckedCapabilities, Miss> {
         let mut found = CheckedCapabilities::default();
         if questions.drops_earlier_reasoning {
-            found.drops_earlier_reasoning = Some(self.drops_earlier_reasoning().await.checked());
+            found.drops_earlier_reasoning = Some(self.drops_earlier_reasoning().await?.checked());
         }
         if questions.accepts_supplied_reasoning {
             found.accepts_supplied_reasoning =
-                Some(self.accepts_supplied_reasoning().await.checked());
+                Some(self.accepts_supplied_reasoning().await?.checked());
         }
         if questions.reads_images {
-            found.reads_images = Some(self.reads_images().await.checked());
+            found.reads_images = Some(self.reads_images().await?.checked());
         }
         if questions.tools {
-            let (takes_tools, several) = self.takes_tools().await;
+            let (takes_tools, several) = self.takes_tools().await?;
             found.supports_tools = Some(takes_tools.checked());
             found.several_tool_calls = Some(several.checked());
         }
-        found
+        Ok(found)
     }
 
     /// Whether `reply` came from the upstream provider this check is about.
@@ -642,7 +644,7 @@ impl<'a> Examination<'a> {
     /// user message: the model is asked to put a word in its reasoning,
     /// and in the next message what the word was, with the reasoning sent
     /// back and without.
-    async fn drops_earlier_reasoning(&self) -> Finding {
+    async fn drops_earlier_reasoning(&self) -> Result<Finding, Miss> {
         let word = CodeWord::new();
         let wording = self.subject.wording;
         let (reasoning, wrote) = match self
@@ -652,9 +654,10 @@ impl<'a> Examination<'a> {
             )]))
             .await
         {
-            Ok((reasoning, _)) if reasoning.is_empty() => return Finding::CannotTell,
+            Ok((reasoning, _)) if reasoning.is_empty() => return Ok(Finding::CannotTell),
             Ok(reasoned) => reasoned,
-            Err(_) => return Finding::Failed,
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(Finding::Failed),
         };
         let asked_after = |reasoning: Vec<NativeReasoning>| {
             Ask::new(vec![
@@ -663,26 +666,30 @@ impl<'a> Examination<'a> {
                 ChatMessage::new(Role::User, wording.what_was_the_word),
             ])
         };
-        match self
-            .reaches_the_model(&word, asked_after(reasoning), asked_after(Vec::new()))
-            .await
-        {
-            Reached::Yes => Finding::Found(false),
-            // A prompt grows by next to nothing with reasoning that short,
-            // whether it was left out or not.
-            Reached::No if wrote.is_none_or(|wrote| wrote < ENOUGH_WRITTEN) => Finding::CannotTell,
-            Reached::No => Finding::Found(true),
-            // The provider will not take back what it gave. That says
-            // nothing of what it does with reasoning it takes.
-            Reached::Refused | Reached::CannotTell => Finding::CannotTell,
-            Reached::Failed => Finding::Failed,
-        }
+        Ok(
+            match self
+                .reaches_the_model(&word, asked_after(reasoning), asked_after(Vec::new()))
+                .await?
+            {
+                Reached::Yes => Finding::Found(false),
+                // A prompt grows by next to nothing with reasoning that short,
+                // whether it was left out or not.
+                Reached::No if wrote.is_none_or(|wrote| wrote < ENOUGH_WRITTEN) => {
+                    Finding::CannotTell
+                }
+                Reached::No => Finding::Found(true),
+                // The provider will not take back what it gave. That says
+                // nothing of what it does with reasoning it takes.
+                Reached::Refused | Reached::CannotTell => Finding::CannotTell,
+                Reached::Failed => Finding::Failed,
+            },
+        )
     }
 
     /// Whether the model is given reasoning written elsewhere: it is shown
     /// a reply of its own, still under way, with supplied reasoning that
     /// holds the answer to what it was asked.
-    async fn accepts_supplied_reasoning(&self) -> Finding {
+    async fn accepts_supplied_reasoning(&self) -> Result<Finding, Miss> {
         let word = CodeWord::new();
         let call = ToolCall {
             call_id: "call_progress_1".to_owned(),
@@ -722,59 +729,68 @@ impl<'a> Examination<'a> {
                 },
             }))
         };
-        match self
-            .reaches_the_model(
-                &word,
-                asked_with(Some(word.put_in(wording.supplied_reasoning))),
-                asked_with(None),
-            )
-            .await
-        {
-            Reached::Yes => Finding::Found(true),
-            Reached::No | Reached::Refused => Finding::Found(false),
-            Reached::CannotTell => Finding::CannotTell,
-            Reached::Failed => Finding::Failed,
-        }
+        Ok(
+            match self
+                .reaches_the_model(
+                    &word,
+                    asked_with(Some(word.put_in(wording.supplied_reasoning))),
+                    asked_with(None),
+                )
+                .await?
+            {
+                Reached::Yes => Finding::Found(true),
+                Reached::No | Reached::Refused => Finding::Found(false),
+                Reached::CannotTell => Finding::CannotTell,
+                Reached::Failed => Finding::Failed,
+            },
+        )
     }
 
     /// Whether what `with` carries and `without` does not reached the
     /// model.
-    async fn reaches_the_model(&self, word: &CodeWord, with: Ask, without: Ask) -> Reached {
+    async fn reaches_the_model(
+        &self,
+        word: &CodeWord,
+        with: Ask,
+        without: Ask,
+    ) -> Result<Reached, Miss> {
         let with = match self
             .ask(self.reasoning.as_ref(), with, self.effort.clone())
             .await
         {
-            Ok(reply) if !self.is_from_this_upstream(&reply) => return Reached::CannotTell,
-            Ok(reply) if word.is_in(&reply.text) => return Reached::Yes,
+            Ok(reply) if !self.is_from_this_upstream(&reply) => return Ok(Reached::CannotTell),
+            Ok(reply) if word.is_in(&reply.text) => return Ok(Reached::Yes),
             Ok(reply) => Some(reply),
             // An HTTP refusal identifies no upstream.
-            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Reached::CannotTell,
+            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Ok(Reached::CannotTell),
             Err(Miss::Refused { .. }) => None,
-            Err(_) => return Reached::Failed,
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(Reached::Failed),
         };
         let without = match self
             .ask(self.reasoning.as_ref(), without, self.effort.clone())
             .await
         {
-            Ok(reply) if !self.is_from_this_upstream(&reply) => return Reached::CannotTell,
+            Ok(reply) if !self.is_from_this_upstream(&reply) => return Ok(Reached::CannotTell),
             Ok(reply) => reply,
             // The endpoint takes no such conversation, whatever it holds.
-            Err(Miss::Refused { .. }) => return Reached::CannotTell,
-            Err(_) => return Reached::Failed,
+            Err(Miss::Refused { .. }) => return Ok(Reached::CannotTell),
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(Reached::Failed),
         };
         let Some(with) = with else {
-            return Reached::Refused;
+            return Ok(Reached::Refused);
         };
-        match grown(with.prompt_tokens, without.prompt_tokens) {
+        Ok(match grown(with.prompt_tokens, without.prompt_tokens) {
             Some(true) => Reached::Yes,
             Some(false) => Reached::No,
             None => Reached::CannotTell,
-        }
+        })
     }
 
     /// Whether the model reads an image: it is shown one of two colours and
     /// asked to name them.
-    async fn reads_images(&self) -> Finding {
+    async fn reads_images(&self) -> Result<Finding, Miss> {
         let question = self.subject.wording.name_the_colours;
         let words = ContentPart::Text {
             text: question.to_owned(),
@@ -789,17 +805,18 @@ impl<'a> Examination<'a> {
             ],
         )]);
         let shown = match self.ask(self.chat.as_ref(), shown, None).await {
-            Ok(reply) if !self.is_from_this_upstream(&reply) => return Finding::CannotTell,
+            Ok(reply) if !self.is_from_this_upstream(&reply) => return Ok(Finding::CannotTell),
             Ok(reply) => {
                 let said = reply.text.to_lowercase();
                 if said.contains("green") && said.contains("orange") {
-                    return Finding::Found(true);
+                    return Ok(Finding::Found(true));
                 }
                 Some(reply)
             }
-            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Finding::CannotTell,
+            Err(Miss::Refused { .. }) if self.upstream.is_some() => return Ok(Finding::CannotTell),
             Err(Miss::Refused { .. }) => None,
-            Err(_) => return Finding::Failed,
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(Finding::Failed),
         };
         let unshown = Ask::new(vec![ChatMessage::new_parts(
             Role::User,
@@ -808,25 +825,28 @@ impl<'a> Examination<'a> {
             }],
         )]);
         let unshown = match self.ask(self.chat.as_ref(), unshown, None).await {
-            Ok(reply) if !self.is_from_this_upstream(&reply) => return Finding::CannotTell,
+            Ok(reply) if !self.is_from_this_upstream(&reply) => return Ok(Finding::CannotTell),
             Ok(reply) => reply,
-            Err(Miss::Refused { .. }) => return Finding::CannotTell,
-            Err(_) => return Finding::Failed,
+            Err(Miss::Refused { .. }) => return Ok(Finding::CannotTell),
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(Finding::Failed),
         };
         let Some(shown) = shown else {
             // The words alone are answered, so it is the image it refuses.
-            return Finding::Found(false);
+            return Ok(Finding::Found(false));
         };
-        if grown(shown.prompt_tokens, unshown.prompt_tokens) == Some(false) {
-            Finding::Found(false)
-        } else {
-            Finding::CannotTell
-        }
+        Ok(
+            if grown(shown.prompt_tokens, unshown.prompt_tokens) == Some(false) {
+                Finding::Found(false)
+            } else {
+                Finding::CannotTell
+            },
+        )
     }
 
     /// Whether the model takes tools, and whether it makes several calls in
     /// one reply when it is let.
-    async fn takes_tools(&self) -> (Finding, Finding) {
+    async fn takes_tools(&self) -> Result<(Finding, Finding), Miss> {
         let question = self.subject.wording.make_two_calls;
         let plain = || Ask::new(vec![ChatMessage::new(Role::User, question)]);
         let asked = || {
@@ -843,21 +863,22 @@ impl<'a> Examination<'a> {
         let both = |finding| (finding, finding);
         match self.ask_for_calls(self.several.as_ref(), asked()).await {
             Ok(reply) if !self.is_from_this_upstream(&reply) => {
-                return both(Finding::CannotTell);
+                return Ok(both(Finding::CannotTell));
             }
             Ok(reply) => {
-                return match reply.tool_calls {
+                return Ok(match reply.tool_calls {
                     // It may have chosen not to, or not taken the tool in.
                     0 => both(Finding::CannotTell),
                     1 => (Finding::Found(true), Finding::CannotTell),
                     _ => both(Finding::Found(true)),
-                };
+                });
             }
             Err(Miss::Refused { .. }) if self.upstream.is_some() => {
-                return both(Finding::CannotTell);
+                return Ok(both(Finding::CannotTell));
             }
             Err(Miss::Refused { .. }) => {}
-            Err(_) => return both(Finding::Failed),
+            Err(key @ Miss::Key(_)) => return Err(key),
+            Err(_) => return Ok(both(Finding::Failed)),
         }
         // The Responses API is told whether several calls are allowed, and
         // that may be all it refuses. Chat Completions is told nothing.
@@ -866,18 +887,22 @@ impl<'a> Examination<'a> {
         if protocol == Protocol::OpenAiResponses {
             match self.ask_for_calls(self.chat.as_ref(), asked()).await {
                 Ok(reply) if self.is_from_this_upstream(&reply) && reply.tool_calls > 0 => {
-                    return (Finding::Found(true), Finding::Found(false));
+                    return Ok((Finding::Found(true), Finding::Found(false)));
                 }
-                Ok(_) => return both(Finding::CannotTell),
+                Ok(_) => return Ok(both(Finding::CannotTell)),
                 Err(Miss::Refused { .. }) => {}
-                Err(_) => return both(Finding::Failed),
+                Err(key @ Miss::Key(_)) => return Err(key),
+                Err(_) => return Ok(both(Finding::Failed)),
             }
         }
-        match self.ask_for_calls(self.chat.as_ref(), plain()).await {
-            Ok(reply) if self.is_from_this_upstream(&reply) => both(Finding::Found(false)),
-            Ok(_) | Err(Miss::Refused { .. }) => both(Finding::CannotTell),
-            Err(_) => both(Finding::Failed),
-        }
+        Ok(
+            match self.ask_for_calls(self.chat.as_ref(), plain()).await {
+                Ok(reply) if self.is_from_this_upstream(&reply) => both(Finding::Found(false)),
+                Ok(_) | Err(Miss::Refused { .. }) => both(Finding::CannotTell),
+                Err(key @ Miss::Key(_)) => return Err(key),
+                Err(_) => both(Finding::Failed),
+            },
+        )
     }
 }
 
@@ -984,7 +1009,7 @@ mod tests {
             Miss::of(ProviderError::Auth {
                 provider: "p".to_owned()
             }),
-            Miss::Unreached(_)
+            Miss::Key(ProviderError::Auth { .. })
         ));
     }
 }

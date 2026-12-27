@@ -1958,13 +1958,29 @@ pub(crate) async fn turn_provider(
                 turn_id: Some(turn_id),
             },
             async {
-                if discover {
-                    crate::settings::model_check::prepare_selected_model(state, config, None).await;
+                if discover
+                    && let Err(error) =
+                        crate::settings::model_check::prepare_selected_model(state, config, None)
+                            .await
+                {
+                    return unavailable_model(config, error);
                 }
                 selected_model_provider(state, config).await
             },
         )
         .await
+}
+
+/// An API greeting has already failed. The caller can report the same
+/// cause through its usual provider interface without sending another call.
+pub(crate) fn unavailable_model(
+    config: &swage_config::ResolvedConfig,
+    error: swage_core::ProviderError,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    Arc::new(swage_provider::UnsupportedLlmProvider::unavailable(
+        error,
+        config.default_model_id(),
+    ))
 }
 
 /// The completion provider for a conversation. An installed program runs
@@ -1974,14 +1990,17 @@ pub(crate) async fn conversation_completion_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    let found = Box::pin(crate::settings::model_check::before_use(
+    let found = match Box::pin(crate::settings::model_check::before_use(
         state,
         config,
         &config.models.default,
         None,
     ))
     .await
-    .map(Box::new);
+    {
+        Ok(found) => found,
+        Err(error) => return unavailable_model(config, error),
+    };
     let config = found.as_deref().unwrap_or(config);
     selected_model_provider(state, config).await
 }
@@ -2034,8 +2053,7 @@ pub(crate) async fn pinned_completion_provider(
         route.model_key,
         None,
     ))
-    .await
-    .map(Box::new);
+    .await?;
     let config = found.as_deref().unwrap_or(config);
     let route = swage_config::ProviderRoute {
         model: config
@@ -2512,6 +2530,9 @@ async fn recorded_completion_adapter(
             secret_manager.clone(),
         )
         .with_provider_id(provider_id)
+        .with_pending_checks(plugin_host.map(|(state, _)| {
+            crate::settings::model_check::PendingChecks::new(state, provider_id, endpoint)
+        }))
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }

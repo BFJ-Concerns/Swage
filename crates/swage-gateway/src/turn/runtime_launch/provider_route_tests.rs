@@ -580,6 +580,18 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
     let provider = "office: backup";
     for (protocol, missing, status, body) in [
         (
+            Protocol::OpenAi,
+            false,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
+            Protocol::OpenAi,
+            true,
+            StatusCode::UNAUTHORIZED,
+            "private response body",
+        ),
+        (
             Protocol::OpenAiResponses,
             true,
             StatusCode::UNAUTHORIZED,
@@ -611,6 +623,7 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
         ),
     ] {
         let counting = protocol == Protocol::Anthropic;
+        let discovering = protocol == Protocol::OpenAi;
         let (seen, mut paths) = mpsc::unbounded_channel();
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
             seen.send(uri.path().to_owned()).unwrap();
@@ -663,13 +676,20 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             },
         );
         config.models.default = "selected".into();
-        let manager = crate::secret::SecretManager::new(storage.clone());
+        let state = AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
         let trace = swage_agent::fixtures::TraceRecorder::default();
         let runtime = trace
-            .capture(crate::startup::create_provider(
+            .capture(crate::startup::create_state_provider(
+                &state,
                 &config,
-                &crate::provider_keys::ProviderKeys::new(&manager),
-                &(storage.clone() as Arc<dyn swage_storage::Storage>),
+                &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
             ))
             .await;
         if missing {
@@ -681,14 +701,8 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
                         && !words.contains("refused")))
             );
         }
-        let state = AppState::for_test(
-            storage.clone(),
-            storage.clone(),
-            runtime,
-            config,
-            crate::tool::ToolDispatcher::allow_all(vec![]),
-            None,
-        );
+        state.replace_provider(runtime);
+        state.model_checks.start();
         let (tx, mut rx) = mpsc::unbounded_channel();
         process_turn(
             &state,
@@ -701,6 +715,7 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
         )
         .await
         .unwrap();
+        state.model_checks.drained().await;
         let turn = state
             .storage
             .list_turns_by_thread(thread.id)
@@ -709,10 +724,14 @@ async fn provider_key_failure_from_startup_to_the_reopened_conversation() {
             .remove(0);
         assert_eq!(turn.state, TurnState::Failed);
         let paths: Vec<_> = std::iter::from_fn(|| paths.try_recv().ok()).collect();
+        assert_eq!(paths.len(), usize::from(!missing), "{paths:?}");
         if counting {
             assert_eq!(paths, ["/v1/messages/count_tokens"]);
+        } else if discovering {
+            if !missing {
+                assert_eq!(paths, ["/chat/completions"]);
+            }
         } else {
-            assert_eq!(paths.len(), usize::from(!missing));
             let report: AssemblyReport =
                 serde_json::from_str(&storage.get_snapshot(turn.id).await.unwrap().unwrap())
                     .unwrap();

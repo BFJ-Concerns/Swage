@@ -27,6 +27,7 @@ use swage_config::{
     CapabilitySource, Checked, CheckedCapabilities, ModelEndpointConfig, OpenAiApi, Protocol,
     ProviderEndpointConfig, ResolvedConfig, Sourced, model_listing::ListingEndpoint,
 };
+use swage_core::ProviderError;
 use swage_protocol::client::settings::ModelCheckResponse;
 use swage_provider::attribution::{MadeFor, ModelCallPurpose, made_for};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -65,7 +66,7 @@ pub struct ModelChecks {
     under_way: TaskTracker,
     /// Held by a check that started by itself, so that they run singly.
     by_itself: tokio::sync::Mutex<()>,
-    models: Mutex<HashMap<String, HeldModel>>,
+    models: Mutex<HashMap<(String, String), HeldModel>>,
 }
 
 /// What is held of one model on one endpoint while the gateway runs.
@@ -75,15 +76,74 @@ struct HeldModel {
     asking_api: Arc<tokio::sync::Mutex<()>>,
     /// Held while the model is checked.
     checking: Arc<tokio::sync::Mutex<()>>,
-    /// Whether a check of it is waiting to start by itself.
-    queued: bool,
-    /// Which API answered, or none, when it was last asked.
-    api: Option<(Option<OpenAiApi>, Instant)>,
+    /// A check waiting for a quiet gateway. A failed key cancels it.
+    queued: Option<CancellationToken>,
+    api: Option<ApiAttempt>,
 }
 
-impl HeldModel {
-    fn api_failed_lately(&self) -> bool {
-        matches!(self.api, Some((None, asked)) if asked.elapsed() < API_FAILURE_STANDS)
+#[derive(Clone)]
+struct ApiAttempt {
+    answer: Result<Option<OpenAiApi>, ProviderError>,
+    asked: Instant,
+    key_generation: u64,
+}
+
+impl ApiAttempt {
+    fn new(answered: &Result<ApiAnswered, Miss>, key_generation: u64) -> Self {
+        Self {
+            answer: match answered {
+                Ok(answered) => Ok(Some(answered.api)),
+                Err(Miss::Key(error)) => Err(error.clone()),
+                Err(_) => Ok(None),
+            },
+            asked: Instant::now(),
+            key_generation,
+        }
+    }
+
+    fn still_holds(&self, state: &AppState) -> bool {
+        matches!(self.answer, Ok(Some(_)))
+            || (self.asked.elapsed() < API_FAILURE_STANDS
+                && self.key_generation == state.provider_key_changes())
+    }
+}
+
+fn endpoint_id(provider: &str, endpoint: &ProviderEndpointConfig) -> String {
+    serde_json::to_string(&(provider, ListingEndpoint::of(endpoint)))
+        .expect("a provider's endpoint serialises as JSON")
+}
+
+/// The checks sharing an adapter's endpoint and key. A failed key makes
+/// every pending greeting on this endpoint redundant, across model rows.
+#[derive(Clone)]
+pub(crate) struct PendingChecks {
+    checks: Arc<ModelChecks>,
+    endpoint: String,
+}
+
+impl PendingChecks {
+    pub(crate) fn new(state: &AppState, provider: &str, endpoint: &ProviderEndpointConfig) -> Self {
+        Self {
+            checks: Arc::clone(&state.model_checks),
+            endpoint: endpoint_id(provider, endpoint),
+        }
+    }
+
+    pub(crate) fn failed(&self, error: &ProviderError) {
+        if error.is_key_failure() {
+            let models = self
+                .checks
+                .models
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for ((endpoint, _), model) in models.iter() {
+                if *endpoint == self.endpoint
+                    && let Some(queued) = &model.queued
+                {
+                    queued.cancel();
+                }
+            }
+        }
     }
 }
 
@@ -113,10 +173,22 @@ impl ModelChecks {
         if !model.endpoint.asks_which_api() || model.known_api().is_some() {
             return model;
         }
-        match self.held(&model, |held| held.api) {
-            Some((Some(api), _)) => model.with_api(api),
-            _ => model,
+        match self.held(&model, |held| {
+            held.api
+                .as_ref()
+                .and_then(|a| a.answer.as_ref().ok().copied().flatten())
+        }) {
+            Some(api) => model.with_api(api),
+            None => model,
         }
+    }
+
+    fn cancelled(&self, target: &Target) -> bool {
+        self.held(target, |held| {
+            held.queued
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        })
     }
 
     fn held<T>(&self, model: &Target, change: impl FnOnce(&mut HeldModel) -> T) -> T {
@@ -189,13 +261,11 @@ impl Target {
         }
     }
 
-    fn held_as(&self) -> String {
-        serde_json::to_string(&(
-            &self.model.provider_id,
-            ListingEndpoint::of(&self.endpoint),
-            &self.model.model_id,
-        ))
-        .expect("a provider's endpoint serialises as JSON")
+    fn held_as(&self) -> (String, String) {
+        (
+            endpoint_id(&self.model.provider_id, &self.endpoint),
+            self.model.model_id.clone(),
+        )
     }
 
     /// The API the model is known to answer: `None` where it has yet to be
@@ -281,11 +351,13 @@ pub(crate) async fn before_use(
     config: &ResolvedConfig,
     key: &str,
     sessions: Option<Vec<Uuid>>,
-) -> Option<ResolvedConfig> {
+) -> Result<Option<Box<ResolvedConfig>>, ProviderError> {
     if !state.model_checks.started.load(Ordering::Acquire) {
-        return None;
+        return Ok(None);
     }
-    let target = Target::of(config, key)?;
+    let Some(target) = Target::of(config, key) else {
+        return Ok(None);
+    };
     let sessions = match sessions {
         Some(sessions) => sessions,
         None => {
@@ -322,7 +394,7 @@ pub(crate) async fn before_use(
             let sessions = sessions.clone();
             tracker.spawn(async move { api_for_use(&state, &config, &target, sessions).await })
         };
-        asked.await.ok().flatten().map(|api| {
+        asked.await.ok().transpose()?.flatten().map(|api| {
             let mut config = config.clone();
             for model in config.models.entries.values_mut() {
                 if model.provider_id == target.model.provider_id
@@ -331,13 +403,13 @@ pub(crate) async fn before_use(
                     serve_over(model, api);
                 }
             }
-            config
+            Box::new(config)
         })
     } else {
         None
     };
     queue(state, target, sessions);
-    served
+    Ok(served)
 }
 
 /// Which API the model answers, asked once however many callers want it.
@@ -346,23 +418,24 @@ async fn api_for_use(
     config: &ResolvedConfig,
     target: &Target,
     sessions: Vec<Uuid>,
-) -> Option<OpenAiApi> {
+) -> Result<Option<OpenAiApi>, ProviderError> {
     let checks = &state.model_checks;
     let asking = checks.held(target, |held| Arc::clone(&held.asking_api));
     let _asking = asking.lock().await;
-    match checks.held(target, |held| held.api) {
-        Some((Some(api), _)) => return Some(api),
-        _ if checks.held(target, |held| held.api_failed_lately()) => return None,
-        _ => {}
+    if let Some(attempt) = checks.held(target, |held| held.api.clone())
+        && attempt.still_holds(state)
+    {
+        return attempt.answer;
     }
     // Found by an earlier run, or since the caller read its configuration.
     let saved = target.as_saved(&state.active_config());
     if let Some(api) = saved.as_ref().and_then(Target::known_api) {
-        return Some(api);
+        return Ok(Some(api));
     }
+    let generation = state.provider_key_changes();
     let sent = AtomicU32::new(0);
     let answered = tokio::select! {
-        () = checks.stopping.cancelled() => return None,
+        () = checks.stopping.cancelled() => return Ok(None),
         answered = made_for(
             MadeFor::outside_a_session(ModelCallPurpose::ModelCheck, sessions.iter().copied()),
             async {
@@ -371,20 +444,20 @@ async fn api_for_use(
             },
         ) => answered,
     };
-    let api = answered.as_ref().ok().map(|answered| answered.api);
-    checks.held(target, |held| held.api = Some((api, Instant::now())));
+    let attempt = ApiAttempt::new(&answered, generation);
+    checks.held(target, |held| held.api = Some(attempt.clone()));
     let failed_before = saved
         .and_then(|saved| saved.model.checked.api)
         .is_some_and(|checked| checked.failed);
-    if api.is_none() && failed_before {
-        return None;
+    if answered.is_err() && failed_before {
+        return attempt.answer;
     }
     // Kept by a task of its own: a caller may hold the configuration while
     // it waits for the answer.
     let (state, target) = (state.clone(), target.clone());
     let tracker = state.model_checks.under_way.clone();
     tracker.spawn(async move { keep(&state, &target, None, api_finding(&answered)).await });
-    api
+    attempt.answer
 }
 
 fn api_finding(answered: &Result<ApiAnswered, Miss>) -> CheckedCapabilities {
@@ -450,27 +523,43 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
     let api_open = target.endpoint.asks_which_api() && target.known_api().is_none();
     let to_ask = if api_open {
         // Neither API having answered a moment ago, no question would be.
-        !checks.held(&target, |held| held.api_failed_lately())
+        !checks.held(&target, |held| {
+            held.api.as_ref().is_some_and(|a| a.still_holds(state))
+        })
     } else {
         target.questions(false).any()
     };
-    if !to_ask || checks.held(&target, |held| std::mem::replace(&mut held.queued, true)) {
+    if !to_ask {
         return;
     }
+    let Some(queued) = checks.held(&target, |held| {
+        if held.queued.is_some() {
+            return None;
+        }
+        let queued = CancellationToken::new();
+        held.queued = Some(queued.clone());
+        Some(queued)
+    }) else {
+        return;
+    };
     let state = state.clone();
     let tracker = checks.under_way.clone();
     tracker.spawn(async move {
         let checks = Arc::clone(&state.model_checks);
         let checked = async {
-            let _singly = checks.by_itself.lock().await;
-            when_quiet(&state).await;
-            check(&state, &target, false, sessions).await
+            let wait = async {
+                let guard = checks.by_itself.lock().await;
+                when_quiet(&state).await;
+                guard
+            };
+            let _singly = queued.run_until_cancelled(wait).await?;
+            Some(check(&state, &target, false, sessions).await)
         };
         let outcome = tokio::select! {
             () = checks.stopping.cancelled() => None,
-            outcome = checked => Some(outcome),
+            outcome = checked => outcome,
         };
-        checks.held(&target, |held| held.queued = false);
+        checks.held(&target, |held| held.queued = None);
         if let Some(Err(error)) = outcome {
             tracing::warn!(
                 provider = target.model.provider_id,
@@ -485,11 +574,13 @@ fn queue(state: &AppState, target: Target, sessions: Vec<Uuid>) {
 async fn when_quiet(state: &AppState) {
     let waited = Instant::now();
     let mut quiet_since = Instant::now();
-    while quiet_since.elapsed() < QUIET && waited.elapsed() < LONGEST_WAIT {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    while waited.elapsed() < LONGEST_WAIT {
         if state.runs_a_turn().await {
             quiet_since = Instant::now();
+        } else if quiet_since.elapsed() >= QUIET {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(if cfg!(test) { 10 } else { 500 })).await;
     }
 }
 
@@ -589,6 +680,13 @@ async fn check(
     let checks = &state.model_checks;
     let checking = checks.held(target, |held| Arc::clone(&held.checking));
     let _checking = checking.lock().await;
+    if !all && checks.cancelled(target) {
+        return Ok(ModelCheckResponse {
+            failed: None,
+            through: None,
+            requests: 0,
+        });
+    }
     let config = state.active_config();
     let Some(target) = target.as_saved(&config) else {
         return Ok(ModelCheckResponse {
@@ -631,7 +729,7 @@ async fn check(
             if questions.any() {
                 keep_for(state, &target, None, found).await?;
             }
-            let mut words = miss.words().to_owned();
+            let mut words = miss.words();
             crate::answer_masking::mask_answer_text(state.storage.as_ref(), &mut words).await;
             (Some(words), None)
         }
@@ -667,6 +765,14 @@ async fn examine(
     if target.endpoint.asks_which_api() && (all || target.known_api().is_none()) {
         let asking = checks.held(&target, |held| Arc::clone(&held.asking_api));
         let _asking = asking.lock().await;
+        if !all
+            && let Some(attempt) = checks.held(&target, |held| held.api.clone())
+            && attempt.still_holds(state)
+            && let Err(error) = attempt.answer
+        {
+            return Err(Miss::Key(error));
+        }
+        let generation = state.provider_key_changes();
         let answered = which_api(
             state,
             config,
@@ -676,8 +782,9 @@ async fn examine(
             sent,
         )
         .await;
-        let api = answered.as_ref().ok().map(|answered| answered.api);
-        checks.held(&target, |held| held.api = Some((api, Instant::now())));
+        checks.held(&target, |held| {
+            held.api = Some(ApiAttempt::new(&answered, generation))
+        });
         keep(state, &target, None, api_finding(&answered)).await;
         let answered = answered?;
         target = target.with_api(answered.api);
@@ -709,7 +816,7 @@ async fn examine(
     let found = Examination::new(subject, greeted)
         .await?
         .answer(questions)
-        .await;
+        .await?;
     Ok(Examined {
         target,
         upstream,
@@ -734,7 +841,7 @@ pub(super) mod tests {
         state: &AppState,
         config: &ResolvedConfig,
         asked: &Asked,
-    ) -> Option<OpenAiApi> {
+    ) -> Result<Option<OpenAiApi>, ProviderError> {
         super::api_for_use(state, config, &asked.0, Vec::new()).await
     }
 }

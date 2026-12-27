@@ -1874,9 +1874,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         target_resolved.models.default = selection.model_key.clone();
         tokio::select! {
             () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-            () = crate::settings::model_check::prepare_selected_model(
+            result = crate::settings::model_check::prepare_selected_model(
                 &self.state, &mut target_resolved, Some(work.sessions.clone()),
-            ) => {}
+            ) => result?,
         }
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;

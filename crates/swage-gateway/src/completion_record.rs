@@ -73,10 +73,12 @@ use swage_storage::{NewModelCall, PromptCacheObservation};
 
 use crate::prompt_cache::{CacheScope, CallToJudge, Judgement, RequestOpening};
 use crate::secret::SecretManager;
+use crate::settings::model_check::PendingChecks;
 
 /// Wraps a provider so that every completion made through it is recorded.
 pub struct RecordingProvider {
     provider_id: Option<String>,
+    checks: Option<PendingChecks>,
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
     refused_reasoning: Option<RefusedReasoning>,
@@ -104,12 +106,25 @@ impl RecordingProvider {
     ) -> Self {
         Self {
             provider_id: None,
+            checks: None,
             inner,
             recorder: CompletionRecorder {
                 storage,
                 secret_manager,
             },
             refused_reasoning: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_pending_checks(mut self, checks: Option<PendingChecks>) -> Self {
+        self.checks = checks;
+        self
+    }
+
+    fn failed(&self, error: &ProviderError) {
+        if let Some(checks) = &self.checks {
+            checks.failed(error);
         }
     }
 
@@ -771,6 +786,7 @@ impl Drop for PendingCompletion {
 
 /// A provider stream that records its completion when it ends.
 struct RecordingStream {
+    checks: Option<PendingChecks>,
     inner: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
     pending: PendingCompletion,
 }
@@ -783,6 +799,11 @@ impl Stream for RecordingStream {
         let polled = this.inner.as_mut().poll_next(cx);
         match &polled {
             Poll::Ready(Some(chunk)) => {
+                if let StreamChunk::ProviderFailure(error) = chunk
+                    && let Some(checks) = &this.checks
+                {
+                    checks.failed(error);
+                }
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
                     if account.error.is_some() || account.interrupted {
@@ -837,7 +858,10 @@ impl LlmProvider for RecordingProvider {
         &self,
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
-        self.inner.count_tokens(request).await
+        self.inner
+            .count_tokens(request)
+            .await
+            .inspect_err(|error| self.failed(error))
     }
 
     async fn complete(
@@ -869,7 +893,11 @@ impl LlmProvider for RecordingProvider {
             }
             observe(observation);
         };
-        let mut result = self.inner.complete_reporting(request, &report).await;
+        let mut result = self
+            .inner
+            .complete_reporting(request, &report)
+            .await
+            .inspect_err(|error| self.failed(error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -926,7 +954,8 @@ impl LlmProvider for RecordingProvider {
         let mut result = self
             .inner
             .complete_with_tools_reporting(request, &report)
-            .await;
+            .await
+            .inspect_err(|error| self.failed(error));
         let mut pending = pending.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(account) = pending.account() {
             match &mut result {
@@ -975,6 +1004,7 @@ impl LlmProvider for RecordingProvider {
         account.sent_request = (!built["body"].is_null()).then_some(built);
         let pending = self.pending(account, &request.messages);
         Box::pin(RecordingStream {
+            checks: self.checks.clone(),
             inner: self.inner.stream(request),
             pending,
         })
