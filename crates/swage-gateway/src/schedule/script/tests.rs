@@ -2322,3 +2322,99 @@ async fn a_retry_keeps_the_runs_web_address_numbers_when_the_first_address_is_re
     );
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_retries_cannot_send_twice_or_reverse_the_outcome() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post({
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    match index {
+                        0 | 1 => StatusCode::SERVICE_UNAVAILABLE,
+                        2 => {
+                            started.notify_one();
+                            release.notified().await;
+                            StatusCode::TOO_MANY_REQUESTS
+                        }
+                        _ => StatusCode::OK,
+                    }
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut req = request("echo report", ScriptFollowUp::DeliverOutput);
+    req.routing = Some(to_address(url));
+    let id = crate::schedule::create_schedule(state, req, ScheduleCreator::User)
+        .await
+        .unwrap()
+        .id;
+    let first = fixture.run(id).await;
+    let other = fixture.run(id).await;
+    let retry =
+        async |run_id, caller| crate::schedule::send_run_again(state, id, run_id, caller).await;
+    let competing = async {
+        started.notified().await;
+        let agent = crate::config_change::AgentCaller {
+            tool: "schedule",
+            session_id: Uuid::new_v4(),
+            agent_id: "gateway".into(),
+            policy: None,
+            turn_id: None,
+        };
+        for caller in [RouteCaller::PERSON, agent.into()] {
+            let error = retry(first.id, caller).await.unwrap_err();
+            assert!(error.to_string().contains("already sending"), "{error}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            retry(other.id, RouteCaller::PERSON).await.unwrap().state,
+            ScheduleRunState::Completed
+        );
+        release.notify_one();
+    };
+    let (held, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(retry(first.id, RouteCaller::PERSON), competing)
+    })
+    .await
+    .unwrap();
+    assert!(held.unwrap_err().to_string().contains("status 429"));
+    let completed = retry(first.id, RouteCaller::PERSON).await.unwrap();
+    assert_eq!(completed.state, ScheduleRunState::Completed);
+    assert_eq!(completed.error_message, None);
+    assert!(
+        retry(first.id, RouteCaller::PERSON)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("nothing was sent again")
+    );
+    let history = crate::schedule::list_schedule_runs(state, id)
+        .await
+        .unwrap();
+    for run in history.runs {
+        assert_eq!(run.state, ScheduleRunState::Completed);
+        assert_eq!(run.error_message, None);
+        assert_eq!(run.deliveries[0].status, wire::RunDeliveryStatus::Sent);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
+}

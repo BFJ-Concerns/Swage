@@ -964,6 +964,40 @@ pub(crate) async fn stop_script(
     Ok(map_run(run))
 }
 
+/// Claim the run before reading its outstanding deliveries. Keep only
+/// the membership across awaits, so other runs can still send. Dropping
+/// the request releases its claim even on cancellation or a store error.
+struct RetryingRun<'a> {
+    state: &'a AppState,
+    id: Uuid,
+}
+
+impl<'a> RetryingRun<'a> {
+    fn begin(state: &'a AppState, id: Uuid) -> Result<Self, GatewayError> {
+        if !state
+            .retrying_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id)
+        {
+            return Err(GatewayError::ValidationError(
+                "This run is already sending its output again. Wait for it to finish.".into(),
+            ));
+        }
+        Ok(Self { state, id })
+    }
+}
+
+impl Drop for RetryingRun<'_> {
+    fn drop(&mut self) {
+        self.state
+            .retrying_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 /// Send again, for `caller`, what a run could not send, to each destination
 /// it has not reached since. A run that failed for no other reason has then
 /// done its work and is recorded as completed. Answers with the run as it
@@ -975,6 +1009,7 @@ pub(crate) async fn send_run_again(
     caller: RouteCaller,
 ) -> Result<wire::ScheduleRun, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
+    let _retry = RetryingRun::begin(state, run_id)?;
     let run = state
         .storage
         .get_schedule_run(run_id)
@@ -983,6 +1018,11 @@ pub(crate) async fn send_run_again(
         .ok_or_else(|| {
             GatewayError::ValidationError(format!("This schedule has no run {run_id}."))
         })?;
+    if !run.state.is_terminal() {
+        return Err(GatewayError::ValidationError(
+            "This run is still in progress. Wait for it to finish before sending again.".into(),
+        ));
+    }
     let records = state.storage.list_delivery_records_by_run(run_id).await?;
     let unsent: Vec<_> = latest_attempts(records)
         .into_iter()
