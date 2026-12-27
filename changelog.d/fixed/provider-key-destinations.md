@@ -2,7 +2,7 @@
   from the old address, including during a turn or a model check.
   A pasted or selected key waits until you finish editing a valid Base
   URL by pressing Enter or leaving the field. Clearing a pending paste keeps
-  the current key, even after switching tabs. If one window changes the address
+  the previous choice, even while adding a provider or switching tabs. If one window changes the address
   and another changes the key, you can check the destination, including
   the default address when the field is empty, before saving
   or keep the saved address and key. Redirects no longer pass an Anthropic

@@ -234,17 +234,26 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    // The saved row follows refreshes and survives leaving this tab. A
-    // new provider instead keeps its first choice on the page's draft row.
-    if (!text && provider.api_key && savedProvider) {
-      provider.api_key_secret_ref = savedProvider.api_key_secret_ref;
-      provider.api_key_env = savedProvider.api_key_env;
-      provider.api_key = savedProvider.api_key;
+    // A draft selection may outlive the provider's first save when
+    // the address is unfinished. Otherwise cancellation follows the
+    // latest saved key, including replacements made in another tab.
+    if (!text && provider.api_key) {
+      const choice = provider.keyBeforePaste;
+      provider.api_key_secret_ref = choice === undefined ? savedProvider?.api_key_secret_ref : choice;
+      provider.api_key_env = choice === undefined ? savedProvider?.api_key_env : null;
+      provider.api_key = savedProvider?.api_key;
+      delete provider.keyBeforePaste;
       return;
     }
-    if (text && !provider.api_key && savedProvider && !replaceable) {
-      provider.api_key_secret_ref = null;
-      provider.api_key_env = null;
+    if (text && !provider.api_key) {
+      if ((provider.api_key_secret_ref ?? null) !== (savedProvider?.api_key_secret_ref ?? null)
+        || (provider.api_key_env ?? null) !== (savedProvider?.api_key_env ?? null)) {
+        provider.keyBeforePaste = provider.api_key_secret_ref ?? null;
+      }
+      if (!replaceable) {
+        provider.api_key_secret_ref = null;
+        provider.api_key_env = null;
+      }
     }
     provider.api_key = text;
   }
@@ -254,6 +263,7 @@
     if (!reference) return;
     provider.api_key_secret_ref = reference;
     provider.api_key_env = null;
+    delete provider.keyBeforePaste;
     provider.api_key = "";
     (event.currentTarget as HTMLSelectElement).value = "";
   }
@@ -261,6 +271,7 @@
   function removeKey(): void {
     provider.api_key_secret_ref = null;
     provider.api_key_env = null;
+    delete provider.keyBeforePaste;
     provider.api_key = "";
   }
   const program = $derived(installedProgram(provider.protocol));

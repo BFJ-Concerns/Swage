@@ -2899,6 +2899,36 @@ describe("SettingsPage", () => {
     expect(sent.api_key_secret_ref).toBe(current.providers.proxy.api_key_secret_ref);
   });
 
+  it("keeps the selected key behind a paste when an unfinished address saves the new provider without a key", async () => {
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("OpenRouter").click();
+    await flushUi();
+    changeKey("selection");
+    const url = document.querySelector<HTMLInputElement>("#provider-openrouter-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-openrouter-key")!;
+    type(url, "not-an-address");
+    type(key, "temporary");
+    await waitForSaveCall();
+    await flushUi();
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save.mock.calls[0][0].providers.openrouter.api_key_secret_ref).toBeFalsy();
+    expect(save.mock.calls[0][0].providers.openrouter.api_key).toBeFalsy();
+    expect(key.value).toBe("temporary");
+    type(key, "");
+    await flushUi();
+    expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key");
+    save.mockClear();
+    type(url, "https://chosen.example");
+    await waitForSaveCall();
+    const sent = save.mock.calls[0][0].providers.openrouter;
+    expect(sent.api_key_secret_ref).toBe("secret:chosen");
+    expect(sent.api_key).toBeFalsy();
+  });
+
   it.each(["cancel", "save"])("keeps the first key choice on a new provider separate from a paste across tabs (%s)", async action => {
     offerSavedKey();
     const tab = writable<"tools" | "providers">("providers");

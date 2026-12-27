@@ -61,6 +61,8 @@ export type ProviderSettings = Omit<
   api_key_secret_ref?: string | null;
   api_key_env?: string | null;
   api_key?: string;
+  // Unsaved selection hidden by a paste. Null is an explicit choice of no key.
+  keyBeforePaste?: string | null;
   command?: string | null;
   state_dir?: string | null;
 };
@@ -93,7 +95,7 @@ export type SettingsPayload = Omit<
   models: Record<string, ModelSettings>;
   generation_presets: Record<string, GenerationPresetConfig>;
 };
-export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "api_key">;
+export type ProviderDiscoveryDraft = Omit<ProviderSettings, "has_credential" | "api_key" | "keyBeforePaste">;
 
 import type { ConversationSummary as WireConversationSummary } from "./protocol/ConversationSummary";
 import type { ConversationDetail as WireConversationDetail } from "./protocol/ConversationDetail";

@@ -104,6 +104,7 @@
       // Restoring only the key would send it to any address edited here.
       Object.assign(settings.providers[id], connection(saved.providers[id]));
       delete baseUrlDrafts[id];
+      delete settings.providers[id].keyBeforePaste;
     }
     delete keysAwaitingReview[id];
   }
@@ -668,6 +669,7 @@
     for (const [id, provider] of Object.entries(sentProviders)) {
       if (keysAwaitingReview[id] || id in baseUrlDrafts) {
         Object.assign(provider, connectionForSave(id, provider, saved.providers[id]));
+        delete provider.keyBeforePaste;
       }
     }
     const sentRuntime = runtimeSections(sentCopy);
