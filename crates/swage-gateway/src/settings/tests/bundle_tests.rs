@@ -19,7 +19,7 @@ fn rename(state: &AppState, from: &str, to: Option<&str>) -> SaveSettingsRequest
     request
 }
 
-async fn refused(state: &AppState, request: SaveSettingsRequest, rule: &str, name: &str) {
+async fn refused(state: &AppState, request: SaveSettingsRequest, rule: &str, name: &str) -> String {
     let path = global_config_path(&state.config_root);
     let file = std::fs::read(&path).unwrap();
     let before = state.active_config().runtime.tools.permissions;
@@ -32,6 +32,7 @@ async fn refused(state: &AppState, request: SaveSettingsRequest, rule: &str, nam
     );
     assert_eq!(std::fs::read(path).unwrap(), file);
     assert_eq!(state.active_config().runtime.tools.permissions, before);
+    error.message().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -97,13 +98,17 @@ async fn waiting_approval_keeps_its_bundle() {
     )
     .unwrap();
     for to in [None, Some("checks")] {
-        refused(
+        let message = refused(
             &state,
             rename(&state, "review", to),
             "require_approval",
             "review",
         )
         .await;
+        assert!(
+            message.contains(&global_config_path(home.path()).display().to_string()),
+            "{message}"
+        );
     }
 }
 
@@ -225,22 +230,123 @@ async fn a_safe_rename_moves_grants_and_denials_and_survives_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inherited_grant_cannot_follow_a_rename_onto_a_local_definition() {
+    for rule in ["allow", "deny"] {
+        check_inherited_rule_location(rule, "topics/orchard").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_bundle_conflict_names_the_installation_rule() {
+    for rule in ["deny", "allow"] {
+        for dir in ["topics/orchard/agents/coder", "general/agents/coder"] {
+            check_inherited_rule_location(rule, dir).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_bundle_conflict_names_the_nearest_override_per_list() {
+    for rule in ["allow", "deny"] {
+        let home = SwageHomeGuard::new();
+        let state = state_from_file(&home, BUNDLE);
+        let topic = home.path().join("topics/orchard");
+        let agent = topic.join("agents/coder");
+        std::fs::create_dir_all(&agent).unwrap();
+        let source = topic.join("config.toml");
+        // Naming both bundles keeps the topic's list stable. Only the
+        // agent defines a different bundle at the destination.
+        std::fs::write(&source, format!("[tools]\n{rule}=['review','checks']")).unwrap();
+        let other = if rule == "allow" { "deny" } else { "allow" };
+        let conflict = agent.join("config.toml");
+        std::fs::write(
+            &conflict,
+            format!("[tools]\n{other}=[]\n[tools.bundles]\nchecks=['file_edit']"),
+        )
+        .unwrap();
+        check_rule_location(&state, rule, &source, &conflict).await;
+    }
+}
+
+async fn check_inherited_rule_location(rule: &str, dir: &str) {
     let home = SwageHomeGuard::new();
-    let state = state_from_file(&home, &format!("[tools]\nallow=['review']\n{BUNDLE}"));
-    let dir = home.path().join("topics/orchard");
+    let install = global_config_path(home.path());
+    let state = state_from_file(&home, &format!("[tools]\n{rule}=['review']\n{BUNDLE}"));
+    let dir = home.path().join(dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("config.toml"),
-        "[tools.bundles]\nchecks = ['file_edit']",
-    )
-    .unwrap();
-    refused(
-        &state,
-        rename(&state, "review", Some("checks")),
-        "allow",
+    let conflict = dir.join("config.toml");
+    std::fs::write(&conflict, "[tools.bundles]\nchecks = ['file_edit']").unwrap();
+    check_rule_location(&state, rule, &install, &conflict).await;
+}
+
+async fn check_rule_location(
+    state: &AppState,
+    rule: &str,
+    source: &std::path::Path,
+    conflict: &std::path::Path,
+) {
+    let message = refused(
+        state,
+        rename(state, "review", Some("checks")),
+        rule,
         "checks",
     )
     .await;
+    assert!(
+        message.contains(&format!("tools.{rule} rule in {}", source.display())),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "Bundle 'checks' is defined in {}",
+            conflict.display()
+        )),
+        "{message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_rule_removed_from_the_file_is_identified_in_settings() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, &format!("[tools]\nallow=['review']\n{BUNDLE}"));
+    let install = global_config_path(home.path());
+    std::fs::write(&install, BUNDLE).unwrap();
+    for to in [None, Some("checks")] {
+        let message = refused(
+            &state,
+            rename(&state, "review", to),
+            "allow",
+            to.unwrap_or("review"),
+        )
+        .await;
+        assert!(message.contains("Settings → Tools"), "{message}");
+        assert!(
+            !message.contains(&install.display().to_string()),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_approval_removed_from_the_file_points_to_security() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(
+        &home,
+        &format!("[tools]\nrequire_approval=['review']\n{BUNDLE}"),
+    );
+    let install = global_config_path(home.path());
+    std::fs::write(&install, BUNDLE).unwrap();
+    let message = refused(
+        &state,
+        rename(&state, "review", Some("checks")),
+        "require_approval",
+        "review",
+    )
+    .await;
+    assert!(message.contains("Settings → Security"), "{message}");
+    assert!(
+        !message.contains(&install.display().to_string()),
+        "{message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -316,7 +422,8 @@ async fn a_second_rename_cannot_reuse_a_name_a_scope_still_needs() {
                 &state,
                 &[("looking", &["file_read"]), ("writing", &["file_edit"])],
             );
-            refused(&state, first, list, "reading").await;
+            let message = refused(&state, first, list, "reading").await;
+            assert!(message.contains(&file.display().to_string()), "{message}");
             let second = bundle_draft(
                 &state,
                 &[("looking", &["file_read"]), ("reading", &["file_edit"])],

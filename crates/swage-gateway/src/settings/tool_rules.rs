@@ -3,7 +3,7 @@
 //! run now and as they will read after a restart.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use swage_config::ToolPermissionConfig as Rules;
 use swage_protocol::client::runtime_settings::PartialToolPermissionConfig;
@@ -91,74 +91,136 @@ pub(super) async fn check_tool_rules(
     let catalogue = state.plugins.hold_installs().await;
     let tools = choices::rule_tool_names(state).await?;
     let root = &state.config_root;
-    let check = |path: &Path, overlay: PartialToolPermissionConfig| {
+    let install = super::global_config_path(root);
+    let check = |layers: &[(PathBuf, PartialToolPermissionConfig)]| {
+        let files = RuleFiles {
+            install: &install,
+            stored: file,
+            layers,
+        };
+        let overlay = layers.iter().fold(
+            PartialToolPermissionConfig::default(),
+            |merged, (_, rules)| merged.overlay(rules.clone()),
+        );
         let scoped = |rules: &Rules| {
             PartialToolPermissionConfig::from(rules.clone())
                 .overlay(overlay.clone())
                 .resolve()
         };
-        check_scope(path, &scoped(before), &scoped(next), &names, &tools)?;
+        check_scope(&files, &scoped(before), &scoped(next), &names, &tools)?;
         if before != file || next != written {
-            check_scope(path, &scoped(file), &scoped(written), &names, &tools)?;
+            check_scope(&files, &scoped(file), &scoped(written), &names, &tools)?;
         }
         Ok::<_, ApiError>(())
     };
-    check(
-        &root.join("config.toml"),
-        PartialToolPermissionConfig::default(),
-    )?;
+    check(&[])?;
     for layer in scope_files::scope_layers(root) {
         // Overlay only the permissions. A topic's model catalogue may
         // rely on an agent layer which has no part in the topic's rules.
-        let mut permissions = PartialToolPermissionConfig::default();
-        let mut path = root.join("config.toml");
+        let mut layers = Vec::new();
         for (level, directory) in
             swage_config::configuration_hierarchy(root, &layer.scope, layer.agent.as_deref())
                 .into_iter()
                 .skip(1)
         {
-            path = directory.join("config.toml");
+            let path = directory.join("config.toml");
             if let Some(tools) = crate::scope_config::read_partial(&path, &level)
                 .await?
                 .runtime
                 .tools
             {
-                permissions = permissions.overlay(tools.permissions);
+                layers.push((path, tools.permissions));
             }
         }
-        check(&path, permissions)?;
+        check(&layers)?;
     }
     Ok(Some(catalogue))
 }
 
+/// Bundles merge by name, but each rule list comes from the innermost
+/// file that explicitly sets it. Keep that file distinct from the one
+/// whose bundle makes an inherited rule change meaning.
+struct RuleFiles<'a> {
+    install: &'a Path,
+    stored: &'a Rules,
+    layers: &'a [(PathBuf, PartialToolPermissionConfig)],
+}
+
+impl RuleFiles<'_> {
+    fn refuse(
+        &self,
+        field: &str,
+        sets: fn(&PartialToolPermissionConfig) -> bool,
+        in_install_file: bool,
+        page: &str,
+        labels: &[&str],
+    ) -> ApiError {
+        let source = self
+            .layers
+            .iter()
+            .rev()
+            .find(|(_, rules)| sets(rules))
+            .map(|(path, _)| path.as_path());
+        // An edit waiting for restart may already have removed the
+        // running rule from the installation file.
+        let location = match source {
+            Some(path) => path.display().to_string(),
+            None if in_install_file => self.install.display().to_string(),
+            None => page.to_owned(),
+        };
+        let mut conflict = String::new();
+        if let Some((path, rules)) = self.layers.last()
+            && Some(path.as_path()) != source
+            && let Some(bundles) = &rules.bundles
+            && let Some(name) = labels.iter().find(|name| bundles.contains_key(**name))
+        {
+            conflict = format!(" Bundle '{name}' is defined in {}.", path.display());
+        }
+        let labels = labels.join(", ");
+        ApiError::validation(format!(
+            "The tools.{field} rule in {location} would cover different tools ({labels}).{conflict} Change the rule first or choose another bundle name. Nothing was saved."
+        ))
+    }
+}
+
 fn check_scope(
-    path: &Path,
+    files: &RuleFiles<'_>,
     before: &Rules,
     after: &Rules,
     names: &BTreeSet<String>,
     tools: &BTreeSet<String>,
 ) -> Result<(), ApiError> {
-    let refuse = |field: &str, first: &[String], second: &[String]| {
+    let refuse = |field: &str,
+                  sets: fn(&PartialToolPermissionConfig) -> bool,
+                  first: &[String],
+                  second: &[String],
+                  stored: &[String]| {
         let labels = names
             .iter()
             .filter(|name| first.contains(name) || second.contains(name))
             .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        ApiError::validation(format!(
-            "The tools.{field} rule in {} would cover different tools ({labels}). Change the rule first or choose another bundle name. Nothing was saved.",
-            path.display()
-        ))
+            .collect::<Vec<_>>();
+        let in_file = first
+            .iter()
+            .any(|name| names.contains(name) && stored.contains(name));
+        files.refuse(field, sets, in_file, "Settings → Tools", &labels)
     };
     // Approval rules are saved separately. Neither losing their bundle
     // nor acquiring a new one can be part of an edit here.
     for entry in &before.require_approval {
         let name = entry.tool_name();
         if names.contains(name) && before.bundles.get(name) != after.bundles.get(name) {
-            return Err(ApiError::validation(format!(
-                "The tools.require_approval rule for '{name}' in {} would cover different tools. Change it in Settings → Security or in the file first. Nothing was saved.",
-                path.display()
-            )));
+            return Err(files.refuse(
+                "require_approval",
+                |rules| rules.require_approval.is_some(),
+                files
+                    .stored
+                    .require_approval
+                    .iter()
+                    .any(|entry| entry.tool_name() == name),
+                "Settings → Security",
+                &[name],
+            ));
         }
     }
     // Only the affected rules are moving. Keep literal members even
@@ -191,10 +253,22 @@ fn check_scope(
             let allows = |list: &[String]| allows_name(list, tool, |_| false);
             let denies = |list: &[String]| denies_name(list, tool, |_| false);
             if allows(&prior.allow) != allows(&next.allow) {
-                return Err(refuse("allow", &before.allow, &after.allow));
+                return Err(refuse(
+                    "allow",
+                    |rules| rules.allow.is_some(),
+                    &before.allow,
+                    &after.allow,
+                    &files.stored.allow,
+                ));
             }
             if denies(&prior.deny) != denies(&next.deny) {
-                return Err(refuse("deny", &before.deny, &after.deny));
+                return Err(refuse(
+                    "deny",
+                    |rules| rules.deny.is_some(),
+                    &before.deny,
+                    &after.deny,
+                    &files.stored.deny,
+                ));
             }
         }
     }
