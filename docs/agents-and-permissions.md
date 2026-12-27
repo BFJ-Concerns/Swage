@@ -791,9 +791,11 @@ new name: the ones on this page, in the `config.toml` of each topic and
 agent, and in agent and task definitions. Once the rename is saved, the page
 lists the topics, agents and tasks whose rules changed. A tool that shared
 the original name stays on the list under its own name, even if it is
-switched off. Where a rule cannot follow, such as when the new name already
-stands for something else there, Swage saves nothing and tells you which rule
-it is and what to do. Give a bundle its new name and save before you change
+switched off. A deny rule that already has the new name starts to withhold
+the bundle's tools, and the page tells you where. An allow rule that already
+has it stops the rename, since it would allow tools it does not allow now.
+Where a rule cannot follow, Swage saves nothing and tells you which rule it is
+and what to write. Give a bundle its new name and save before you change
 its tools: with both in one save, Swage can't tell that it's the same bundle.
 
 Removing a bundle that a topic's, agent's or task's rule names is refused

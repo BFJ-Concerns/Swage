@@ -190,6 +190,7 @@ fn settings_from_config(
         },
         agent_set_addresses,
         rules_renamed: Vec::new(),
+        rules_taking_hold: Vec::new(),
         providers,
         listed_model_counts,
         model_effort_choices,
@@ -2541,6 +2542,7 @@ pub(super) async fn change_catalogue_on_publish(
                 )));
             }
             response.rules_renamed = rules_renamed?;
+            response.rules_taking_hold = rule_changes.withheld;
             read_key_updates(state, &mut response).await;
             Ok(response)
         }
@@ -3094,6 +3096,7 @@ fn settings_response_from_saved_config(
         can_restart: state.can_restart(),
         agent_set_addresses: Vec::new(),
         rules_renamed: Vec::new(),
+        rules_taking_hold: Vec::new(),
     }
 }
 

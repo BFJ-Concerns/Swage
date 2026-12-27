@@ -157,7 +157,7 @@ impl RuleFile {
         }
     }
 
-    fn place(&self, root: &Path) -> String {
+    pub(super) fn place(&self, root: &Path) -> String {
         let path = self.path.strip_prefix(root).unwrap_or(&self.path);
         path.display().to_string()
     }
@@ -225,6 +225,8 @@ pub(in crate::settings) struct RuleChanges {
     renamed: String,
     files: Vec<RuleFile>,
     definitions: Vec<RuleDefinition>,
+    /// Where a deny rule already held a bundle's new name and takes hold.
+    pub(in crate::settings) withheld: Vec<String>,
 }
 
 impl RuleChanges {
@@ -232,9 +234,11 @@ impl RuleChanges {
         renames: &Renames,
         files: impl Iterator<Item = RuleFile>,
         definitions: impl Iterator<Item = RuleDefinition>,
+        withheld: Vec<String>,
     ) -> Self {
         let mut seen = BTreeSet::new();
         Self {
+            withheld,
             renamed: renames
                 .iter()
                 .map(|(from, to)| format!("'{from}' to '{to}'"))

@@ -648,8 +648,7 @@ pub(crate) fn definition_permissions(
 ) -> Result<swage_config::ToolPermissionConfig, serde_json::Error> {
     let mut rules: swage_config::ToolPermissionConfig = serde_json::from_value(value.clone())?;
     for name in &rules.deny {
-        // One that says nothing of bundles reads as defining the shipped ones.
-        if value["bundles"].get(name).is_none()
+        if !rules.bundles.contains_key(name)
             && let Some(members) = bundles.get(name)
         {
             // An allow rule of the same name gains nothing by this, since

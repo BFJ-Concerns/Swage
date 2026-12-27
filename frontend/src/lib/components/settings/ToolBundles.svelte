@@ -90,15 +90,23 @@
         if (toolNames.has(name) && entries.includes(renaming) && !entries.includes(name)) {
           return `Choose another name. Moving the ${rule} rule for ${renaming} to ${name} would change access to the tool called ${name}.`;
         }
-        if (entries.includes(name) && !entries.includes(renaming)) {
-          return `The ${rule} rule for ${name} would also cover this bundle. Change the rule or choose another name.`;
+        if (!entries.includes(name) || entries.includes(renaming)) continue;
+        if (toolNames.has(name)) return `The ${rule} rule for the tool ${name} would also cover this bundle. Choose another name.`;
+        // A denial written ahead of the name only withholds more, so it may
+        // take hold. A grant has to be meant for this bundle.
+        if (rule === "allow") {
+          return `The allow rule for ${name} would also cover this bundle. If it is meant to, put ${renaming} in Tool allow rules in place of ${name}, and the rename will change it. If not, take ${name} out. Then rename the bundle.`;
         }
       }
     }
     // An approval arriving during a rename already protects the saved
     // bundle. The exact undo checked above returns it to that rule.
     if (waitingForYes.includes(name) && !stillSaved(name)) {
-      return `An approval rule already names ${name}. Change it in Settings → Security or choose another name.`;
+      if (toolNames.has(name)) return `An approval rule already names ${name}, which is a tool. Choose another name.`;
+      const held = renaming ? bundles[renaming].join(", ") : "";
+      return held
+        ? `An approval rule already names ${name}, which is no bundle yet, so it asks about none of these tools. In Settings → Security, name each of them in that rule in place of ${name}: ${held}. If you don't want to be asked, take ${name} out of it. Then rename the bundle.`
+        : `An approval rule already names ${name}. Take it out of that rule in Settings → Security, or choose another name.`;
     }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;

@@ -4405,6 +4405,7 @@ describe("SettingsPage", () => {
     const renamed = structuredClone(initial);
     renamed.tools.bundles = { looking: ["file_read"] };
     renamed.rules_renamed = ["topics/orchard/config.toml", "agent Joiner"];
+    renamed.rules_taking_hold = ["topics/meadow/config.toml"];
     vi.mocked(settingsApi.saveSettings).mockResolvedValueOnce(renamed);
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
@@ -4412,6 +4413,7 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     await flushUi();
     expect(document.body.textContent).toContain("topics/orchard/config.toml, agent Joiner");
+    expect(document.body.textContent).toMatch(/now withholds its tools: topics\/meadow\/config.toml/);
   });
 
   it("releases a bundle name only after the rename saves", async () => {

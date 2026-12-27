@@ -242,9 +242,11 @@ new name with exactly its tools. The rules of the topics' and agents'
 before the settings are written and the new one alone afterwards, so a save
 that stops at any point leaves every tool allowed or withheld as it was. Each
 changed file or definition is recorded as its own `configuration_change`, and
-`rules_renamed` in the `SettingsResponse` lists them. A save under which any
-rule would cover other tools is refused with 422 and changes nothing; the
-message names the rule and what to write.
+`rules_renamed` in the `SettingsResponse` lists them. A `deny` rule that
+already held the new name, while it stood for nothing, takes hold with the
+save, and `rules_taking_hold` lists where. A save under which any other rule
+would cover other tools is refused with 422 and changes nothing; the message
+names every such rule and what to write in each.
 
 `settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
 neither renames nor removes a bundle that an entry of

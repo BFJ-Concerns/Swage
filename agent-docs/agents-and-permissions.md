@@ -143,9 +143,8 @@ omit it for a global definition. `tool_permissions` is a JSON object with
 stands for the bundle of that name in the configuration the definition runs
 under, and withholds its tools (`definition_permissions` in
 `turn/configuration.rs`). `allow` never reads the configuration's bundles, so
-with `"bundles": {}` name each tool there. An omitted `bundles` reads as the
-shipped default bundles for `allow`. The same holds of a task definition's
-`tool_permissions`.
+with `"bundles": {}` name each tool there. The same holds of a task
+definition's `tool_permissions`.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,

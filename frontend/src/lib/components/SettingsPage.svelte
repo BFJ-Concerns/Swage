@@ -901,6 +901,9 @@
       if (answer.rules_renamed?.length) {
         status += ` The bundle's new name is now in the tool rules of ${answer.rules_renamed.join(", ")} too.`;
       }
+      if (answer.rules_taking_hold?.length) {
+        status += ` A deny rule already named this bundle and now withholds its tools: ${answer.rules_taking_hold.join(", ")}.`;
+      }
       saveSucceeded = true;
       return true;
     } catch (err) {

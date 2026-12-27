@@ -1046,31 +1046,126 @@ review=['shell','file_edit']
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rename_onto_a_name_a_definition_already_uses_asks_for_another() {
-    for (rules, bundles) in [
-        (json!(["checks"]), json!({})),
-        (json!(["review"]), json!({"checks": ["file_read"]})),
-    ] {
+async fn a_rename_onto_a_definitions_own_bundle_asks_for_another_name() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    let rules = json!({"allow": ["*"], "deny": ["review"], "bundles": {"checks": ["file_read"]}});
+    define_agent(&state, "joiner", rules).await;
+    let edit = rename(&state, "review", Some("checks"));
+    let message = refused(&state, edit, "Joiner", "checks").await;
+    assert!(message.contains("another name"), "{message}");
+    save_settings(&state, rename(&state, "review", Some("inspection")))
+        .await
+        .unwrap();
+    assert!(!may_call(&state, &ScopeLocation::General, "joiner", "shell").await);
+}
+
+/// Somebody who changes the rule first and the bundle afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_already_given_the_new_name_withholds_the_bundle() {
+    let orchard = ScopeLocation::topic("orchard");
+    for place in ["topic", "topic's agent", "agent", "task", "installation"] {
         let home = SwageHomeGuard::new();
-        let state = state_from_file(&home, BUNDLE);
-        define_agent(
-            &state,
-            "joiner",
-            json!({"allow": ["*"], "deny": rules, "bundles": bundles}),
-        )
-        .await;
-        let message = refused(
-            &state,
-            rename(&state, "review", Some("checks")),
-            "Joiner",
-            "checks",
-        )
-        .await;
-        assert!(message.contains("another name"), "{message}");
-        save_settings(&state, rename(&state, "review", Some("inspection")))
+        let install = match place {
+            "installation" => format!("[tools]\ndeny = ['checks']\n{BUNDLE}"),
+            _ => BUNDLE.to_owned(),
+        };
+        let state = state_from_file(&home, &install);
+        let topic = home.path().join("topics/orchard");
+        let file = |dir: std::path::PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("config.toml");
+            std::fs::write(&file, "[tools]\ndeny = ['checks']\n").unwrap();
+        };
+        let told = match place {
+            "topic" => {
+                file(topic);
+                "topics/orchard/config.toml"
+            }
+            "topic's agent" => {
+                file(topic.join("agents/joiner"));
+                "topics/orchard/agents/joiner/config.toml"
+            }
+            "agent" => {
+                define_agent(&state, "joiner", denying("checks")).await;
+                "Joiner"
+            }
+            "task" => {
+                define_task(&state, "tidy", denying("checks")).await;
+                "tidy"
+            }
+            _ => "Settings → Tools",
+        };
+        let saved = save_settings(&state, rename(&state, "review", Some("checks")))
             .await
             .unwrap();
+        let places = &saved.rules_taking_hold;
+        assert!(
+            places.len() == 1 && places[0].contains(told),
+            "{place}: {places:?}"
+        );
+        if place != "task" {
+            assert!(
+                !may_call(&state, &orchard, "joiner", "shell").await,
+                "{place}"
+            );
+        }
     }
+}
+
+/// A rule that would allow more, or a rule that asks, is not the rename's to
+/// bring to life. Every one in the way is named, with words that work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_already_given_the_new_name_are_mended_as_the_page_says() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    define_agent(
+        &state,
+        "joiner",
+        json!({"allow": ["*"], "deny": [], "bundles": {}}),
+    )
+    .await;
+    let file = |topic: &str| home.path().join(format!("topics/{topic}/config.toml"));
+    let write = |topic: &str, rules: &str| {
+        std::fs::create_dir_all(file(topic).parent().unwrap()).unwrap();
+        std::fs::write(file(topic), format!("[tools]\n{rules}\n")).unwrap();
+    };
+    write("orchard", "allow = ['checks']");
+    write("meadow", "require_approval = ['checks']");
+    let edit = || rename(&state, "review", Some("checks"));
+    let message = refused(&state, edit(), "write 'review' in its place", "checks").await;
+    assert!(message.contains("in place of 'checks': shell"), "{message}");
+    for topic in ["orchard", "meadow"] {
+        let place = file(topic).display().to_string();
+        assert!(message.contains(&place), "{message}");
+    }
+    write("orchard", "allow = ['review']");
+    write("meadow", "require_approval = ['shell']");
+    save_settings(&state, edit()).await.unwrap();
+    let text = std::fs::read_to_string(file("orchard")).unwrap();
+    assert!(
+        text.contains("allow = ['checks']") || text.contains("allow = [\"checks\"]"),
+        "{text}"
+    );
+    let orchard = ScopeLocation::topic("orchard");
+    assert!(may_call(&state, &orchard, "joiner", "shell").await);
+    assert!(!may_call(&state, &orchard, "joiner", "file_read").await);
+}
+
+/// An approval rule holding both names is mended once, not once for each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_rule_with_both_names_is_mended_in_one_go() {
+    let home = SwageHomeGuard::new();
+    let state = state_from_file(&home, BUNDLE);
+    let topic = home.path().join("topics/orchard");
+    std::fs::create_dir_all(&topic).unwrap();
+    let file = topic.join("config.toml");
+    std::fs::write(&file, "[tools]\nrequire_approval = ['review', 'checks']\n").unwrap();
+    let edit = || rename(&state, "review", Some("checks"));
+    let message = refused(&state, edit(), "'checks' and 'review'", "shell").await;
+    assert!(message.contains("in place of"), "{message}");
+    std::fs::write(&file, "[tools]\nrequire_approval = ['shell']\n").unwrap();
+    save_settings(&state, edit()).await.unwrap();
 }
 
 /// A topic's own bundle of the same name is what an inherited rule means

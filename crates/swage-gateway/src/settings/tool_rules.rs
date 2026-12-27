@@ -131,6 +131,7 @@ pub(super) async fn check_tool_rules(
     let definitions = definitions(state, &renames, &scopes).await?;
     let install = super::global_config_path(&state.config_root);
     let awaiting_restart = before != file;
+    let mut withheld = BTreeSet::new();
     let mut readings = vec![(before, next)];
     if awaiting_restart || next != written {
         readings.push((file, written));
@@ -146,24 +147,44 @@ pub(super) async fn check_tool_rules(
             renames: &renames,
             tools: &tools,
         };
+        // Every rule in the way is named at once, so that following the
+        // words is enough whichever files hold them.
+        let mut refusals: Vec<String> = Vec::new();
+        let mut check =
+            |scope: &Scope, definition: Option<&RuleDefinition>, now: &Rules, next: &Rules| {
+                let found = save.check(scope, definition, now, next);
+                for refusal in found.refusals {
+                    if !refusals.contains(&refusal) {
+                        refusals.push(refusal);
+                    }
+                }
+                if found.withholds {
+                    withheld.insert(deny_place(&state.config_root, scope, definition));
+                }
+            };
         for scope in &scopes {
             let now = scope.resolve(before, |file| &file.now);
             let next = scope.resolve(after, |file| &file.next);
-            save.check(scope, None, &now, &next)?;
+            check(scope, None, &now, &next);
             for (definition, topic) in &definitions {
                 if scope.runs(&definition.stored, topic.as_ref(), &scopes)
                     && let Some(now) = denials(definition.stored.permissions(), &now)
                     && let Some(next) = denials(&definition.next, &next)
                 {
-                    save.check(scope, Some(definition), &now, &next)?;
+                    check(scope, Some(definition), &now, &next);
                 }
             }
+        }
+        if !refusals.is_empty() {
+            refusals.push("Nothing was saved.".to_owned());
+            return Err(ApiError::validation(refusals.join(" ")));
         }
     }
     let changes = RuleChanges::new(
         &renames,
         scopes.into_iter().flat_map(|scope| scope.files),
         definitions.into_iter().map(|(definition, _)| definition),
+        withheld.into_iter().collect(),
     );
     Ok((Some(catalogue), changes))
 }
@@ -313,6 +334,26 @@ struct Save<'a> {
     tools: &'a BTreeSet<String>,
 }
 
+/// What a save would do to the rules of one place.
+#[derive(Default)]
+struct Found {
+    refusals: Vec<String>,
+    /// A deny rule already held a bundle's new name, which stood for nothing.
+    withholds: bool,
+}
+
+/// Where the person finds the deny rule that holds in a place.
+fn deny_place(root: &Path, scope: &Scope, definition: Option<&RuleDefinition>) -> String {
+    let file = || {
+        let sets = |file: &&RuleFile| file.now.deny.is_some();
+        scope.files.iter().rev().find(sets)
+    };
+    match definition {
+        Some(definition) => definition.stored.name(),
+        None => file().map_or_else(|| "Settings → Tools".to_owned(), |file| file.place(root)),
+    }
+}
+
 /// A rule that would come to cover other tools.
 struct Changed<'a> {
     field: &'static str,
@@ -330,27 +371,28 @@ impl Save<'_> {
         definition: Option<&RuleDefinition>,
         now: &Rules,
         next: &Rules,
-    ) -> Result<(), ApiError> {
+    ) -> Found {
+        let mut found = Found::default();
         // Approval rules are saved separately. Neither losing their bundle
         // nor acquiring a new one can be part of an edit here.
-        for entry in &now.require_approval {
-            let name = entry.tool_name();
-            if self.names.contains(name) && now.bundles.get(name) != next.bundles.get(name) {
-                let rule = Changed {
-                    field: "require_approval",
-                    page: "Settings → Security",
-                    sets: |rules| rules.require_approval.is_some(),
-                    list: |rules| {
-                        rules
-                            .require_approval
-                            .iter()
-                            .map(|entry| entry.tool_name())
-                            .collect()
-                    },
-                    now,
-                };
-                return Err(self.refuse(scope, definition, &rule, &[name]));
-            }
+        let approvals = Changed {
+            field: "require_approval",
+            page: "Settings → Security",
+            sets: |rules| rules.require_approval.is_some(),
+            list: |rules| {
+                let entries = rules.require_approval.iter();
+                entries.map(|entry| entry.tool_name()).collect()
+            },
+            now,
+        };
+        let mut asked = (approvals.list)(now);
+        asked.retain(|name| {
+            self.names.contains(*name) && now.bundles.get(*name) != next.bundles.get(*name)
+        });
+        asked.sort_unstable();
+        if !asked.is_empty() {
+            let refusal = self.refuse(scope, definition, &approvals, &asked);
+            found.refusals.push(refusal);
         }
         // Only the affected rules are moving. Keep literal members even
         // when their tools are unavailable, and count a label as a tool in
@@ -372,6 +414,18 @@ impl Save<'_> {
             crate::turn::expanded_permissions(&rules, &rules, self.tools)
         };
         let (prior, after) = (affected(now), affected(next));
+        // A denial of a name that stands for nothing was written for a
+        // bundle to come. It may take hold, since it only withholds more.
+        let awaited = |tool: &str| {
+            self.names.iter().any(|name| {
+                let holds = |members: &Vec<String>| members.iter().any(|member| member == tool);
+                now.deny.contains(name)
+                    && !now.bundles.contains_key(name)
+                    && !self.tools.contains(name)
+                    && next.bundles.get(name).is_some_and(holds)
+            })
+        };
+        let (mut allow, mut deny) = (false, false);
         for name in self.names {
             let members = now
                 .bundles
@@ -382,36 +436,39 @@ impl Save<'_> {
             for tool in members.chain(self.tools.get(name)) {
                 let allows = |list: &[String]| allows_name(list, tool, |_| false);
                 let denies = |list: &[String]| denies_name(list, tool, |_| false);
-                let rule = if allows(&prior.allow) != allows(&after.allow) {
-                    Changed {
-                        field: "allow",
-                        page: "Settings → Tools",
-                        sets: |rules| rules.allow.is_some(),
-                        list: |rules| rules.allow.iter().map(String::as_str).collect(),
-                        now,
-                    }
-                } else if denies(&prior.deny) != denies(&after.deny) {
-                    Changed {
-                        field: "deny",
-                        page: "Settings → Tools",
-                        sets: |rules| rules.deny.is_some(),
-                        list: |rules| rules.deny.iter().map(String::as_str).collect(),
-                        now,
-                    }
-                } else {
-                    continue;
-                };
-                let (first, second) = ((rule.list)(now), (rule.list)(next));
-                let labels = self
-                    .names
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|name| first.contains(name) || second.contains(name))
-                    .collect::<Vec<_>>();
-                return Err(self.refuse(scope, definition, &rule, &labels));
+                allow |= allows(&prior.allow) != allows(&after.allow);
+                match (denies(&prior.deny), denies(&after.deny)) {
+                    (false, true) if awaited(tool) => found.withholds = true,
+                    (before, after) => deny |= before != after,
+                }
             }
         }
-        Ok(())
+        let allow = allow.then_some(Changed {
+            field: "allow",
+            page: "Settings → Tools",
+            sets: |rules| rules.allow.is_some(),
+            list: |rules| rules.allow.iter().map(String::as_str).collect(),
+            now,
+        });
+        let deny = deny.then_some(Changed {
+            field: "deny",
+            page: "Settings → Tools",
+            sets: |rules| rules.deny.is_some(),
+            list: |rules| rules.deny.iter().map(String::as_str).collect(),
+            now,
+        });
+        for rule in allow.into_iter().chain(deny) {
+            let (first, second) = ((rule.list)(now), (rule.list)(next));
+            let labels = self
+                .names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| first.contains(name) || second.contains(name))
+                .collect::<Vec<_>>();
+            let refusal = self.refuse(scope, definition, &rule, &labels);
+            found.refusals.push(refusal);
+        }
+        found
     }
 
     /// Name the rule and where it is written, then what to do. Following the
@@ -422,7 +479,7 @@ impl Save<'_> {
         definition: Option<&RuleDefinition>,
         rule: &Changed<'_>,
         labels: &[&str],
-    ) -> ApiError {
+    ) -> String {
         let field = rule.field;
         let source = scope.files.iter().rev().find(|file| (rule.sets)(&file.now));
         let place = match (definition, source) {
@@ -444,11 +501,11 @@ impl Save<'_> {
                 }
             }
         };
-        ApiError::validation(format!(
-            "{place} would cover different tools ({}). {} Nothing was saved.",
+        format!(
+            "{place} would cover different tools ({}). {}",
             labels.join(", "),
             self.advice(scope, definition, rule, labels)
-        ))
+        )
     }
 
     fn advice(
@@ -496,12 +553,15 @@ impl Save<'_> {
                 format!("Bundle '{name}' is defined in {place}.")
             } else if self.tools.contains(*name) {
                 format!("'{name}' is also the name of a tool.")
-            } else if named.contains(name) {
-                format!("It already names '{name}'.")
-            } else {
+            } else if !named.contains(name) || rule.field == "require_approval" {
                 continue;
+            } else {
+                return self.waiting_rule(name, |from| defined(from).is_none());
             };
             return format!("{taken} Choose another name for the bundle.");
+        }
+        if rule.field == "require_approval" {
+            return self.approval_advice(rule.now, labels);
         }
         for name in labels {
             if !self.before.bundles.contains_key(*name) || self.after.bundles.contains_key(*name) {
@@ -511,11 +571,6 @@ impl Save<'_> {
                 Some(members) if !members.is_empty() => members.join(", "),
                 _ => return format!("Take '{name}' out of that rule first."),
             };
-            if rule.field == "require_approval" {
-                return format!(
-                    "To go on being asked about its tools, name each of them in that rule in place of '{name}': {tools}. Then rename or remove the bundle again."
-                );
-            }
             if !self.renames.contains(name) {
                 return format!(
                     "To rename '{name}', save its new name before changing its tools. To remove it, first name its tools in that rule in its place ({tools}), or take '{name}' out of the rule."
@@ -528,5 +583,54 @@ impl Save<'_> {
         }
         "Make changes to these bundles one at a time: undo one, let the other save, then make it again."
             .to_owned()
+    }
+    /// An allow rule already holds a name that is no bundle yet, so it gives
+    /// nothing. Written for the bundle as it is now called, it would follow.
+    fn waiting_rule(&self, name: &str, installed: impl Fn(&str) -> bool) -> String {
+        let from = self
+            .renames
+            .iter()
+            .find(|(from, to)| *to == name && !self.tools.contains(*from) && installed(from));
+        let write = match from {
+            Some((from, _)) => {
+                format!("write '{from}' in its place, and the rename will change it to '{name}'")
+            }
+            None => format!(
+                "name the tools in its place ({})",
+                self.after
+                    .bundles
+                    .get(name)
+                    .map(|members| members.join(", "))
+                    .unwrap_or_default()
+            ),
+        };
+        format!(
+            "It already names '{name}', which is no bundle yet, so it allows none of these tools. If it is meant for this bundle, {write}. If not, take '{name}' out of it. Then make this change again."
+        )
+    }
+
+    /// An approval rule does not follow a bundle, so it has to name the tools.
+    fn approval_advice(&self, now: &Rules, labels: &[&str]) -> String {
+        let quoted: Vec<_> = labels.iter().map(|name| format!("'{name}'")).collect();
+        let names = quoted.join(" and ");
+        let members = |name: &&str| now.bundles.get(*name).or(self.after.bundles.get(*name));
+        let mut tools: Vec<&str> = Vec::new();
+        for tool in labels.iter().filter_map(members).flatten() {
+            if !tools.contains(&tool.as_str()) {
+                tools.push(tool);
+            }
+        }
+        if tools.is_empty() {
+            return format!("Take {names} out of that rule, then make this change again.");
+        }
+        let tools = tools.join(", ");
+        if labels.iter().any(|name| now.bundles.contains_key(*name)) {
+            return format!(
+                "To go on being asked about these tools, name each of them in that rule in place of {names}: {tools}. Then make this change again."
+            );
+        }
+        format!(
+            "It already names {names}, which is no bundle yet, so it asks about none of these tools. To be asked about them, name each of them in place of {names}: {tools}. If not, take {names} out of it. Then make this change again."
+        )
     }
 }

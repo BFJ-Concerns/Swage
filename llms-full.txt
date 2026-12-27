@@ -144,9 +144,8 @@ omit it for a global definition. `tool_permissions` is a JSON object with
 stands for the bundle of that name in the configuration the definition runs
 under, and withholds its tools (`definition_permissions` in
 `turn/configuration.rs`). `allow` never reads the configuration's bundles, so
-with `"bundles": {}` name each tool there. An omitted `bundles` reads as the
-shipped default bundles for `allow`. The same holds of a task definition's
-`tool_permissions`.
+with `"bundles": {}` name each tool there. The same holds of a task
+definition's `tool_permissions`.
 
 Fields not shown
 above (`model_id`, `skills`, `output_schema`, `output_max_retries`,
@@ -2435,9 +2434,11 @@ new name with exactly its tools. The rules of the topics' and agents'
 before the settings are written and the new one alone afterwards, so a save
 that stops at any point leaves every tool allowed or withheld as it was. Each
 changed file or definition is recorded as its own `configuration_change`, and
-`rules_renamed` in the `SettingsResponse` lists them. A save under which any
-rule would cover other tools is refused with 422 and changes nothing; the
-message names the rule and what to write.
+`rules_renamed` in the `SettingsResponse` lists them. A `deny` rule that
+already held the new name, while it stood for nothing, takes hold with the
+save, and `rules_taking_hold` lists where. A save under which any other rule
+would cover other tools is refused with 422 and changes nothing; the message
+names every such rule and what to write in each.
 
 `settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
 neither renames nor removes a bundle that an entry of

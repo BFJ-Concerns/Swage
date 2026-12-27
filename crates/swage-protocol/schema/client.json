@@ -14158,6 +14158,13 @@
           },
           "type": "array"
         },
+        "rules_taking_hold": {
+          "description": "In the answer to a save: where a deny rule already held the name a\ntool bundle now has, and so withholds its tools from here on, each\nplace named for the person.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "sandbox": {
           "$ref": "#/$defs/SandboxConfig"
         },

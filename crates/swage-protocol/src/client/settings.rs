@@ -1349,6 +1349,12 @@ pub struct SettingsResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub rules_renamed: Vec<String>,
+    /// In the answer to a save: where a deny rule already held the name a
+    /// tool bundle now has, and so withholds its tools from here on, each
+    /// place named for the person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub rules_taking_hold: Vec<String>,
 }
 
 /// Providers, models, generation presets and defaults the Settings page

@@ -59,4 +59,10 @@ agent_set_addresses?: Array<string>,
  * the new name, each named for the person. The installation's own rules
  * are in this document and are not listed.
  */
-rules_renamed?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
+rules_renamed?: Array<string>,
+/**
+ * In the answer to a save: where a deny rule already held the name a
+ * tool bundle now has, and so withholds its tools from here on, each
+ * place named for the person.
+ */
+rules_taking_hold?: Array<string>, judge: JudgeConfig, memory: MemoryConfig, attachments: AttachmentsConfig, connections: ConnectionsConfig, voice: VoiceConfig, observability: ObservabilityConfig, context: ContextConfig, pricing: PricingConfig, hitl: HitlConfig, communication: CommunicationConfig, tools: ToolConfig, display: DisplayConfig, sessions: SessionsConfig, };
