@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { savedInstallSecurity, securityRequestOrder } from "../stores/install-security";
 import type { ModelAnswer } from "../protocol/ModelAnswer";
 import type { ModelAnswers } from "../protocol/ModelAnswers";
 import type { ModelCheckResponse } from "../protocol/ModelCheckResponse";
@@ -332,6 +333,7 @@ describe("SettingsPage", () => {
   });
 
   afterEach(() => {
+    savedInstallSecurity.set(null);
     if (component) unmount(component);
     component = undefined;
     document.body.innerHTML = "";
@@ -2904,11 +2906,13 @@ describe("SettingsPage", () => {
     };
     vi.mocked(settingsApi.fetchInstallSecuritySettings).mockResolvedValue(reading);
     vi.mocked(settingsApi.saveInstallSecuritySettings).mockImplementation(async (overrides) => {
-      reading.overrides = JSON.parse(JSON.stringify(overrides));
+      Object.assign(reading.overrides, JSON.parse(JSON.stringify(overrides)));
       // An override left unset (absent or null) leaves the effective value.
       const set = Object.fromEntries(Object.entries(reading.overrides).filter(([, value]) => value != null));
       reading.effective = { ...reading.effective, ...set };
-      return JSON.parse(JSON.stringify(reading));
+      const value = JSON.parse(JSON.stringify(reading));
+      savedInstallSecurity.set({ asked: securityRequestOrder(), value });
+      return value;
     });
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();
@@ -2938,8 +2942,7 @@ describe("SettingsPage", () => {
     buttonNamed("Add tool").click(); await flushUi();
     document.querySelector<HTMLButtonElement>('[aria-label="Remove file_write approval"]')!.click();
     await flushUi(); buttonNamed("Save security settings").click(); await flushUi();
-    expect(vi.mocked(settingsApi.saveInstallSecuritySettings).mock.calls.at(-1)![0].require_approval)
-      .toEqual([{ tool: "shell", timeout: 42, timeout_policy: null }]);
+    expect(settingsApi.saveInstallSecuritySettings).toHaveBeenLastCalledWith({});
     unmount(component);
     component = mount(SettingsPage, { target: document.body, props: { tab: "security" } });
     await flushUi();

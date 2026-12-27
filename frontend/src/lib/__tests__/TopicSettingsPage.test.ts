@@ -561,7 +561,7 @@ describe("TopicSettingsPage", () => {
     };
     vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue(reading);
     vi.mocked(settingsApi.saveTopicSecuritySettings).mockImplementation(async (_id, overrides) => {
-      reading.overrides = JSON.parse(JSON.stringify(overrides));
+      Object.assign(reading.overrides, JSON.parse(JSON.stringify(overrides)));
       // An override left unset (absent or null) leaves the effective value.
       const set = Object.fromEntries(Object.entries(reading.overrides).filter(([, value]) => value != null));
       reading.effective = { ...reading.effective, ...set };
@@ -587,8 +587,7 @@ describe("TopicSettingsPage", () => {
     document.querySelector<HTMLButtonElement>('[aria-label="Remove file_write approval"]')!.click(); await flushUi();
     document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
-    expect(vi.mocked(settingsApi.saveTopicSecuritySettings).mock.calls.at(-1)![1].require_approval)
-      .toEqual([{ tool: "shell", timeout: 27, timeout_policy: "interrupt" }]);
+    expect(vi.mocked(settingsApi.saveTopicSecuritySettings).mock.calls.at(-1)![1]).toEqual({});
     unmount(component);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "security" } });
     await flushUi();

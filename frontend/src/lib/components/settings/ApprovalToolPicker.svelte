@@ -5,7 +5,7 @@
     tools: string[];
     bundles?: string[];
     entries: RequireApprovalEntry[];
-    onTyping?: () => void;
+    onTyping?: (typing: boolean) => void;
     onChange: (entries: RequireApprovalEntry[]) => void;
   }
   let { tools, bundles = [], entries, onChange, onTyping }: Props = $props();
@@ -28,7 +28,8 @@
       <label>Timeout (seconds)
         <input class="input" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" aria-label={`Timeout for ${name(entry)}`}
           use:showNumber={typeof entry === "string" ? undefined : entry.timeout} placeholder="Use default"
-          oninput={() => onTyping?.()}
+          oninput={() => onTyping?.(true)}
+          onblur={() => onTyping?.(false)}
           onchange={(event) => { if (!event.currentTarget.validity.badInput) timeout(entry, event.currentTarget.value); }} />
       </label>
       <button type="button" class="btn small" aria-label={`Remove ${name(entry)} approval`} onclick={() => onChange(entries.filter((item) => item !== entry))}>Remove</button>

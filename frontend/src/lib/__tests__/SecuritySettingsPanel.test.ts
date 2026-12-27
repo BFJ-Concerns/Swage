@@ -52,6 +52,27 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   vi.mocked(api.saveTopicSecuritySettings).mockImplementation(async (_id, overrides) => save(overrides));
   component = mount(SecuritySettingsPanel, { target: document.body, props: { topicId: topic ? "topic-1" : null } });
   await settle();
+  // Undoing a choice leaves the next editor's change alone.
+  for (const [id, changed, original] of [
+    ["network", "none", "inherit"], ["preset", "read_only", "inherit"],
+    ["approvals", "inherit", "own"], ["local_sockets", "own", "inherit"],
+    ...(topic ? [] : [["access", "off", "warn"]]),
+  ]) {
+    const control = document.querySelector<HTMLSelectElement>("#security-" + id)!;
+    for (const value of [changed, original]) {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+    }
+  }
+  const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+  for (const value of ["27", ""]) {
+    timeout.value = value;
+    timeout.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+  }
+  reading.overrides.sandbox_network = "proxy";
+  reading.effective.sandbox_network = "proxy";
   // Another approval action persists its decision after this form has loaded.
   reading.overrides.require_approval = ["file_write"];
   reading.effective.require_approval = ["file_write"];
@@ -62,7 +83,15 @@ it.each([false, true])("sandbox-only stale form preserves a permanent approval (
   await settle();
   expect(reading.overrides.require_approval, "sandbox-only save restored a permanently approved tool").toEqual(["file_write"]);
   expect(save).toHaveBeenLastCalledWith({ sandbox_enabled: false });
-  // A saved form has no pending edits, so a second save sends no overrides.
+  // Reverting the sandbox and host modes also leaves no changes.
+  for (const [id, values] of [["sandbox", ["on", "off"]], ["egress_hosts", ["own", "inherit"]]] as const) {
+    const control = document.querySelector<HTMLSelectElement>("#security-" + id)!;
+    for (const value of values) {
+      control.value = value;
+      control.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+    }
+  }
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(save).toHaveBeenLastCalledWith({});
@@ -89,8 +118,7 @@ it("sends explicit null only for controls changed to inherit", async () => {
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
   expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({
-    list_baseline: { require_approval: [], local_sockets: [] }, sandbox_enabled: null, sandbox_network: null, require_approval: null, access_gate: null,
-    permission_preset: null, local_sockets: null,
+    list_baseline: { require_approval: [] }, sandbox_enabled: null, require_approval: null, access_gate: null,
   });
 });
 
@@ -480,5 +508,6 @@ it("lets a removed approval bundle be added back alongside newly installed tools
   await settle();
   document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   await settle();
-  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({ require_approval: ["review"], list_baseline: { require_approval: ["review"] } });
+  expect(document.querySelector('[aria-label="Remove review approval"]')).not.toBeNull();
+  expect(api.saveInstallSecuritySettings).toHaveBeenCalledWith({});
 });
