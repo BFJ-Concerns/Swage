@@ -1640,6 +1640,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 SavePluginSettingsSection {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([(
                         "destination".to_owned(),
@@ -1773,6 +1774,7 @@ mod tests {
                 &swage_config::ResolvedConfig::default(),
                 &Default::default(),
                 SavePluginSettingsSection {
+                    baseline: None,
                     revision: 1,
                     values: Set(BTreeMap::from([(
                         "destination".to_owned(),

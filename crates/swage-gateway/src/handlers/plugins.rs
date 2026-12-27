@@ -86,7 +86,7 @@ pub async fn remove_plugin(
 ) -> Result<StatusCode, ApiError> {
     // The person's removal goes ahead though their request disconnects while
     // it waits for another install to finish.
-    tokio::spawn(async move { state.plugins.remove(&name, caller.config_change()).await })
+    tokio::spawn(async move { installation::remove(&state, &name, caller.config_change()).await })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(plugin_service_error)?;

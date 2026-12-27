@@ -86,12 +86,13 @@ fn file_and_save_accept_the_enum_names_and_general_saves_preserve_scoped_values(
     let approvals = running.forwarding.approvals.clone();
     assert_eq!(approvals[0].tool_name(), "shell");
     assert_eq!(approvals[1].tool_name(), "write");
+    let before = running.clone();
+    update.apply(&mut running);
     for approvals in [None, Some(approvals.clone())] {
         file.forwarding.approvals = approvals.clone();
-        GeneralSettingsSave::<Exchange>::write_to(update.clone(), &mut file);
+        file.write_changes(&before, &running);
         assert_eq!(file.forwarding.approvals, approvals);
     }
-    update.apply(&mut running);
     assert_eq!(
         running.forwarding.policy,
         Some(ApprovalTimeoutPolicy::Interrupt)

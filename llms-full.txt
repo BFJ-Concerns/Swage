@@ -6275,22 +6275,49 @@ outcome.
   name, or the start fails; a missing one is created empty. A placement that
   differs from the last recorded one is recorded as a `configuration_change` under
   `provider_call_placement`.
-- `GET`/`PUT /api/settings/provider-wrappers` read and replace the saved list, on
-  **Settings → Providers** and through the `settings` tool. The answer has `saved`,
-  `offered` (what serving plugins declare) and `restart_required`, true while the
-  saved list differs from the one in force, as the file stands when it is asked:
-  the same answer `GET /api/settings` and `GET /api/settings/restart-required`
-  give.
-- A save may carry `replaces`, the saved list it was made from, as the page does,
-  and is answered 409 where another has been saved since. It sends
-  `settings_changed`, refuses an added wrapper that could not be met, keeps one
-  already listed whatever its state, and records a `configuration_change` under
-  `provider_call_placement` (`action` `save_provider_wrappers`).
+- `GET` and `PUT` on `/api/settings/provider-wrappers` read and replace the saved
+  list for **Settings → Providers** and the `settings` tool. Both return `saved`
+  in request order, `offered` (the revisions available to add or switch to) and
+  `restart_required`, true while the saved list differs from the one in force.
+  `GET /api/settings` and `GET /api/settings/restart-required` report the same
+  restart status.
+- Each `saved` entry includes its `evidence` sources and a `problem` if it cannot
+  run. Such a wrapper blocks provider calls while in force. A save refuses to add
+  one but allows it to stay. Leave it in place unless the person chooses to
+  change its revision or remove it.
+- A change sends `settings_changed` and records a `configuration_change` under
+  `provider_call_placement` (action `save_provider_wrappers`).
 - `GET /api/plugins` carries `provider_calls`: the file's path and each placed
   wrapper with its `problem` and `evidence` sources.
 - No file tool writes the file, under any grant or by another name. A sandbox that
   is granted the data root mounts it read-only, and refuses to start a command so
   granted while the path holds nothing it can bind.
+
+#### Saving wrappers with the `settings` tool
+
+Call `get_provider_wrappers` first. If a top-level `problem` says Swage could
+not read the file named in `file`, `saved` is `[]` even if the file contains
+wrappers. In that case, explain the problem and that saving will overwrite the
+file. Save with `replaces: []` only if the person chooses to replace it. If
+they repair the file, read it again before making the change.
+
+Send both arrays in the `body` of `save_provider_wrappers`. Each entry in
+either array has only `plugin`, `wrapper` and `revision`.
+
+- `replaces` holds every entry from `saved` in the original order, including
+  any that cannot run. Send `[]` for an empty list.
+- `wrappers` holds the complete list in the order requests should pass through
+  it. Keep unchanged entries, take new revisions from `offered` and list each
+  plugin's wrapper at most once. An empty array removes all wrappers.
+
+If the list has changed, the save is refused (HTTP 409). Read it again and
+use the fresh list for `replaces`. Build `wrappers` from that same list,
+applying only the requested change. If it conflicts with someone else's edit,
+ask the person which to keep before saving.
+
+The page also sends `replaces`. The general HTTP API makes it optional, so
+`explain` may show it as optional even though the tool requires it. A PUT
+without `replaces` over an unreadable file is refused (HTTP 409).
 
 #### Records of a wrapped call
 

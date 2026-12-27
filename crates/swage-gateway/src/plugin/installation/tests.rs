@@ -154,7 +154,12 @@ fn placed() -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_install_with_no_scope_is_enabled_for_the_whole_install_and_placed() {
     let fixture = fixture().await;
+    let mut updates = fixture.state.broadcast.subscribe();
     let (status, summary) = fixture.install(None).await;
+    assert!(matches!(
+        updates.try_recv(),
+        Ok(swage_protocol::client::websocket::ServerEvent::SettingsChanged)
+    ));
     assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(summary["enabled_for_install"], true);
     assert_eq!(summary["placements"], placed());

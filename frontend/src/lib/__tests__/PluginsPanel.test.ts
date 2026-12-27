@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
+import type { SettingsChoicesResponse } from "../settings-choices";
 import PluginsPanel from "../components/PluginsPanel.svelte";
 import type { GraphPlacement } from "../protocol/GraphPlacement";
 import type { PluginSummary } from "../protocol/PluginSummary";
@@ -348,7 +350,8 @@ describe("PluginsPanel", () => {
       }
       return jsonResponse({ plugins: listed });
     });
-    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const readChoices = vi.fn();
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null, readChoices } });
     await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins installed."));
 
     const input = packageDirectory();
@@ -362,6 +365,7 @@ describe("PluginsPanel", () => {
 
     const post = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/plugins");
+    expect(readChoices).toHaveBeenCalledOnce();
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ source_path: "/home/ben/plugins/fresh", enable: { scope: "install" } });
     expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2");
   });
@@ -653,15 +657,58 @@ describe("PluginsPanel", () => {
     const saved = requests.find((request) => request.init?.method === "PUT");
     expect(JSON.parse(String(saved?.init?.body))).toEqual({
       revision: 2,
+      baseline: { revision: 2, values: { destination: "kept.md", heading: false, limit: 10 } },
       values: { destination: "journal.md", heading: true, limit: 25 },
     });
 
+    heading.click();
+    heading.click();
+    destination.value = "temporary";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
+    destination.value = "journal.md";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
     limit.value = "0";
     limit.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
     form.querySelector<HTMLButtonElement>('button[type="submit"]')?.click();
     await vi.waitFor(() => expect(form.querySelector('[role="alert"]')?.textContent).toContain("now at revision 3"));
     expect(destination.value).toBe("journal.md");
+    expect(JSON.parse(String(requests.at(-1)?.init?.body)).values).toEqual({ limit: 0 });
+  });
+
+  it("keeps a return to the old plugin value made after submitting a change", async () => {
+    const notes = plugin("notes", { provides: { tools: [], settings_sections: [{
+      name: "notes", label: "Notes", fields: { file: { label: "File", default: "a" } },
+    }] } });
+    let finish!: () => void;
+    const writes: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (input === "/api/plugins") return jsonResponse({ plugins: [notes] });
+      if (init?.method !== "PUT") return jsonResponse({ revision: 1, values: { file: "a" } });
+      const { values } = JSON.parse(String(init.body));
+      writes.push(values);
+      if (writes.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      return jsonResponse({ revision: 1, values });
+    });
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Notes"]')!;
+    await vi.waitFor(() => expect(form()?.querySelector("input")?.value).toBe("a"));
+    const field = form().querySelector("input")!;
+    const change = (value: string) => {
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    const save = form().querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    change("b");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }]));
+    change("a");
+    finish();
+    await vi.waitFor(() => expect(save.disabled).toBe(false));
+    expect(field.value).toBe("a");
+    save.click();
+    await vi.waitFor(() => expect(writes).toEqual([{ file: "b" }, { file: "a" }]));
   });
 
   it("keeps settings edits in progress when the plugin's enablement changes", async () => {
@@ -718,29 +765,26 @@ describe("PluginsPanel", () => {
     let values = { writer: "local/off", note: "keep" };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
-      if (input === "/api/settings/choices") {
-        return jsonResponse({ catalogues: [{
-          catalogue: "completion_model",
-          choices: [
-            { value: "local/other", description: "upstream on local", group: "local" },
-            { value: "local/writer", description: "upstream on local", group: "local" },
-          ],
-        }] });
-      }
       expect(input).toBe("/api/plugins/writer/settings/writing");
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body));
         saves.push(body);
-        values = body.values;
+        values = { ...values, ...body.values };
       }
       return jsonResponse({ revision: 1, values });
     });
-    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const offer = (keys: string[]): SettingsChoicesResponse => ({
+      catalogues: [{ catalogue: "completion_model", choices: keys.map(value => ({ value })) }],
+    });
+    const offeredModels = writable(offer(["local/other", "local/writer"]));
+    const choices = fromStore(offeredModels);
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null, get choices() { return choices.current; } } });
     const form = () => document.querySelector<HTMLFormElement>('form[aria-label="Writing"]')!;
     const field = () => form()?.querySelector<HTMLInputElement>('[role="combobox"]');
     const save = async (key: string) => {
+      const baseline = { revision: 1, values };
       form().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, values: { writer: key, note: "keep" } }));
+      await vi.waitFor(() => expect(saves.at(-1)).toEqual({ revision: 1, baseline, values: { writer: key } }));
       await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision"));
     };
     await vi.waitFor(() => expect(field()).toBeInstanceOf(HTMLInputElement));
@@ -757,6 +801,12 @@ describe("PluginsPanel", () => {
     await tick();
     const offered = () => [...form().querySelectorAll('[role="option"]')];
     expect(offered().map((option) => option.querySelector("strong")?.textContent)).toEqual(["local/other", "local/writer"]);
+
+    field()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    offeredModels.set(offer(["local/writer", "local/new"]));
+    await tick();
+    expect(offered().map(option => option.querySelector("strong")?.textContent)).toEqual(["local/writer", "local/new"]);
+    expect(field()!.getAttribute("aria-activedescendant")).toBe(offered()[0].id);
 
     // A name the installation does not offer is not taken.
     field()!.value = "local/unheard-of";
@@ -793,20 +843,18 @@ describe("PluginsPanel", () => {
         fields: { helper: { label: "Helper tool", default: "", selector: "tool" } },
       }] },
     });
-    let answering = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       if (input === "/api/plugins") return jsonResponse({ plugins: [writer] });
-      if (input === "/api/settings/choices") {
-        if (!answering) {
-          return new Response(JSON.stringify({ code: "internal", message: "The gateway is restarting." }), {
-            status: 500, headers: { "Content-Type": "application/json" },
-          });
-        }
-        return jsonResponse({ catalogues: [{ catalogue: "tool", choices: [{ value: "web_search", description: "Searches the web." }] }] });
-      }
       return jsonResponse({ revision: 1, values: { helper: "web_search" } });
     });
-    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    const result = writable<SettingsChoicesResponse | null>(null);
+    const choices = fromStore(result);
+    component = mount(PluginsPanel, { target: document.body, props: {
+      topicId: null,
+      get choices() { return choices.current; },
+      get choicesProblem() { return choices.current ? null : "The gateway is restarting."; },
+      readChoices: () => result.set({ catalogues: [{ catalogue: "tool", choices: [{ value: "web_search", description: "Searches the web." }] }] }),
+    } });
     const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
     await vi.waitFor(() => expect(notice()).toBeDefined());
     expect(notice()!.textContent).toContain("The gateway is restarting.");
@@ -815,7 +863,6 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(form()?.querySelector<HTMLInputElement>('[role="combobox"]')?.value).toBe("web_search"));
     expect(form().textContent).not.toContain("no longer offered");
 
-    answering = true;
     notice()!.querySelector("button")!.click();
     await vi.waitFor(() => expect(notice()).toBeUndefined());
     await vi.waitFor(() => expect(form().textContent).toContain("Searches the web."));
@@ -888,7 +935,7 @@ describe("PluginsPanel", () => {
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
-      expect.objectContaining({ method: "PUT", body: '{"revision":1,"values":null}' }));
+      expect.objectContaining({ method: "PUT", body: '{"revision":1,"baseline":{"revision":1,"values":{"mode":"thorough"},"overridden":true},"values":null}' }));
 
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
@@ -910,7 +957,7 @@ describe("PluginsPanel", () => {
       if (init?.method === "PUT") {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
-        else override = values;
+        else override = { ...override, ...values };
       }
       return key === null
         ? jsonResponse({ revision: 1, values: defaults })
@@ -934,13 +981,16 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(input("slow+route", "Width")?.value).toBe("narrow"));
     expect(input("slow+route", "Mode")!.value).toBe("thorough");
     type("slow+route", "Mode", "careful");
+    type("slow+route", "Width", "temporary");
+    type("slow+route", "Width", "narrow");
     type("Default", "Width", "wide");
     submit("Default");
     await vi.waitFor(() => expect(input("slow+route", "Width")!.value).toBe("wide"));
     expect(input("slow+route", "Mode")!.value).toBe("careful");
 
     submit("slow+route");
-    await vi.waitFor(() => expect(override).toEqual({ mode: "careful", width: "wide" }));
+    await vi.waitFor(() => expect(override).toEqual({ mode: "careful" }));
+    expect(input("slow+route", "Width")!.value).toBe("wide");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
       expect.objectContaining({ method: "PUT" }));
   });
@@ -967,7 +1017,7 @@ describe("PluginsPanel", () => {
         const { values } = JSON.parse(String(init.body));
         if (key === null) Object.assign(defaults, values);
         else if (saveRefusal) return refused(saveRefusal, 422);
-        else override = values;
+        else override = { ...override, ...values };
         return key === null ? jsonResponse({ revision: 1, values: defaults }) : resolved();
       }
       if (key === null) return jsonResponse({ revision: 1, values: defaults });
@@ -1041,7 +1091,8 @@ describe("PluginsPanel", () => {
     submit("slow+route");
     await vi.waitFor(() => expect(form().textContent).toContain("Saved for revision 1"));
     expect(alerts()).toEqual([]);
-    expect(override).toEqual({ mode: "brief", width: "wider" });
+    expect(override).toEqual({ mode: "brief" });
+    expect(input("slow+route", "Width")!.value).toBe("widest");
   });
 
 });

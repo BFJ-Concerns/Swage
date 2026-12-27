@@ -20,6 +20,7 @@
     choices: readonly SettingsChoice[];
     /** What the field shows while nothing is being typed. */
     text?: string;
+    selectedValue?: string;
     /** Whether text that names no choice can be taken as it stands. */
     allowOther?: boolean;
     /** What taking such text is called in the list, such as “Use” or “Add”. */
@@ -37,7 +38,7 @@
   }
 
   let {
-    id, label, choices, text = "", allowOther = false, otherVerb = "Use", takeOnLeave = false,
+    id, label, choices, text = "", selectedValue, allowOther = false, otherVerb = "Use", takeOnLeave = false,
     placeholder, disabled = false, invalid = false, describedBy, mono = false, onpick, onclear,
   }: Props = $props();
 
@@ -45,8 +46,9 @@
   // the field shows `text`.
   let typed = $state<string | null>(null);
   let open = $state(false);
-  let marked = $state(0);
-
+  // Track a keyboard selection by value so a refresh cannot move it to
+  // another item. Null means the extra option for taking what was typed.
+  let cursor = $state<string | null>();
   const listId = $derived(`${id}-choices`);
   const matches = $derived(typed === null ? [...choices] : matchingChoices(choices, typed));
   // What was typed, where it can be taken as it stands and names no choice.
@@ -73,8 +75,15 @@
   // The choices in the order the list shows them, which the arrow keys follow.
   const shown = $derived(groups.flatMap(({ members }) => members.map(({ choice }) => choice)));
   const count = $derived(shown.length + (other === null ? 0 : 1));
+  const marked = $derived.by(() => {
+    if (cursor === null && other !== null) return shown.length;
+    if (cursor != null) return Math.max(0, shown.findIndex(choice => choice.value === cursor));
+    if (typed !== null) return 0;
+    return Math.max(0, shown.findIndex(choice =>
+      selectedValue === undefined ? choiceLabel(choice) === text : choice.value === selectedValue));
+  });
   const optionId = (index: number) => `${id}-choice-${index}`;
-  const markedId = $derived(open && count > 0 ? optionId(Math.min(marked, count - 1)) : undefined);
+  const markedId = $derived(open && count > 0 ? optionId(marked) : undefined);
 
   $effect(() => {
     const target = markedId;
@@ -86,7 +95,7 @@
   function unfold(): void {
     if (open) return;
     open = true;
-    marked = typed === null ? Math.max(0, shown.findIndex((choice) => choiceLabel(choice) === text)) : 0;
+    cursor = undefined;
   }
 
   let field = $state<HTMLInputElement>();
@@ -96,7 +105,7 @@
   function settled(): void {
     typed = null;
     open = false;
-    marked = 0;
+    cursor = undefined;
     if (!field) return;
     // Text typed and settled within one update leaves nothing for the next
     // drawing to change, so the field is put back by hand.
@@ -110,8 +119,7 @@
   }
 
   function takeMarked(): void {
-    const index = Math.min(marked, count - 1);
-    if (index < shown.length) take(shown[index].value);
+    if (marked < shown.length) take(shown[marked].value);
     else if (other !== null) take(other);
   }
 
@@ -135,7 +143,8 @@
       if (!open) {
         unfold();
       } else if (count > 0) {
-        marked = (Math.min(marked, count - 1) + (event.key === "ArrowDown" ? 1 : count - 1)) % count;
+        const index = (marked + (event.key === "ArrowDown" ? 1 : count - 1)) % count;
+        cursor = shown[index]?.value ?? null;
       }
     } else if (event.key === "Enter") {
       // Enter in a field of a form would otherwise submit the form.
@@ -174,7 +183,7 @@
     {placeholder}
     {disabled}
     value={typed ?? text}
-    oninput={(event) => { typed = event.currentTarget.value; open = true; marked = 0; }}
+    oninput={(event) => { typed = event.currentTarget.value; open = true; cursor = undefined; }}
     onclick={unfold}
     onchange={() => { if (takeOnLeave) takeTyped(); }}
     onblur={() => { open = false; if (!takeOnLeave && typed?.trim() === "") typed = null; }}

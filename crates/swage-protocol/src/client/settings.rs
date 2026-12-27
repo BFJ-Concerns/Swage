@@ -1378,6 +1378,14 @@ pub struct SaveSettingsRequest {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
+    /// The runtime sections as the caller read them before editing. With a
+    /// section here, the same section of the save changes only the settings
+    /// it holds otherwise than this, and every other setting of the section
+    /// stays as the gateway holds it. A section the save names and this
+    /// does not is taken whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub runtime_baseline: Option<RuntimeSettingsUpdate>,
     #[serde(flatten)]
     pub runtime: RuntimeSettingsUpdate,
 }
@@ -1410,6 +1418,14 @@ pub struct SettingsChangeRequest {
     /// The settings to change, as a merge patch over the saved document.
     #[ts(type = "Record<string, unknown>")]
     pub change: serde_json::Map<String, serde_json::Value>,
+    /// What the caller read of the settings the change was made for, in
+    /// the shape of the document and naming only those settings. With it,
+    /// the change is made only while the document still holds each as read:
+    /// where one has been changed since, nothing is changed and the refusal
+    /// names it. A setting read as `null` is one the document did not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, unknown> | null")]
+    pub expecting: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Optional search text for a saved or draft provider's model listing.
