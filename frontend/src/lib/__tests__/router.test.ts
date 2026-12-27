@@ -1121,6 +1121,109 @@ describe("init with conversation store", () => {
     expect(router.currentRoute).toMatchObject({ settingsTab: "security", notFound: true, deleted: true });
   });
 
+  it("stops naming a session in the library's address once it is deleted, and stays at the library", async () => {
+    window.history.replaceState(null, "", "/library?session=open-id");
+    const clearActiveConversation = vi.fn();
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "open-id",
+        checkConversationExists: vi.fn().mockResolvedValue(undefined),
+        clearActiveConversation,
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+    await router.init();
+
+    router.conversationDeleted("open-id");
+
+    expect(clearActiveConversation).toHaveBeenCalledOnce();
+    expect(window.location.pathname + window.location.search).toBe("/library");
+    expect(router.currentRoute).toMatchObject({ library: true, librarySessionId: null, notFound: true, deleted: true });
+  });
+
+  it("stops naming a deleted session in the library's address where none was open, and does not say one was", async () => {
+    // A page reloaded at the library: only the address knows the session.
+    window.history.replaceState(null, "", "/library?session=named-id");
+    const clearActiveConversation = vi.fn();
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: null,
+        checkConversationExists: vi.fn().mockResolvedValue(undefined),
+        clearActiveConversation,
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+    await router.init();
+    expect(router.currentRoute.librarySessionId).toBe("named-id");
+
+    router.conversationDeleted("named-id");
+
+    expect(clearActiveConversation).not.toHaveBeenCalled();
+    expect(window.location.pathname + window.location.search).toBe("/library");
+    expect(router.currentRoute).toMatchObject({ library: true, librarySessionId: null, notFound: true, deleted: false });
+  });
+
+  it("opens the library without the session its address names where that session is gone", async () => {
+    window.history.replaceState(null, "", "/library?session=gone-id");
+    const checkConversationExists = vi.fn().mockRejectedValue(new ApiError(404, "not_found", "conversation gone-id not found"));
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: null,
+        checkConversationExists,
+        clearActiveConversation: vi.fn(),
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+
+    await router.init();
+
+    expect(checkConversationExists).toHaveBeenCalledExactlyOnceWith("gone-id");
+    expect(window.location.pathname + window.location.search).toBe("/library");
+    expect(router.currentRoute).toMatchObject({ library: true, librarySessionId: null, notFound: true, deleted: false });
+  });
+
+  it("keeps the session the library's address names where it is there, or could not be asked after", async () => {
+    for (const check of [
+      vi.fn().mockResolvedValue(undefined),
+      vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
+    ]) {
+      window.history.replaceState(null, "", "/library?session=named-id");
+      const router = createRouter({
+        conversationStore: {
+          activeConversationId: null,
+          checkConversationExists: check,
+          clearActiveConversation: vi.fn(),
+          selectConversation: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+
+      await router.init();
+
+      expect(check).toHaveBeenCalledExactlyOnceWith("named-id");
+      expect(window.location.pathname + window.location.search).toBe("/library?session=named-id");
+      expect(router.currentRoute).toMatchObject({ library: true, librarySessionId: "named-id", notFound: false });
+    }
+  });
+
+  it("leaves a library address that names another session to the page, where one is open", async () => {
+    // The page acts on the open session and puts the address right itself.
+    window.history.replaceState(null, "", "/library?session=named-id");
+    const checkConversationExists = vi.fn().mockResolvedValue(undefined);
+    const router = createRouter({
+      conversationStore: {
+        activeConversationId: "open-id",
+        checkConversationExists,
+        clearActiveConversation: vi.fn(),
+        selectConversation: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+
+    await router.init();
+
+    expect(checkConversationExists).not.toHaveBeenCalled();
+    expect(router.currentRoute).toMatchObject({ library: true, librarySessionId: "named-id", notFound: false });
+  });
+
   it("leaves the view alone when the deleted conversation is neither open nor addressed", async () => {
     window.history.replaceState(null, "", "/conversations/open-id");
     const clearActiveConversation = vi.fn();

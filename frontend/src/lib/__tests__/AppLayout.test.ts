@@ -158,7 +158,7 @@ function mockSurfacesStore(): SurfacesStore {
     loadSurfaces: async () => {},
     openSurface: async () => {},
     closeSurface: () => {},
-    createSurface: async () => null,
+    createSurface: async () => surface,
     refreshLibrary: async () => {},
     writeModule: async () => ({ outcome: "written", module: surface.modules[0]! }),
     deleteModule: async () => {},
@@ -660,6 +660,24 @@ describe("AppLayout shell navigation", () => {
     expect(document.body.textContent).not.toContain("Open a session to add one of these to it.");
     flushSync(() => buttonNamed("Close library").click());
     expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
+  });
+
+  it("goes from the library to the session its address names by Sessions in the rail, as Back to session does", () => {
+    const onNavigate = vi.fn();
+    const onStartSession = vi.fn();
+    // A reload at the library opens no session: only the address knows it.
+    component = mountLayout({
+      onNavigate,
+      onStartSession,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+    });
+
+    flushSync(() => placeButton("Sessions").click());
+
+    // Not the front door, where the next message would start another session.
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
+    expect(onStartSession).not.toHaveBeenCalled();
   });
 
   it("acts from the library on the session that is open, and puts an address that names another right", () => {

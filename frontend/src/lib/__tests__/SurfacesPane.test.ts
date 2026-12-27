@@ -118,7 +118,7 @@ describe("SurfacesPane module controls", () => {
   it("keeps a refused title and library choice ready to retry", async () => {
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [{ id: "saved", name: "Planning" }] });
-    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    const pending = Promise.withResolvers<SurfaceResponse>();
     store.createSurface.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(surface([]));
     component = mount(SurfacesPane, { target: document.body, props: { store, sessionId: SESSION_ID } });
     flushSync();
@@ -518,7 +518,7 @@ describe("what the surfaces pane says of a list or a library it could not read",
 
   it("opens nothing when a creation finishes after the person has left the pane", async () => {
     const { store, onOpenSurface } = show("read");
-    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    const pending = Promise.withResolvers<SurfaceResponse>();
     store.createSurface.mockReturnValueOnce(pending.promise);
     const title = form()!.querySelector<HTMLInputElement>("label input")!;
     title.value = "Boreal plan";
@@ -877,7 +877,7 @@ describe("what a person is writing in the surfaces pane stays, on what they wrot
     const store = fakeStore(surface([]));
     Object.assign(store, { surfaces: [] });
     store.setActive(null);
-    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    const pending = Promise.withResolvers<SurfaceResponse>();
     store.createSurface.mockReturnValueOnce(pending.promise);
     show(store);
     type(newSurfaceForm()!.querySelector("input")!, "Boreal plan");
@@ -1255,7 +1255,7 @@ describe("what the library page says of a catalogue it could not read", () => {
   it("opens nothing when an entry finishes being added after the person has left the library", async () => {
     const store = fakeStore(surface([]));
     Object.assign(store, { library: [{ id: "saved", name: "Plan", description: "A plan", tags: [], created_at: "2026-10-01T10:00:00Z", updated_at: "2026-10-01T10:00:00Z", origin_topic_deleted: false }] });
-    const pending = Promise.withResolvers<SurfaceResponse | null>();
+    const pending = Promise.withResolvers<SurfaceResponse>();
     store.createSurface.mockReturnValueOnce(pending.promise);
     const onSurfaceAdded = vi.fn();
     component = mount(SurfaceLibrary, { target: document.body, props: { store, sessionId: SESSION_ID, onSurfaceAdded } });

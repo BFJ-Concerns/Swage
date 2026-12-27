@@ -13,6 +13,12 @@
   the store's drafts by its entry, so changing a second entry leaves the
   first's as it was typed, and so does a look at the session and back. It
   goes when the person saves it or drops it.
+
+  Adding an entry to the session is kept there too, by session and entry:
+  each entry is busy on its own while its surface is being made, and stays
+  so for someone who leaves the page and comes back, since asking again
+  would make a second copy. What came of it is said beside the entry
+  wherever the person was not here to be shown the new surface.
 -->
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
@@ -23,9 +29,11 @@
   import Icon from "./Icon.svelte";
   import TagsField from "./TagsField.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
+  import { NOT_ADDED } from "../stores/surface-drafts";
   import type { EntryEdit } from "../stores/surface-drafts";
   import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
   import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
+  import type { SurfaceResponse } from "../protocol/SurfaceResponse";
   import type { Topic } from "../types";
 
   interface Props {
@@ -36,11 +44,15 @@
     topics?: Topic[];
     generalName?: string;
     onClose?: () => void;
-    // The entry was added as a surface of the session: show it.
+    // An entry was added as a surface of the session, and the person is
+    // here to see it: show it.
     onSurfaceAdded?: (surfaceId: string) => void;
+    // The gateway has no such session to add to: it was deleted, and this
+    // page had not heard.
+    onSessionGone?: (sessionId: string) => void;
   }
 
-  let { store, sessionId, topics = [], generalName = "General", onClose, onSurfaceAdded }: Props = $props();
+  let { store, sessionId, topics = [], generalName = "General", onClose, onSurfaceAdded, onSessionGone }: Props = $props();
 
   // Why something was refused, in the gateway's words. A request that got
   // no answer fails in the browser's ("Failed to fetch"), which say nothing
@@ -55,10 +67,11 @@
   }
 
   let filter = $state("");
-  let busyEntryId = $state<string | null>(null);
+  // The entries being removed, each until its own removal answers.
+  let removing = $state<readonly string[]>([]);
   let pendingRemove = $state<string | null>(null);
-  // Why adding or removing an entry was refused. A change to an entry that
-  // was refused says so in its own form.
+  // Why removing an entry was refused. A change to an entry that was
+  // refused says so in its own form, and an addition beside its entry.
   let error = $state<string | null>(null);
 
   // The change being made to each entry, read from the store each time: a
@@ -97,19 +110,49 @@
   });
 
   async function addToSession(entryId: string, name: string): Promise<void> {
-    if (!sessionId) return;
-    busyEntryId = entryId;
-    error = null;
+    // The session as the person asked: another may be the library's by the
+    // time the surface is made.
+    const asked = sessionId;
+    if (!asked || store.drafts.addition(asked, entryId).adding) return;
+    store.drafts.writeAddition(asked, entryId, { adding: true, added: null, error: null });
+    let surface: SurfaceResponse;
     try {
-      const surface = await store.createSurface(sessionId, name, entryId);
-      if (!surface || left || surface.session_id !== sessionId) return;
-      void store.openSurface(surface);
-      onSurfaceAdded?.(surface.id);
+      surface = await store.createSurface(asked, name, entryId);
     } catch (err) {
-      error = said(err, "Could not add this surface to the session.");
-    } finally {
-      busyEntryId = null;
+      if (err instanceof ApiError && err.status === 404) {
+        // The session is gone, which is the page's to say, and nothing
+        // more is to be added to it from here.
+        store.drafts.writeAddition(asked, entryId, null);
+        onSessionGone?.(asked);
+        return;
+      }
+      store.drafts.writeAddition(asked, entryId, {
+        adding: false,
+        added: null,
+        error: said(err, "Could not add this surface to the session."),
+      });
+      return;
     }
+    if (left || sessionId !== asked) {
+      // The surface is made, and the person is no longer where they asked
+      // for it. They are not taken back: it is said beside the entry, for
+      // when they come to the library of that session again.
+      store.drafts.writeAddition(asked, entryId, {
+        adding: false,
+        added: { surfaceId: surface.id, title: surface.title },
+        error: null,
+      });
+      return;
+    }
+    store.drafts.writeAddition(asked, entryId, null);
+    void store.openSurface(surface);
+    onSurfaceAdded?.(surface.id);
+  }
+
+  /** Go to a surface that was added while the person was away from here. */
+  function openAdded(session: string, entryId: string, surfaceId: string): void {
+    store.drafts.writeAddition(session, entryId, null);
+    onSurfaceAdded?.(surfaceId);
   }
 
   // The tags an entry is left with by a change to them: those it has, less
@@ -241,7 +284,7 @@
   }
 
   async function remove(entryId: string): Promise<void> {
-    busyEntryId = entryId;
+    removing = [...removing, entryId];
     error = null;
     try {
       await deleteLibraryEntry(entryId);
@@ -251,8 +294,9 @@
     } catch (err) {
       error = said(err, "Could not remove this surface from the library.");
     } finally {
-      busyEntryId = null;
-      pendingRemove = null;
+      removing = removing.filter((other) => other !== entryId);
+      // The question that was answered is put away, and no other entry's.
+      if (pendingRemove === entryId) pendingRemove = null;
     }
   }
 </script>
@@ -333,6 +377,7 @@
     <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
         {@const edit = edits[entry.id]}
+        {@const addition = sessionId ? store.drafts.addition(sessionId, entry.id) : NOT_ADDED}
         <li class="entry">
           <div class="entry-text">
             <strong class="entry-name">{entry.name}</strong>
@@ -348,17 +393,17 @@
           <div class="entry-actions">
             {#if pendingRemove === entry.id}
               <span class="confirm">Remove it from the library? Copies in sessions are kept.</span>
-              <button type="button" class="btn small danger" disabled={busyEntryId === entry.id} onclick={() => void remove(entry.id)}>Remove</button>
+              <button type="button" class="btn small danger" disabled={removing.includes(entry.id)} onclick={() => void remove(entry.id)}>Remove</button>
               <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Cancel</button>
             {:else}
               {#if sessionId}
                 <button
                   type="button"
                   class="btn small"
-                  disabled={busyEntryId === entry.id}
+                  disabled={addition.adding}
                   onclick={() => void addToSession(entry.id, entry.name)}
                 >
-                  <Icon name="plus" /><span>Add to session</span>
+                  <Icon name="plus" /><span>{addition.adding ? "Adding…" : "Add to session"}</span>
                 </button>
               {/if}
               {#if !edit}
@@ -367,6 +412,19 @@
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
+          {#if sessionId && addition.error}
+            <p class="notice error addition" role="alert">
+              <span>{addition.error}</span>
+              <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entry.id, null)}>Dismiss</button>
+            </p>
+          {:else if sessionId && addition.added}
+            {@const added = addition.added}
+            <p class="notice success addition" role="status">
+              <span>Added to the session as “{added.title}”.</span>
+              <button type="button" class="text-btn" onclick={() => openAdded(sessionId, entry.id, added.surfaceId)}>Open it</button>
+              <button type="button" class="text-btn" onclick={() => store.drafts.writeAddition(sessionId, entry.id, null)}>Dismiss</button>
+            </p>
+          {/if}
           {#if edit}
             <form
               class="entry-edit"
@@ -460,6 +518,12 @@
     gap: var(--space-1);
     color: var(--ink-soft);
     font-size: var(--font-label-md);
+  }
+
+  /* What came of adding the entry takes a row of its own under it. */
+  .addition {
+    flex: none;
+    width: 100%;
   }
 
   .edit-actions {

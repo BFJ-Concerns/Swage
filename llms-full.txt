@@ -4074,6 +4074,13 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+An addition is kept in the drafts by session and entry
+(`drafts.addition`), so an entry stays busy through a visit elsewhere, and
+one that settles after the person has left the page is said beside its
+entry in place of a navigation. `createSurface` on the store always gives
+back the surface it made, and turns the list on show to that session's if
+another's was. A `404` from the create route means the session is gone,
+and goes to `onSessionGone`.
 **Edit** on an entry changes its name, description and tags through the
 `PUT` route, sending only the fields the person altered. The route takes
 the tags as one whole list, so the form keeps the person's change as the
@@ -4148,6 +4155,11 @@ and returns to it from the address when the page holds no open
 conversation, as after a reload. With a conversation open the library acts
 on that one, and an address that names another session or none is replaced
 in place with one that names it, so a reload acts on the same session.
+With none open the router asks whether the named session exists
+(`applyLocation`), and where it does not, or is deleted later
+(`conversationDeleted`), the address becomes `/library` with the
+not-found notice. **Sessions** in the rail leaves the library by the same
+path as **Back to session**.
 
 ### Work-surface reconnect
 

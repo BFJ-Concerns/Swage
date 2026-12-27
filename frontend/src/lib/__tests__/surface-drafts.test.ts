@@ -4,7 +4,7 @@
  * save that settles after the person dropped a draft brings nothing back.
  */
 import { describe, it, expect } from "vitest";
-import { createSurfaceDrafts, NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
+import { createSurfaceDrafts, NOTHING_WRITTEN, NOT_ADDED, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
 import type { EntryEdit } from "../stores/surface-drafts";
 
 const FIRST = "surface-1";
@@ -140,6 +140,21 @@ describe("what is said of a surface apart from any draft", () => {
       librarySaved: "Saved to the library as “Plan”.",
     });
     expect(drafts.onSurface(SECOND)).toEqual(NOTHING_WRITTEN);
+  });
+});
+
+describe("a library entry being added to a session", () => {
+  it("is kept by its session and its entry, and forgotten when told", () => {
+    const drafts = createSurfaceDrafts();
+    expect(drafts.addition("session-1", "entry-1")).toEqual(NOT_ADDED);
+    drafts.writeAddition("session-1", "entry-1", { ...NOT_ADDED, adding: true });
+
+    expect(drafts.addition("session-1", "entry-1").adding).toBe(true);
+    expect(drafts.addition("session-1", "entry-2")).toEqual(NOT_ADDED);
+    expect(drafts.addition("session-2", "entry-1")).toEqual(NOT_ADDED);
+
+    drafts.writeAddition("session-1", "entry-1", null);
+    expect(drafts.addition("session-1", "entry-1")).toEqual(NOT_ADDED);
   });
 });
 

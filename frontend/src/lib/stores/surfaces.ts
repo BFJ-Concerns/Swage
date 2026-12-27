@@ -58,13 +58,16 @@ export interface SurfacesStore {
   openSurface(surface: string | SurfaceResponse): Promise<void>;
   closeSurface(): void;
   // Create a surface for the session: blank, or seeded from a library entry.
-  // Lists it without opening it. Only the requesting view knows whether
-  // it is still there to open the result. Returns null after a session switch.
+  // The session's list becomes the one on show, if another's was, and the
+  // new surface is listed there without being opened: only the requesting
+  // view knows whether it is still there to open the result. The surface is
+  // given back whatever has come on show meanwhile, since it was made, and
+  // a view told nothing would have the person make a second.
   createSurface(
     sessionId: string,
     title: string,
     libraryEntryId?: string,
-  ): Promise<SurfaceResponse | null>;
+  ): Promise<SurfaceResponse>;
   // Reread the shared catalogue — the library page's own load, and the
   // answer to a library_updated signal. It resolves when the read has
   // answered or failed and never rejects: `libraryRead` says which.
@@ -266,10 +269,12 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
       sessionId: string,
       title: string,
       libraryEntryId?: string,
-    ): Promise<SurfaceResponse | null> {
-      // A session that has not listed its surfaces yet (the library page
-      // reached straight from a conversation) needs a list for the new row.
-      if (currentSessionId === null) turnTo(sessionId);
+    ): Promise<SurfaceResponse> {
+      // The list on show is the session's the surface is made for. It may
+      // be none yet (the library page of a reloaded tab) or another's (the
+      // library reached again through the browser's history, with no
+      // session open): the new row needs its own session's list.
+      turnTo(sessionId);
       const surface = await surfacesApi.createSurface(sessionId, title, libraryEntryId);
       // Once creation succeeds a retry would make a second copy, so the
       // confirmed row goes into the list at once, whatever comes of reading
@@ -279,8 +284,10 @@ export function createSurfacesStore(options?: SurfacesStoreOptions): SurfacesSto
         const { id, title, updated_at } = surface;
         return rows.some((row) => row.id === id) ? rows : [...rows, { id, title, updated_at }];
       };
+      // Another session may be on show by now. The row is then not its
+      // list's to hold, and the surface is in its own session's list when
+      // that is read.
       await refreshList(sessionId, withCreated);
-      if (sessionId !== currentSessionId) return null;
       return surface;
     },
 

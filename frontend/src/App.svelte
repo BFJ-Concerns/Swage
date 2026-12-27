@@ -64,7 +64,7 @@
   import { deletionOutcome, type DeletionAnswer } from "./lib/deletion-words";
   import { watchSessionList } from "./lib/gateway-signal-updates";
   import { followGatewayDisplayPreferences } from "./lib/gateway-display-preferences";
-  import { conversationPath, conversationThreadPath, createRouter, shownThreadPath } from "./lib/router";
+  import { conversationPath, conversationThreadPath, createRouter, libraryPath, shownThreadPath } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
   import {
@@ -697,7 +697,9 @@
     // One out of view may belong to the topic being deleted here, and its
     // words go with it. What is kept is looked for again once that is done.
     if (open?.id !== id && deletingTopics.size > 0) return;
-    const inViewHere = open?.id === id || currentRoute.conversationId === id;
+    // The library's address names the session it adds to, open here or not.
+    const inViewHere = open?.id === id || currentRoute.conversationId === id ||
+      (currentRoute.library && currentRoute.librarySessionId === id);
     let rescuedCount = 0;
     let picturesLost = false;
     keepTogether(() => {
@@ -822,6 +824,11 @@
     // What was being written in a session the person deleted goes with it.
     discardDraft(id);
     tellDeletionOutcome("session", answer);
+    // A library opened from it has no session to add to now, and no way back.
+    if (currentRoute.library && currentRoute.librarySessionId === id) {
+      await router.navigate(libraryPath(), { replace: true });
+      return;
+    }
     if (currentRoute.conversationId !== id) return;
 
     connectionStore.deselect?.();
@@ -1265,6 +1272,7 @@
     onRetry={handleRetry}
     {surfacesOpen}
     onSetSurfacesOpen={setSurfacesOpen}
+    onSessionGone={sessionDeleted}
     {surfacesStore}
     {desktopRuntime}
     {displayPreferences}

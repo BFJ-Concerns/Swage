@@ -64,7 +64,12 @@ export function fakeStore(initial: SurfaceResponse) {
     loadSurfaces: vi.fn(async () => {}),
     openSurface: vi.fn(async () => {}),
     closeSurface: vi.fn(),
-    createSurface: vi.fn(async (): Promise<SurfaceResponse | null> => null),
+    createSurface: vi.fn(async (_sessionId: string, title: string): Promise<SurfaceResponse> => ({
+      ...initial,
+      id: "made",
+      title,
+      modules: [],
+    })),
     refreshLibrary: vi.fn(async () => {}),
     saveToLibrary: vi.fn(async () => {}),
     // A write lands unless a test says otherwise, as the next revision of

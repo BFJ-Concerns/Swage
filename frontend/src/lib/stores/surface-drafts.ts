@@ -2,7 +2,7 @@
 // beside a conversation: a new surface's title, a surface's new name, the
 // form that saves it to the library, a module being rewritten, a note being
 // left or reworded. On the library's page: the change being made to an
-// entry.
+// entry, and an entry being added to a session.
 //
 // Each is kept by what it was written for: the new-surface form by its
 // session, a library entry's change by the entry, everything else by its
@@ -112,6 +112,17 @@ export interface EntryEdit extends Saved {
   newTag: string;
 }
 
+/** A library entry being added to a session as a surface, and what came of it. */
+export interface Addition {
+  /** The request is out. Asking again would make a second copy. */
+  adding: boolean;
+  // The surface it made, where the person was not there to be shown it:
+  // said beside the entry until they open it or dismiss the line.
+  added: { surfaceId: string; title: string } | null;
+  /** Why it was refused, to be said beside the entry. */
+  error: string | null;
+}
+
 // Gives a save's answer to the draft the save was sent from. `settle` is
 // handed that draft as it now stands, with whatever was typed since, and
 // says how it is left: the fields to change, or null where nothing is left
@@ -161,6 +172,10 @@ export interface SurfaceDrafts {
   newSurface(sessionId: string): NewSurfaceForm;
   writeNewSurface(sessionId: string, change: Partial<NewSurfaceForm>): void;
   readonly entries: EntryEdits;
+  /** How adding a library entry to a session stands: not asked for, where it was not. */
+  addition(sessionId: string, entryId: string): Addition;
+  /** Record how one stands, or with null forget it. */
+  writeAddition(sessionId: string, entryId: string, next: Addition | null): void;
 }
 
 /** A surface nobody is writing on. */
@@ -183,6 +198,9 @@ export const NO_NEW_SURFACE: NewSurfaceForm = {
   error: null,
 };
 
+/** A library entry nobody has asked to add to the session. */
+export const NOT_ADDED: Addition = { adding: false, added: null, error: null };
+
 /** Something a person has just begun to write, or begun from what is saved. */
 export function writing(text = ""): Writing {
   return { text, saving: false, error: null };
@@ -200,6 +218,8 @@ export function createSurfaceDrafts(): SurfaceDrafts {
   const forms = fromStore(formsStore);
   const entriesStore = writable<Readonly<Record<string, EntryEdit>>>({});
   const entries = fromStore(entriesStore);
+  const additionsStore = writable<Readonly<Record<string, Addition>>>({});
+  const additions = fromStore(additionsStore);
 
   // A surface's writing as it stands, read without a view coming to depend
   // on it: the drafts' own workings ask, and no view is to run again for it.
@@ -279,6 +299,8 @@ export function createSurfaceDrafts(): SurfaceDrafts {
     },
   );
 
+  const additionOf = (sessionId: string, entryId: string): string => `${sessionId}\n${entryId}`;
+
   return {
     onSurface(surfaceId): SurfaceWriting {
       return surfaces.current[surfaceId] ?? NOTHING_WRITTEN;
@@ -312,6 +334,14 @@ export function createSurfaceDrafts(): SurfaceDrafts {
         return entries.current;
       },
       ...entryEdits,
+    },
+    addition(sessionId, entryId): Addition {
+      return additions.current[additionOf(sessionId, entryId)] ?? NOT_ADDED;
+    },
+    writeAddition(sessionId, entryId, next): void {
+      const all = get(additionsStore);
+      const key = additionOf(sessionId, entryId);
+      additionsStore.set(next === null ? without(all, key) : { ...all, [key]: next });
     },
   };
 }

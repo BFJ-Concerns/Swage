@@ -2076,9 +2076,15 @@ entry is deleted from the library.
 The web UI shows the catalogue on the **Library** page, reachable from the
 surfaces pane of any session and at `/library`. Opened from a session, its
 address names that session (`/library?session={id}`), so **Back to
-session** returns there after a reload as well.
+session** returns there after a reload as well, and so does **Sessions** in
+the rail. If that session has been deleted, the page says so and offers no
+session to add to.
 From a session the page adds an entry as one of that session's surfaces and
-opens it. The front-door library can also remove entries. Open a session
+opens it. Each entry is busy on its own while its surface is made. If you
+leave the page before one is made you are not taken back to it: the
+surface is in the session's list, and the Library says beside the entry
+that it was added, or why it could not be, when you next open it for that
+session. The front-door library can also remove entries. Open a session
 to add an entry as a surface. **Edit** on an entry changes its name, its
 description and its tags: each tag it has is shown with a control that
 takes it off, and a field adds one more at a time, kept as you typed it. A

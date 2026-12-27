@@ -75,6 +75,12 @@
   // when asked for, and whenever the session has no surface: making the
   // first is then the only thing to do here.
   const form = $derived(store.drafts.newSurface(session));
+  // The library entry the new surface is to start from is not among those
+  // listed. Where the library has been read since, the entry has left it,
+  // and nothing can be started from it. Where the library could not be
+  // read, it may well be there still.
+  const entryUnlisted = $derived(form.entryId !== "" && !store.library.some((entry) => entry.id === form.entryId));
+  const entryGone = $derived(entryUnlisted && store.libraryRead === "read");
   // What is being written on the surface on show.
   const written = $derived(store.activeSurface ? store.drafts.onSurface(store.activeSurface.id) : NOTHING_WRITTEN);
 
@@ -248,11 +254,11 @@
     const asked = session;
     const { title: typed, entryId, creating } = store.drafts.newSurface(asked);
     const title = typed.trim();
-    if (!title || creating) return;
+    if (!title || creating || entryGone) return;
     const previousRoute = routedSurfaceId;
     const previousSurface = store.selectedSurfaceId;
     store.drafts.writeNewSurface(asked, { open: true, creating: true, error: null });
-    let created: SurfaceResponse | null;
+    let created: SurfaceResponse;
     try {
       created = await store.createSurface(asked, title, entryId || undefined);
     } catch (error) {
@@ -263,7 +269,7 @@
     // wherever the person is by now: left filled in, it would make a second.
     store.drafts.writeNewSurface(asked, NO_NEW_SURFACE);
     // It is opened only for someone still where they asked for it.
-    if (!created || left || session !== asked) return;
+    if (left || session !== asked) return;
     if (previousRoute !== routedSurfaceId || previousSurface !== store.selectedSurfaceId) return;
     void store.openSurface(created);
     onOpenSurface?.(created.id);
@@ -555,7 +561,10 @@
           bind:value={() => form.title, (title: string) => store.drafts.writeNewSurface(session, { title })}
         />
       </label>
-      {#if store.library.length > 0}
+      <!-- The choice is on show whenever one was made, though the library
+           holds nothing now: what the form will send is never out of sight,
+           and a blank surface is always there to choose in its place. -->
+      {#if store.library.length > 0 || entryUnlisted}
         <label class="stack">
           <span>Start from</span>
           <select
@@ -565,23 +574,33 @@
             bind:value={() => form.entryId, (entryId: string) => store.drafts.writeNewSurface(session, { entryId })}
           >
             <option value="">A blank surface</option>
+            {#if entryUnlisted}
+              <option value={form.entryId}>{entryGone ? "An entry no longer in the library" : "The entry you chose"}</option>
+            {/if}
             {#each store.library as entry (entry.id)}
               <option value={entry.id} title={entry.description}>{entry.name}</option>
             {/each}
           </select>
         </label>
       {/if}
+      {#if entryGone}
+        <p class="notice warning" role="alert">The entry you chose to start from is no longer in the library. Choose another, or a blank surface.</p>
+      {/if}
       {#if store.libraryRead === "failed"}
         <p class="hint" role="alert">
-          {store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library, so this surface will start blank."}
+          {store.library.length
+            ? "Could not refresh the library. Showing the last list."
+            : entryUnlisted
+              ? "Could not load the library. This surface will start from the entry you chose, if it is still there."
+              : "Could not load the library, so this surface will start blank."}
           <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
         </p>
       {/if}
       {#if form.error}<p class="notice error" role="alert">{form.error}</p>{/if}
       <div class="row">
-        <button type="submit" class="btn small primary" disabled={form.creating || !form.title.trim()}>{form.creating ? "Creating…" : "Create"}</button>
+        <button type="submit" class="btn small primary" disabled={form.creating || !form.title.trim() || entryGone}>{form.creating ? "Creating…" : "Create"}</button>
         {#if !noSurfaces}
-          <button type="button" class="btn small quiet" disabled={form.creating} onclick={() => store.drafts.writeNewSurface(session, { open: false, error: null })}>Cancel</button>
+          <button type="button" class="btn small quiet" disabled={form.creating} onclick={() => store.drafts.writeNewSurface(session, NO_NEW_SURFACE)}>Cancel</button>
         {/if}
       </div>
     </form>
