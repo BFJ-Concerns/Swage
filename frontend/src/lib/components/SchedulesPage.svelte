@@ -56,6 +56,7 @@
     scriptWords,
     scriptWrote,
     undeliveredWords,
+    webAddresses,
     whenWords,
     type IntervalUnit,
   } from "../schedule-words";
@@ -270,7 +271,9 @@
   }
 
   function destinationsWords(schedule: Schedule): string {
-    return scheduleDestinations(schedule).map(destinationWords).join(", ") || "Nowhere; it is kept with its runs";
+    const targets = scheduleDestinations(schedule);
+    const addresses = webAddresses(targets);
+    return targets.map((target) => destinationWords(target, addresses)).join(", ") || "Nowhere; it is kept with its runs";
   }
 
   // An agent writes its reply in Markdown. The reply may quote anything, so
@@ -335,7 +338,7 @@
   let keptTargets = $state<DeliveryTarget[]>([]);
   // The chosen destinations, by `targetKey`.
   let chosenTargets = $state<string[]>([]);
-  let webAddress = $state("");
+  let addresses = $state<string[]>([""]);
   const offeredTargets = $derived(
     [...new Map([...keptTargets, ...linkedChats].map((target) => [targetKey(target), target])).entries()],
   );
@@ -455,14 +458,14 @@
 
   function fillDestinations(schedule: Schedule | null): void {
     const targets = schedule ? scheduleDestinations(schedule) : [];
-    const web = targets.find((target) => target.kind === "webhook");
-    webAddress = web?.url ?? "";
-    keptTargets = targets.filter((target) => target !== web);
+    addresses = webAddresses(targets);
+    if (!addresses.length) addresses = [""];
+    keptTargets = targets.filter((target) => target.kind !== "webhook");
     chosenTargets = keptTargets.map(targetKey);
   }
 
   function destinationFields(): string {
-    return JSON.stringify([chosenTargets.toSorted(), webAddress.trim()]);
+    return JSON.stringify([chosenTargets.toSorted(), addresses.map((url) => url.trim())]);
   }
 
   function timingFields(): string {
@@ -580,8 +583,7 @@
 
   function routingFromForm(): DeliveryRoutingRequest | null {
     const targets = offeredTargets.filter(([key]) => chosenTargets.includes(key)).map(([, target]) => target);
-    const address = webAddress.trim();
-    if (address) {
+    for (const address of addresses.map((url) => url.trim()).filter(Boolean)) {
       if (!URL.canParse(address) || !/^https?:$/.test(new URL(address).protocol)) {
         throw new Error("Give the web address in full, starting with https:// or http://, or leave it empty.");
       }
@@ -878,11 +880,13 @@
               No chat is linked to Swage. <a href="/settings/channels" onclick={follow}>Link one</a> to have the output sent to it.
             </p>
           {/if}
-          <label class="under">
-            <span>Web address</span>
-            <input class="input" type="text" inputmode="url" bind:value={webAddress} placeholder="https://example.com/hook" spellcheck="false" />
-            <small>Swage posts the output there. Leave it empty to post nothing.</small>
-          </label>
+          {#each addresses as _, index}
+            <label class="under">
+              <span>Web address {index + 1}</span>
+              <input class="input" type="text" inputmode="url" bind:value={addresses[index]} placeholder="https://example.com/hook" spellcheck="false" />
+            </label>
+          {/each}
+          <small>Swage posts the output to each address. Clear an address to stop sending there.</small>
         </div>
       </div>
 
@@ -912,6 +916,7 @@
         {@const oneOff = passedOneShot(schedule)}
         {@const busy = busyId === schedule.id}
         {@const runs = runsById[schedule.id] ?? []}
+        {@const runAddresses = webAddresses([...scheduleDestinations(schedule), ...runs.flatMap((run) => (run.deliveries ?? []).map(({ target }) => target))])}
         {@const lastScript = schedule.last_script_run}
         {@const trouble = scriptTrouble(schedule)}
         {@const name = scheduleName(schedule)}
@@ -1075,14 +1080,12 @@
                     <div class="run-reply prose-tables">{@html renderReply(reply)}</div>
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
-                    {#if delivery.target.kind !== "local_storage" || delivery.status === "failed"}
-                      <p class="run-check" class:failed={delivery.status === "failed"}>
-                        {deliveryWords(delivery)}
-                        {#if delivery.status === "failed" && delivery.target.kind !== "local_storage" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
-                          Removed from this schedule. Send again will still send here.
-                        {/if}
-                      </p>
-                    {/if}
+                    <p class="run-check" class:failed={delivery.status === "failed"}>
+                      {deliveryWords(delivery, runAddresses)}
+                      {#if delivery.status === "failed" && delivery.target.kind !== "local_storage" && !scheduleDestinations(schedule).some((target) => targetKey(target) === targetKey(delivery.target))}
+                        Removed from this schedule. Send again will still send here.
+                      {/if}
+                    </p>
                   {/each}
                   {#if run.deliveries?.some(({ status }) => status === "failed")}
                     <div>{@render sendAgainControl(schedule, run.id)}</div>

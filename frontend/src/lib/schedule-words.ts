@@ -61,17 +61,23 @@ export function scheduleDestinations(schedule: Schedule): DeliveryTarget[] {
   return [...(home ? [home] : []), ...(explicit ?? [])].filter((target) => target.kind !== "local_storage");
 }
 
-/** What a destination is called. A web address is cut to its host, since the rest can hold a key. */
-export function destinationWords(target: DeliveryTarget): string {
-  if (target.kind === "channel") return `${channelName(target.integration)} · ${target.conversation}`;
-  if (target.kind === "surface") return "a surface in the session it continues";
+/** Number addresses in the order shown in Edit. Paths and queries can contain keys. */
+export function webAddresses(targets: DeliveryTarget[]): string[] {
+  return [...new Set(targets.flatMap((target) => target.kind === "webhook" ? [target.url] : []))];
+}
+
+export function destinationWords(target: DeliveryTarget, addresses: string[] = []): string {
+  if (target.kind === "channel") return `${channelName(target.integration)} · ${target.conversation} via ${target.account}`;
+  if (target.kind === "surface") return `surface ${target.surface_id}`;
   if (target.kind === "local_storage") return "the gateway’s own log";
-  return URL.canParse(target.url) ? new URL(target.url).host : target.url;
+  const host = URL.canParse(target.url) ? new URL(target.url).host : "invalid address";
+  const index = addresses.indexOf(target.url);
+  return index < 0 ? host : `${host} (web address ${index + 1})`;
 }
 
 /** How sending to one destination went, and why where it did not arrive. */
-export function deliveryWords(delivery: RunDelivery): string {
-  const to = destinationWords(delivery.target);
+export function deliveryWords(delivery: RunDelivery, addresses: string[] = []): string {
+  const to = destinationWords(delivery.target, addresses);
   if (delivery.status === "sent") return `Sent to ${to}`;
   if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
   return `Could not be sent to ${to}${problemWords(delivery)}`;
@@ -81,8 +87,9 @@ export function deliveryWords(delivery: RunDelivery): string {
 export function undeliveredWords(schedule: Schedule): string | null {
   const missed = schedule.undelivered?.deliveries ?? [];
   if (missed.length === 0) return null;
+  const addresses = webAddresses(scheduleDestinations(schedule));
   return missed
-    .map((delivery) => `What it last sent did not reach ${destinationWords(delivery.target)}${problemWords(delivery)}`)
+    .map((delivery) => `What it last sent did not reach ${destinationWords(delivery.target, addresses)}${problemWords(delivery)}`)
     .join(" ");
 }
 

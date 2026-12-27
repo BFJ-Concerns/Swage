@@ -159,9 +159,9 @@ const TELEGRAM = { kind: "channel", integration: "telegram", account: "bot", con
 
 describe("destination words", () => {
   it("names a chat, and cuts a web address to its host", () => {
-    expect(destinationWords(TELEGRAM)).toBe("Telegram · 42");
+    expect(destinationWords(TELEGRAM)).toBe("Telegram · 42 via bot");
     expect(destinationWords({ kind: "webhook", url: "https://hooks.example.com/in?key=abc" })).toBe("hooks.example.com");
-    expect(destinationWords({ kind: "webhook", url: "not an address" })).toBe("not an address");
+    expect(destinationWords({ kind: "webhook", url: "not an address" })).toBe("invalid address");
   });
 
   it("lists where a schedule sends beyond keeping its output", () => {
@@ -173,12 +173,12 @@ describe("destination words", () => {
   });
 
   it("says what became of a delivery, and why where it did not arrive", () => {
-    expect(deliveryWords({ target: TELEGRAM, status: "sent", at: AT })).toBe("Sent to Telegram · 42");
+    expect(deliveryWords({ target: TELEGRAM, status: "sent", at: AT })).toBe("Sent to Telegram · 42 via bot");
     expect(deliveryWords({ target: TELEGRAM, status: "failed", problem: "Telegram could not be reached.", at: AT })).toBe(
-      "Could not be sent to Telegram · 42: Telegram could not be reached.",
+      "Could not be sent to Telegram · 42 via bot: Telegram could not be reached.",
     );
     expect(deliveryWords({ target: TELEGRAM, status: "failed", problem: null, at: AT })).toBe(
-      "Could not be sent to Telegram · 42.",
+      "Could not be sent to Telegram · 42 via bot.",
     );
   });
 
@@ -188,7 +188,7 @@ describe("destination words", () => {
       deliveries: [{ target: TELEGRAM, status: "failed", problem: "Telegram could not be reached", at: AT }],
     } as const;
     expect(undeliveredWords(makeSchedule({ undelivered: { ...undelivered, deliveries: [...undelivered.deliveries] } }))).toBe(
-      "What it last sent did not reach Telegram · 42: Telegram could not be reached.",
+      "What it last sent did not reach Telegram · 42 via bot: Telegram could not be reached.",
     );
     expect(undeliveredWords(makeSchedule())).toBeNull();
   });

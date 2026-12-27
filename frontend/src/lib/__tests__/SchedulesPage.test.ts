@@ -959,7 +959,7 @@ describe("SchedulesPage", () => {
     render();
     await flushUi();
     const item = scheduleItem(SCHEDULE.message);
-    expect(fact(item, "Output goes to")).toBe("Telegram · 42, a surface in the session it continues");
+    expect(fact(item, "Output goes to")).toBe("Telegram · 42 via bot, surface surface-1");
 
     buttonIn(item, "Edit")!.click();
     await flushUi();
@@ -971,6 +971,50 @@ describe("SchedulesPage", () => {
     await flushUi();
     expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
       routing: { deliver_to_origin: false, explicit_targets: [surface], store_local_output: false },
+    });
+  });
+
+  it("distinguishes destinations across the card, form and run even when delivery order differs", async () => {
+    const targets = [
+      { kind: "webhook", url: "https://hooks.example/private-a" },
+      { kind: "webhook", url: "https://hooks.example/private-b" },
+      { kind: "surface", surface_id: "inbox" },
+      { kind: "surface", surface_id: "archive" },
+      TELEGRAM, { ...TELEGRAM, account: "second" },
+    ] as const;
+    const missed = { target: targets[1], status: "failed", at: RUN.created_at } as const;
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{
+      ...SCHEDULE, routing: { deliver_to_origin: false, explicit_targets: [...targets], store_local_output: true },
+      undelivered: { run_id: RUN.id, deliveries: [missed] },
+    }] });
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
+      { ...RUN, deliveries: targets.toReversed().map((target) =>
+        target === targets[1] ? missed : { target, status: "sent" as const, at: RUN.created_at }) },
+      { ...RUN, id: "local", deliveries: [{ target: { kind: "local_storage" }, status: "sent", at: RUN.created_at }] },
+    ] });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    const labels = ["hooks.example (web address 1)", "hooks.example (web address 2)", "surface inbox", "surface archive", "Telegram · 42 via bot", "Telegram · 42 via second"];
+    expect(fact(item, "Output goes to")).toBe(labels.join(", "));
+    expect(item.querySelector(".notice.error")?.textContent).toContain(labels[1]);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [local, run] = item.querySelectorAll("ol li");
+    expect(local.textContent).toContain("Sent to the gateway’s own log");
+    for (const label of labels) expect(run.textContent).toContain(label);
+    expect(run.textContent).toContain("Could not be sent to hooks.example (web address 2)");
+    expect(item.textContent).not.toContain("private-");
+    buttonIn(item, "Edit")!.click();
+    await flushUi();
+    expect(fieldLabelled("Web address 1").value).toBe(targets[0].url);
+    expect(fieldLabelled("Web address 2").value).toBe(targets[1].url);
+    for (const name of labels.slice(2)) expect((fieldLabelled(name) as HTMLInputElement).checked).toBe(true);
+    setFieldValue(fieldLabelled("Web address 2"), "");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledWith(SCHEDULE.id, {
+      routing: { deliver_to_origin: false, explicit_targets: [...targets.slice(2), targets[0]], store_local_output: true },
     });
   });
 
@@ -1004,7 +1048,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("example.org");
     expect(run.textContent).not.toContain("private");
     expect(run.textContent?.match(/Removed from this schedule/g)).toHaveLength(1);
-    expect(run.textContent).toContain("Could not be sent to Telegram · 42: Telegram could not be reached.");
+    expect(run.textContent).toContain("Could not be sent to Telegram · 42 via bot: Telegram could not be reached.");
     // What was to be sent is still there to read.
     expect(run.textContent).toContain("did the thing");
 
