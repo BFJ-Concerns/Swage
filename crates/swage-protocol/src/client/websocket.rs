@@ -61,7 +61,8 @@
 //! A `tool_start` ends the passage
 //! and begins a call, which the next `tool_end` carrying its `call_id`
 //! settles. A call that carries a `parent_call_id` was made by the call it
-//! names and is drawn with it. The reply the turn records holds the same
+//! names and is drawn with it. A `tool_start` sent again in a replay says
+//! how long ago its call began (`began_ms_ago`). The reply the turn records holds the same
 //! passages and calls, in the same order, as its parts
 //! ([`MessagePart`](super::conversation::MessagePart)), so a view that
 //! drew the turn as it ran and a view that reads it afterwards show the
@@ -184,6 +185,10 @@ pub struct ConversationSocketQuery {
     /// recognise is ignored, as `subscribe` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<String>,
+    /// A name the view gives itself, the same on every socket it opens. The
+    /// conversation's record names the view that holds its socket by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Uuid>,
 }
 
 impl ConversationSocketQuery {
@@ -192,6 +197,7 @@ impl ConversationSocketQuery {
         let names: Vec<&str> = channels.into_iter().collect();
         Self {
             channels: (!names.is_empty()).then(|| names.join(",")),
+            view: None,
         }
     }
 
@@ -347,12 +353,12 @@ pub enum ServerEvent {
         /// Recognised channels from this request, in the order requested.
         channels: Vec<String>,
     },
-    /// A piece of the running turn's reply text, as the model wrote it and in
-    /// the order it did. A registered secret in it is not masked. A replay may
-    /// carry several pieces as one.
+    /// A piece of the running turn's reply, in order, with registered
+    /// secrets masked. A possible match can wait for the next piece.
+    /// A replay may carry several pieces as one.
     Token { content: String },
-    /// A fragment of the model's readable reasoning, separate from the reply
-    /// and, like it, as the model wrote it.
+    /// A fragment of the model's readable reasoning, separate from the
+    /// reply and with registered secrets masked.
     Reasoning { content: String },
     /// Preparation of a shorter conversation history has begun or ended.
     ContextCompaction {
@@ -406,6 +412,13 @@ pub enum ServerEvent {
         /// hints. Omitted when the tool declares none.
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// How long ago the call began, in milliseconds, on a frame sent again
+        /// in a replay of the running turn, so that a view opened part-way
+        /// through a call counts its time from when it began. Absent on the
+        /// frame sent as the call begins, which a view reads as it happens.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number | null")]
+        began_ms_ago: Option<u64>,
     },
     /// A tool call has finished. Contains the result and execution metadata.
     ToolEnd {
@@ -506,8 +519,10 @@ pub enum ServerEvent {
         session_id: Uuid,
         message: super::conversation::MessageView,
     },
-    /// Messages the conversation no longer holds — queued input an inbound
-    /// hook vetoed, which is not kept — so the views showing them drop them.
+    /// Messages the conversation no longer holds: queued input that a plugin
+    /// refused, which is not kept, or that a stop returned to the queue. The
+    /// views showing them drop them. `message_refused` follows for a refused
+    /// one, and `queue_restored` for those returned.
     MessagesRemoved {
         session_id: Uuid,
         message_ids: Vec<Uuid>,
@@ -663,10 +678,12 @@ pub enum ServerEvent {
     },
     /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
-    /// A message this client sent neither started a turn nor joined the
-    /// queue, and nothing of it was recorded: the view gives its text and
-    /// attachments back to the composer and shows why. Any running turn
-    /// carries on.
+    /// A message this client sent did not reach the agent, and the
+    /// conversation does not hold it: it neither started a turn nor joined
+    /// the queue, or it waited there and a plugin refused it as its turn
+    /// began. The view gives its text and attachments back to the composer
+    /// and shows why, so it keeps its copy of a queued message until its turn
+    /// answers. Any running turn carries on.
     MessageRefused {
         /// The client id the message was sent with, when it carried one.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -915,6 +932,7 @@ mod tests {
     fn the_upgrade_query_passes_over_empty_names() {
         let query = ConversationSocketQuery {
             channels: Some(" tools,, retry ,".into()),
+            view: None,
         };
 
         assert_eq!(query.channel_names(), ["tools", "retry"]);

@@ -505,7 +505,9 @@ struct OpenAiFunctionDef {
 /// Top-level response from POST /chat/completions.
 #[derive(Deserialize, Debug)]
 struct ChatCompletionsResponse {
+    #[serde(default)]
     choices: Vec<Choice>,
+    error: Option<serde_json::Value>,
     #[serde(default)]
     usage: Option<Usage>,
     model: Option<String>,
@@ -515,7 +517,7 @@ struct ChatCompletionsResponse {
     provider: Option<String>,
 }
 
-fn upstream_name<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn upstream_name<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(deserializer)? {
@@ -553,8 +555,8 @@ struct ResponseMessage {
 /// that report them use.
 #[derive(Deserialize, Debug, Default)]
 struct Usage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     /// DeepSeek's count of the prompt its cache served.
@@ -715,7 +717,7 @@ impl RoutedCacheTerms {
 
 impl Usage {
     fn token_usage(&self) -> swage_core::TokenUsage {
-        let usage = swage_core::TokenUsage::new(self.prompt_tokens, self.completion_tokens);
+        let usage = swage_core::TokenUsage::reported(self.prompt_tokens, self.completion_tokens);
         let read = self
             .prompt_tokens_details
             .as_ref()
@@ -735,6 +737,9 @@ impl Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    model: Option<String>,
+    #[serde(default, deserialize_with = "upstream_name")]
+    provider: Option<String>,
     /// Absent from an error frame, which carries `error` alone.
     #[serde(default)]
     choices: Vec<StreamingChoice>,
@@ -750,6 +755,7 @@ struct StreamingChunk {
 /// An error frame read for its reason alone, whatever the rest of it holds.
 #[derive(Deserialize)]
 struct ErrorFrame {
+    model: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<serde_json::Value>,
     #[serde(default)]
@@ -760,8 +766,7 @@ fn stream_usage(usage: &Usage) -> StreamChunk {
     StreamChunk::Usage(usage.token_usage())
 }
 
-/// What an error frame ends the stream with: its usage where the frame
-/// carries a whole one, then the provider's reason.
+/// Any counts reported on an error frame precede the provider's reason.
 fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
     usage
         .map(stream_usage)
@@ -832,11 +837,101 @@ struct StreamingFunction {
 // OpenAiProvider
 // ---------------------------------------------------------------------------
 
+/// Models that have refused the adapter's usual request at this endpoint.
+/// A template belongs to the model, even on a server that loads several.
+#[derive(Clone, Default)]
+pub(crate) struct Refusals(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl Refusals {
+    pub(crate) fn contains(&self, model: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(model)
+    }
+
+    pub(crate) fn remember(&self, model: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model.to_owned());
+    }
+}
+
+impl ChatCompletionsRequest {
+    fn has_late_system(&self) -> bool {
+        self.messages.iter().skip(1).any(|m| m.role == "system")
+    }
+
+    fn should_try_joined(&self, error: &ProviderError) -> bool {
+        if !self.has_late_system() {
+            return false;
+        }
+        let (body, validation) = match error {
+            ProviderError::HttpError {
+                status: 400 | 422,
+                body,
+            } => (body.as_str(), true),
+            _ => match crate::http::server_error_body(error) {
+                Some(body) => (body, false),
+                None => return false,
+            },
+        };
+        // Template authors choose their own diagnostics. A validation
+        // failure warrants a trial even when it says nothing about roles.
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let error = parsed
+            .as_ref()
+            .map(|value| value.get("error").unwrap_or(value));
+        Self::layout_candidate(error, body, validation)
+    }
+
+    fn embedded_refusal(&self, error: &serde_json::Value) -> bool {
+        self.has_late_system() && Self::layout_candidate(Some(error), "", false)
+    }
+
+    fn layout_candidate(error: Option<&serde_json::Value>, body: &str, validation: bool) -> bool {
+        let message = error.map_or(body, |error| {
+            error["message"]
+                .as_str()
+                .or_else(|| error["detail"].as_str())
+                .or_else(|| error.as_str())
+                .unwrap_or_default()
+        });
+        if error.is_some_and(|e| {
+            e["code"] == "context_length_exceeded"
+                || e["type"] == "exceed_context_size_error"
+                || matches!(e["code"].as_u64(), Some(401 | 403 | 404 | 429 | 529))
+        }) {
+            return false;
+        }
+        let text = message.to_ascii_lowercase();
+        if text.contains("context_length_exceeded")
+            || text.contains("context length")
+            || text.contains("context window")
+            || text.contains("context size")
+            || text.contains("too long")
+            || text.contains("too many tokens")
+            || text.contains("request too large")
+        {
+            return false;
+        }
+        validation
+            || text.contains("template")
+            || text.contains("system message")
+            || text
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|word| matches!(word, "role" | "roles"))
+    }
+}
+
 /// LLM provider for OpenAI-compatible endpoints.
 ///
 /// Supports OpenAI, Azure OpenAI, Ollama, and any endpoint implementing the
 /// `/chat/completions` API with optional tool calling.
+#[derive(Clone)]
 pub struct OpenAiProvider {
+    single_system: Refusals,
     config: ProviderConfig,
 }
 
@@ -851,13 +946,60 @@ impl OpenAiProvider {
         })
     }
 
+    async fn complete_request(
+        &self,
+        build: impl Fn() -> ChatCompletionsRequest,
+        report: &CallReport<'_>,
+    ) -> Result<ChatCompletionsResponse, ProviderError> {
+        let body = build();
+        let first = match self.complete_once(&body, report).await {
+            Err(error) if body.should_try_joined(&error) => error,
+            Ok(response) => {
+                let Some(error) = response
+                    .error
+                    .as_ref()
+                    .filter(|_| response.choices.is_empty())
+                else {
+                    return Ok(response);
+                };
+                let failure = ProviderError::InvalidResponse(crate::provider::without_key(
+                    &stream_error_message(error),
+                    self.config.api_key.as_deref(),
+                ));
+                if !body.embedded_refusal(error) {
+                    return Err(failure);
+                }
+                failure
+            }
+            result => return result,
+        };
+        if let Some(reserve) = crate::retry::correction_reporter()
+            && !reserve(crate::retry::Correction::Trial)
+        {
+            return Err(first);
+        }
+        let joined = crate::retry::trial_request(build);
+        match self.complete_once(&joined, report).await {
+            Ok(response) if !response.choices.is_empty() => {
+                self.single_system.remember(&body.model);
+                Ok(response)
+            }
+            Err(
+                error @ (ProviderError::CallStopped { .. }
+                | ProviderError::Redirect { .. }
+                | ProviderError::ClientUnavailable { .. }),
+            ) => Err(error),
+            _ => Err(first),
+        }
+    }
+
     async fn complete_once(
         &self,
         body: &ChatCompletionsRequest,
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        let response: ChatCompletionsResponse = client
+        let mut response: ChatCompletionsResponse = client
             .post_json(
                 ProviderCallPurpose::Round,
                 CHAT_COMPLETIONS_PATH,
@@ -873,6 +1015,16 @@ impl OpenAiProvider {
                 },
             )
             .await?;
+        // A relay's name can be saved as a listing key and sent back as a
+        // routing preference. Discard a name containing this request's key.
+        if let Some(key) = self.config.api_key.as_deref().filter(|key| !key.is_empty())
+            && response
+                .provider
+                .as_deref()
+                .is_some_and(|name| name.contains(key))
+        {
+            response.provider = None;
+        }
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -887,7 +1039,10 @@ impl OpenAiProvider {
 
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            single_system: Refusals::default(),
+        }
     }
 
     /// Build default headers — includes Authorization if an API key is present.
@@ -923,10 +1078,16 @@ impl OpenAiProvider {
     fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
         let messages = self.config.messages_for_model(messages);
         let messages = crate::transcript::portable_call_ids(&messages);
-        Self::convert_messages(&messages, &|kept| {
-            self.config
-                .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
-        })
+        // Moving a late instruction ahead of the history would invalidate
+        // the cached prefix on servers that already accept it in place.
+        Self::convert_messages(
+            &messages,
+            crate::retry::trying_correction() || self.single_system.contains(model),
+            &|kept| {
+                self.config
+                    .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
+            },
+        )
     }
 
     /// Convert `ChatMessage` list to OpenAI wire format, each message
@@ -935,6 +1096,7 @@ impl OpenAiProvider {
     /// servers of open reasoning models read.
     fn convert_messages(
         messages: &[ChatMessage],
+        single_system: bool,
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
     ) -> Vec<OpenAiMessage> {
         messages
@@ -960,7 +1122,9 @@ impl OpenAiProvider {
                 }
                 converted
             })
-            .fold(Vec::new(), Self::join_turn)
+            .fold(Vec::new(), |messages, message| {
+                Self::join_turn(messages, message, single_system)
+            })
             .into_iter()
             .map(|mut reply| {
                 if !reply.reply_opening.is_empty() {
@@ -981,13 +1145,28 @@ impl OpenAiProvider {
     /// since the chat templates of many local servers refuse two in a row,
     /// which interrupted tool rounds, notices and deliveries put side by
     /// side. Tool calls from adjacent assistant messages stay in order.
-    fn join_turn(mut messages: Vec<OpenAiMessage>, message: OpenAiMessage) -> Vec<OpenAiMessage> {
+    fn join_turn(
+        mut messages: Vec<OpenAiMessage>,
+        message: OpenAiMessage,
+        single_system: bool,
+    ) -> Vec<OpenAiMessage> {
         let carries_nothing = message.content.as_ref().is_none_or(OpenAiContent::is_empty)
             && message.tool_calls.is_none()
             && message.tool_call_id.is_none()
             && message.reasoning.is_empty()
             && message.reply_opening.is_empty();
         if carries_nothing {
+            return messages;
+        }
+        if single_system && message.role == "system" {
+            if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
+                if first.name != message.name {
+                    first.name = None;
+                }
+                first.content = OpenAiContent::joined(first.content.take(), message.content);
+            } else {
+                messages.insert(0, message);
+            }
             return messages;
         }
         let joins = |previous: &OpenAiMessage| {
@@ -1380,13 +1559,11 @@ impl OpenAiProvider {
         let content = message.content.as_deref().unwrap_or_default();
         let (reasoning, content) = if given_apart.is_some() || has_details {
             let reasoning = given_apart.or_else(|| {
-                let text: String = reasoning_blocks(message.reasoning_details.as_ref())
-                    .filter_map(|block| {
-                        ["text", "summary"].into_iter().find_map(|field| {
-                            block.get(field)?.as_str().filter(|text| !text.is_empty())
-                        })
+                let text = join_details(message.reasoning_details.as_ref(), false, |block| {
+                    ["text", "summary"].into_iter().find_map(|field| {
+                        block.get(field)?.as_str().filter(|text| !text.is_empty())
                     })
-                    .collect();
+                });
                 (!text.is_empty()).then_some(text)
             });
             (reasoning, content.to_owned())
@@ -1449,48 +1626,67 @@ impl OpenAiProvider {
         .next()
     }
 
-    /// `refused` carries across a stream's events: once a refusal's words
-    /// have arrived, the stream ends as a refusal whatever its finish reason.
-    /// `reasoning` gathers the stream's reasoning in the form it is sent
-    /// back in, and `inline` reads reasoning the server leaves in the reply's
-    /// text out of it.
+    fn decode_event(event: &SseEvent, late: bool) -> Result<StreamingChunk, Vec<StreamChunk>> {
+        let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                // An error frame is read for its reason even where what
+                // else it carries is not a chunk this parser takes, such as
+                // a choice without a `delta` or an unreadable `usage`.
+                if let Ok(ErrorFrame {
+                    error: Some(reason),
+                    model,
+                    usage,
+                }) = serde_json::from_str(&event.data)
+                    && !reason.is_null()
+                {
+                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
+                    return Ok(StreamingChunk {
+                        provider: None,
+                        model: model.and_then(|value| value.as_str().map(str::to_owned)),
+                        choices: Vec::new(),
+                        usage,
+                        error: Some(reason),
+                    });
+                }
+                if late {
+                    return Err(Vec::new());
+                }
+                return Err(vec![StreamChunk::Error {
+                    message: format!("failed to parse OpenAI SSE payload: {error}"),
+                }]);
+            }
+        };
+
+        Ok(chunk)
+    }
+
     /// What an event after the finish event adds to the reply: the
     /// reasoning the finished choice sends late, usage, or the provider's
     /// failure, which ends the read without undoing the reply. Its content,
     /// tool calls and any further finish are not the reply's, and a frame
     /// that cannot be read adds nothing.
     fn parse_late_event_chunks(
-        event: &SseEvent,
+        chunk: StreamingChunk,
         reasoning: &mut ChatReasoning,
         inline: &mut InlineThinking,
     ) -> Vec<StreamChunk> {
-        let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) else {
-            return match serde_json::from_str(&event.data) {
-                Ok(ErrorFrame {
-                    error: Some(reason),
-                    usage,
-                }) if !reason.is_null() => {
-                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    error_frame_chunks(&reason, usage.as_ref())
-                }
-                _ => Vec::new(),
-            };
-        };
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
-        }
-        let mut chunks = Vec::new();
-        if let Some(choice) = chunk.choices.first() {
-            reasoning.observe(&choice.delta);
-            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
-                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
-                chunks.push(late);
-            }
+        let mut chunks: Vec<_> = chunk
+            .provider
+            .map(StreamChunk::Upstream)
+            .into_iter()
+            .collect();
+        if let Some(choice) = chunk.choices.first()
+            && let Some(late) = Self::parse_reasoning_delta(&choice.delta, reasoning)
+        {
+            chunks.extend(reply_pieces(inline.reasoning_given_apart()));
+            chunks.push(late);
         }
         chunks.extend(chunk.usage.as_ref().map(stream_usage));
         chunks
     }
 
+    #[cfg(test)]
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
@@ -1498,40 +1694,38 @@ impl OpenAiProvider {
         reasoning: &mut ChatReasoning,
         inline: &mut InlineThinking,
     ) -> Vec<StreamChunk> {
-        let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                // An error frame is read for its reason even where what
-                // else it carries is not a chunk this parser takes, such as
-                // a choice without a `delta` or a `usage` with one count.
-                if let Ok(ErrorFrame {
-                    error: Some(reason),
-                    usage,
-                }) = serde_json::from_str(&event.data)
-                    && !reason.is_null()
-                {
-                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
-                    return error_frame_chunks(&reason, usage.as_ref());
-                }
-                return vec![StreamChunk::Error {
-                    message: format!("failed to parse OpenAI SSE payload: {error}"),
-                }];
-            }
-        };
-
-        // An error frame ends the stream with the provider's reason, whatever
-        // else it carries: a choice beside it finishes as an error, not a reply.
-        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return error_frame_chunks(error, chunk.usage.as_ref());
+        match Self::decode_event(event, false) {
+            Ok(chunk) => match &chunk.error {
+                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
+            },
+            Err(chunks) => chunks,
         }
+    }
 
+    /// `refused` carries across a stream's events: once a refusal's words
+    /// have arrived, the stream ends as a refusal whatever its finish reason.
+    /// `reasoning` gathers the stream's reasoning in the form it is sent
+    /// back in, and `inline` reads reasoning the server leaves in the reply's
+    /// text out of it.
+    fn reply_chunks(
+        chunk: StreamingChunk,
+        tool_acc: &mut ToolCallAccumulator,
+        refused: &mut bool,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
         // Usage information may arrive in a chunk with empty choices (e.g. the
         // final chunk from OpenAI when stream_options.include_usage is set), or
         // alongside the terminal choice.
         let usage = chunk.usage.as_ref().map(stream_usage);
+        let mut chunks: Vec<_> = chunk
+            .provider
+            .map(StreamChunk::Upstream)
+            .into_iter()
+            .collect();
 
         if let Some(choice) = chunk.choices.first() {
-            reasoning.observe(&choice.delta);
             let refusal = choice
                 .delta
                 .refusal
@@ -1542,7 +1736,7 @@ impl OpenAiProvider {
                 });
             *refused |= refusal.is_some();
 
-            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
+            chunks.extend(Self::parse_reply_delta(&choice.delta, inline, reasoning));
             if refusal.is_some() {
                 // A refusal's words follow any held reply text or reasoning.
                 chunks.extend(reply_pieces(inline.finish()));
@@ -1594,19 +1788,20 @@ impl OpenAiProvider {
 
         // Usage information (sent in some streaming responses, often with
         // empty choices array).
-        if let Some(usage) = usage {
-            return vec![usage];
-        }
-
-        Vec::new()
+        chunks.extend(usage);
+        chunks
     }
 
     /// One delta's reasoning and reply text, the text read through
     /// `inline`, which passes everything through once the server has given
     /// reasoning in a field of its own.
-    fn parse_reply_delta(delta: &Delta, inline: &mut InlineThinking) -> Vec<StreamChunk> {
+    fn parse_reply_delta(
+        delta: &Delta,
+        inline: &mut InlineThinking,
+        reasoning: &mut ChatReasoning,
+    ) -> Vec<StreamChunk> {
         let mut chunks = Vec::new();
-        if let Some(chunk) = Self::parse_reasoning_delta(delta) {
+        if let Some(chunk) = Self::parse_reasoning_delta(delta, reasoning) {
             chunks.extend(reply_pieces(inline.reasoning_given_apart()));
             chunks.push(chunk);
         }
@@ -1637,7 +1832,18 @@ impl OpenAiProvider {
         chunks
     }
 
-    fn parse_reasoning_delta(delta: &Delta) -> Option<StreamChunk> {
+    fn parse_reasoning_delta(delta: &Delta, reasoning: &mut ChatReasoning) -> Option<StreamChunk> {
+        let follows_summary = reasoning
+            .reasoning_details
+            .iter()
+            .rev()
+            .find(|block| {
+                is_summary(block)
+                    || (block["type"] == "reasoning.text"
+                        && block["text"].as_str().is_some_and(|s| !s.is_empty()))
+            })
+            .is_some_and(is_summary);
+        reasoning.observe(delta);
         let content = delta
             .reasoning
             .as_deref()
@@ -1660,23 +1866,45 @@ impl OpenAiProvider {
         Some(StreamChunk::Reasoning {
             content: content
                 .map(str::to_owned)
-                .unwrap_or_else(|| readable_details(details)),
+                .unwrap_or_else(|| readable_details(details, follows_summary)),
             details: details.cloned(),
         })
     }
 }
 
-fn readable_details(details: Option<&serde_json::Value>) -> String {
-    reasoning_blocks(details)
-        .filter_map(|block| {
-            let field = match block.get("type")?.as_str()? {
-                "reasoning.text" => "text",
-                "reasoning.summary" => "summary",
-                _ => return None,
-            };
-            block.get(field)?.as_str()
-        })
-        .collect()
+fn is_summary(block: &serde_json::Value) -> bool {
+    block["type"] == "reasoning.summary" && block["summary"].as_str().is_some_and(|s| !s.is_empty())
+}
+
+/// Summary blocks arrive whole. Text fragments, including pieces of a
+/// signed block, must still read continuously across delta boundaries.
+fn join_details(
+    details: Option<&serde_json::Value>,
+    mut follows_summary: bool,
+    readable: impl Fn(&serde_json::Value) -> Option<&str>,
+) -> String {
+    let mut text = String::new();
+    for block in reasoning_blocks(details) {
+        if let Some(part) = readable(block).filter(|s| !s.is_empty()) {
+            if follows_summary && is_summary(block) {
+                text.push_str("\n\n");
+            }
+            text.push_str(part);
+            follows_summary = is_summary(block);
+        }
+    }
+    text
+}
+
+fn readable_details(details: Option<&serde_json::Value>, follows_summary: bool) -> String {
+    join_details(details, follows_summary, |block| {
+        let field = match block.get("type")?.as_str()? {
+            "reasoning.text" => "text",
+            "reasoning.summary" => "summary",
+            _ => return None,
+        };
+        block.get(field)?.as_str()
+    })
 }
 
 /// The readable portion of a Chat Completions replay record.
@@ -1693,7 +1921,7 @@ pub(crate) fn recorded_reasoning(item: &serde_json::Value) -> String {
     {
         text.push_str(plain);
     } else {
-        text.push_str(&readable_details(item.get("reasoning_details")));
+        text.push_str(&readable_details(item.get("reasoning_details"), false));
     }
     text
 }
@@ -1871,23 +2099,19 @@ impl LlmProvider for OpenAiProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let body = self.build_request(&request, false);
-        let response = self.complete_once(&body, report).await?;
+        let response = self
+            .complete_request(|| self.build_request(&request, false), report)
+            .await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
 
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
-
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
             content,
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason,
             provider_stop_reason: None,
             cost: None,
@@ -1908,16 +2132,14 @@ impl LlmProvider for OpenAiProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let body = self.build_tool_request(&request, false);
-        let response = self.complete_once(&body, report).await?;
+        let response = self
+            .complete_request(|| self.build_tool_request(&request, false), report)
+            .await?;
 
         let choice =
             response.choices.into_iter().next().ok_or_else(|| {
                 ProviderError::InvalidResponse("no choices in response".to_string())
             })?;
-
-        let usage_reported = response.usage.is_some();
-        let usage = response.usage.unwrap_or_default();
 
         let tool_calls = choice
             .message
@@ -1930,9 +2152,7 @@ impl LlmProvider for OpenAiProvider {
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(ToolCompletionResponse {
             content,
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
-            usage_reported,
+            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
             finish_reason,
             cost: None,
             tool_calls,
@@ -1951,6 +2171,7 @@ impl LlmProvider for OpenAiProvider {
         // The endpoint's words are kept as the stream's reason; any echo of
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
+        let model_key = api_key.clone();
         let without_key = move |chunk: StreamChunk| match chunk {
             StreamChunk::Error { message } => StreamChunk::Error {
                 message: crate::provider::without_key(&message, api_key.as_deref()),
@@ -1958,6 +2179,9 @@ impl LlmProvider for OpenAiProvider {
             chunk => chunk,
         };
 
+        let provider = self.clone();
+        let correction = crate::retry::correction_reporter();
+        let trying = crate::retry::trying_correction();
         let document = Self::request_document(&body, true);
         let cache_terms = self.cache_terms(&body.model);
 
@@ -1970,6 +2194,14 @@ impl LlmProvider for OpenAiProvider {
                 }
             };
             let departure = crate::call_wrapper::StreamDeparture::default();
+            let resend_here = || {
+                if let Some(correction) = correction {
+                    correction(crate::retry::Correction::Trial);
+                    false
+                } else {
+                    true
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(
                     ProviderCallPurpose::Round,
@@ -1981,7 +2213,15 @@ impl LlmProvider for OpenAiProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => return departure.fail(&tx, without_key(crate::http::failure_chunk(e))),
+                Err(e) => {
+                    let resend = body.should_try_joined(&e) && resend_here();
+                    let failure = without_key(crate::http::failure_chunk(e));
+                    if resend {
+                        return crate::retry::resend_stream(&provider, request, tx, Some(failure))
+                            .await;
+                    }
+                    return departure.fail(&tx, failure);
+                }
             };
 
             tokio::pin!(sse_stream);
@@ -1991,10 +2231,12 @@ impl LlmProvider for OpenAiProvider {
             let mut inline_thinking = InlineThinking::default();
             let mut output = ModelOutputWitness::default();
 
+            let mut serving_model = None;
             let mut finish = None;
-            let mut usage = crate::provider::ReportedUsage::default();
+            let mut usage = crate::usage::ReportedUsage::default();
 
             let mut ended = false;
+            let mut embedded_refusal = false;
             // Heard at the finish event, the provider's last word: what
             // follows it — late reasoning, usage, [DONE] — is read for a
             // bounded time, and nothing in it undoes the reply.
@@ -2016,20 +2258,54 @@ impl LlmProvider for OpenAiProvider {
                         ended = true;
                         reply_pieces(inline_thinking.finish()).collect()
                     }
-                    // The provider's last word is in: what follows it adds
-                    // the finished choice's late reasoning and usage alone.
-                    Some(Ok(event)) if finish.is_some() => OpenAiProvider::parse_late_event_chunks(
-                        &event,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
-                    Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
-                        &event,
-                        &mut tool_acc,
-                        &mut refused,
-                        &mut reasoning,
-                        &mut inline_thinking,
-                    ),
+                    Some(Ok(event)) => match Self::decode_event(&event, finish.is_some()) {
+                        Ok(mut chunk) => {
+                            // A router may name the model only on the final usage
+                            // frame. Keep the last name it actually supplied.
+                            if let Some(model) =
+                                chunk.model.take().filter(|name| !name.trim().is_empty())
+                                && serving_model.as_ref() != Some(&model)
+                            {
+                                serving_model = Some(crate::provider::without_key(
+                                    &model,
+                                    model_key.as_deref(),
+                                ));
+                                let witness = swage_core::ProviderResponseWitness {
+                                    model: serving_model.clone(),
+                                    http_status: metadata.status,
+                                    request_id: metadata.request_id.clone(),
+                                    ..Default::default()
+                                };
+                                if tx
+                                    .send(StreamChunk::ProviderResponseWitness(witness))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            if let Some(error) = &chunk.error {
+                                if finish.is_none() {
+                                    embedded_refusal = body.embedded_refusal(error);
+                                }
+                                error_frame_chunks(error, chunk.usage.as_ref())
+                            } else if finish.is_some() {
+                                OpenAiProvider::parse_late_event_chunks(
+                                    chunk,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            } else {
+                                OpenAiProvider::reply_chunks(
+                                    chunk,
+                                    &mut tool_acc,
+                                    &mut refused,
+                                    &mut reasoning,
+                                    &mut inline_thinking,
+                                )
+                            }
+                        }
+                        Err(chunks) => chunks,
+                    },
                     Some(Err(error)) => vec![crate::http::failure_chunk(error)],
                     None => {
                         ended = true;
@@ -2109,14 +2385,27 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            read_on
-                .end(
-                    &tx,
+            // A server can accept the HTTP request and report its template
+            // error in the stream. Honour a wrapper stop before resending,
+            // and never replay a reply that has already produced output.
+            let terminal = read_on
+                .settle(
                     sse_stream.as_mut(),
                     without_key(terminal),
                     metadata.wrapped.as_ref(),
                 )
                 .await;
+            if !output.saw_output
+                && embedded_refusal
+                && matches!(terminal, StreamChunk::Error { .. })
+                && resend_here()
+            {
+                return crate::retry::resend_stream(&provider, request, tx, Some(terminal)).await;
+            }
+            if trying && matches!(terminal, StreamChunk::Done { .. }) {
+                provider.single_system.remember(&body.model);
+            }
+            let _ = tx.send(terminal);
         })
     }
 }
@@ -2130,7 +2419,6 @@ mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
     use futures::StreamExt;
-    use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};
 
@@ -2198,7 +2486,7 @@ mod tests {
         let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
         drop(server);
         let usage_position = chunks.iter().position(|chunk| matches!(
-            chunk, StreamChunk::Usage(usage) if usage.input_tokens == 9916 && usage.output_tokens == 6
+            chunk, StreamChunk::Usage(usage) if usage.input_tokens == Some(9916) && usage.output_tokens == Some(6)
         )).expect("captured provider counts must reach the caller");
         let done_position = chunks
             .iter()
@@ -2284,6 +2572,38 @@ mod tests {
         let chunks = provider.stream(empty_completion_request()).collect().await;
         drop(server);
         chunks
+    }
+
+    #[tokio::test]
+    async fn chat_stream_keeps_the_serving_model_even_on_a_late_usage_frame() {
+        let chunks = streamed(&[
+            "data: {\"model\":\"router\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            "data: {\"model\":\"served\",\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}\n\ndata: [DONE]\n\n".into(),
+        ]).await;
+        let models: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderResponseWitness(witness) => witness.model.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, ["router", "served"]);
+        assert_eq!(reply_of(&chunks), "hello");
+        assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn failed_chat_calls_keep_the_model_before_usage_and_error() {
+        for choices in ["[]", "[{}]"] {
+            let chunks = streamed(&[format!(
+                "data: {{\"model\":\"served-test-key\",\"choices\":{choices},\"error\":{{\"message\":\"failed\"}},\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}}}\n\n"
+            )]).await;
+            assert!(
+                matches!(&chunks[..], [.., StreamChunk::ProviderResponseWitness(witness), StreamChunk::Usage(usage), StreamChunk::Error { .. }]
+                if witness.model.as_deref() == Some("served-REDACTED") && usage.input_tokens == Some(5) && usage.output_tokens == Some(1)),
+                "{chunks:?}"
+            );
+        }
     }
 
     fn reply_of(chunks: &[StreamChunk]) -> String {
@@ -2691,7 +3011,11 @@ mod tests {
                 received.push_str(fragment);
                 let delta: Delta =
                     serde_json::from_value(serde_json::json!({ "content": fragment })).unwrap();
-                for chunk in OpenAiProvider::parse_reply_delta(&delta, &mut inline) {
+                for chunk in OpenAiProvider::parse_reply_delta(
+                    &delta,
+                    &mut inline,
+                    &mut ChatReasoning::default(),
+                ) {
                     reader.follow(&chunk);
                     if let StreamChunk::Delta { content } = &chunk {
                         given.push_str(content);
@@ -2771,7 +3095,7 @@ mod tests {
         );
         assert!(
             chunks.iter().any(|chunk| matches!(chunk,
-                StreamChunk::Usage(usage) if usage.input_tokens == 4 && usage.output_tokens == 2)),
+                StreamChunk::Usage(usage) if usage.input_tokens == Some(4) && usage.output_tokens == Some(2))),
             "{chunks:?}"
         );
         assert!(
@@ -2793,7 +3117,7 @@ mod tests {
         ])
         .await;
         assert!(
-            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == 10 && usage.output_tokens == 5),
+            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)),
             "{chunks:?}"
         );
     }
@@ -2979,13 +3303,19 @@ mod tests {
         };
         let messages = [ChatMessage::new(Role::Assistant, "  indented").with_reasoning(vec![kept])];
         let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| true)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
+                true
+            }))
+            .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{"role": "assistant", "content": "<think>Weigh it.</think>\n\n  indented"}])
         );
         let elsewhere =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| false)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
+                false
+            }))
+            .unwrap();
         assert_eq!(
             elsewhere,
             serde_json::json!([{"role": "assistant", "content": "  indented"}])
@@ -3022,6 +3352,35 @@ mod tests {
                 vec!["They want the tags.".to_owned()]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn consecutive_summary_blocks_are_separate_passages() {
+        let blocks = ["One.", "Two.", "Three."].map(|summary| {
+            serde_json::json!({
+                "type":"reasoning.summary", "summary":summary
+            })
+        });
+        let frame = |details: &[serde_json::Value]| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"delta":{"reasoning_details":details}}]})
+            )
+        };
+        let chunks =
+            streamed(&[frame(&blocks[..2]), frame(&blocks[2..]), STOP_FRAMES.into()]).await;
+        let expected = "One.\n\nTwo.\n\nThree.";
+        assert_eq!(reasoning_of(&chunks), expected);
+        let message = serde_json::json!({"reasoning_details":blocks});
+        assert_eq!(recorded_reasoning(&message), expected);
+        let choice = serde_json::from_value(serde_json::json!({"message":message})).unwrap();
+        let reported = std::sync::Mutex::new(String::new());
+        OpenAiProvider::message_outcome(&choice, &|observation| {
+            if let CallObservation::Reasoning(text) = observation {
+                reported.lock().unwrap().push_str(&text);
+            }
+        });
+        assert_eq!(reported.into_inner().unwrap(), expected);
     }
 
     #[test]
@@ -3061,7 +3420,10 @@ mod tests {
             ),
         ];
         let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| true)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
+                true
+            }))
+            .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{
@@ -3083,7 +3445,7 @@ mod tests {
                 }],
             )
         });
-        let sent = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let sent = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         assert_eq!(sent.len(), 1);
         let ids: Vec<_> = sent[0]
             .tool_calls
@@ -3104,7 +3466,10 @@ mod tests {
             ChatMessage::new(Role::User, "Second."),
         ];
         let sent =
-            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| true)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, false, &|_| {
+                true
+            }))
+            .unwrap();
         assert_eq!(
             sent,
             serde_json::json!([{"role": "user", "content": "First.\n\nSecond."}])
@@ -3176,10 +3541,406 @@ mod tests {
         assert_eq!(messages[3]["tool_call_id"], id);
     }
 
+    const TEMPLATE_ERROR: &str = r#"{"error":{"code":500,"message":"While executing CallExpression at line 85, column 32: Error: Jinja Exception: System message must be at the beginning.","type":"server_error"}}"#;
+
+    const HELLO_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}"#;
+
+    fn two_system_messages() -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![
+                ChatMessage::new(Role::System, "A"),
+                ChatMessage::new(Role::System, "B"),
+                ChatMessage::new(Role::User, "Hi"),
+            ],
+            ..empty_completion_request()
+        }
+    }
+
+    #[test]
+    fn a_validation_error_or_a_template_related_server_error_allows_a_trial() {
+        let provider = OpenAiProvider::from_config(local_provider_config());
+        let body = provider.build_request(&two_system_messages(), false);
+        let refused = |status, reason: &str| {
+            body.should_try_joined(&crate::http::map_http_error(
+                "local",
+                status,
+                reason.into(),
+                None,
+            ))
+        };
+        for status in [400, 422, 500, 502, 503, 504] {
+            assert!(refused(status, TEMPLATE_ERROR));
+            assert!(refused(status, "Only one system message is allowed"));
+            assert!(!refused(status, "The first system message is too long"));
+            let validation = matches!(status, 400 | 422);
+            assert_eq!(refused(status, "Service unavailable"), validation);
+            assert_eq!(
+                refused(
+                    status,
+                    r#"{"error":{"message":"Invalid request","input":"System message must be first"}}"#
+                ),
+                validation
+            );
+            assert!(!refused(
+                status,
+                r#"{"error":{"code":"context_length_exceeded","message":"Invalid request"}}"#
+            ));
+        }
+        for status in [401, 403, 404, 429, 529] {
+            assert!(!refused(status, TEMPLATE_ERROR));
+            assert!(
+                !body.embedded_refusal(
+                    &serde_json::json!({"code":status,"message":"Template error"})
+                )
+            );
+        }
+        let mut request = two_system_messages();
+        request.messages.remove(1);
+        assert!(!provider.build_request(&request, false).should_try_joined(
+            &crate::http::map_http_error("local", 400, TEMPLATE_ERROR.into(), None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_template_error_after_output_does_not_change_or_repeat_the_request() {
+        let server = crate::test_support::serve_sse_once(format!(
+            "{}data: {TEMPLATE_ERROR}\n\n",
+            content_frame("Started")
+        ));
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, true);
+        let chunks: Vec<_> = provider.stream(request.clone()).collect().await;
+        assert_eq!(reply_of(&chunks), "Started");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { message }) if message.contains("System message"))
+        );
+        assert_eq!(original, provider.provider_request_snapshot(&request, true));
+    }
+
+    async fn correct_template(stream_first: bool, status: &'static str, diagnostic: &'static str) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = crate::test_support::serve_requests(3, move |body| {
+            let stream = body["stream"] == true;
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert_eq!(body["messages"][1]["role"], "system");
+                if stream && status == "200 OK" {
+                    return (
+                        status,
+                        "text/event-stream",
+                        format!("data: {diagnostic}\n\n"),
+                    );
+                }
+                return (status, "application/json", diagnostic.into());
+            }
+            assert_eq!(
+                body["messages"],
+                serde_json::json!([
+                    {"role":"system","content":"A\n\nB"}, {"role":"user","content":"Hi"}
+                ])
+            );
+            if stream {
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    content_frame("Hello") + STOP_FRAMES,
+                )
+            } else {
+                ("200 OK", "application/json", HELLO_REPLY.into())
+            }
+        });
+        let provider = crate::retry::RetryProvider::new(
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url())),
+            crate::retry::RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        );
+        for stream in [stream_first, !stream_first] {
+            let request = two_system_messages();
+            if stream {
+                let chunks: Vec<_> = provider.stream(request).collect().await;
+                assert_eq!(reply_of(&chunks), "Hello", "{chunks:?}");
+                assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+            } else {
+                assert_eq!(provider.complete(request).await.unwrap().content, "Hello");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_template_correction_keeps_tool_definitions() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            assert_eq!(body["tools"][0]["function"]["name"], "search");
+            if body["messages"][1]["role"] == "system" {
+                return (
+                    "500 Internal Server Error",
+                    "application/json",
+                    TEMPLATE_ERROR.into(),
+                );
+            }
+            assert_eq!(body["messages"][0]["content"], "A\n\nB");
+            ("200 OK", "application/json", HELLO_REPLY.into())
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let reply = provider.complete_with_tools(ToolCompletionRequest {
+            messages: two_system_messages().messages,
+            model: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![serde_json::json!({"name":"search","description":"Search","parameters":{"type":"object"}})],
+        }).await.unwrap();
+        assert_eq!(reply.content, "Hello");
+    }
+
+    #[tokio::test]
+    async fn different_templates_accept_the_same_correction() {
+        for stream in [true, false] {
+            for diagnostic in [
+                TEMPLATE_ERROR,
+                // Mistral Small 3.2 and Nemo, including Nemo's trailing system case.
+                "After the optional system message, conversation roles must alternate user/assistant/user/assistant/...",
+                "Only user and assistant roles are supported, with the exception of an initial optional system message!",
+                // Ministral 3 and Apertus.
+                "Only user, assistant and tool roles are supported, got system.",
+                "Invalid message role",
+            ] {
+                for status in ["400 Bad Request", "500 Internal Server Error"] {
+                    correct_template(stream, status, diagnostic).await;
+                }
+            }
+            correct_template(stream, "422 Unprocessable Entity", "Invalid conversation").await;
+            correct_template(stream, "200 OK", TEMPLATE_ERROR).await;
+            correct_template(
+                stream,
+                "200 OK",
+                r#"{"error":{"message":"Invalid message role"}}"#,
+            )
+            .await;
+        }
+    }
+
+    async fn failed_layout_trial(
+        stream: bool,
+        retry: bool,
+        status: &'static str,
+        reason: &'static str,
+        expected: &'static [usize],
+    ) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = crate::test_support::serve_requests(expected.len(), move |body| {
+            let count = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "system")
+                .count();
+            assert_eq!(
+                count,
+                expected[calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst)]
+            );
+            if count == 1 {
+                (
+                    "422 Unprocessable Entity",
+                    "text/plain",
+                    "second refusal".into(),
+                )
+            } else {
+                (status, "text/plain", reason.into())
+            }
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let wrapped = crate::retry::RetryProvider::new(
+            provider.clone(),
+            crate::retry::RetryConfig {
+                max_retries: 1,
+                initial_backoff: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let caller: &dyn LlmProvider = if retry { &wrapped } else { &provider };
+        let request = two_system_messages();
+        let original = provider.provider_request_snapshot(&request, stream);
+        let error = if stream {
+            let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
+            let Some(StreamChunk::Error { message }) = chunks.last() else {
+                panic!("{chunks:?}")
+            };
+            message.clone()
+        } else {
+            caller
+                .complete(request.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(
+            original,
+            provider.provider_request_snapshot(&request, stream)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_layout_trial_keeps_the_first_error_and_the_original_layout() {
+        for stream in [true, false] {
+            for retry in [true, false] {
+                failed_layout_trial(
+                    stream,
+                    retry,
+                    "400 Bad Request",
+                    "Invalid temperature",
+                    &[2, 1],
+                )
+                .await;
+                failed_layout_trial(
+                    stream,
+                    retry,
+                    "400 Bad Request",
+                    "context_length_exceeded",
+                    &[2],
+                )
+                .await;
+            }
+            failed_layout_trial(
+                stream,
+                true,
+                "500 Internal Server Error",
+                "template error",
+                &[2, 1, 2],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_template_accepts_opening_and_continuation() {
+        let mut first = crate::test_support::another_providers_conversation();
+        first.messages.splice(
+            1..1,
+            [
+                ChatMessage::new(Role::System, "## Memory"),
+                ChatMessage::new(Role::System, "## Conversation Summary"),
+            ],
+        );
+        let mut continued = first.clone();
+        first.messages.truncate(4);
+        continued
+            .messages
+            .push(ChatMessage::new(Role::User, "[Platform note]"));
+        let mut delegated = continued.clone();
+        delegated
+            .messages
+            .push(ChatMessage::new(Role::System, "## Output Requirements"));
+        let server = crate::test_support::serve_requests(4, |body| {
+            let messages = body["messages"].as_array().unwrap();
+            if messages.iter().skip(1).any(|m| m["role"] == "system") {
+                return (
+                    "400 Bad Request",
+                    "text/plain",
+                    "TemplateError: System message must be at the beginning.".into(),
+                );
+            }
+            assert_eq!(messages[0]["role"], "system");
+            assert!(
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Be careful.\n\n## Memory\n\n## Conversation Summary")
+            );
+            if messages.len() > 2 {
+                assert_eq!(
+                    messages[2]["tool_calls"][0]["id"],
+                    messages[3]["tool_call_id"]
+                );
+                assert_eq!(messages[4]["content"], "A notice.\n\n[Platform note]");
+            }
+            ("200 OK", "application/json", serde_json::json!({
+                    "choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]
+                }).to_string())
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        for request in [first, continued, delegated] {
+            assert_eq!(provider.complete(request).await.unwrap().content, "Hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_template_correction_has_its_own_attempt_and_only_affects_that_model() {
+        let server = crate::test_support::serve_requests(2, |body| {
+            if body["messages"][1]["role"] == "system" {
+                return (
+                    "400 Bad Request",
+                    "text/plain",
+                    "System message must be first".into(),
+                );
+            }
+            assert_eq!(
+                body["messages"],
+                serde_json::json!([
+                    {"role":"system", "content":"A\n\nB"},
+                    {"role":"user", "content":"One\n\nTwo"}
+                ])
+            );
+            ("200 OK", "text/event-stream", concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ).into())
+        });
+        let provider =
+            OpenAiProvider::from_config(ProviderConfig::keyless("local", server.base_url()));
+        let request = CompletionRequest {
+            messages: vec![
+                ChatMessage::new(Role::User, "One"),
+                ChatMessage::new(Role::System, "A"),
+                ChatMessage::new(Role::System, "B"),
+                ChatMessage::new(Role::User, "Two"),
+            ],
+            max_tokens: Some(100),
+            ..empty_completion_request()
+        };
+        let original = provider.provider_request_snapshot(&request, true);
+        let retry = crate::retry::RetryProvider::with_defaults(provider.clone());
+        let chunks: Vec<_> = retry.stream(request.clone()).collect().await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+            "{chunks:?}"
+        );
+        let attempts: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                    Some(record)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].request.as_ref(), Some(&original));
+        assert_eq!(
+            attempts[1].request,
+            Some(provider.provider_request_snapshot(&request, true))
+        );
+        let other = CompletionRequest {
+            model: Some("other".into()),
+            ..request
+        };
+        assert_eq!(
+            provider.provider_request_snapshot(&other, true)["body"]["messages"],
+            original["body"]["messages"]
+        );
+    }
+
     #[test]
     fn convert_system_message() {
         let messages = vec![ChatMessage::new(Role::System, "You are helpful")];
-        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].role, "system");
         assert_eq!(
@@ -3197,7 +3958,7 @@ mod tests {
             ChatMessage::new(Role::User, "Hello"),
             ChatMessage::new(Role::Assistant, "Hi there"),
         ];
-        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0].role, "user");
         assert_eq!(converted[1].role, "assistant");
@@ -3206,7 +3967,7 @@ mod tests {
     #[test]
     fn text_only_content_stays_a_string_on_the_wire() {
         let messages = vec![ChatMessage::new(Role::User, "Hello")];
-        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(wire["content"], "Hello");
     }
@@ -3224,7 +3985,7 @@ mod tests {
                 },
             ],
         )];
-        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         let wire = serde_json::to_value(&converted[0]).expect("serialise message");
         assert_eq!(
             wire["content"],
@@ -3289,6 +4050,7 @@ mod tests {
         let msg = ChatMessage::tool_result("call_abc", "result text");
         let converted = OpenAiProvider::convert_messages(
             &crate::transcript::tool_rounds_replayed(&[msg]),
+            false,
             &|_| true,
         );
         assert_eq!(converted[0].role, "tool");
@@ -3308,6 +4070,7 @@ mod tests {
 
         let converted = OpenAiProvider::convert_messages(
             &crate::transcript::tool_rounds_replayed(&[msg]),
+            false,
             &|_| true,
         );
         let tc = converted[0].tool_calls.as_ref().unwrap();
@@ -3344,20 +4107,23 @@ mod tests {
     #[test]
     fn every_native_level_maps_to_openai_reasoning_effort() {
         let provider = OpenAiProvider::from_config(local_provider_config());
-        for (level, expected) in [
-            (Effort::Minimal, "minimal"),
-            (Effort::Low, "low"),
-            (Effort::Medium, "medium"),
-            (Effort::High, "high"),
-            (Effort::Xhigh, "xhigh"),
+        for (model, level, expected) in [
+            ("gpt-5", Effort::Minimal, "minimal"),
+            ("gpt-5.1", Effort::Low, "low"),
+            ("gpt-5.2-pro", Effort::Medium, "medium"),
+            ("gpt-5-pro", Effort::High, "high"),
+            ("gpt-5.3-codex", Effort::Xhigh, "xhigh"),
+            ("gpt-6.3-astra", Effort::Max, "max"),
+            ("gpt-5-pro", Effort::Off, "high"),
+            ("gpt-5.4", Effort::Off, "none"),
         ] {
             let request = CompletionRequest {
+                model: Some(model.into()),
                 effort: Some(swage_core::resolve_effort(
                     level,
-                    &openai_effort_capability(),
+                    &provider.effort_capability(model).unwrap(),
                 )),
                 messages: vec![],
-                model: None,
                 max_tokens: None,
                 temperature: None,
                 stop_sequences: None,
@@ -3377,11 +4143,13 @@ mod tests {
         let provider = OpenAiProvider::from_config(local_provider_config());
         assert!(provider.effort_capability("gpt-5.6-terra").is_some());
         assert!(provider.effort_capability("o3-mini").is_some());
+        assert!(provider.effort_capability("openai/o3-mini").is_some());
+        assert!(provider.effort_capability("openai/gpt-4o").is_none());
         assert!(provider.effort_capability("llama-3.3-70b").is_none());
         assert!(provider.effort_capability("qwen-3").is_none());
     }
 
-    /// `max` is not an OpenAI level: it arrives clamped to `xhigh`, and
+    /// GPT-5.5 has no `max` level: it arrives clamped to `xhigh`, and
     /// `off` arrives as the model's own `none`.
     #[test]
     fn a_resolved_clamp_and_a_disable_reach_the_openai_wire_as_resolved() {
@@ -3389,7 +4157,7 @@ mod tests {
         let mut request = CompletionRequest {
             effort: Some(swage_core::resolve_effort(
                 Effort::Max,
-                &openai_effort_capability(),
+                &provider.effort_capability("gpt-5.5").unwrap(),
             )),
             messages: vec![],
             model: None,
@@ -3408,7 +4176,7 @@ mod tests {
 
         request.effort = Some(swage_core::resolve_effort(
             Effort::Off,
-            &openai_effort_capability(),
+            &provider.effort_capability("gpt-5.5").unwrap(),
         ));
         let body = serde_json::to_value(provider.build_request(&request, false)).unwrap();
         assert_eq!(body["reasoning_effort"], "none");
@@ -3873,7 +4641,10 @@ mod tests {
             ),
         ]);
         let wire =
-            serde_json::to_value(OpenAiProvider::convert_messages(&[message], &|_| true)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&[message], false, &|_| {
+                true
+            }))
+            .unwrap();
         assert_eq!(
             wire[0]["reasoning_details"],
             serde_json::json!([
@@ -3894,7 +4665,10 @@ mod tests {
                 serde_json::json!({"reasoning": "Plan.", "reasoning_details": [{}]}),
             )]);
         let wire =
-            serde_json::to_value(OpenAiProvider::convert_messages(&[message], &|_| true)).unwrap();
+            serde_json::to_value(OpenAiProvider::convert_messages(&[message], false, &|_| {
+                true
+            }))
+            .unwrap();
         assert_eq!(wire[0]["reasoning"], "Plan.");
         assert!(wire[0].get("reasoning_details").is_none());
     }
@@ -4032,7 +4806,7 @@ mod tests {
             messages[1].tool_replay().is_some(),
             "fixture should exercise canonical replay before compatibility blocks"
         );
-        let converted = OpenAiProvider::convert_messages(&messages, &|_| true);
+        let converted = OpenAiProvider::convert_messages(&messages, false, &|_| true);
         assert_eq!(converted.len(), 2);
 
         assert_eq!(converted[0].role, "assistant");
@@ -4546,7 +5320,7 @@ mod tests {
         let chunk = OpenAiProvider::parse_stream_event(&event, &mut acc);
         assert!(matches!(
             chunk,
-            Some(StreamChunk::Usage(usage)) if usage.input_tokens == 10 && usage.output_tokens == 5
+            Some(StreamChunk::Usage(usage)) if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
     }
 
@@ -4572,7 +5346,7 @@ mod tests {
                 StreamChunk::Done {
                     finish_reason: Some(FinishReason::Stop)
                 }
-            ] if usage.input_tokens == 10 && usage.output_tokens == 5
+            ] if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
         ));
     }
 
@@ -4642,8 +5416,8 @@ mod tests {
         for data in [
             // A choice with no `delta` beside the error.
             r#"{"error":{"message":"upstream overloaded"},"choices":[{"index":0,"finish_reason":"error"}]}"#,
-            // A usage with one count.
-            r#"{"error":{"message":"upstream overloaded"},"usage":{"prompt_tokens":12}}"#,
+            // An unreadable usage object.
+            r#"{"error":{"message":"upstream overloaded"},"usage":{"prompt_tokens":"unknown"}}"#,
         ] {
             let chunks = OpenAiProvider::parse_stream_event_chunks(
                 &SseEvent {
@@ -4719,7 +5493,7 @@ mod tests {
             response.choices[0].message.content.as_deref(),
             Some("Hello!")
         );
-        assert_eq!(response.usage.unwrap().prompt_tokens, 10);
+        assert_eq!(response.usage.unwrap().prompt_tokens, Some(10));
     }
 
     #[test]

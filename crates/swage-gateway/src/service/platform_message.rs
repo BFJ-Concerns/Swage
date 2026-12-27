@@ -48,6 +48,16 @@ pub(crate) async fn append_platform_message(
     state: &AppState,
     message: PlatformMessage,
 ) -> Result<MessageView, GatewayError> {
+    record_platform_message(state, message, None).await
+}
+
+/// Link a workflow notice in the same write as its message. The link is
+/// also the receipt checked when delivery resumes after a restart.
+pub(crate) async fn record_platform_message(
+    state: &AppState,
+    message: PlatformMessage,
+    workflow_run_id: Option<Uuid>,
+) -> Result<MessageView, GatewayError> {
     if matches!(
         message.origin,
         MessageOrigin::User | MessageOrigin::Assistant | MessageOrigin::Tool
@@ -58,20 +68,21 @@ pub(crate) async fn append_platform_message(
         )));
     }
 
-    let recorded = state
-        .storage
-        .append_message(AppendMessage {
-            client_id: None,
-            thread_id: message.thread_id,
-            turn_id: message.turn_id,
-            role: Role::User,
-            origin: message.origin,
-            delivered: true,
-            content: message.content,
-            attachments: Vec::new(),
-            agent_id: message.agent_id,
-        })
-        .await?;
+    let row = AppendMessage {
+        client_id: None,
+        thread_id: message.thread_id,
+        turn_id: message.turn_id,
+        role: Role::User,
+        origin: message.origin,
+        delivered: true,
+        content: message.content,
+        attachments: Vec::new(),
+        agent_id: message.agent_id,
+    };
+    let recorded = match workflow_run_id {
+        Some(id) => state.storage.append_workflow_notice(id, row).await?,
+        None => state.storage.append_message(row).await?,
+    };
 
     let view = recorded_message_view(state.storage.as_ref(), recorded).await?;
     announce_appended_message(state, message.session_id, view.clone());

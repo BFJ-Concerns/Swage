@@ -38,11 +38,18 @@ const SERVED_BY_A_SIBLING: &[(&str, &str)] = &[("save_settings", "change_setting
 /// Routes that change nothing a person changes by hand, each with why: a
 /// client's own plumbing, which no agent acts through.
 #[cfg(test)]
-const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[(
-    "pair_client",
-    "A client on another machine redeems a pairing code for its own token. \
-     The code is the person's to issue, with `issue_pairing_code`.",
-)];
+const NOT_A_PERSONS_CHANGE: &[(&str, &str)] = &[
+    (
+        "select_web_actions",
+        "A page records the session's configured choices when it loads its controls. \
+         No action is invoked and the page supplies no choices.",
+    ),
+    (
+        "pair_client",
+        "A client on another machine redeems a pairing code for its own token. \
+         The code is the person's to issue, with `issue_pairing_code`.",
+    ),
+];
 
 /// Changes the person makes that no agent makes for them, whatever it is
 /// granted, each with why. None is owed a resource, and none may be reached

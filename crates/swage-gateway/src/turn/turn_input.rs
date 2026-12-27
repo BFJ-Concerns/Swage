@@ -332,10 +332,11 @@ pub(crate) async fn resolve_turn_admission_config(
     // cannot be read, the worker cannot run under that task's authority.
     // A session holding its own choice of model runs on that; the task's
     // model is then not the turn's, and is left unread.
-    let holds_its_model = session
-        .selected_model_id
-        .as_deref()
-        .is_some_and(|model| !model.trim().is_empty());
+    let holds_its_model = super::inherited_selection(session).is_some()
+        || session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
     let (config, task_defines_output_retries) = match bounds.task_definition_id.as_deref() {
         Some(task_id) => {
             let mut definition =
@@ -387,11 +388,15 @@ pub(crate) async fn resolve_turn_model_and_attachments(
             ("request", Some(key))
         }
         None => {
+            super::restore_session_model(state, &mut config, session).await?;
             config = conversation_model_config(config, session, super::ModelUse::Message)?;
             let selected = session
                 .selected_model_id
                 .clone()
-                .filter(|key| !key.trim().is_empty());
+                .filter(|key| !key.trim().is_empty())
+                .or_else(|| {
+                    super::inherited_selection(session).map(|selection| selection.model_key.clone())
+                });
             let source = if selected.is_some() {
                 "conversation"
             } else {

@@ -139,8 +139,14 @@ pub(crate) async fn admit_queued_message(
         crate::plugin::slot::PluginSlot,
     )],
     message: &swage_storage::Message,
+    schedule_run: Option<uuid::Uuid>,
     stop: &CancellationToken,
 ) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
+    if let Some(run_id) = schedule_run {
+        crate::schedule::admit_queued_run(state, run_id)
+            .await
+            .map_err(InboundRefusal::Refused)?;
+    }
     let attachments =
         super::message_attachments(&message.attachments).map_err(InboundRefusal::Refused)?;
     super::admit_attachments(state, config, session_id, &attachments)

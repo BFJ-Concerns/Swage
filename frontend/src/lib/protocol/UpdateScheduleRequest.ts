@@ -17,6 +17,11 @@ export type UpdateScheduleRequest = {
  */
 agent_id?: string | null, message?: string | null, spec?: ScheduleSpec | null, routing?: DeliveryRoutingRequest | null,
 /**
+ * When replacing routing, refuse the edit if the destinations changed
+ * since the caller read them.
+ */
+expected_routing?: DeliveryRoutingRequest | null,
+/**
  * Set or clear the gate. Absent leaves the existing gate untouched.
  */
 gate?: ScheduleGateUpdate | null,

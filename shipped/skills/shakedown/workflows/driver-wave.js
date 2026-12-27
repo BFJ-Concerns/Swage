@@ -52,12 +52,16 @@ export const defaults = {
 // each workspace happens before this run starts: the sealed script cannot
 // inspect the filesystem.
 //
-// OUTPUT: { sessions: [{ id, workspace, output }] } — output is the driver's
-// session report text, or null for an operational failure (the slot is
-// named, never dropped). A session killed at its timeout with no recorded
-// evidence is an invalid observation to re-run, not a null return; rejected
-// null returns and escalated re-dispatches are seat decisions between
-// waves, never automated here.
+// OUTPUT: { driver_family, sessions: [{ id, workspace, output, answered_by }] }
+// — output is the driver's session report text, or null for an operational
+// failure (the slot is named, never dropped). answered_by is the model that
+// drove the session and its family, or null where no driver answered.
+// driver_family is the one family every driver that answered was of, and null
+// where none answered, they were of more than one, or one's family is not
+// known: it is what the judgement wave takes as driverFamily. A session
+// killed at its timeout with no recorded evidence is an invalid observation
+// to re-run, not a null return; rejected null returns and escalated
+// re-dispatches are seat decisions between waves, never automated here.
 
 const cfg = args || {};
 const driver = cfg.driver || {};
@@ -110,10 +114,18 @@ Work the charter from this workspace only (${c.workspace}) — it is your whole 
 
 // identity:true keeps failed slots named: match results to charters by
 // position (parallel preserves order), and surface output null as-is.
+const sessions = charters.map((c, i) => ({
+  id: c.id,
+  workspace: c.workspace,
+  output: results[i] ? results[i].output : null,
+  answered_by: results[i] ? results[i].answeredBy : null,
+}));
+// The family that drove, from the models that answered. A driver whose
+// family is not known leaves a null among them, which is then the answer.
+const droveFamilies = [...new Set(
+  sessions.filter((s) => s.answered_by).map((s) => s.answered_by.family),
+)];
 return {
-  sessions: charters.map((c, i) => ({
-    id: c.id,
-    workspace: c.workspace,
-    output: results[i] ? results[i].output : null,
-  })),
+  driver_family: droveFamilies.length === 1 ? droveFamilies[0] : null,
+  sessions,
 };

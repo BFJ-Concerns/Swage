@@ -1,6 +1,10 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha384};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -8,6 +12,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use swage_core::GatewayError;
+use swage_outbound_tls::ConnectFailure;
 use swage_storage::{NewAuditEvent, NewChannelInboundMessage, Storage};
 
 use crate::{
@@ -24,7 +29,8 @@ pub struct TelegramClient {
     token: TokenSource,
     // A replacement token can belong to a different bot with its own
     // cursor and linked chats. Cache getMe by the token's fingerprint.
-    identity: std::sync::Mutex<Option<([u8; 48], String)>>,
+    identity: Mutex<Option<([u8; 48], String)>>,
+    problem: Mutex<Option<String>>,
 }
 
 enum TokenSource {
@@ -148,7 +154,8 @@ impl TelegramClient {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
-            identity: std::sync::Mutex::default(),
+            identity: Mutex::default(),
+            problem: Mutex::default(),
         })
     }
 
@@ -162,18 +169,18 @@ impl TelegramClient {
     pub fn bot_id(&self) -> Option<String> {
         self.identity
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|(_, id)| id.clone())
     }
 
-    async fn current_bot(&self) -> Result<(String, BotToken), GatewayError> {
+    async fn current_bot(&self) -> Result<(String, BotToken), TelegramError> {
         let token = self.token.read().await?;
         let fingerprint: [u8; 48] = Sha384::digest(token.value.as_bytes()).into();
         let cached = self
             .identity
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some((known, id)) = cached
             && known == fingerprint
@@ -182,10 +189,8 @@ impl TelegramClient {
         }
         self.token.check(&token).await?;
         let id = self.get_me_bot_id(&token).await?;
-        *self
-            .identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((fingerprint, id.clone()));
+        *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((fingerprint, id.clone()));
         Ok((id, token))
     }
 
@@ -193,7 +198,7 @@ impl TelegramClient {
         format!("{}/bot{}/{}", self.base_url, token.value, method)
     }
 
-    pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<(), GatewayError> {
+    pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<(), TelegramError> {
         let (_, token) = self.current_bot().await?;
         self.send(&token, chat_id, content).await
     }
@@ -203,10 +208,10 @@ impl TelegramClient {
         account: &str,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<(), TelegramError> {
         let (id, token) = self.current_bot().await?;
         if id != account {
-            return Err(GatewayError::ValidationError(
+            return Err(TelegramError(
                 "This Telegram chat belongs to another bot.".into(),
             ));
         }
@@ -218,30 +223,14 @@ impl TelegramClient {
         token: &BotToken,
         chat_id: &str,
         content: &str,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<(), TelegramError> {
         for chunk in split_telegram_message(content) {
             self.token.check(token).await?;
-            let response = self
-                .http
-                .post(self.method_url(token, "sendMessage"))
-                .json(&SendMessageRequest {
-                    chat_id,
-                    text: &chunk,
-                })
-                .send()
-                .await
-                .map_err(|error| {
-                    GatewayError::ValidationError(format!(
-                        "telegram sendMessage failed: {}",
-                        error.without_url()
-                    ))
-                })?;
-            if !response.status().is_success() {
-                return Err(GatewayError::ValidationError(format!(
-                    "telegram sendMessage failed with status {}",
-                    response.status()
-                )));
-            }
+            let request = SendMessageRequest {
+                chat_id,
+                text: &chunk,
+            };
+            self.answered(token, "sendMessage", Some(&request)).await?;
         }
         Ok(())
     }
@@ -250,102 +239,179 @@ impl TelegramClient {
         &self,
         state: &AppState,
         timeout_secs: u64,
-    ) -> Result<(String, Vec<TelegramUpdate>), GatewayError> {
-        let (bot_id, token) = self.current_bot().await?;
-        let cursor = match state.storage.get_channel_cursor("telegram", &bot_id).await {
+    ) -> Result<(String, Vec<TelegramUpdate>), FailedPoll> {
+        let (bot_id, token) = self.current_bot().await.map_err(|error| FailedPoll {
+            bot_id: None,
+            error,
+        })?;
+        match self.updates_for(state, &bot_id, &token, timeout_secs).await {
+            Ok(updates) => Ok((bot_id, updates)),
+            Err(error) => Err(FailedPoll {
+                bot_id: Some(bot_id),
+                error,
+            }),
+        }
+    }
+
+    async fn updates_for(
+        &self,
+        state: &AppState,
+        bot_id: &str,
+        token: &BotToken,
+        timeout_secs: u64,
+    ) -> Result<Vec<TelegramUpdate>, TelegramError> {
+        let cursor = match state.storage.get_channel_cursor("telegram", bot_id).await {
             Ok(cursor) => cursor.and_then(|value| value.parse::<i64>().ok()),
             Err(error) => {
                 warn!("failed to read telegram cursor: {error}");
                 None
             }
         };
-        let offset = cursor.map(|value| value + 1);
-        self.token.check(&token).await?;
-        let response = self
-            .http
-            .post(self.method_url(&token, "getUpdates"))
-            .json(&GetUpdatesRequest {
-                offset,
-                timeout: timeout_secs,
-                allowed_updates: &["message"],
-            })
-            .send()
-            .await
-            .map_err(|error| {
-                GatewayError::ValidationError(format!(
-                    "telegram getUpdates failed: {}",
-                    error.without_url()
-                ))
-            })?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let conflict_hint = if status.as_u16() == 409 {
-                " (another poller or webhook may be holding this bot token)"
-            } else {
-                ""
-            };
-            return Err(GatewayError::ValidationError(format!(
-                "telegram getUpdates failed with status {status}{conflict_hint}"
-            )));
-        }
-        let body = response
-            .json::<TelegramResponse<Vec<TelegramUpdate>>>()
-            .await
-            .map_err(|error| {
-                GatewayError::ValidationError(format!(
-                    "telegram getUpdates response was invalid: {}",
-                    error.without_url()
-                ))
-            })?;
-        if !body.ok {
-            return Err(GatewayError::ValidationError(format!(
-                "telegram getUpdates failed: {}",
-                body.description.unwrap_or_else(|| "unknown error".into())
-            )));
-        }
+        self.token.check(token).await?;
+        let request = GetUpdatesRequest {
+            offset: cursor.map(|value| value + 1),
+            timeout: timeout_secs,
+            allowed_updates: &["message"],
+        };
+        let updates = self.call(token, "getUpdates", Some(&request)).await?;
         // An old poll cannot advance a cursor or start work after the
         // token has been replaced, revoked or reached its end.
-        self.token.check(&token).await?;
-        Ok((bot_id, body.result.unwrap_or_default()))
+        self.token.check(token).await?;
+        Ok(updates.unwrap_or_default())
     }
 
-    async fn get_me_bot_id(&self, token: &BotToken) -> Result<String, GatewayError> {
-        let response = self
-            .http
-            .post(self.method_url(token, "getMe"))
-            .send()
-            .await
-            .map_err(|error| {
-                GatewayError::ValidationError(format!(
-                    "telegram getMe failed: {}",
-                    error.without_url()
-                ))
-            })?;
-        if !response.status().is_success() {
-            return Err(GatewayError::ValidationError(format!(
-                "telegram getMe failed with status {}",
-                response.status()
-            )));
-        }
-        let body = response
-            .json::<TelegramResponse<TelegramUser>>()
-            .await
-            .map_err(|error| {
-                GatewayError::ValidationError(format!(
-                    "telegram getMe response was invalid: {}",
-                    error.without_url()
-                ))
-            })?;
-        if !body.ok {
-            return Err(GatewayError::ValidationError(format!(
-                "telegram getMe failed: {}",
-                body.description.unwrap_or_else(|| "unknown error".into())
-            )));
-        }
-        let user = body.result.ok_or_else(|| {
-            GatewayError::ValidationError("telegram getMe returned no bot".into())
-        })?;
+    async fn get_me_bot_id(&self, token: &BotToken) -> Result<String, TelegramError> {
+        let user: TelegramUser = self
+            .call(token, "getMe", None::<&()>)
+            .await?
+            .ok_or_else(|| self.failed("answered getMe and named no bot"))?;
         Ok(user.id.to_string())
+    }
+
+    /// What `method` answers, or why it gave nothing.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        token: &BotToken,
+        method: &str,
+        request: Option<&impl Serialize>,
+    ) -> Result<Option<T>, TelegramError> {
+        let response = self.answered(token, method, request).await?;
+        let body: TelegramResponse<T> = response.json().await.map_err(|error| {
+            self.failed(format_args!(
+                "gave an answer to {method} that could not be read: {}",
+                error.without_url()
+            ))
+        })?;
+        if !body.ok {
+            return Err(self.failed(format_args!(
+                "refused {method}: {}",
+                body.description
+                    .unwrap_or_else(|| "it gave no reason".into())
+            )));
+        }
+        Ok(body.result)
+    }
+
+    /// The answer to `method`, where its status says that it succeeded.
+    async fn answered(
+        &self,
+        token: &BotToken,
+        method: &str,
+        request: Option<&impl Serialize>,
+    ) -> Result<reqwest::Response, TelegramError> {
+        let mut call = self.http.post(self.method_url(token, method));
+        if let Some(request) = request {
+            call = call.json(request);
+        }
+        // An error of the request's own names its address, which holds the
+        // token.
+        let response =
+            call.send()
+                .await
+                .map_err(|error| match ConnectFailure::beneath(&error) {
+                    Some(why) => self.failed(format_args!("could not be reached: {why}")),
+                    None => self.failed(format_args!(
+                        "gave no answer to {method}: {}",
+                        error.without_url()
+                    )),
+                })?;
+        let status = response.status();
+        match status.as_u16() {
+            200..300 => Ok(response),
+            401 => Err(self.failed(format_args!(
+                "refused the bot token (HTTP {status}). Give Swage the token that BotFather shows \
+                 for the bot, {}",
+                match self.token {
+                    TokenSource::Fixed(_) => "then restart it",
+                    TokenSource::Secret { .. } => "in place of the one it has under Logins in Settings",
+                }
+            ))),
+            // What it answers for a token that is not written as one is.
+            404 => Err(self.failed(format_args!(
+                "does not know the bot token, or is not Telegram's address (HTTP {status})"
+            ))),
+            409 => Err(self.failed(format_args!(
+                "refused {method} (HTTP {status}): another program or a webhook may be using this \
+                 bot token"
+            ))),
+            400 if method == "sendMessage" => Err(self.failed(format_args!(
+                "does not know that chat or would not take the text (HTTP {status})"
+            ))),
+            403 if method == "sendMessage" => Err(self.failed(format_args!(
+                "refused the message because the bot is blocked or was removed from that chat (HTTP {status})"
+            ))),
+            429 if method == "sendMessage" => Err(self.failed(format_args!(
+                "refused the message because the bot has sent too much for now (HTTP {status})"
+            ))),
+            _ => Err(self.failed(format_args!("refused {method} (HTTP {status})"))),
+        }
+    }
+
+    fn failed(&self, what: impl fmt::Display) -> TelegramError {
+        let at = reqwest::Url::parse(&self.base_url).map_or_else(
+            |_| "the address configured for it".to_owned(),
+            |url| crate::settings::endpoint_origin(&url),
+        );
+        TelegramError(format!("Telegram at {at} {what}"))
+    }
+
+    /// What has kept the messages sent to the bot from being read, from the
+    /// first call that failed until one succeeds.
+    pub fn problem(&self) -> Option<String> {
+        self.problem
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_problem(&self, problem: Option<&TelegramError>) {
+        *self.problem.lock().unwrap_or_else(PoisonError::into_inner) =
+            problem.map(ToString::to_string);
+    }
+}
+
+/// Why Telegram did not do as it was asked, in words for a person. They hold
+/// nothing of the bot's token.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TelegramError(String);
+
+/// A poll that gave no messages.
+struct FailedPoll {
+    /// The bot the poll was for, where its token had named one.
+    bot_id: Option<String>,
+    error: TelegramError,
+}
+
+impl From<GatewayError> for TelegramError {
+    fn from(error: GatewayError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<TelegramError> for GatewayError {
+    fn from(error: TelegramError) -> Self {
+        Self::DeliveryFailed(error.0)
     }
 }
 
@@ -430,6 +496,7 @@ async fn run_poll_loop(state: AppState, client: Arc<TelegramClient>, shutdown: C
 
         match updates {
             Ok((bot_id, updates)) => {
+                client.set_problem(None);
                 if failing {
                     let _ = record_telegram_audit(
                         &state,
@@ -447,15 +514,16 @@ async fn run_poll_loop(state: AppState, client: Arc<TelegramClient>, shutdown: C
                     warn!("failed to ingest telegram updates: {error}");
                 }
             }
-            Err(error) => {
+            Err(FailedPoll { bot_id, error }) => {
                 warn!("{error}");
+                client.set_problem(Some(&error));
                 if !failing {
                     let _ = record_telegram_audit(
                         &state,
                         "polling_failed",
                         "telegram polling failed",
                         serde_json::json!({
-                            "bot_id": client.bot_id(),
+                            "bot_id": bot_id,
                             "error": error.to_string(),
                         }),
                     )
@@ -1316,7 +1384,7 @@ mod tests {
     }
 
     async fn poll_once(state: &AppState, client: &TelegramClient) -> Result<(), GatewayError> {
-        let (bot_id, updates) = client.poll(state, 0).await?;
+        let (bot_id, updates) = client.poll(state, 0).await.map_err(|failed| failed.error)?;
         Box::pin(ingest_updates(state, client, &bot_id, updates)).await
     }
 
@@ -2029,6 +2097,121 @@ mod tests {
         }));
     }
 
+    /// What the channel list says of Telegram once `client` has polled for as
+    /// long as it takes `settled` to hold.
+    async fn telegram_status_once(
+        state: &AppState,
+        client: &Arc<TelegramClient>,
+        settled: impl Fn(&TelegramClient) -> bool,
+    ) -> swage_protocol::channel::ChannelStatusResponse {
+        let shutdown = CancellationToken::new();
+        let polling = tokio::spawn(Box::pin(run_poll_loop(
+            state.clone(),
+            Arc::clone(client),
+            shutdown.clone(),
+        )));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !settled(client) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the client settles");
+        let status = crate::channel_gateway::list_channel_statuses(state)
+            .await
+            .channels
+            .into_iter()
+            .find(|channel| channel.integration == "telegram")
+            .expect("Telegram is listed");
+        shutdown.cancel();
+        polling.abort();
+        status
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_channel_list_says_that_the_token_was_refused_until_it_is_taken() {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let refuses = Arc::clone(&refusing);
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let refused = refuses.load(Ordering::SeqCst);
+            async move {
+                if refused {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "ok": false, "description": "Unauthorized" })),
+                    )
+                } else if uri.path().ends_with("/getMe") {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "result": { "id": 1 } })),
+                    )
+                } else {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": [] })))
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Arc::new(
+            TelegramClient::new(TelegramClientConfig {
+                base_url: address.clone(),
+                token: "test-token".into(),
+                request_timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        );
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(storage, MockProvider::new(vec![]), Arc::clone(&client));
+
+        let status = telegram_status_once(&state, &client, |client| client.problem().is_some());
+        let status = status.await;
+        assert_eq!(status.status, "degraded");
+        let problem = status.problem.expect("it says why");
+        assert!(
+            problem.starts_with(&format!(
+                "Telegram at {address} refused the bot token (HTTP 401"
+            )),
+            "{problem}"
+        );
+        assert!(!problem.contains("test-token"), "{problem}");
+
+        refusing.store(false, Ordering::SeqCst);
+        let status = telegram_status_once(&state, &client, |client| client.problem().is_none());
+        let status = status.await;
+        assert_eq!(status.status, "polling");
+        assert_eq!(status.problem, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_channel_list_says_that_telegram_cannot_be_reached_and_where() {
+        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let client = Arc::new(
+            TelegramClient::new(TelegramClientConfig {
+                base_url: address.clone(),
+                token: "test-token".into(),
+                request_timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        );
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = test_state(storage, MockProvider::new(vec![]), Arc::clone(&client));
+
+        let status = telegram_status_once(&state, &client, |client| client.problem().is_some());
+        let status = status.await;
+        assert_eq!(status.status, "degraded");
+        let problem = status.problem.expect("it says why");
+        assert!(
+            problem.starts_with(&format!(
+                "Telegram at {address} could not be reached: nothing is listening there"
+            )),
+            "{problem}"
+        );
+        assert!(!problem.contains("test-token"), "{problem}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn telegram_token_is_not_persisted_after_send_or_poll_failure() {
         let (base_url, telegram) = start_mock_telegram().await;
@@ -2059,6 +2242,7 @@ mod tests {
             base_url: "http://127.0.0.1:9".into(),
             token: TokenSource::Fixed(token.clone()),
             identity: Mutex::new(client.identity.lock().unwrap().clone()),
+            problem: Mutex::default(),
         });
         let shutdown = CancellationToken::new();
         let poll_state = state.clone();

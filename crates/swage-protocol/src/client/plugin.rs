@@ -17,6 +17,15 @@ pub struct ProvidedTool {
     pub description: String,
 }
 
+/// Replacements selected for this conversation, by web action name.
+/// An absent name uses the built-in. A string is the selected base64
+/// WebAssembly module. A null entry means the action is unavailable.
+/// Action inputs and results stay in the browser.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+pub struct WebActionModules {
+    pub modules: BTreeMap<String, Option<String>>,
+}
+
 /// A control the client can draw on an assistant reply. Its name identifies
 /// the handler within this plugin revision. Labels are plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -160,7 +169,8 @@ pub struct PluginSettingsSectionValues {
     pub overridden: Option<bool>,
 }
 
-/// All declared fields, or null to return a catalogue key to its default.
+/// With a baseline, the fields edited. Without one, all declared fields.
+/// Null returns a catalogue key to its default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(untagged)]
 pub enum PluginSettingsEdit {
@@ -174,6 +184,10 @@ pub enum PluginSettingsEdit {
 pub struct SavePluginSettingsSection {
     pub revision: u32,
     pub values: PluginSettingsEdit,
+    /// The reading the form edited. Unchanged fields follow the current section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub baseline: Option<PluginSettingsSectionValues>,
 }
 
 /// A reply control offered to a conversation, with an opaque binding to its serving revision.

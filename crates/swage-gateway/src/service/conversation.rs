@@ -13,19 +13,19 @@ use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
     model::{
-        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadState,
-        TurnState,
+        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadSnapshot,
+        ThreadState, TurnState,
     },
     store::{Storage, TopicStore},
 };
 
-use swage_protocol::client::conversation::TurnState as WireTurnState;
 pub use swage_protocol::client::conversation::{
     ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
     ConversationResponse, ConversationSummary, ConversationThreadDetail,
     CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
     ToolCallView,
 };
+use swage_protocol::client::conversation::{InheritedModel, TurnState as WireTurnState};
 
 /// How much of the branch-point message a branch listing shows.
 const BRANCH_PREVIEW_CHARS: usize = 80;
@@ -55,6 +55,7 @@ fn message_view_of_parts(
     parts: Vec<MessagePart>,
 ) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
+        workflow_run_id: message.workflow_run_id,
         id: message.id,
         position: message.position,
         client_id: message.client_id,
@@ -821,6 +822,55 @@ impl ConversationService {
         self.list_conversation_summaries(topic.id).await
     }
 
+    /// A helper can keep a model its own agent does not offer. Return only
+    /// what the composer needs, leaving the provider and its settings here.
+    async fn inherited_model(&self, session: &swage_storage::Session) -> Option<InheritedModel> {
+        use crate::turn::{
+            ModelStanding, inherited_selection, own_provider_scope, selected_model_at,
+        };
+
+        let selection = inherited_selection(session)?;
+        let (active, root) = self.config.as_ref()?;
+        let scope = selection
+            .provider_scope
+            .clone()
+            .unwrap_or_else(|| own_provider_scope(session));
+        let key = &selection.model_key;
+        let mut model = InheritedModel {
+            key: key.clone(),
+            name: key.clone(),
+            effort_choices: Default::default(),
+            unavailable_reason: None,
+        };
+        match selected_model_at(
+            self.topic_store.as_ref(),
+            root,
+            active.clone(),
+            &scope,
+            selection,
+        )
+        .await
+        {
+            Ok(ModelStanding::Offered {
+                entry, provider, ..
+            }) => {
+                model.name = entry.shown_name().unwrap_or(key).to_owned();
+                if let Some(provider) = provider {
+                    model.effort_choices = entry.effort_choices(&provider.protocol);
+                }
+            }
+            Ok(other) => model.unavailable_reason = other.unavailable_reason().map(str::to_owned),
+            // A broken source configuration must not hide the transcript or
+            // prevent a person choosing a model from the helper's catalogue.
+            Err(error) => {
+                tracing::warn!(%error, session_id = %session.id, "could not read the helper's model");
+                model.unavailable_reason =
+                    Some("unavailable because its settings could not be read".into());
+            }
+        }
+        Some(model)
+    }
+
     /// Get a conversation with its full message history.
     pub async fn get_conversation(&self, id: Uuid) -> Result<ConversationDetail, GatewayError> {
         let session = self
@@ -836,7 +886,14 @@ impl ConversationService {
             crate::thread_selection::resolve_thread_for_session(self.storage.as_ref(), id, None)
                 .await?;
 
-        let mut all_messages = self.storage.list_messages_by_thread(root_thread.id).await?;
+        let ThreadSnapshot {
+            messages: mut all_messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(session.id, root_thread.id)
+            .await?;
 
         all_messages.sort_by(|a, b| {
             a.created_at
@@ -844,12 +901,7 @@ impl ConversationService {
                 .then(a.position.cmp(&b.position))
         });
 
-        let accounts = TurnAccounts::load(
-            self.storage.as_ref(),
-            self.storage.list_turns_by_thread(root_thread.id).await?,
-            &all_messages,
-        )
-        .await?;
+        let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &all_messages).await?;
         let message_views = all_messages
             .into_iter()
             .map(|message| accounts.view(message))
@@ -862,10 +914,7 @@ impl ConversationService {
                 .ok_or(GatewayError::TopicNotFound {
                     id: session.topic_id,
                 })?;
-        let queued = self
-            .storage
-            .list_queued_turn_inputs(session.id)
-            .await?
+        let queued = waiting
             .iter()
             .map(crate::turn_queue::queued_message_view)
             .collect::<Result<Vec<_>, _>>()?;
@@ -882,6 +931,7 @@ impl ConversationService {
                 session.topic_id,
             )
             .await?,
+            inherited_model: self.inherited_model(&session).await,
             selected_model_id: session.selected_model_id,
             unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,
@@ -895,6 +945,9 @@ impl ConversationService {
             .await?,
             root_thread_id: root_thread.id,
             messages: message_views,
+            // What the gateway's sockets know, which its route adds.
+            arriving: Vec::new(),
+            view: None,
         })
     }
 
@@ -1238,8 +1291,14 @@ impl ConversationService {
             })
         })?;
 
-        let messages = self.storage.list_messages_by_thread(thread.id).await?;
-        let turns = self.storage.list_turns_by_thread(thread.id).await?;
+        let ThreadSnapshot {
+            messages,
+            turns,
+            queued: waiting,
+        } = self
+            .storage
+            .thread_snapshot(thread.session_id, thread.id)
+            .await?;
         let accounts = TurnAccounts::load(self.storage.as_ref(), turns, &messages).await?;
         let branch = match self.storage.get_branch(thread.id).await? {
             Some(branch) => Some(self.branch_response(branch).await?),
@@ -1247,6 +1306,10 @@ impl ConversationService {
         };
 
         Ok(ConversationThreadDetail {
+            queued: waiting
+                .iter()
+                .map(crate::turn_queue::queued_message_view)
+                .collect::<Result<_, _>>()?,
             id: thread.id,
             session_id: thread.session_id,
             agent_id: thread.agent_id,

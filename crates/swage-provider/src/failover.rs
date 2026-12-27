@@ -759,9 +759,7 @@ mod tests {
     fn ok_completion(content: &str) -> CompletionResponse {
         CompletionResponse {
             content: content.into(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -821,9 +819,7 @@ mod tests {
                 .remove(0)
                 .map(|r| ToolCompletionResponse {
                     content: r.content,
-                    input_tokens: r.input_tokens,
-                    output_tokens: r.output_tokens,
-                    usage_reported: true,
+                    usage: r.usage,
                     finish_reason: r.finish_reason,
                     cost: r.cost,
                     tool_calls: vec![],
@@ -1678,8 +1674,8 @@ mod tests {
             })
             .collect();
         assert_eq!(usage.len(), 1, "discarded attempts must not report usage");
-        assert_eq!(usage[0].input_tokens, 10);
-        assert_eq!(usage[0].output_tokens, 5);
+        assert_eq!(usage[0].input_tokens, Some(10));
+        assert_eq!(usage[0].output_tokens, Some(5));
     }
 
     #[tokio::test]
@@ -1723,8 +1719,8 @@ mod tests {
             })
             .collect();
         assert_eq!(usage.len(), 1, "failed provider usage must be discarded");
-        assert_eq!(usage[0].input_tokens, 10);
-        assert_eq!(usage[0].output_tokens, 5);
+        assert_eq!(usage[0].input_tokens, Some(10));
+        assert_eq!(usage[0].output_tokens, Some(5));
     }
 
     #[tokio::test]

@@ -20,8 +20,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use swage_core::{GatewayError, Role};
+use swage_protocol::client::schedule::{RunDelivery, RunDeliveryStatus};
 use swage_storage::{
-    NewDeliveryRecord, PendingChannelOrigin,
+    DeliveryRecord, NewDeliveryRecord, PendingChannelOrigin,
     model::{ChannelInboundMessage, NewSession},
 };
 
@@ -178,14 +179,20 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             .iter()
             .map(|delivery| delivery.delivered_at)
             .max();
-        let status =
-            if integration == ExternalChannelIntegration::Telegram && state.telegram.is_some() {
-                "polling"
-            } else if route_count > 0 || delivery_count > 0 {
-                "active"
-            } else {
-                "idle"
-            };
+        let telegram = state
+            .telegram
+            .as_ref()
+            .filter(|_| integration == ExternalChannelIntegration::Telegram);
+        let problem = telegram.and_then(|telegram| telegram.problem());
+        let status = if problem.is_some() {
+            "degraded"
+        } else if telegram.is_some() {
+            "polling"
+        } else if route_count > 0 || delivery_count > 0 {
+            "active"
+        } else {
+            "idle"
+        };
 
         ChannelStatusResponse {
             integration: integration.as_metadata_value().to_string(),
@@ -193,6 +200,7 @@ pub async fn list_channel_statuses(state: &AppState) -> ChannelStatusListRespons
             route_count,
             delivery_count,
             last_delivery_at,
+            problem,
         }
     })
     .collect();
@@ -781,22 +789,47 @@ pub async fn deliver_to_targets(
     targets: &[DeliveryTarget],
     content: &str,
 ) -> Result<(), GatewayError> {
+    let report = deliver_and_record(state, session_id, attribution, targets, content, None).await;
+    // Keep the original error for callers that need the cause of a failed send.
+    report
+        .delivery_failure
+        .or(report.recording_failure)
+        .map_or(Ok(()), Err)
+}
+
+/// An external destination can accept the output even when the gateway
+/// cannot keep the receipt. For the local log the write itself is delivery.
+#[derive(Default)]
+pub(crate) struct DeliveryReport {
+    pub delivery_failure: Option<GatewayError>,
+    pub recording_failure: Option<GatewayError>,
+    pub external_sent: bool,
+}
+
+pub(crate) async fn deliver_and_record(
+    state: &AppState,
+    session_id: impl Into<Option<Uuid>>,
+    attribution: DeliveryAttribution,
+    targets: &[DeliveryTarget],
+    content: &str,
+    problem: Option<swage_storage::store::DeliveryProblem>,
+) -> DeliveryReport {
     let session_id = session_id.into();
-    let mut delivery_failure: Option<GatewayError> = None;
-    let mut recording_failure: Option<GatewayError> = None;
+    let mut report = DeliveryReport::default();
     for target in targets {
         let (status, delivery_error) =
             match deliver_to_target(state, session_id, &attribution, target, content).await {
-                Ok(DeliveryOutcome::Sent) => ("sent", None),
+                Ok(DeliveryOutcome::Sent) => {
+                    report.external_sent |= *target != DeliveryTarget::LocalStorage;
+                    ("sent", None)
+                }
                 Ok(DeliveryOutcome::NotSent) => (
                     "not_sent",
                     Some("development channel target is a deliberate no-op".to_string()),
                 ),
                 Err(error) => {
-                    let error_text = error.to_string();
-                    if delivery_failure.is_none() {
-                        delivery_failure = Some(error);
-                    }
+                    let error_text = reason_words(&error);
+                    report.delivery_failure.get_or_insert(error);
                     ("failed", Some(error_text))
                 }
             };
@@ -807,8 +840,8 @@ pub async fn deliver_to_targets(
             attribution,
             target.clone(),
             content.to_string(),
-            status,
-            delivery_error,
+            (status, delivery_error),
+            problem,
         )
         .await
         {
@@ -816,23 +849,13 @@ pub async fn deliver_to_targets(
                 ?session_id,
                 run_id = ?attribution.run_id(),
                 turn_id = ?attribution.turn_id,
-                ?target,
                 error = %record_error,
                 "failed to record delivery attempt"
             );
-            if recording_failure.is_none() {
-                recording_failure = Some(record_error);
-            }
+            report.recording_failure.get_or_insert(record_error);
         }
     }
-
-    // A recording failure is returned rather than silently losing audit data.
-    // When both operations fail, the delivery failure wins because it is the
-    // operational cause; the recording failure is still emitted above.
-    match (delivery_failure, recording_failure) {
-        (Some(error), _) | (None, Some(error)) => Err(error),
-        (None, None) => Ok(()),
-    }
+    report
 }
 
 /// What produced the output being delivered: a scheduled run (with its
@@ -878,6 +901,52 @@ impl DeliveryAttribution {
             (None, None) => None,
         }
     }
+}
+
+/// Why something failed, without the label that a refused request is answered
+/// under: a run and its deliveries were nobody's request.
+pub(crate) fn reason_words(error: &GatewayError) -> String {
+    match error {
+        GatewayError::ValidationError(reason) => reason.clone(),
+        error => error.to_string(),
+    }
+}
+
+/// The latest attempt at each destination, in the order the destinations
+/// were first tried. A record that nothing was sent names no destination and
+/// is left out. `records` are oldest first.
+pub(crate) fn latest_attempts(
+    records: Vec<DeliveryRecord>,
+) -> Vec<(DeliveryTarget, DeliveryRecord)> {
+    let mut latest: Vec<(DeliveryTarget, DeliveryRecord)> = Vec::new();
+    for record in records {
+        let Some(target) = parse_delivery_target(record.target.clone()) else {
+            continue;
+        };
+        match latest.iter_mut().find(|(seen, _)| *seen == target) {
+            Some((_, attempt)) => *attempt = record,
+            None => latest.push((target, record)),
+        }
+    }
+    latest
+}
+
+/// What a run's deliveries came to, for whoever reads of the run.
+pub(crate) fn run_deliveries(records: Vec<DeliveryRecord>) -> Vec<RunDelivery> {
+    latest_attempts(records)
+        .into_iter()
+        .map(|(target, record)| RunDelivery {
+            target,
+            status: match record.status.as_str() {
+                "sent" => RunDeliveryStatus::Sent,
+                "missing_receipt" => RunDeliveryStatus::MissingReceipt,
+                "not_sent" => RunDeliveryStatus::NotSent,
+                _ => RunDeliveryStatus::Failed,
+            },
+            problem: record.error,
+            at: record.delivered_at,
+        })
+        .collect()
 }
 
 enum DeliveryOutcome {
@@ -938,20 +1007,27 @@ async fn deliver_to_target(
             conversation,
         } => {
             let telegram = state.telegram.as_ref().ok_or_else(|| {
-                GatewayError::ValidationError("telegram channel is not configured".into())
+                GatewayError::ValidationError(
+                    "Telegram is not set up on this gateway, which has no bot token".into(),
+                )
             })?;
             telegram
                 .send_message_for_bot(account, conversation, content)
-                .await
-                .map(|()| DeliveryOutcome::Sent)
+                .await?;
+            Ok(DeliveryOutcome::Sent)
         }
         DeliveryTarget::Webhook { url } => {
             let parsed = reqwest::Url::parse(url).map_err(|error| {
-                GatewayError::ValidationError(format!("invalid webhook target URL: {error}"))
+                GatewayError::ValidationError(format!(
+                    "The destination is not a web address ({error})"
+                ))
             })?;
+            // A webhook's path and query often hold a key. Only name the
+            // origin in the run, delivery problem and log.
+            let origin = parsed.origin().ascii_serialization();
             let client = WEBHOOK_CLIENT.as_ref().map_err(|reason| {
                 GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed: no client to send it could be built: {reason}"
+                    "nothing could be sent to a web address from here ({reason})"
                 ))
             })?;
             let response = client
@@ -963,12 +1039,17 @@ async fn deliver_to_target(
                 .send()
                 .await
                 .map_err(|error| {
-                    GatewayError::DeliveryFailed(format!("webhook delivery failed: {error}"))
+                    let problem = if error.is_timeout() {
+                        "did not answer in time"
+                    } else {
+                        "could not be reached"
+                    };
+                    GatewayError::DeliveryFailed(format!("the web address {origin} {problem}"))
                 })?;
 
             if !response.status().is_success() {
                 return Err(GatewayError::DeliveryFailed(format!(
-                    "webhook delivery failed with status {}",
+                    "the web address {origin} did not take it, and answered with status {}",
                     response.status()
                 )));
             }
@@ -984,23 +1065,26 @@ async fn record_delivery(
     attribution: DeliveryAttribution,
     target: DeliveryTarget,
     content: String,
-    status: &str,
-    error: Option<String>,
+    (status, error): (&str, Option<String>),
+    problem: Option<swage_storage::store::DeliveryProblem>,
 ) -> Result<(), GatewayError> {
     let target_json = serde_json::to_value(&target).map_err(|error| {
         GatewayError::ValidationError(format!("failed to serialise delivery target: {error}"))
     })?;
     state
         .storage
-        .create_delivery_record(NewDeliveryRecord {
-            session_id,
-            run_id: attribution.run_id(),
-            turn_id: attribution.turn_id,
-            target: target_json,
-            content,
-            status: status.to_string(),
-            error,
-        })
+        .record_delivery_attempt(
+            NewDeliveryRecord {
+                session_id,
+                run_id: attribution.run_id(),
+                turn_id: attribution.turn_id,
+                target: target_json,
+                content,
+                status: status.to_string(),
+                error,
+            },
+            problem,
+        )
         .await?;
     Ok(())
 }
@@ -1071,7 +1155,7 @@ mod tests {
             serde_json::to_value(crate::error::error_code(&error)).unwrap(),
             "delivery_failed"
         );
-        assert!(error.to_string().contains("webhook delivery failed"));
+        assert!(error.to_string().contains("the web address"));
         assert!(!error.to_string().contains("validation error"));
         assert!(!error.is_retriable());
         let records = state
@@ -1915,8 +1999,8 @@ mod tests {
                 DeliveryAttribution::default(),
                 target.clone(),
                 format!("{status} payload"),
-                status,
-                error,
+                (status, error),
+                None,
             )
             .await
             .expect("record delivery status");

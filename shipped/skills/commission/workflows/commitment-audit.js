@@ -22,15 +22,17 @@ export const meta = {
 };
 
 const READERS = ["first", "second"];
-// What each reader ran on, for whoever reads the result: a finding counts as
-// cross-family only where both families are known and differ.
-const readers = Object.fromEntries(
-  READERS.map((name) => [name, { model: workerModel(`reader.${name}`), family: workerFamily(`reader.${name}`) }]),
-);
-const crossFamily = Boolean(readers.first.family && readers.second.family
-  && readers.first.family !== readers.second.family);
-if (!crossFamily)
-  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family audit");
+// Before any worker has run, all that is known is what each role is set up
+// on. The audit is two checks, the mining and the reading, each made twice:
+// the miners take the Light work model where none is named, so two readers
+// of different families can still stand over two miners of one. Which models
+// mined and read is reported from the calls that came back, at the end.
+const setUpToDiffer = (first, second) => Boolean(workerFamily(first) && workerFamily(second)
+  && workerFamily(first) !== workerFamily(second));
+if (!setUpToDiffer("reader.first", "reader.second"))
+  log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family audit");
+if (!setUpToDiffer("miner.first", "miner.second"))
+  log("[staffing] the two miners are not set up on models of different families; name a model of each family in args.models.first and args.models.second, which the miners then take too, for a cross-family audit");
 
 // Mining is high-volume verbatim extraction where judgement is not the
 // bottleneck, so it runs at low effort on a light model; the diff and the
@@ -66,7 +68,13 @@ if (!crossFamily)
 //   }
 //
 // OUTPUT (the run's result):
-//   { readers, cross_family, mined_wants[], mining_gaps[], exclusion_diff[], diff_concerns[], diff_gaps[], hollow_verdicts[] }.
+//   { readers, miners, cross_family, reading_cross_family, mining_cross_family, mined_wants[], mining_gaps[], exclusion_diff[], diff_concerns[], diff_gaps[], hollow_verdicts[] }.
+//   - readers, miners: for each of the two, the model and family that answered
+//     its calls (null where more than one did, none answered, or the family is
+//     not known), and how many of its calls answered.
+//   - reading_cross_family, mining_cross_family: whether that check came back
+//     from both of its two, from models of known families that are not the
+//     same. cross_family is true only where both are.
 //   - mined_wants: every want either reader extracted, with its verbatim quote.
 //   - mining_gaps: legs that failed, could not fully read their transcript, or
 //     twice returned zero wants (a zero-want leg is retried once before the gap
@@ -320,7 +328,7 @@ const runMineLegs = (legs, retry) =>
         ? "a zero-want read is presumed a mining failure, so the retry is a fresh read of the transcript rather than a continuation that would re-affirm the empty result"
         : "each transcript is read independently by both readers; a miner sharing another's context would inherit the drops the other read makes");
       return agent(minePrompt(leg.path), {
-        model: workerModel(`miner.${leg.reader}`),
+        role: `miner.${leg.reader}`,
         effort: "low",
         schema: mineSchema,
         label: `mine:${leg.reader}`,
@@ -399,7 +407,7 @@ if (minedWants.length === 0) {
     READERS.map((reader) => () => {
       dispatching(`diff:${reader}`, "re-briefed", "the differ sees only the two bare lists by design: a miner continuing into the diff would carry the reasoning that rationalises a mismatch");
       return agent(diffPrompt(minedWants, commitments), {
-        model: workerModel(`reader.${reader}`),
+        role: `reader.${reader}`,
         effort: "medium",
         schema: diffSchema,
         label: `diff:${reader}`,
@@ -446,13 +454,22 @@ const hollowResults = await parallel(
   hollowLegs.map((leg) => () => {
     dispatching(`hollow:${leg.reader}:${leg.line.id}`, "re-briefed", "each line is judged fresh by both readers against the whole register; a miner continuing into it would carry its transcript's account of what the line was meant to say");
     return agent(hollowPrompt(leg.line, commitments), {
-      model: workerModel(`reader.${leg.reader}`),
+      role: `reader.${leg.reader}`,
       effort: "medium",
       schema: hollowSchema,
       label: `hollow:${leg.reader}:${leg.line.id}`,
     }).then((r) => ({ ...leg, verdict: r }));
   }),
 );
+// What each reader and each miner ran on, from the calls that answered, for
+// whoever reads the result.
+const readers = Object.fromEntries(READERS.map((name) => [name, roleWork(`reader.${name}`)]));
+const miners = Object.fromEntries(READERS.map((name) => [name, roleWork(`miner.${name}`)]));
+const readingCrossFamily = familiesDiffer("reader.first", "reader.second");
+const miningCrossFamily = familiesDiffer("miner.first", "miner.second");
+if (!readingCrossFamily || !miningCrossFamily)
+  log(`[staffing] this audit is not one by two model families: the ${[!miningCrossFamily && "mining", !readingCrossFamily && "reading"].filter(Boolean).join(" and the ")} did not come back from two known, different families`);
+
 // One entry per line×reader; a null verdict is a check still owed, never a
 // pass — the session treats a one-reader line as degraded and a no-reader
 // line as unaudited.
@@ -495,7 +512,11 @@ if (flagged.length) {
 
 return {
   readers,
-  cross_family: crossFamily,
+  miners,
+  // One claim for the whole audit: a second family both mined and read.
+  cross_family: miningCrossFamily && readingCrossFamily,
+  reading_cross_family: readingCrossFamily,
+  mining_cross_family: miningCrossFamily,
   mined_wants: minedWants,
   mining_gaps,
   exclusion_diff,

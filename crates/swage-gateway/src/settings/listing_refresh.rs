@@ -89,11 +89,38 @@ impl ListingReads {
     }
 }
 
-fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::ListedCapabilities)> {
-    listing
+// A row may carry its own listing key as an alias. It still takes the
+// provider's declarations, without creating a second catalogue entry.
+fn reserved_aliases<'a>(
+    provider: &str,
+    model: &str,
+    aliases: &'a [String],
+) -> impl Iterator<Item = &'a String> + use<'a> {
+    let own = swage_config::listing_key(provider, model);
+    aliases.iter().filter(move |name| **name != own)
+}
+
+/// Reserve names when a listing first introduces a key. A key already
+/// in a saved listing takes precedence over an alias, including when
+/// recovering a conversation's model from an earlier release.
+fn follow_entries<'a>(
+    listings: &mut swage_config::ModelListings,
+    provider_id: &str,
+    queried: &swage_config::ProviderEndpointConfig,
+    listing: &[DiscoveredModel],
+    aliases: impl Iterator<Item = &'a String>,
+) -> Vec<ListingChange> {
+    let names: std::collections::HashSet<_> = aliases.collect();
+    let previous = listings.for_provider(provider_id, queried);
+    let entries: Vec<_> = listing
         .iter()
+        .filter(|model| {
+            previous.is_some_and(|old| old.models.contains_key(&model.id))
+                || !names.contains(&swage_config::listing_key(provider_id, &model.id))
+        })
         .map(|model| (model.id.clone(), model.listed.clone()))
-        .collect()
+        .collect();
+    listings.follow(provider_id, queried, entries)
 }
 
 /// Take what `listing` offers as `provider_id`'s, recording the change in
@@ -149,10 +176,18 @@ pub(crate) async fn follow_listing_for(
         {
             return Ok(false);
         }
-        let mut unchanged = active.models.listings;
-        if unchanged
-            .follow(provider_id, queried, listing_entries(listing))
-            .is_empty()
+        let mut models = active.models;
+        let mut unchanged = std::mem::take(&mut models.listings);
+        if follow_entries(
+            &mut unchanged,
+            provider_id,
+            queried,
+            listing,
+            models.every_row().flat_map(|(_, row)| {
+                reserved_aliases(&row.provider_id, &row.model_id, &row.aliases)
+            }),
+        )
+        .is_empty()
         {
             state.listing_reads.follow(provider_id, read);
             return Ok(false);
@@ -168,7 +203,7 @@ pub(crate) async fn follow_listing_for(
         caller,
         SettingsEntity::ModelProvider(provider_id),
         &[],
-        |document, listings| {
+        |document, listings, _| {
             let saved = document
                 .providers
                 .get(provider_id)
@@ -187,20 +222,27 @@ pub(crate) async fn follow_listing_for(
                     "a later read of provider {provider_id}'s listing was followed first"
                 )));
             }
-            let changes: Vec<String> = listings
-                .follow(provider_id, queried, listing_entries(listing))
-                .into_iter()
-                .map(|change| match change {
-                    ListingChange::Added(model) => format!("lists model {model}"),
-                    ListingChange::Declared(model) => {
-                        format!("declares something new about model {model}")
-                    }
-                    ListingChange::Missing(model) => format!("no longer lists model {model}"),
-                    ListingChange::FirstRead => {
-                        "was read from its endpoint for the first time".to_owned()
-                    }
-                })
-                .collect();
+            let changes: Vec<String> = follow_entries(
+                listings,
+                provider_id,
+                queried,
+                listing,
+                document.models.values().flat_map(|row| {
+                    reserved_aliases(&row.provider_id, &row.model_id, &row.aliases)
+                }),
+            )
+            .into_iter()
+            .map(|change| match change {
+                ListingChange::Added(model) => format!("lists model {model}"),
+                ListingChange::Declared(model) => {
+                    format!("declares something new about model {model}")
+                }
+                ListingChange::Missing(model) => format!("no longer lists model {model}"),
+                ListingChange::FirstRead => {
+                    "was read from its endpoint for the first time".to_owned()
+                }
+            })
+            .collect();
             changed = !changes.is_empty();
             // An install with no default model takes the first model the
             // listing offers as the save settles its default, which passes
@@ -388,6 +430,61 @@ mod tests {
             .await
             .unwrap();
         (state, home)
+    }
+
+    #[test]
+    fn a_new_listing_key_cannot_take_over_an_alias_but_saved_keys_keep_precedence() {
+        let mut listings = swage_config::ModelListings::default();
+        let provider = swage_config::ProviderEndpointConfig::default();
+        listings.follow("local", &provider, [("saved".into(), Default::default())]);
+        let rows = ["saved", "new"].map(|id| DiscoveredModel {
+            id: id.into(),
+            listed: Default::default(),
+        });
+        let names = ["local/saved".to_owned(), "local/new".to_owned()];
+        assert!(follow_entries(&mut listings, "local", &provider, &rows, names.iter()).is_empty());
+        let models = &listings.providers["local"].models;
+        assert!(!models["saved"].missing);
+        assert!(!models.contains_key("new"));
+        assert_eq!(
+            follow_entries(&mut listings, "local", &provider, &rows, std::iter::empty()).len(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alias_for_the_rows_own_listing_keeps_its_declarations() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        save_edit(&state, |document| {
+            document
+                .models
+                .get_mut("local:vision")
+                .unwrap()
+                .aliases
+                .push("local/vision".into());
+        })
+        .await
+        .unwrap();
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = [DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+        follow_listing(
+            &state,
+            &ProviderKeys::new(&state.secret_manager),
+            state.listing_reads.begin(),
+            "local",
+            &queried,
+            &listing,
+        )
+        .await
+        .unwrap();
+        let models = state.active_config().models.entries;
+        assert_eq!(models.len(), 1);
+        let row = &models["local:vision"];
+        assert!(!row.missing_from_listing);
+        assert_eq!(row.listed.name.as_deref(), Some("Vision"));
     }
 
     /// A plugin says what a listed model can do by standing a provider
@@ -595,9 +692,52 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_save_publishes_its_endpoint_and_key_when_the_cache_write_fails() {
+    async fn a_new_key_cannot_strand_light_work_on_the_previous_listing() {
+        let (state, home) = configured("http://127.0.0.1:9/v1").await;
         let _key = crate::secret::tests::with_secret_env().await;
+        let provider = state.active_config().providers.entries["local"].clone();
+        let mut listings = swage_config::ModelListings::default();
+        listings.follow("local", &provider, [("quick".into(), listed("Quick"))]);
+        std::fs::write(
+            swage_config::ModelListings::path(home.path()),
+            listings.to_json(),
+        )
+        .unwrap();
+        let mut file: toml::Table = read_config_file(&home).parse().unwrap();
+        file["models"]
+            .as_table_mut()
+            .unwrap()
+            .insert("light".into(), "local/quick".into());
+        std::fs::write(home.path().join("config.toml"), file.to_string()).unwrap();
+        let state = started_from_file(&home);
+        let original = read_config_file(&home);
+        let refusal = save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().api_key = Some("replacement".into());
+        })
+        .await
+        .unwrap_err();
+        assert!(refusal.message().contains("models.light"), "{refusal}");
+        assert_eq!(read_config_file(&home), original);
+        assert_eq!(state.active_config().models.light, "local/quick");
+        assert!(
+            state.active_config().providers.entries["local"]
+                .api_key_secret_ref
+                .is_none()
+        );
+        assert!(
+            swage_config::load_running_config_from(home.path())
+                .unwrap()
+                .models
+                .entries
+                .contains_key("local/quick")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_publishes_its_endpoint_and_key_when_the_cache_write_fails() {
+        // Take the test home before the secret environment, as provider saves do.
         let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let _key = crate::secret::tests::with_secret_env().await;
         let endpoint = state.active_config().providers.entries["local"].clone();
         let keys = ProviderKeys::new(&state.secret_manager);
         follow_listing(
@@ -2559,6 +2699,7 @@ mod tests {
     ) -> swage_protocol::client::settings::ModelCatalogueBaseline {
         let document = super::super::saved_document(page);
         swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: Default::default(),
             light_model: None,
             default_provider: document.default_provider,
             providers: document.providers,

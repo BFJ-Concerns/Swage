@@ -119,7 +119,7 @@ describe("AgentDefinitionsPanel", () => {
       ["What it is for", "Researches historical claims."],
       ["Instructions", "Use primary sources."],
       ["Model", "research/model"],
-      ["Work", "Marked light, but its own model wins"],
+      ["Work", "Light work (overridden by its own model)"],
       ["Tool permissions", JSON.stringify({ allow: ["web_search"] }, null, 2)],
       ["Skills", "citations, analysis"],
       ["Output schema", JSON.stringify({ type: "object", required: ["answer"] }, null, 2)],
@@ -139,12 +139,12 @@ describe("AgentDefinitionsPanel", () => {
     const detail = document.querySelector<HTMLElement>('article[aria-label="Minimal configuration"]');
     if (!detail) throw new Error("Expected the first agent's configuration");
     expect(configurationFacts(detail)).toEqual([
-      ["Instructions", "None of its own"],
-      ["Model", "None of its own: the default model, or when delegated the conversation's"],
-      ["Tool permissions", "The install's own"],
+      ["Instructions", "None"],
+      ["Model", "Default model (or the parent session's model when delegated)"],
+      ["Tool permissions", "None set by this agent"],
       ["Skills", "None"],
       ["Output schema", "None"],
-      ["Output retries", "The default"],
+      ["Output retries", "Default"],
     ]);
   });
 
@@ -157,7 +157,7 @@ describe("AgentDefinitionsPanel", () => {
     await tick();
 
     const region = document.querySelector('section[aria-label="Agent definitions"]');
-    await vi.waitFor(() => expect(region?.textContent?.trim()).toBe(`No agents are defined for ${scope}.`));
+    await vi.waitFor(() => expect(region?.textContent?.trim()).toBe(`No agents defined for ${scope}.`));
     expect(region?.querySelector("button, article, [role='status'], [role='alert']")).toBeNull();
   });
 

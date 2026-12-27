@@ -11,20 +11,23 @@
   import { archiveMaterial, createMaterial, listAttachedMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
   import type { TurnPrompt } from "../types";
-  import type { RefusedSend, StreamingStore } from "../stores/streaming";
+  import type { RefusedSend, SendSource, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
+  import type { InheritedModel } from "../protocol/InheritedModel";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
-    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, moveDraft, removeDraftPictures,
-    UNSTARTED_SESSION, writeDraftText,
+    addDraftPictures, draftOf, drafts, moveDraft, prepareAppendToDraft, prepareSentDraft,
+    removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
     type DraftPicture,
   } from "../stores/drafts";
   import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
   import SlashSuggestions from "./SlashSuggestions.svelte";
   import { slashContext } from "../slash-names";
+  import { unscopedWebActions, type WebActions } from "../web-actions";
+  import CopyMessage from "./CopyMessage.svelte";
   import AgentPicker from "./AgentPicker.svelte";
   import Icon from "./Icon.svelte";
   import { stirField } from "../motion/hatching-field";
@@ -33,7 +36,9 @@
   interface Props {
     // Injected by App.svelte once all stores are wired.
     store?: StreamingStore;
+    actions?: WebActions;
     selectedModelId?: string | null;
+    inheritedModel?: InheritedModel | null;
     modelOptions?: string[];
     /** What each model is called in place of its catalogue key: the person's own name for it, else its listing's. A model without one is shown by its key. */
     modelNames?: Record<string, string>;
@@ -68,7 +73,9 @@
 
   let {
     store,
+    actions = unscopedWebActions,
     selectedModelId = null,
+    inheritedModel = null,
     modelOptions = [],
     modelNames = {},
     unavailableModel = null,
@@ -93,9 +100,13 @@
   }: Props = $props();
 
   let modelOverride = $state("");
-  const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
+  // An empty menu value sends no override. A helper keeps the model it
+  // started on, even if its own catalogue has a different one at that key.
+  const inherited = $derived(inheritedModel?.unavailable_reason ? null : inheritedModel);
+  const hasNoConfiguredModels = $derived(modelCatalogueReady && !inherited && modelOptions.length === 0);
   const offeredOverride = $derived(modelOptions.includes(modelOverride) ? modelOverride : "");
-  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride) : unavailableModel);
+  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride)
+    : inheritedModel?.unavailable_reason ? inheritedModel.key : unavailableModel);
   const modelChoiceNeeded = $derived(missingModel !== null);
   const modelSwitchedOff = $derived(missingModel !== null && switchedOffModels.includes(missingModel));
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
@@ -114,19 +125,25 @@
   // is written stays the unstarted session's, whichever session comes into
   // view meanwhile.
   let creatingSession = $state(false);
+  // If the session opened but its first send could not be saved, a
+  // retry must still relinquish the original, unstarted draft.
+  let firstDraftSession = $state<string | null>(null);
   // What is written here is held as its conversation's draft, outside the
   // composer, so that it is still there when the composer comes back.
-  const draftKey = $derived(!sessionId || creatingSession ? UNSTARTED_SESSION : sessionId);
+  const draftKey = $derived(!sessionId || creatingSession || sessionId === firstDraftSession ? UNSTARTED_SESSION : sessionId);
   const heldDrafts = fromStore(drafts);
   const draft = $derived(draftOf(heldDrafts.current, draftKey));
   const content = $derived(draft.text);
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
-  const modelFallback = $derived(modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
+  const modelFallback = $derived(inheritedModel || modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
-  const selectedModel = $derived(offeredOverride || (followDefault ? "" : modelFallback));
+  // If a draft override disappears, keep its placeholder distinct from
+  // the inherited choice so the person can still return to that choice.
+  const placeholder = $derived(inherited && modelChoiceNeeded ? modelOverride : "");
+  const selectedModel = $derived(placeholder || offeredOverride || (followDefault ? "" : modelFallback));
   let modelSessionId = $state<string | null | undefined>(undefined);
   let modelAgentId = $state<string | undefined>(undefined);
   // The model the open conversation itself is on. When it changes from
@@ -159,27 +176,37 @@
   let listingFailure = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
-  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
+  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string; text: string } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
+  let restoring = $state(false);
+  let restoreFailed = $state<string | null>(null);
+
   function restoreSend(send: RefusedSend): void {
-    if (!sessionId) return;
-    refusal = { sessionId, threadId, reason: send.reason };
+    const session = sessionId;
+    if (!session || restoring) return;
+    const notice = { sessionId: session, threadId, reason: send.reason, text: send.content };
     const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
     }));
-    appendToDraft(
-      draftKey,
-      send.content,
-      pictures,
+    const saved = store?.takeRefusedSend?.(session, send.client_id, () => prepareAppendToDraft(
+      draftKey, send.content, pictures,
       send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
-    );
-    store?.takeRefusedSend?.(sessionId, send.client_id);
+    ));
+    const finish = (ok: boolean) => {
+      if (ok) refusal = notice;
+      restoreFailed = ok ? null : send.client_id;
+      restoring = false;
+    };
+    if (saved instanceof Promise) {
+      restoring = true;
+      void saved.then(finish);
+    } else finish(Boolean(saved));
   }
 
   $effect(() => {
     const send = refusedHere[0];
-    if (send && !sending && !content && !images.length) restoreSend(send);
+    if (send && send.client_id !== restoreFailed && !restoring && !sending && !content && !images.length) restoreSend(send);
   });
   let fileInput: HTMLInputElement | undefined = $state();
   let folderInput: HTMLInputElement | undefined = $state();
@@ -204,6 +231,7 @@
 
   $effect(() => {
     if (attachmentScope === sessionId) return;
+    if (attachmentScope === untrack(() => firstDraftSession)) firstDraftSession = null;
     const fromNoSession = !attachmentScope && !!sessionId;
     attachmentScope = sessionId;
     if (fromNoSession && sessionId === awaitedSession) {
@@ -233,6 +261,11 @@
   // session's id, or null when none was created.
   function settleCreation(created: string | null): void {
     creatingSession = false;
+    if (created && store?.streamFor?.(created).sendError) {
+      firstDraftSession = created;
+      provisionalSession = null;
+      return;
+    }
     if (provisionalSession !== null) {
       const kept = provisionalSession === created;
       provisionalSession = null;
@@ -511,9 +544,12 @@
   // The model the next turn runs on, whose effort control the menu offers.
   const effortModel = $derived(selectedModel || modelFallback);
   // What that model offers; unknown where no catalogue describes it.
-  const choices = $derived<EffortChoices | undefined>(effortChoices?.[effortModel]);
+  function choicesFor(model: string): EffortChoices | undefined {
+    return model === "" ? inherited?.effort_choices : effortChoices?.[model];
+  }
+  const choices = $derived(choicesFor(effortModel));
   function servedBy(model: string, level: Effort): boolean {
-    const offered = effortChoices?.[model];
+    const offered = choicesFor(model);
     return Boolean(offered) && (Boolean(offered!.switch_on) || offered!.levels.includes(level));
   }
   const switchOn = $derived(choices?.switch_on ?? null);
@@ -595,10 +631,13 @@
     // still on its own model: a model chosen in the composer becomes the
     // session's only when the message goes. So the session's model's cache
     // is at stake too, and where no catalogue says, a change may cost it.
-    const costsCache = (model: string) => !effortChoices?.[model] || effortChoices[model].change_costs_cache;
+    const costsCache = (model: string) => {
+      const offered = choicesFor(model);
+      return !offered || offered.change_costs_cache;
+    };
     const cacheModel = costsCache(effortModel)
       ? effortModel
-      : modelFallback && modelFallback !== effortModel && costsCache(modelFallback)
+      : (inherited || modelFallback) && modelFallback !== effortModel && costsCache(modelFallback)
         ? modelFallback
         : null;
     if (cacheModel !== null) {
@@ -692,19 +731,17 @@
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
     const target = sessionId;
-    return (text: TurnPrompt, attachments?: MessageAttachment[]) => {
+    return (text: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) => {
       // A send prepared ahead of its use, as a branch's is while the branch
       // opens, is refused if a change of the session's effort has begun
       // since, and has not yet landed.
       if (target && get(sessionEfforts).get(target)?.changing) throw new Error(EFFORT_CHANGING);
-      return attachments?.length
-        ? store?.startTurn(text, model, agent, effort, attachments)
-        : store?.startTurn(text, model, agent, effort);
+      return store?.startTurn(text, model, agent, effort, attachments?.length ? attachments : undefined, source);
     };
   }
 
-  export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
-    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments);
+  export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) {
+    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments, source);
   }
 
   function send() {
@@ -722,30 +759,31 @@
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
     const retryOf = draft.retry && draft.retry.threadId === threadId ? draft.retry.turnId : undefined;
-    const clearSentDraft = () => {
-      removeDraftPictures(sentFrom, sentImages);
-      if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
-      clearDraftRetry(sentFrom);
-      refusal = null;
-      textarea?.focus();
+    const releaseDraft = () => {
+      const clear = prepareSentDraft(sentFrom, typed, sentImages);
+      return () => {
+        clear();
+        if (firstDraftSession && firstDraftSession === sessionId) {
+          moveDraft(UNSTARTED_SESSION, firstDraftSession);
+          firstDraftSession = null;
+        }
+        refusal = null;
+        textarea?.focus();
+      };
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
     if (!sessionId) creatingSession = true;
-    const result = sendRequest(prompt, attachments);
+    const result = prepareSendRequest()(prompt, attachments, releaseDraft);
     stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
-        // Clear the sent draft immediately before yielding to a tick so an
-        // immediate reload cannot find the sent text still in the box.
-        if (sentTo) clearSentDraft();
         await tick();
-        settleCreation(sentTo);
+        if (creatingSession) settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
       creatingSession = false;
-      clearSentDraft();
     }
   }
 
@@ -888,9 +926,9 @@
       <div class="feedback effort-confirmation">
         <p role="alert">
           {#if pendingEffort.cacheModel !== effortModel}
-            This conversation stays on {modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
+            This conversation stays on {pendingEffort.cacheModel === "" ? inherited?.name : modelLabels[pendingEffort.cacheModel] ?? pendingEffort.cacheModel} until
             your message goes, and changing to {effortName(pendingEffort.value)} now
-            {effortChoices?.[pendingEffort.cacheModel] ? "loses" : "may lose"} its prompt cache, so a reply on it
+            {choicesFor(pendingEffort.cacheModel) ? "loses" : "may lose"} its prompt cache, so a reply on it
             would pay for the whole conversation again.
           {:else if choices}
             Changing to {effortName(pendingEffort.value)} loses this model's prompt cache, so the next reply
@@ -907,17 +945,29 @@
       </div>
     {/if}
     {#if effortError}<p class="feedback bad" role="alert">Could not change effort: {effortError}</p>{/if}
+    {#if stream?.sendError}<p class="feedback bad" role="alert">{stream.sendError}</p>{/if}
     {#if stopError}
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
     {#if refusal && refusal.sessionId === sessionId && refusal.threadId === threadId}
-      <p class="feedback bad model-guidance configuration-error" role="alert">{refusal.reason}</p>
+      <div class="feedback bad model-guidance configuration-error">
+        <p role="alert">{refusal.reason}</p>
+        {#if content && content === refusal.text}
+          <CopyMessage {actions} text={content} />
+        {/if}
+      </div>
     {/if}
     {#each refusedHere as refused (refused.client_id)}
       <div class="feedback bad model-guidance configuration-error">
         <p role="alert">{refused.reason}</p>
         <p>{refused.content || "Message with attachments"}</p>
-        <button type="button" class="text-btn" disabled={sending} onclick={() => restoreSend(refused)}>Add to draft</button>
+        <div class="refused-actions">
+          {#if refused.content}<CopyMessage {actions} text={refused.content} />{/if}
+          {#if restoreFailed === refused.client_id}
+            <p role="alert">Your browser could not save this draft. Free some space and try adding it again.</p>
+          {/if}
+          <button type="button" class="text-btn" disabled={sending || restoring} onclick={() => restoreSend(refused)}>Add to draft</button>
+        </div>
       </div>
     {/each}
     {#if topicConfigurationError !== null}
@@ -925,7 +975,9 @@
       {#if onRefreshModels}<button type="button" class="text-btn feedback" onclick={onRefreshModels}>Refresh models</button>{/if}
     {:else if modelChoiceNeeded}
       <p class="feedback bad model-guidance configuration-error" role="alert">
-        {#if missingModel === unmatchedModel}
+        {#if !modelOverride && inheritedModel?.unavailable_reason}
+          The model {missingModel} is {inheritedModel.unavailable_reason}.
+        {:else if missingModel === unmatchedModel}
           This session's model, {missingModel}, could not be matched to a model in Settings after an upgrade.
         {:else}
           The model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
@@ -970,7 +1022,7 @@
           </select>
         </label>
       {/if}
-      {#if modelOptions.length > 0}
+      {#if inherited || modelOptions.length > 0}
         <label class="choice">
           <span class="choice-name" aria-hidden="true">Model</span>
           <select
@@ -981,8 +1033,11 @@
             disabled={!store}
           >
             {#if modelChoiceNeeded}
-              <option value="" disabled>Choose a model</option>
-            {:else if followDefault}
+              <option value={placeholder} disabled>Choose a model</option>
+            {/if}
+            {#if inherited}
+              <option value="" title={inherited.key}>Current · {inherited.name}</option>
+            {:else if followDefault && !modelChoiceNeeded && !inheritedModel}
               <option value="">Default · {modelLabels[modelFallback] ?? modelFallback}</option>
             {/if}
             {#each modelOptions as modelId (modelId)}
@@ -1121,6 +1176,13 @@
     color: var(--ink-mute);
     font-size: var(--font-label-md);
     white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+
+  .refused-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
   .feedback.bad {

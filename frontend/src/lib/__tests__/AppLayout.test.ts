@@ -10,6 +10,7 @@ import type { ConnectionStore } from "../stores/connection";
 import type { TopicStore } from "../stores/topics";
 import type { StreamingStore } from "../stores/streaming";
 import type { SurfacesStore } from "../stores/surfaces";
+import { createSurfaceDrafts } from "../stores/surface-drafts";
 import type { MessageView, Topic } from "../types";
 import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 import type { RecentSession } from "../protocol/RecentSession";
@@ -152,6 +153,7 @@ function mockSurfacesStore(): SurfacesStore {
     selectedSurfaceId: surface.id,
     activeRead: "read",
     libraryRead: "read",
+    drafts: createSurfaceDrafts(),
     saveToLibrary: async () => {},
     loadSurfaces: async () => {},
     openSurface: async () => {},
@@ -646,6 +648,51 @@ describe("AppLayout shell navigation", () => {
     expect(onNavigate).toHaveBeenCalledWith("/");
   });
 
+  it("goes back from the library to the session its address names, on a page reloaded there", () => {
+    const onNavigate = vi.fn();
+    // A reload at the library opens no session: only the address knows it.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+    });
+
+    expect(document.body.textContent).not.toContain("Open a session to add one of these to it.");
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/conversations/conv-9");
+  });
+
+  it("acts from the library on the session that is open, and puts an address that names another right", () => {
+    const onNavigate = vi.fn();
+    // As after the browser's Back from a second session: the address still
+    // names the first, and the second is the one open.
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-9",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    // The address is put right where it stands, so a reload acts on the same session.
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("/library?session=conv-1", { replace: true });
+    flushSync(() => buttonNamed("Close library").click());
+    expect(onNavigate).toHaveBeenLastCalledWith("/conversations/conv-1");
+  });
+
+  it("leaves a library address alone that names the open session", () => {
+    const onNavigate = vi.fn();
+    component = mountLayout({
+      onNavigate,
+      routePath: "/library?session=conv-1",
+      surfacesStore: mockSurfacesStore(),
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+    flushSync();
+
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
   it("renders the sessions place with its index, messages, and composer", () => {
     component = mountLayout();
 
@@ -809,6 +856,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -864,7 +913,80 @@ describe("AppLayout shell navigation", () => {
     typeMessage("Hello");
     buttonNamed("Send").click();
 
-    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
+    expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null, undefined, expect.any(Function));
+  });
+
+  function openHelper(
+    offered: Record<string, string>,
+    unavailable_reason?: string,
+    selected_model_id?: string,
+  ) {
+    const startTurn = vi.fn();
+    const detail = makeConversationDetail({
+      agent_id: "helper", topic_id: "default", selected_model_id,
+      inherited_model: {
+        key: "conversation", name: "Parent model",
+        effort_choices: { levels: ["high"] }, unavailable_reason,
+      },
+    });
+    component = mountLayout({
+      pendingStart: null,
+      conversationStore: { ...mockConversationStore(), activeConversation: detail },
+      streamingStore: { ...mockStreamingStore(), startTurn },
+      agentDefinitions: [agentDefinition({
+        id: "helper", display_name: "Helper",
+        model_catalogue: {
+          offered, switched_off: offered.conversation ? [] : ["conversation"],
+          default_model: Object.keys(offered)[0],
+          effort_choices: { conversation: { levels: ["low"] } },
+        },
+      })],
+    });
+    flushSync();
+    typeMessage("Carry on");
+    return { startTurn, send: buttonNamed("Send"), picker: document.querySelector('[aria-label="Model"]') as HTMLSelectElement };
+  }
+
+  it.each<Record<string, string>>([{}, { installation: "Installation default" }])(
+    "lets a helper answer on its inherited model when its own catalogue offers %j",
+    (offered) => {
+      const { picker, send, startTurn } = openHelper(offered);
+      expect(send.disabled).toBe(false);
+      expect(document.querySelector(".model-guidance")).toBeNull();
+      expect(picker.selectedOptions[0].textContent).toContain("Parent model");
+      expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
+      send.click();
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
+    },
+  );
+
+  it("keeps the inherited provider distinct from a helper model with the same key", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" });
+    expect(picker.selectedOptions[0].textContent).toContain("Parent model");
+    chooseOption(picker, "conversation");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("Low");
+    chooseOption(picker, "");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("High");
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
+  });
+
+  it("requires a choice when the inherited model was switched off at its source", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" }, "switched off in Settings");
+    expect(send.disabled).toBe(true);
+    expect(document.querySelector(".model-guidance")?.textContent).toContain("switched off");
+    chooseOption(picker, "conversation");
+    expect(send.disabled).toBe(false);
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", "conversation", null, null, undefined, expect.any(Function));
+  });
+
+  it("uses an explicit choice from the session list ahead of the previous inherited model", () => {
+    const { picker, send, startTurn } = openHelper({ conversation: "Local model" }, undefined, "conversation");
+    expect(picker.selectedOptions[0].textContent).toBe("Local model");
+    expect(document.querySelector('[aria-label="Effort"]')?.textContent).toContain("Low");
+    send.click();
+    expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
   });
 
   it.each([
@@ -922,14 +1044,14 @@ describe("AppLayout shell navigation", () => {
         chooseOption(picker, selected);
         expect(send.disabled).toBe(false);
         send.click();
-        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null);
+        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null, undefined, expect.any(Function));
       }
     } else {
       expect(picker.value).toBe(shown);
       expect(document.querySelector(".model-guidance")).toBeNull();
       send.click();
       // The conversation's own model is not overwritten by the menu's.
-      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null, undefined, expect.any(Function));
     }
   });
 
@@ -1006,6 +1128,8 @@ describe("AppLayout shell navigation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
     layout.$destroy();
   });
@@ -1148,7 +1272,7 @@ describe("AppLayout shell navigation", () => {
     const index = document.querySelector('nav[aria-label="Settings pages"]')!;
 
     flushSync(() => buttonNamed("New topic", index).click());
-    const name = index.querySelector('input[aria-label="Name of the new topic"]') as HTMLInputElement;
+    const name = index.querySelector('input[aria-label="New topic name"]') as HTMLInputElement;
     name.value = "fresh";
     name.dispatchEvent(new Event("input", { bubbles: true }));
     flushSync();
@@ -1309,6 +1433,8 @@ describe("surfaces beside the conversation", () => {
       null,
       null,
       null,
+      undefined,
+      expect.any(Function),
     );
   });
 
@@ -1434,7 +1560,8 @@ describe("surfaces beside the conversation", () => {
     });
 
     flushSync(() => buttonNamed("Library", surfacesPane()!).click());
-    expect(onNavigate).toHaveBeenCalledWith("/library");
+    // The address says which session it was opened from, for the way back.
+    expect(onNavigate).toHaveBeenCalledWith("/library?session=conv-1");
   });
 
   it("starts a new session from the index while the surfaces are open", () => {

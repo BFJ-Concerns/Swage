@@ -314,6 +314,21 @@ pub(super) fn resumption_stopped(
     Ok(false)
 }
 
+pub(super) fn session_queue(
+    conn: &rusqlite::Connection,
+    session_id: Uuid,
+) -> rusqlite::Result<Vec<QueuedTurnInput>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM turn_queue WHERE session_id = ?1 ORDER BY seq ASC"
+    ))?;
+    let rows = stmt.query_map(params![session_id.to_string()], row_to_queued)?;
+    let mut queued = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    for item in &mut queued {
+        item.channel_message_ids = channel_message_ids(conn, item.id)?;
+    }
+    Ok(queued)
+}
+
 #[async_trait]
 impl TurnQueueStore for SqliteStorage {
     async fn enqueue_turn_input(
@@ -477,18 +492,7 @@ impl TurnQueueStore for SqliteStorage {
         &self,
         session_id: Uuid,
     ) -> Result<Vec<QueuedTurnInput>, StorageError> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM turn_queue WHERE session_id = ?1 ORDER BY seq ASC"
-            ))?;
-            let rows = stmt.query_map(params![session_id.to_string()], row_to_queued)?;
-            let mut queued = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            for item in &mut queued {
-                item.channel_message_ids = channel_message_ids(conn, item.id)?;
-            }
-            Ok(queued)
-        })
-        .await
+        self.with_conn(|conn| session_queue(conn, session_id)).await
     }
 
     async fn drain_queued_turn_inputs(
@@ -632,6 +636,7 @@ impl TurnQueueStore for SqliteStorage {
                     ],
                 )?;
                 messages.push(Message {
+                    workflow_run_id: None,
                     id: message_id,
                     client_id: item.client_id,
                     thread_id,
@@ -989,7 +994,10 @@ mod tests {
     async fn a_veto_notice_failure_rolls_back_the_ending_and_queue_account() {
         let (storage, session, thread) = session_and_thread().await;
         storage
-            .enqueue_turn_input(queued(session, thread, "private input"))
+            .enqueue_turn_input(NewQueuedTurnInput {
+                client_id: Some(Uuid::new_v4()),
+                ..queued(session, thread, "private input")
+            })
             .await
             .unwrap();
         let batch = storage
@@ -1045,12 +1053,25 @@ mod tests {
             .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_veto_notice"))
             .await
             .unwrap();
-        for _ in 0..2 {
+        let removed = storage
+            .fail_inbound_veto(batch.turn.id, "blocked at intake")
+            .await
+            .unwrap();
+        assert_eq!(
+            removed,
+            [crate::model::VetoedMessage {
+                id: batch.messages[0].id,
+                client_id: batch.messages[0].client_id,
+            }]
+        );
+        assert!(
             storage
                 .fail_inbound_veto(batch.turn.id, "blocked at intake")
                 .await
-                .unwrap();
-        }
+                .unwrap()
+                .is_empty(),
+            "a turn vetoed already has nothing left to remove"
+        );
         let turn = storage.get_turn(batch.turn.id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Failed);
         assert_eq!(turn.failure_message.as_deref(), Some("blocked at intake"));
@@ -2468,6 +2489,43 @@ mod tests {
             storage.queued_api_request(api.id).await.unwrap(),
             Some(QueuedApiRequest::Discarded { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_returns_its_message_to_the_same_snapshot() {
+        let (storage, session, thread) = session_and_thread().await;
+        let client_id = Some(Uuid::new_v4());
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                client_id,
+                ..queued(session, thread, "saved for later")
+            })
+            .await
+            .unwrap();
+        let drained = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::model::ThreadSnapshot {
+            messages,
+            queued: waiting,
+            ..
+        } = storage.thread_snapshot(session, thread).await.unwrap();
+        assert!(waiting.is_empty());
+        assert_eq!(messages[0].client_id, client_id);
+        storage
+            .restore_unadmitted_queue(drained.turn.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::model::ThreadSnapshot {
+            messages,
+            queued: waiting,
+            ..
+        } = storage.thread_snapshot(session, thread).await.unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(waiting[0].client_id, client_id);
     }
 
     #[tokio::test(flavor = "multi_thread")]

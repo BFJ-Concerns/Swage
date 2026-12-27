@@ -174,7 +174,9 @@ impl SecretManager {
                 () = self.stopping.cancelled() => {
                     return Err(GatewayError::RuntimeError("Swage is stopping.".into()));
                 }
-                result = run(&self.store.save_command, entry, name, Some(value), "save") => result?,
+                result = run(&self.store.save_command, entry, name, Some(value), "save") => {
+                    result?;
+                }
             }
             publish.await
         }

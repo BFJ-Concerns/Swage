@@ -171,7 +171,7 @@ impl RunAccess {
             ResourceItem::Tool { name } => self.refused.iter().any(|refused| {
                 refused.machine == asked.machine
                     && matches!(&refused.item, ResourceItem::Tool { name: pattern }
-                        if crate::permission::denies_name(std::slice::from_ref(pattern), name))
+                        if crate::permission::denies_name(std::slice::from_ref(pattern), name, |_| false))
             }),
             // A name that has not been looked up is no login.
             ResourceItem::Login { id, .. } if id.is_none() || self.logins_unread => true,

@@ -56,7 +56,7 @@ describe("CommandsPanel", () => {
     expect(document.querySelector('article[aria-label="/research details"]')).toBeNull();
     const detail = document.querySelector('article[aria-label="/notes details"]');
     expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When you send /notes or the agent activates it", "Added on this install"]));
+      .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When you send /notes or the agent activates it", "Added on this installation"]));
     // The one control is the skill's switch; nothing changes until it is used.
     expect(Array.from(detail?.querySelectorAll("button, input, select, textarea") ?? []))
       .toEqual([detail?.querySelector('[role="switch"]')]);
@@ -65,11 +65,12 @@ describe("CommandsPanel", () => {
   });
 
   it.each([
-    { topicId: "topic-1", message: "No commands are available for this topic." },
-    { topicId: null, message: "No commands are available for the default topic." },
-  ])("shows '$message' without a selected detail", async ({ topicId, message }) => {
+    { topicId: "topic-1", generalName: undefined, message: "No commands for this topic." },
+    { topicId: null, generalName: undefined, message: "No commands for General." },
+    { topicId: null, generalName: "Everyday", message: "No commands for Everyday." },
+  ])("shows '$message' without a selected detail", async ({ topicId, generalName, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(CommandsPanel, { target: document.body, props: { topicId } });
+    component = mount(CommandsPanel, { target: document.body, props: { topicId, ...(generalName ? { generalName } : {}) } });
     await vi.waitFor(() => expect(document.querySelector('section[aria-label="Available commands"]')?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();

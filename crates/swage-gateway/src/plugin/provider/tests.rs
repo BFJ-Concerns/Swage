@@ -896,6 +896,7 @@ async fn host_call_against(
         Arc::new(state.active_config()),
         &lifetime,
         &crate::plugin::completion::CompletionCaller {
+            causes: Vec::new(),
             kind: "slot",
             name: "succession".into(),
             turn_id: None,

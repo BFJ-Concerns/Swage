@@ -3480,6 +3480,7 @@ dependencies = [
 name = "swage-core"
 version = "0.3.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "chrono",
  "jsonschema",
@@ -3626,6 +3627,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "tower-layer",
+ "tower-service",
  "tracing",
 ]
 

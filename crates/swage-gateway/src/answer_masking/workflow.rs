@@ -205,10 +205,14 @@ fn mask_result(result: &mut WorkflowJournalResult, secrets: &[String]) {
             mask_route_names(per_route, secrets)
         }
         WorkflowJournalResult::Hold {
-            content, verdict, ..
+            content,
+            verdict,
+            note,
+            ..
         } => {
             mask_record_text(content, secrets);
             mask_optional_text(verdict, secrets);
+            mask_optional_text(note, secrets);
         }
         WorkflowJournalResult::WindDown { ledger, .. } => {
             if let WorkflowBudgetLedger::ProviderRoute { provider_route } = ledger {

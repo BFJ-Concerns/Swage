@@ -405,7 +405,7 @@ async fn a_wrapper_can_select_listings_by_purpose_and_describe_every_native_shap
     for (error, purpose) in [(round, "round"), (speech, "speech")] {
         assert!(
             matches!(&error, ProviderError::CallStopped { reason, .. }
-                if reason == &format!("Purpose {purpose}")),
+                if reason.ends_with(&format!(" said: Purpose {purpose}"))),
             "{error:?}"
         );
     }
@@ -548,7 +548,9 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
         .expect_err("stopped");
     assert!(
         matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
-            if provider == "hosted" && reason == "The endpoint's evidence is stale."),
+            if provider == "hosted"
+                && reason == "the wrapper 'attested' of plugin 'attested-calls' placed around \
+                    provider calls said: The endpoint's evidence is stale."),
         "{error:?}"
     );
     assert!(seen.lock().unwrap().requests.is_empty());
@@ -742,10 +744,10 @@ async fn a_turn_whose_call_is_stopped_fails_with_the_wrappers_reason() {
     assert_eq!(turn.state, TurnState::Failed);
     let shown = turn.failure_message.clone().unwrap_or_default();
     assert!(
-        shown.contains("The endpoint's evidence is stale."),
+        shown.contains("plugin 'attested-calls'")
+            && shown.contains("The endpoint's evidence is stale."),
         "{turn:?}"
     );
-    assert!(!shown.contains("attested-calls"), "{shown}");
 
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1);
@@ -799,6 +801,55 @@ async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
         recorded[0].metadata["new_state"]
     );
     assert_eq!(recorded[1].metadata["new_state"], json!({ "wrappers": [] }));
+}
+
+/// A file that cannot be read as a list is not taken for an empty one: a
+/// save that does not say what it was made from is refused and the file
+/// stays as it was written, and one made from what was read of it, which
+/// said the file cannot be read, replaces it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_does_not_write_unseen_over_a_list_that_cannot_be_read() {
+    use crate::config_change::RouteCaller;
+    use crate::plugin::provider_wrapper_settings::{read, save};
+    use swage_protocol::client::plugin::SaveProviderWrappersRequest;
+
+    let (state, _storage) = gateway(
+        "http://127.0.0.1:9/v1",
+        &[ATTESTED, SEALED],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    let path = ProviderCallPlacement::path(&state.config_root);
+    let by_hand = "[[wrappers]]\nplugin = \"attested-calls\"\nwrapper = ";
+    std::fs::write(&path, by_hand).unwrap();
+    let shown = read(&state).await.unwrap();
+    assert!(shown.saved.is_empty() && shown.problem.is_some());
+
+    let refusal = save(
+        &state,
+        SaveProviderWrappersRequest {
+            wrappers: Vec::new(),
+            replaces: None,
+        },
+        RouteCaller::default().config_change(),
+    )
+    .await
+    .expect_err("the file holds something nobody was shown");
+    assert!(refusal.to_string().contains("cannot be read"), "{refusal}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+
+    let replaced = save(
+        &state,
+        SaveProviderWrappersRequest {
+            wrappers: Vec::new(),
+            replaces: Some(Vec::new()),
+        },
+        RouteCaller::default().config_change(),
+    )
+    .await
+    .expect("made from what was read, which said the file cannot be read");
+    assert!(replaced.saved.is_empty() && replaced.problem.is_none());
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), by_hand);
 }
 
 /// A save changes the file and the record and not what calls pass now, says
@@ -862,9 +913,13 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         agent_id: "assistant".into(),
     });
     let both = [sealed.clone(), attested.clone()];
-    let saved = save(&state, request(&both), agent.config_change())
+    let blind = save(&state, request(&both), agent.config_change())
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(blind.message().contains("replaces"));
+    let mut edit = request(&both);
+    edit.replaces = Some(vec![attested.clone()]);
+    let saved = save(&state, edit, agent.config_change()).await.unwrap();
     assert!(saved.restart_required && state.restart_required().await.unwrap());
     assert_eq!(
         saved
@@ -903,7 +958,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         wrappers: vec![],
         replaces: Some(vec![attested.clone()]),
     };
-    let refusal = save(&state, stale, person.config_change())
+    let refusal = save(&state, stale, agent.config_change())
         .await
         .expect_err("a list made from an older one");
     assert!(
@@ -3049,7 +3104,7 @@ async fn a_wrapper_refuses_a_call_whose_endpoint_publishes_no_evidence() {
         .expect_err("refused");
     assert!(
         matches!(&error, ProviderError::CallStopped { reason, sent: false, .. }
-            if reason == "No evidence: 404."),
+            if reason.ends_with(" said: No evidence: 404.")),
         "{error:?}"
     );
     let paths: Vec<_> = std::mem::take(&mut seen.lock().unwrap().requests)

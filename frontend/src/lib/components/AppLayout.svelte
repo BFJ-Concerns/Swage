@@ -32,7 +32,7 @@
   import { openSharedWorkSurfaceChannel } from "../api/work-surface";
   import { ApiError } from "../api/error";
   import { fetchWorkflowRun } from "../api/workflow-runs";
-  import { shownThreadPath } from "../router";
+  import { conversationPath, libraryPath, shownThreadPath } from "../router";
   import type { DisplayPreferences } from "../display-preferences";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import type { Route } from "../router";
@@ -80,7 +80,7 @@
     onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     route?: Route;
-    onNavigate?: (path: string) => void;
+    onNavigate?: (path: string, options?: { replace?: boolean }) => void;
     settingsRevision?: number;
     onSettingsSaved?: () => void | Promise<void>;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
@@ -281,6 +281,29 @@
     if (activeConversation) onNavigate?.(sessionPath(surfaceId));
   }
 
+  // The session the library was opened from: the one open on this page, or,
+  // on a page reloaded at the library with none open, the one its address
+  // names.
+  const librarySessionId = $derived(activeConversation?.id ?? route?.librarySessionId ?? null);
+
+  // The library acts on the session that is open, and its address says
+  // which, so that a reload acts on the same one. An address that names
+  // another session, as after the browser's Back from a second one, or
+  // names none, is put right where it stands. The id is read apart from the
+  // conversation, which is replaced at every message.
+  const openSessionId = $derived(activeConversation?.id ?? null);
+  $effect(() => {
+    if (route?.library && openSessionId && route.librarySessionId !== openSessionId) {
+      onNavigate?.(libraryPath(openSessionId), { replace: true });
+    }
+  });
+
+  /** The way back from the library, optionally to one of the session's surfaces. */
+  function libraryReturnPath(surfaceId: string | null = null): string {
+    if (activeConversation) return sessionPath(surfaceId);
+    return librarySessionId ? conversationPath(librarySessionId, surfaceId) : "/";
+  }
+
   function openTopicSettings(): void {
     const scope = currentTopic ?? general;
     if (scope) onNavigate?.(`/settings/topic/${encodeURIComponent(scope.slug)}/overview`);
@@ -401,8 +424,9 @@
           />
         {/if}
         {#if settingsTopicSlug}
-          {#key settingsTopic?.id}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
+          <!-- The address stays put while deletion removes the topic from the list. -->
+          {#key settingsTopicSlug}
+            <TopicSettingsPage {settingsRevision} topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {generalName} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>
@@ -447,13 +471,13 @@
           {#if surfacesStore}
             <SurfaceLibrary
               store={surfacesStore}
-              sessionId={activeConversation?.id ?? null}
+              sessionId={librarySessionId}
               {topics}
               {generalName}
-              onClose={() => onNavigate?.(sessionPath())}
+              onClose={() => onNavigate?.(libraryReturnPath())}
               onSurfaceAdded={(surfaceId) => {
                 onSetSurfacesOpen?.(true);
-                openSurfaceRoute(surfaceId);
+                onNavigate?.(libraryReturnPath(surfaceId));
               }}
             />
           {/if}
@@ -505,7 +529,7 @@
         sessionId={activeConversation.id}
         {routedSurfaceId}
         onOpenSurface={openSurfaceRoute}
-        onOpenLibrary={() => onNavigate?.("/library")}
+        onOpenLibrary={() => onNavigate?.(libraryPath(activeConversation?.id))}
         onClose={() => onSetSurfacesOpen?.(false)}
       />
     </aside>
@@ -667,6 +691,7 @@
   }
 
   .opening {
+    background: var(--ground);
     padding: var(--space-6);
     color: var(--ink-mute);
   }

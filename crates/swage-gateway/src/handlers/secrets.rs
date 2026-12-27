@@ -31,6 +31,15 @@ use crate::{
     state::AppState,
 };
 
+fn saved(state: &AppState, secret: SecretResponse) -> Json<SecretResponse> {
+    if secret.material_kind == "provider_key" {
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+    }
+    Json(secret)
+}
+
 /// `GET /api/secrets` — list governed secrets without revealing raw values.
 pub async fn list_secrets(
     State(state): State<AppState>,
@@ -59,11 +68,11 @@ pub async fn create_secret(
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     if headers.contains_key("x-swage-separate-login") {
         let created = secrets.add_separate_login(req).await?;
-        return Ok((StatusCode::CREATED, Json(created)));
+        return Ok((StatusCode::CREATED, saved(&state, created)));
     }
     let created = secrets.create_secret(req).await?;
     settle_requests_met_by(&state, &created).await?;
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok((StatusCode::CREATED, saved(&state, created)))
 }
 
 /// `POST /api/secrets/generate` — generate a managed secret material.
@@ -75,7 +84,7 @@ pub async fn generate_secret(
     let secrets = SecretManager::for_changes(&state, caller.config_change());
     let generated = secrets.generate_secret(req).await?;
     settle_requests_met_by(&state, &generated).await?;
-    Ok((StatusCode::CREATED, Json(generated)))
+    Ok((StatusCode::CREATED, saved(&state, generated)))
 }
 
 /// `GET /api/secrets/:id` — inspect one governed secret without revealing its value.
@@ -114,7 +123,7 @@ pub async fn change_secret(
         .transpose()?;
     let changed = secrets.change_if_current(id, req, version).await?;
     settle_requests_met_by(&state, &changed).await?;
-    Ok(Json(changed))
+    Ok(saved(&state, changed))
 }
 
 /// `DELETE /api/secrets/:id` — remove a secret and its value for good.
@@ -141,7 +150,8 @@ pub async fn rotate_secret(
     Path(id): Path<Uuid>,
     Json(req): Json<RotateSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    Ok(saved(
+        &state,
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
@@ -158,7 +168,8 @@ pub async fn revoke_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    Ok(saved(
+        &state,
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
@@ -184,7 +195,7 @@ pub async fn restore_secret(
         })
         .await?;
     settle_requests_met_by(&state, &restored).await?;
-    Ok(Json(restored))
+    Ok(saved(&state, restored))
 }
 
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.

@@ -282,6 +282,7 @@ fn replayed(frame: &ServerEvent, kept_for: std::time::Duration) -> ServerEvent {
     if let ServerEvent::TurnStarted { began_ms_ago, .. }
     | ServerEvent::QueueDrained { began_ms_ago, .. }
     | ServerEvent::ToolPreparing { began_ms_ago, .. }
+    | ServerEvent::ToolStart { began_ms_ago, .. }
     | ServerEvent::ContextCompaction {
         active: true,
         began_ms_ago,
@@ -441,6 +442,8 @@ pub struct GatewayState {
 
     /// The scripts schedules are running, to stop one by its schedule.
     pub(crate) running_scripts: crate::schedule::RunningScripts,
+    /// Runs whose output is being sent again, shared by the page and tools.
+    pub(crate) retrying_runs: Arc<Mutex<HashSet<Uuid>>>,
     /// Makes each session's effort changes one at a time.
     pub(crate) effort_changes: Arc<crate::one_at_a_time::OneAtATime<Uuid>>,
     /// Detached workflow runs addressable by run id for cancellation.
@@ -457,6 +460,8 @@ pub struct GatewayState {
     pub active_workflow_workers: Arc<Mutex<HashMap<Uuid, swage_workflow::WorkerLiveness>>>,
     /// The conversations a view's socket holds, one view each.
     pub view_holds: crate::websocket::ViewHolds,
+    /// The messages read off a view's socket that no conversation shows yet.
+    pub arrivals: crate::websocket::Arrivals,
     /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
     /// How often a view's socket is sent a heartbeat and how long it may
@@ -780,11 +785,13 @@ impl AppState {
             thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             running_scripts: Default::default(),
+            retrying_runs: Default::default(),
             effort_changes: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             view_holds: crate::websocket::ViewHolds::default(),
+            arrivals: crate::websocket::Arrivals::default(),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
             view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
@@ -1582,6 +1589,14 @@ mod tests {
                 tool: "file_read".into(),
                 began_ms_ago: None,
             },
+            ServerEvent::ToolStart {
+                call_id: "read".into(),
+                tool: "file_read".into(),
+                arguments: serde_json::json!({}),
+                parent_call_id: None,
+                summary: None,
+                began_ms_ago: None,
+            },
         ];
         let half_a_minute = std::time::Duration::from_secs(30);
         for frame in &began {
@@ -1604,7 +1619,14 @@ mod tests {
             serde_json::json!({ "type": "context_compaction", "active": false })
         );
         let replay: Vec<ServerEvent> = turn.replay().collect();
-        assert_eq!(replay.len(), 5);
+        assert_eq!(replay.len(), began.len() + 1);
+        assert!(replay.iter().any(|frame| matches!(
+            frame,
+            ServerEvent::ToolStart {
+                began_ms_ago: Some(_),
+                ..
+            }
+        )));
         assert!(matches!(
             replay[0],
             ServerEvent::TurnStarted {
@@ -1643,6 +1665,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
             parent_call_id: None,
             summary: None,
+            began_ms_ago: None,
         });
         // Oversized single tool result is compacted immediately while preserving the frame.
         turn.keep(&ServerEvent::ToolEnd {

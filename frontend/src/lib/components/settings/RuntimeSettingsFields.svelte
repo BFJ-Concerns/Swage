@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { choiceWords, emptyChoice, isIntegerField, rangeHint, runtimeControls, scalarInputValue, type RuntimeRefusals } from "../../runtime-settings";
+  import { choiceWords, emptyChoice, isIntegerField, rangeHint, runtimeControls, scalarInputValue, showNumber, type RuntimeRefusals } from "../../runtime-settings";
   import { choicesOf, type SettingsChoicesResponse } from "../../settings-choices";
   import ChoiceField from "../choices/ChoiceField.svelte";
   import ChoiceList from "../choices/ChoiceList.svelte";
@@ -59,7 +59,7 @@
         <input id={fieldId} {disabled} type="number" class="input small-number"
           aria-label={schema["x-input-label"] ?? schema.title}
           aria-invalid={problem ? "true" : undefined} aria-describedby={describedBy}
-          value={typeof value === "number" ? value : undefined}
+          use:showNumber={typeof value === "number" ? value : undefined}
           min={schema.minimum} max={schema.maximum} step="1" placeholder={schema.default == null ? undefined : String(schema.default)}
           onchange={({ currentTarget }) => change(control, scalarInputValue(schema, currentTarget))}
         />
@@ -72,7 +72,7 @@
       {:else if schema.type === "array" && schema["x-settings-offers"]}
         <ChoiceList id={fieldId} {disabled} label={schema["x-input-label"] ?? schema.title}
           values={Array.isArray(value) ? value : []} choices={choicesOf(choices, schema["x-settings-offers"])} known={choices !== null}
-          allowOther emptyWords="Nothing is chosen." invalid={!!problem} describedBy={describedBy}
+          allowOther emptyWords="None selected." invalid={!!problem} describedBy={describedBy}
           onchange={(values) => change(control, values)}
         />
       {:else if schema.type === "array"}

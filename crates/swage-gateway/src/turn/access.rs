@@ -569,15 +569,28 @@ impl TurnAccess {
                     }),
             )
             .collect();
-        let deny = &self.config.runtime.tools.permissions.deny;
-        let install_deny = &self.state.active_config().runtime.tools.permissions.deny;
+        // A denied bundle refuses each tool in it.
+        let refused_by = |rules: &swage_config::ToolPermissionConfig| {
+            rules
+                .deny
+                .iter()
+                .chain(
+                    rules
+                        .deny
+                        .iter()
+                        .filter_map(|entry| rules.bundles.get(entry))
+                        .flatten(),
+                )
+                .map(|name| tool(name))
+                .collect::<Vec<_>>()
+        };
+        let mut refused = refused_by(&self.config.runtime.tools.permissions);
+        refused.extend(refused_by(
+            &self.state.active_config().runtime.tools.permissions,
+        ));
         RunAccess {
             preset: self.config.permission_preset,
-            refused: deny
-                .iter()
-                .chain(install_deny)
-                .map(|name| tool(name))
-                .collect(),
+            refused,
             asks: self.waits_for_a_yes(),
             workspaces,
             held,

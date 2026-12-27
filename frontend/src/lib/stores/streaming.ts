@@ -27,13 +27,22 @@ import {
   toWaitingSend,
   type GivenBack,
   type KeptSend,
+  type AdriftSend,
+  type HeldMessage,
   type KeptSendStorage,
+  type OnTheWay,
   type RefusedSend,
+  type PrepareDraft,
+  type SendSource,
+  type SendsLookedFor,
   type TrackedSend,
   type WaitingSend,
 } from "./kept-sends";
 
-export { isKeptSend, type GivenBack, type KeptSend, type RefusedSend, type TrackedSend, type WaitingSend };
+export {
+  isKeptSend, type AdriftSend, type GivenBack, type KeptSend, type OnTheWay, type RefusedSend, type SendsLookedFor,
+  type SendSource, type TrackedSend, type WaitingSend,
+};
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
 // Fields match the `approval_required` server event so the UI can render
@@ -98,6 +107,7 @@ export interface ConversationStreamState {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
+  readonly sendError?: string | null;
   readonly turnError: { code: string; message: string } | null;
   readonly turnStartedAt: string | null;
   /** The calls among `parts`. */
@@ -162,6 +172,7 @@ export interface StreamingStore {
     recoveredMessages?: MessageView[],
     queued?: ConversationDetail["queued"],
     reportMissingRequest?: boolean,
+    onTheWay?: OnTheWay,
   ): void;
   startTurn(
     prompt: TurnPrompt,
@@ -169,6 +180,7 @@ export interface StreamingStore {
     agentId?: string | null,
     effort?: Effort | null,
     attachments?: MessageAttachment[],
+    source?: SendSource,
   ): void | Promise<string | null>;
   /** Resolve or create the session needed to register composer files. */
   ensureConversation?(
@@ -189,24 +201,30 @@ export interface StreamingStore {
    * Settle the messages sent on a thread while a turn ran against the
    * gateway's record of it: those it recorded or holds stop waiting, and
    * when the thread is idle, sends missing from the record that were
-   * pending before the read are marked unconfirmed.
+   * pending before the read are given back. One that the gateway may
+   * still be taking in, by `onTheWay`, is left as it is. Returns whether
+   * arrival or a running turn prevented a decision and needs another read.
    */
   reconcileWaitingSends?(
     conversationId: string,
     threadId: string | null,
     messages: MessageView[],
     queued: ConversationDetail["queued"],
-    checkMissing?: ReadonlySet<string>,
-  ): void;
+    checkMissing?: SendsLookedFor,
+    onTheWay?: OnTheWay,
+  ): boolean;
   clearUnconfirmedSend?(clientId: string): boolean;
-  takeRefusedSend?(conversationId: string, clientId: string): void;
+  takeRefusedSend?(conversationId: string, clientId: string, receive?: PrepareDraft): boolean | Promise<boolean>;
 }
 
 const UNCONFIRMED_SEND =
   "This message did not arrive: Swage has no record of it.";
 
-const NOT_SENT_PAGE_CLOSED =
-  "Your message was not sent, because the page was closed or reloaded before it could be. Send it again.";
+const REFUSED_WHILE_HELD =
+  "Swage held this message for the next turn, and then a plugin refused it, so it did not reach the agent. The conversation says why.";
+
+const NOT_SENT_AFTER_RELOAD =
+  "Your message was not sent. Swage has no record of it. Send it again.";
 
 const NOT_SENT_STOPPED = "Your message was not sent, because you pressed Stop.";
 
@@ -316,6 +334,8 @@ export interface StreamingStoreOptions {
   };
   /** Where a sent message is kept until it is answered for or back in the draft. */
   keptSends?: KeptSendStorage;
+  /** This open page, which answers for what is sent from it (`open-pages.ts`). */
+  page?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,12 +359,20 @@ export function createStreamingStore(
   /** The messages named were written to the conversation's connection. */
   messagesWritten(conversationId: string, clientIds: readonly string[]): void;
   /**
-   * Take up the sends this browser kept from an earlier visit to the page.
-   * One that had not gone is given back with the reason. One that had been
-   * written waits, and is returned so that the next read of its thread's
-   * record can say whether it arrived.
+   * Take up the sends this browser kept from a page now gone, read when
+   * `keptSendChanges` was `readAt`. The next read of each thread's record
+   * says whether its messages arrived, even those last saved as waiting.
    */
-  takeUpKeptSends(kept: readonly KeptSend[]): WaitingSend[];
+  takeUpKeptSends(kept: readonly KeptSend[], readAt?: number, silent?: boolean): WaitingSend[];
+  /** How many changes the kept sends have seen, for `takeUpKeptSends`. */
+  readonly keptSendChanges: number;
+  /** Whether this page has the send `clientId` of `conversationId`. */
+  hasKeptSend(conversationId: string, clientId: string): boolean;
+  /**
+   * The conversation has another connection, and of the messages written to
+   * one only those named went out on it: the record says of the others.
+   */
+  connectionReplaced(conversationId: string, written: ReadonlySet<string>): void;
   /** Synchronise a kept send after another tab changed or removed its storage record. */
   syncKeptSendFromStorage(clientId: string, read: () => Promise<unknown>): Promise<boolean>;
   /**
@@ -354,8 +382,13 @@ export function createStreamingStore(
    * before being forgotten.
    */
   forgetSends(conversationId: string, rescue?: (sends: readonly TrackedSend[]) => void): void;
-  /** Every `"written"` send awaiting confirmation from its thread's record. */
-  unansweredWrittenSends(conversationId?: string): { conversationId: string; send: WaitingSend }[];
+  /** Every send that only its conversation's record can settle. */
+  adriftSends(conversationId?: string): AdriftSend[];
+  /** Snapshot the sends to check, across all threads when opening a conversation. */
+  sendsLookedFor(conversationId: string, threadId?: string | null): SendsLookedFor;
+  /** Whether the gateway may still be taking in the message that began the
+   *  turn here, by a record that lacks it. */
+  requestStillComing(conversationId: string, onTheWay: OnTheWay): boolean;
   /** Every conversation currently holding any kept send. */
   keptConversationIds(): string[];
   /**
@@ -382,6 +415,7 @@ export function createStreamingStore(
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
     partsStore: Writable<MessagePart[]>;
+    sendError: { current: string | null };
     turnErrorStore: Writable<{ code: string; message: string } | null>;
     turnStartedAtStore: Writable<string | null>;
     providerRetryStore: Writable<ProviderRetryState | null>;
@@ -415,7 +449,7 @@ export function createStreamingStore(
     threadId: string | null;
   }
 
-  const ledger = createKeptSends(options?.keptSends);
+  const ledger = createKeptSends(options?.keptSends, options?.page);
   const givenBackInState = fromStore(ledger.givenBack);
   const streams = new Map<string | null, InternalStreamState>();
   const emptyStream: ConversationStreamState = {
@@ -447,6 +481,7 @@ export function createStreamingStore(
     const preparingToolsStore = writable<ToolPreview[]>([]);
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
+    const sendError = fromStore(writable<string | null>(null));
     const turnErrorStore = writable<{ code: string; message: string } | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
@@ -459,7 +494,7 @@ export function createStreamingStore(
       ([sends, request]) => {
         const inlineId = request && !request.queued ? request.message.client_id : null;
         return sends
-          .filter((send) => send.state !== "returned" && send.client_id !== inlineId)
+          .filter((send) => send.state !== "returned" && send.state !== "held" && send.client_id !== inlineId)
           .map(toWaitingSend);
       },
     );
@@ -478,6 +513,7 @@ export function createStreamingStore(
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
+      sendError,
       turnErrorStore,
       turnStartedAtStore,
       providerRetryStore,
@@ -599,6 +635,7 @@ export function createStreamingStore(
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get parts() { return stream.partsState.current; },
       get streamedContent() { return textOf(stream.partsState.current); },
+      get sendError() { return stream.sendError.current; },
       get turnError() { return stream.turnErrorState.current; },
       // A window the gateway sends nothing live, because another holds the
       // conversation, still has the record to count from.
@@ -617,15 +654,49 @@ export function createStreamingStore(
     };
   }
 
+  /** What the ledger has of `stream`'s inline pending request, while the
+   *  gateway has not said that it holds the message. */
+  function unrecordedRequest(conversationId: string, stream: InternalStreamState): TrackedSend | undefined {
+    const request = stream.pendingRequest;
+    const send = request && !request.queued ? ledger.get(conversationId, request.message.client_id) : undefined;
+    return send?.state === "held" ? undefined : send;
+  }
+
   /**
    * Whether `stream`'s inline pending request has not yet been durably
-   * recorded by the gateway (still held in the kept-sends ledger).
+   * recorded by the gateway.
    */
   function isUnrecordedPending(conversationId: string | null, stream: InternalStreamState): boolean {
     const request = stream.pendingRequest;
     if (!request || request.queued) return false;
-    if (conversationId) return ledger.get(conversationId, request.message.client_id) !== undefined;
+    if (conversationId) return unrecordedRequest(conversationId, stream) !== undefined;
     return !stream.runningTurnId;
+  }
+
+  /**
+   * Take in the messages sent here that a record of the conversation shows.
+   * One in the queue, or on a turn that has not ended, is the gateway's: the
+   * record does not say whether the turn has yet admitted it, and a plugin
+   * refuses a held message only then. One on a turn that has ended is told.
+   */
+  function takeInRecord(
+    conversationId: string,
+    messages: readonly MessageView[],
+    queued: ConversationDetail["queued"],
+  ): ReadonlySet<string> {
+    const held: HeldMessage[] = [];
+    const told: string[] = [];
+    for (const row of queued ?? []) if (row.client_id) held.push({ clientId: row.client_id });
+    for (const row of messages) {
+      if (!row.client_id) continue;
+      // A snapshot can show a provisional row just before a veto. Only
+      // the live queue events let us follow that input through admission.
+      if (row.turn_id && runningStates.has(row.turn_state ?? "")) held.push({ clientId: row.client_id });
+      else told.push(row.client_id);
+    }
+    ledger.heldByGateway(conversationId, held);
+    ledger.accountedFor(conversationId, told);
+    return new Set([...held.map(({ clientId }) => clientId), ...told]);
   }
 
   /**
@@ -646,10 +717,12 @@ export function createStreamingStore(
 
   /**
    * The gateway produced live output for this view's active turn, or
-   * completed it, without first naming its `client_id`: account for the
-   * pending request in the ledger so it is no longer held as unanswered.
+   * completed it: the agent has every message the turn began with, whether or
+   * not the gateway named its `client_id` first.
    */
   function accountForPendingRequest(conversationId: string | null, stream: InternalStreamState): void {
+    const turnId = stream.replay?.turnId ?? stream.runningTurnId;
+    if (conversationId && turnId) ledger.turnAnswered(conversationId, turnId);
     const request = stream.pendingRequest;
     if (!conversationId || !request || request.queued || stream.replay) return;
     ledger.accountedFor(conversationId, [request.message.client_id]);
@@ -966,6 +1039,7 @@ export function createStreamingStore(
             break;
 
           case "attached":
+            if (ownerId) ledger.attached(ownerId);
             // A new socket: a replay the last one did not finish is void.
             stream.replay = null;
             // If this tab held an unrecorded request whose turn is no longer
@@ -999,6 +1073,7 @@ export function createStreamingStore(
             break;
 
           case "turn_complete":
+            if (ownerId) ledger.turnAnswered(ownerId, event.turn_id);
             if (stream.recoveredTurnId === event.turn_id) break;
             if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
             accountForPendingRequest(ownerId, stream);
@@ -1101,6 +1176,7 @@ export function createStreamingStore(
           }
 
           case "output_schema_failed": {
+            if (ownerId) ledger.turnAnswered(ownerId, event.turn_id);
             if ((stream.pendingRequest || stream.runningTurnId) && !ownsTurn(stream, event.turn_id)) break;
             accountForPendingRequest(ownerId, stream);
             settleResponse(
@@ -1230,9 +1306,10 @@ export function createStreamingStore(
 
           case "message_queued":
             // The message found a turn running and waits for the next one; the
-            // gateway holds it, every open view shows it as queued.
+            // gateway holds it, every open view shows it as queued. The page
+            // keeps its own copy, for the next turn may be refused it.
             if (event.queued.client_id) {
-              ledger.accountedFor(event.session_id, [event.queued.client_id]);
+              ledger.heldByGateway(event.session_id, [{ clientId: event.queued.client_id }]);
             }
             options?.conversationStore?.appendQueuedMessage?.(event.queued, event.session_id);
             if (event.queued.client_id && stream.pendingRequest?.message.client_id === event.queued.client_id) {
@@ -1241,6 +1318,8 @@ export function createStreamingStore(
             break;
 
           case "queue_restored":
+            ledger.heldByGateway(event.session_id, event.inputs.flatMap((input) =>
+              input.client_id ? [{ clientId: input.client_id }] : []));
             options?.conversationStore?.restoreQueuedMessages?.(event.inputs, event.session_id);
             break;
 
@@ -1254,8 +1333,11 @@ export function createStreamingStore(
             break;
 
           case "queued_message_sent":
+            // Its turn has begun, and has still to admit it.
             if (event.message.client_id) {
-              ledger.accountedFor(event.session_id, [event.message.client_id]);
+              ledger.heldByGateway(event.session_id, [
+                { clientId: event.message.client_id, turnId: stream.replay ? undefined : event.message.turn_id ?? undefined },
+              ]);
             }
             options?.conversationStore?.appendRecordedMessage?.(event.message, event.session_id, event.queued_id);
             break;
@@ -1297,7 +1379,9 @@ export function createStreamingStore(
               // Do not forget the kept send yet: TurnStarted precedes admission
               // and storage, so the ledger holds it until request_recorded,
               // live reply output, or the conversation record confirms it.
-              const tracked = ownerId ? ledger.get(ownerId, event.client_id) : undefined;
+              // One the gateway holds is in the transcript as it recorded it.
+              const sent = ownerId ? ledger.get(ownerId, event.client_id) : undefined;
+              const tracked = sent?.state === "held" ? undefined : sent;
               const isInlinePending = stream.pendingRequest?.message.client_id === event.client_id;
               if (tracked && !isInlinePending) {
                 demoteUnansweredRequest(ownerId, stream);
@@ -1419,13 +1503,11 @@ export function createStreamingStore(
       recoveredMessages = options?.conversationStore?.activeConversation?.messages,
       queued = options?.conversationStore?.activeConversation?.queued,
       reportMissingRequest = true,
+      onTheWay?: OnTheWay,
     ): void {
       const stream = streams.get(conversationId);
       if (!stream || stream.activeTurnGeneration !== recoveredTurnGeneration || !recoveredMessages) return;
-      if (conversationId) {
-        const recorded = [...recoveredMessages, ...(queued ?? [])].flatMap((row) => row.client_id ? [row.client_id] : []);
-        ledger.accountedFor(conversationId, recorded);
-      }
+      if (conversationId) takeInRecord(conversationId, recoveredMessages, queued);
       const approvals = get(stream.pendingApprovalsStore);
       const hadTurnQuestion = approvals.some(isTurnQuestion);
       if (!get(stream.isStreamingStore) && !hadTurnQuestion) return;
@@ -1453,8 +1535,9 @@ export function createStreamingStore(
         return;
       }
       if (request && !recordedRequest) {
+        const sent = conversationId ? unrecordedRequest(conversationId, stream) : undefined;
         const unconfirmed = !turnId && reportMissingRequest &&
-          !runningStates.has(latest?.turn_state ?? "");
+          !runningStates.has(latest?.turn_state ?? "") && !(sent && ledger.stillComing(sent, onTheWay));
         const visibleMessages = options?.conversationStore?.activeConversation?.messages ?? [];
         if (unconfirmed) {
           // It did not arrive, so it is no part of the conversation: it
@@ -1472,11 +1555,10 @@ export function createStreamingStore(
       }
     },
 
-    reconcileWaitingSends(conversationId, threadId, messages, queued, checkMissing): void {
+    reconcileWaitingSends(conversationId, threadId, messages, queued, checkMissing, onTheWay): boolean {
       const stream = streams.get(conversationId);
-      const recorded = new Set([...messages, ...(queued ?? [])].flatMap((row) => row.client_id ? [row.client_id] : []));
-      ledger.accountedFor(conversationId, recorded);
-      if (!stream) return;
+      const recorded = takeInRecord(conversationId, messages, queued);
+      if (!stream) return false;
       // A message the gateway has not yet answered for is still the
       // person's latest word on its thread: a record read without it, as
       // when they come back to the conversation, shows it again.
@@ -1485,26 +1567,25 @@ export function createStreamingStore(
           !recorded.has(request.message.client_id)) {
         options?.conversationStore?.appendOptimisticUserMessage(request.message, conversationId);
       }
-      // An active thread may still queue or run a send the record lacks.
-      // An idle record can mark an earlier send unconfirmed.
-      const idle = !runningStates.has(messages.at(-1)?.turn_state ?? "");
-      if (idle && checkMissing?.size) {
-        const missing = new Set(
-          ledger.snapshotFor(conversationId)
-            .filter((send) =>
-              send.state === "written" &&
-              send.thread_id === threadId &&
-              checkMissing.has(send.client_id) &&
-              !recorded.has(send.client_id),
-            )
-            .map((send) => send.client_id),
-        );
-        if (missing.size > 0) ledger.markUnconfirmed(conversationId, missing, UNCONFIRMED_SEND);
-      }
+      if (!checkMissing?.size) return false;
+      const missing = ledger.snapshotFor(conversationId).filter((send) =>
+        send.thread_id === threadId &&
+        checkMissing.has(send.client_id) &&
+        !recorded.has(send.client_id) &&
+        // The message that began the turn here is settled with that turn.
+        (request?.queued || send.client_id !== request?.message.client_id));
+      // A running thread can still take a missing send. Check again even
+      // if its ending and the session update both pass before we connect.
+      if (onTheWay?.processing || runningStates.has(messages.at(-1)?.turn_state ?? "")) return missing.length > 0;
+      const lost = missing.filter((send) => !ledger.stillComing(send, onTheWay)).map((send) => send.client_id);
+      ledger.markUnconfirmed(
+        conversationId, Object.assign(new Set(lost), { asOf: checkMissing.asOf }), UNCONFIRMED_SEND, REFUSED_WHILE_HELD,
+      );
+      return lost.length < missing.length;
     },
 
-    takeRefusedSend(conversationId, clientId): void {
-      ledger.takenByPerson(conversationId, clientId);
+    takeRefusedSend(conversationId, clientId, receive) {
+      return ledger.takenByPerson(conversationId, clientId, receive);
     },
 
     clearUnconfirmedSend(clientId): boolean {
@@ -1513,16 +1594,28 @@ export function createStreamingStore(
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const send = ledger.get(conversationId, clientId);
       if (!send || send.state !== "unconfirmed" || send.thread_id !== threadId) return false;
-      return ledger.takenByPerson(conversationId, clientId) !== undefined;
+      return ledger.takenByPerson(conversationId, clientId) !== false;
     },
 
     messagesWritten(conversationId, clientIds): void {
       ledger.markWritten(conversationId, clientIds);
     },
 
-    takeUpKeptSends(kept): WaitingSend[] {
+    takeUpKeptSends(kept, readAt, silent): WaitingSend[] {
       for (const send of kept) streamStateFor(send.conversation_id);
-      return ledger.takeUp(kept, NOT_SENT_PAGE_CLOSED);
+      return ledger.takeUp(kept, NOT_SENT_AFTER_RELOAD, readAt, silent);
+    },
+
+    get keptSendChanges(): number {
+      return ledger.changes;
+    },
+
+    hasKeptSend(conversationId, clientId): boolean {
+      return ledger.get(conversationId, clientId) !== undefined;
+    },
+
+    connectionReplaced(conversationId, written): void {
+      ledger.connectionLost(conversationId, written);
     },
 
     syncKeptSendFromStorage(clientId, read): Promise<boolean> {
@@ -1533,8 +1626,19 @@ export function createStreamingStore(
       ledger.conversationDeleted(conversationId, rescue);
     },
 
-    unansweredWrittenSends(conversationId) {
-      return ledger.unansweredWritten(conversationId);
+    adriftSends(conversationId) {
+      return ledger.adrift(conversationId);
+    },
+
+    sendsLookedFor(conversationId, threadId) {
+      return ledger.lookedFor(conversationId, threadId);
+    },
+
+    requestStillComing(conversationId, onTheWay): boolean {
+      const stream = streams.get(conversationId);
+      if (!stream || stream.runningTurnId) return false;
+      const sent = unrecordedRequest(conversationId, stream);
+      return sent !== undefined && ledger.stillComing(sent, onTheWay);
     },
 
     keptConversationIds() {
@@ -1549,7 +1653,8 @@ export function createStreamingStore(
       _agentId?: string | null,
       _effort?: Effort | null,
       attachments?: MessageAttachment[],
-    ): void {
+      source?: SendSource,
+    ): void | Promise<string | null> {
       const conversationId = currentConversationId();
       const stream = streamStateFor(conversationId);
       const clientId = randomUuid();
@@ -1557,78 +1662,69 @@ export function createStreamingStore(
       const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const timestamp = new Date().toISOString();
-      const hasWaitingOnThread = conversationId !== null && ledger.snapshotFor(conversationId).some(
-        (send) => send.thread_id === threadId && (send.state === "waiting" || send.state === "written"),
-      );
-      if (
-        stream.isStreamingState.current ||
-        hasProcessingRequest(conversationId) ||
-        hasQueuedOnThread(conversationId, threadId) ||
-        hasWaitingOnThread
-      ) {
-        // A turn is running, or earlier messages wait ahead of this one:
-        // keep this message behind them rather than ahead of the queue.
-        if (conversationId) {
-          ledger.record({
-            client_id: clientId,
-            conversation_id: conversationId,
-            thread_id: threadId,
-            content,
-            ...(attachments?.length ? { attachments } : {}),
-            ...(retryOf ? { retry_of: retryOf } : {}),
-            timestamp,
-            state: "waiting",
-          });
-          const written = options?.connectionStore?.sendMessage(
-            conversationId, prompt, selectedModelId, attachments, threadId, clientId,
-          );
-          if (written !== false) ledger.markWritten(conversationId, [clientId]);
-        }
-        return;
-      }
-      // Clear state from any previous turn.
-      stream.partsStore.set([]);
-      stream.turnErrorStore.set(null);
-      stream.providerRetryStore.set(null);
-      stream.activeTurnGeneration += 1;
-      stream.turnStartedAtStore.set(timestamp);
-      setStreamActive(conversationId, stream, true);
-
-      // Keep the original input until the stream or a recovered record
-      // accounts for it. Recovery can replace the optimistic transcript.
-      const conversation = options?.conversationStore?.activeConversation;
-      const recordedThread = threadId ?? conversation?.root_thread_id;
-      const message = {
+      const target = options?.conversationStore?.activeConversation;
+      stream.sendError.current = null;
+      const saved = conversationId ? ledger.record({
+        client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
         ...(attachments?.length ? { attachments } : {}),
         ...(retryOf ? { retry_of: retryOf } : {}),
-        client_id: clientId,
-        content,
-        timestamp,
-      };
-      stream.threadId = threadId;
-      if (conversationId && conversation) {
-        stream.pendingRequest = {
-          message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
-        };
-      }
-      options?.conversationStore?.appendOptimisticUserMessage(message);
+      }, source) : true;
 
-      if (conversationId) {
-        ledger.record({
-          client_id: clientId,
-          conversation_id: conversationId,
-          thread_id: threadId,
-          content,
-          ...(attachments?.length ? { attachments } : {}),
-          ...(retryOf ? { retry_of: retryOf } : {}),
-          timestamp,
-          state: "waiting",
-        });
+      // Do not show the optimistic row, start a turn or write to the
+      // socket until the message has a single recoverable owner.
+      const dispatch = () => {
+        const waiting = conversationId !== null && ledger.snapshotFor(conversationId).some(
+          (send) => send.client_id !== clientId && send.thread_id === threadId &&
+            (send.state === "waiting" || send.state === "written"),
+        );
+        if (!stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
+          !hasQueuedOnThread(conversationId, threadId) && !waiting) {
+          // Clear state from any previous turn.
+          stream.partsStore.set([]);
+          stream.turnErrorStore.set(null);
+          stream.providerRetryStore.set(null);
+          stream.activeTurnGeneration += 1;
+          stream.turnStartedAtStore.set(timestamp);
+          setStreamActive(conversationId, stream, true);
+
+          // Keep the original input until the stream or a recovered record
+          // accounts for it. Recovery can replace the optimistic transcript.
+          const recordedThread = threadId ?? target?.root_thread_id;
+          const message = {
+            ...(attachments?.length ? { attachments } : {}),
+            ...(retryOf ? { retry_of: retryOf } : {}),
+            client_id: clientId,
+            content,
+            timestamp,
+          };
+          stream.threadId = threadId;
+          if (conversationId && target) {
+            stream.pendingRequest = {
+              message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
+            };
+          }
+          if (conversationId === currentConversationId() && threadId === (options?.conversationStore?.activeThreadId ?? null)) {
+            options?.conversationStore?.appendOptimisticUserMessage(message);
+          }
+        }
+        if (!conversationId) return;
         const written = options?.connectionStore?.sendMessage(
           conversationId, prompt, selectedModelId, attachments, threadId, clientId,
         );
-        if (written !== false) ledger.markWritten(conversationId, [clientId]);
+        if (written === false) ledger.markWaiting(conversationId, clientId);
+      };
+      if (typeof saved === "boolean") {
+        if (saved) dispatch();
+        return;
       }
+      return saved.then((ok) => {
+        if (!ok) {
+          stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
+          return null;
+        }
+        dispatch();
+        return conversationId;
+      });
     },
 
     async cancelTurn(): Promise<void> {
@@ -1762,8 +1858,10 @@ export function withConversationAutoCreate(
     awaitQuestionReplay: (conversationId) => base.awaitQuestionReplay(conversationId),
     clearConnectionError: (conversationId) => base.clearConnectionError(conversationId),
     clearShutdownError: (conversationId) => base.clearShutdownError?.(conversationId),
-    reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest) =>
-      base.reconcileAfterReconnect(turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest),
+    reconcileAfterReconnect: (turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest, onTheWay) =>
+      base.reconcileAfterReconnect(
+        turnGeneration, conversationId, recoveredMessages, queued, reportMissingRequest, onTheWay,
+      ),
     async cancelTurn() {
       // Stop acts on the conversation in front of the person, whatever is
       // being created elsewhere. With none in front of them, the message
@@ -1775,9 +1873,9 @@ export function withConversationAutoCreate(
       }
       await base.cancelTurn();
     },
-    reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing) =>
-      base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing),
-    takeRefusedSend: (conversationId, clientId) => base.takeRefusedSend?.(conversationId, clientId),
+    reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing, onTheWay) =>
+      base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing, onTheWay) ?? false,
+    takeRefusedSend: (conversationId, clientId, receive) => base.takeRefusedSend?.(conversationId, clientId, receive) ?? false,
     clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(
@@ -1786,12 +1884,12 @@ export function withConversationAutoCreate(
       agentId?: string | null,
       effort?: Effort | null,
       attachments?: MessageAttachment[],
+      source?: SendSource,
     ): void | Promise<string | null> {
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
       if (options.activeConversationId() !== null) {
-        base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
-        return;
+        return base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, source);
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
 
@@ -1799,7 +1897,7 @@ export function withConversationAutoCreate(
         const creation = await createConversation(selectedModelId, agentId, effort);
         if (creation.status === "created") {
           if (options.activeConversationId() !== creation.id) return null;
-          base.startTurn(prompt, selectedModelId, undefined, undefined, attachments);
+          await base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, source);
           return creation.id;
         }
         if (creation.status === "superseded" || options.activeConversationId() !== null) return null;

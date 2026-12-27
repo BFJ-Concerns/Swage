@@ -134,10 +134,12 @@ import type { UpdateLibraryEntryRequest } from "./UpdateLibraryEntryRequest";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
+import type { WebActionModules } from "./WebActionModules";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
 import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
+import type { WorkflowRunStanding } from "./WorkflowRunStanding";
 import type { WorkflowScriptDetail } from "./WorkflowScriptDetail";
 import type { WorkflowScriptListResponse } from "./WorkflowScriptListResponse";
 import type { WorkspaceAttachmentListResponse } from "./WorkspaceAttachmentListResponse";
@@ -409,6 +411,11 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailRespo
   return request<WorkflowRunDetailResponse>("GET", `/api/workflow-runs/${encodeURIComponent(id)}`);
 }
 
+/** Read the state and number of open decisions on a workflow run. */
+export async function getWorkflowRunStanding(id: string): Promise<WorkflowRunStanding> {
+  return request<WorkflowRunStanding>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/standing`);
+}
+
 /** Post an event to a workflow run. */
 export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEventRequest): Promise<PostWorkflowRunEventResponse> {
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
@@ -550,6 +557,11 @@ export async function savePluginSettingsSection(name: string, section: string, b
   if (key != null) query.set("key", key);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`, body);
+}
+
+/** Select and record web action replacements for this conversation. */
+export async function selectWebActions(id: string): Promise<WebActionModules> {
+  return request<WebActionModules>("POST", `/api/conversations/${encodeURIComponent(id)}/web-actions`);
 }
 
 /** List the reply controls offered to this conversation. */
