@@ -435,8 +435,9 @@ impl Tool for ScheduleTool {
                                     the agent is given `message` and what the script printed, so \
                                     write `message` as the work to do with that output. A script \
                                     that finds nothing to do prints {\"wakeAgent\": false} as its \
-                                    last line, with nothing else in it, and the run ends with no model called; without that \
-                                    line the agent is woken, even when nothing was printed. \
+                                    last line, with nothing else in it, and the run ends with no \
+                                    model called. Otherwise the run continues even when nothing \
+                                    was printed, but a gate can still skip it before the agent wakes. \
                                     deliver_output: the script is the whole job. What it printed \
                                     goes to `routing` as it stands, with no model called, and \
                                     printing nothing sends nothing, as does ending with the \
@@ -982,7 +983,7 @@ fn build_gate(params: &Value) -> Result<Option<wire::GateConfig>, ToolError> {
 
 /// Read a schedule's script from its flat parameters. `existing` is the
 /// script an update changes, which stands for whatever is not given; a new
-/// script wakes the agent unless told otherwise. A null is a parameter not
+/// script defaults to `wake_agent`. A null is a parameter not
 /// given, save for the time limit, where it is the limit left unset.
 fn build_script(
     params: &Value,

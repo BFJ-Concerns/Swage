@@ -11113,7 +11113,7 @@
         "oneOf": [
           {
             "const": "wake_agent",
-            "description": "Wake the agent with what the script wrote, unless the last line it\nwrote is `{\"wakeAgent\": false}`, which says there is nothing to do.",
+            "description": "Continue to the check, if any, then wake the agent with the output\nif the check allows it. A final `{\"wakeAgent\": false}` skips both.",
             "type": "string"
           },
           {

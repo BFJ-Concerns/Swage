@@ -162,8 +162,8 @@ pub struct ScheduleScript {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ScriptFollowUp {
-    /// Wake the agent with what the script wrote, unless the last line it
-    /// wrote is `{"wakeAgent": false}`, which says there is nothing to do.
+    /// Continue to the check, if any, then wake the agent with the output
+    /// if the check allows it. A final `{"wakeAgent": false}` skips both.
     WakeAgent,
     /// The script is the whole job: what it wrote is delivered as it stands
     /// and no model runs. A script that wrote nothing delivers nothing, and

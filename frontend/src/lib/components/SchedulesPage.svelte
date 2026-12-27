@@ -815,7 +815,7 @@
             </div>
             {#if scriptThen === "wake_agent"}
               <p class="setting-note">
-                The agent is given what the script wrote. When there is nothing to do, have the script end with the line
+                A check can still skip the run. If the agent starts, it gets what the script wrote. When there is nothing to do, have the script end with the line
                 <code>{'{"wakeAgent": false}'}</code> and the agent is not woken.
               </p>
             {:else}

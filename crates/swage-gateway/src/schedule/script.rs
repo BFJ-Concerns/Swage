@@ -5,14 +5,11 @@
 //! sandbox, and no others, and is held to the permission presets of the work
 //! behind its run as the woken agent is. What it comes to is decided here.
 //!
-//! Only two endings keep a woken agent from following. A script that ends
-//! with exit status 0 and says, on the last line it writes, that there is
-//! nothing to do ends its run as skipped, whether an agent would follow it or
-//! its output would be sent; a script that is the whole job ends its run
-//! itself. Every other ending with status 0 wakes the agent,
-//! one that wrote nothing included, so that a script saying nothing by
-//! mistake costs a model call and never hides something. Any ending without
-//! status 0, or none at all, fails the run.
+//! A successful script can skip the run by saying on its last line that
+//! there is nothing to do. Otherwise a script that is the whole job ends
+//! the run itself. Other successful scripts let the run continue, even
+//! with no output. A gate can still skip the run before the agent starts.
+//! A non-zero exit status or a timeout fails the run.
 //!
 //! The run's row keeps the script as it ran and what it wrote, from its
 //! start, and its ending also lands in `audit_events`.
@@ -55,7 +52,7 @@ const NOTICE_EXCERPT_CHARS: usize = 1_000;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ScriptOutcome {
     NothingToDo,
-    /// Wake the agent with what the script wrote.
+    /// Pass the output to the check and, if allowed, the agent.
     Wake {
         output: String,
     },
