@@ -260,6 +260,26 @@ async fn a_gateway_stopped_while_sending_keeps_the_output_and_what_each_destinat
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_may_have_arrived_waits_while_another_destination_refuses() {
+    let fixture = fixture(0, |_| {}).await;
+    let state = &fixture.state;
+    let unsure = Destination::new([Status(504)]).await;
+    let refuses = Destination::new([Status(503), Status(503)]).await;
+    let id = schedule(state, "echo report", to(&[&unsure, &refuses])).await;
+    let run = fixture.run(id).await;
+    let again = async || send_run_again(state, id, run.id, RouteCaller::PERSON).await;
+
+    again().await.unwrap_err();
+    assert_eq!(statuses(&latest_run(state, id).await), [Uncertain, Failed]);
+    again().await.unwrap_err();
+    assert_eq!(statuses(&latest_run(state, id).await), [Uncertain, Sent]);
+    assert_eq!(unsure.received().len(), 1);
+    again().await.unwrap();
+    assert_eq!(unsure.received().len(), 2);
+    assert_eq!(refuses.received().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn word_of_a_failure_that_may_have_arrived_is_not_sent_by_the_next_run() {
     // Said by whoever answers, and left behind by a stopped gateway.
     for answer in [Status(504), Hold] {

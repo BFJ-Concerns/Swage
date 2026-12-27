@@ -991,7 +991,6 @@ async fn retry_deliveries(
     stop: &CancellationToken,
 ) -> Result<wire::ScheduleRun, GatewayError> {
     let schedule = get_schedule(state, schedule_id).await?;
-    let sending = SendingRun::begin(state, run_id)?;
     let run = state
         .storage
         .get_schedule_run(run_id)
@@ -1005,6 +1004,9 @@ async fn retry_deliveries(
             "This run is still in progress. Wait for it to finish before sending again.".into(),
         ));
     }
+    // Claimed only now, so that asking too soon cannot keep a run that is
+    // still going from sending its output.
+    let sending = SendingRun::begin(state, run_id)?;
     let deliveries =
         delivery::as_they_stand(state.storage.list_run_deliveries(run_id).await?, false);
     let (unsent, others): (Vec<_>, Vec<_>) = deliveries

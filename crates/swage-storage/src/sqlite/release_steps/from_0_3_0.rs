@@ -62,6 +62,8 @@ pub(super) const STEP: Step = Step {
                        (error LIKE '%webhook delivery failed: %'
                             AND error NOT LIKE '%no client to send it%')
                        OR error LIKE '%telegram sendMessage failed: %'
+                       OR error LIKE '%webhook delivery failed with status 504%'
+                       OR error LIKE '%telegram sendMessage failed with status 504%'
                        OR (error LIKE '%telegram sendMessage failed with%'
                             AND length(content) > 2048), 0) AS unanswered,
                    min(rowid) OVER same AS first,
@@ -129,6 +131,8 @@ mod tests {
                       ('3','r','{{"kind":"webhook","url":"http://b/"}}','report','failed','webhook delivery failed with status 500','3'),
                       ('4','r','{{"kind":"channel"}}','{long}','failed','validation error: telegram sendMessage failed with status 400','4'),
                       ('5','r','{{"kind":"channel","conversation":"1"}}','report','failed','validation error: telegram sendMessage failed with status 400','5'),
+                      ('8','r','{{"kind":"webhook","url":"http://c/"}}','report','failed','webhook delivery failed with status 504 Gateway Timeout','8'),
+                      ('9','r','{{"kind":"channel","conversation":"2"}}','report','failed','validation error: telegram sendMessage failed with status 504 Gateway Timeout','9'),
                       ('6','none','{{"kind":"no_delivery"}}','','not_delivered','why','6'),
                       ('7',NULL,'{{"kind":"local_storage"}}','a reply','sent',NULL,'7');"#
             ),
@@ -154,6 +158,8 @@ mod tests {
                 "r2 failed 0 webhook delivery failed with status 500",
                 "r3 uncertain 0 No clear answer is on record.",
                 "r4 failed 0 validation error: telegram sendMessage failed with status 400",
+                "r5 uncertain 0 No clear answer is on record.",
+                "r6 uncertain 0 No clear answer is on record.",
             ]
         );
     }
