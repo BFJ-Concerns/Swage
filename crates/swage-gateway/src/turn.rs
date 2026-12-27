@@ -157,10 +157,10 @@ pub(crate) enum TurnAuthority {
     /// The caller claimed the session and started this turn.
     Owned(ownership::OwnedTurn),
     /// The session's queue claimed the session and started this turn on the
-    /// messages it held, named by the ids they were queued under.
+    /// messages it held.
     Drained {
         owner: ownership::OwnedTurn,
-        queued_ids: Vec<Uuid>,
+        batch: Box<swage_storage::DrainedTurnQueue>,
     },
 }
 
@@ -212,15 +212,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // for all of them rather than at each exit.
     let mut prepared_turn_id = authority.turn_id();
     let mut held = None;
-    let mut drained_ids = None;
+    let mut drained = None;
     let authority = match authority {
         TurnAuthority::Owned(owner) => {
             held = Some(owner);
             None
         }
-        TurnAuthority::Drained { owner, queued_ids } => {
+        TurnAuthority::Drained { owner, batch } => {
             held = Some(owner);
-            drained_ids = Some(queued_ids);
+            drained = Some(batch);
             None
         }
         // Held before admission, so that a turn refused there hands its
@@ -253,7 +253,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         effort_override,
         authority,
         &mut held,
-        drained_ids,
+        drained,
         attendance,
         composition,
         agent_call_scope,
@@ -719,7 +719,7 @@ async fn coordinate_turn(
     effort_override: Option<swage_core::Effort>,
     authority: Option<TurnAuthority>,
     held: &mut Option<ownership::OwnedTurn>,
-    drained_ids: Option<Vec<Uuid>>,
+    drained: Option<Box<swage_storage::DrainedTurnQueue>>,
     mut attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -768,6 +768,11 @@ async fn coordinate_turn(
     // follows is new.
     let mut reader = reader;
     let mut opened = None;
+    // Raised once the turn is open, so that the views hear how it ended.
+    let announced = match &drained {
+        Some(batch) => crate::turn_queue::announce_taken(state, session_id, batch).await,
+        None => Ok(()),
+    };
     if let Some(turn_id) = held.as_ref().map(ownership::OwnedTurn::id) {
         let thread_id = match target_thread_id {
             Some(thread_id) => thread_id,
@@ -782,12 +787,12 @@ async fn coordinate_turn(
                     .thread_id
             }
         };
-        let opening = match drained_ids {
-            Some(queued_ids) => ServerEvent::QueueDrained {
+        let opening = match &drained {
+            Some(batch) => ServerEvent::QueueDrained {
                 session_id,
                 turn_id,
                 thread_id,
-                queued_ids,
+                queued_ids: batch.inputs.iter().map(|input| input.id).collect(),
                 began_ms_ago: None,
             },
             None => ServerEvent::TurnStarted {
@@ -816,6 +821,11 @@ async fn coordinate_turn(
     // Early exits settle outside this function. Carry the cause of a stop
     // there too, without having the switch look up a possibly different turn.
     *admission_slot = Some(Arc::clone(&admission));
+
+    announced?;
+    if let Some(batch) = &drained {
+        heap_future::build(|| crate::turn_queue::keep_origins(state, session_id, batch)).await?;
+    }
 
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
