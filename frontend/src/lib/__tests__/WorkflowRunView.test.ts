@@ -825,6 +825,23 @@ describe("what a run's workers found", () => {
     expect(output.textContent).not.toContain("**");
   });
 
+  it("opens a session a worker's answer links to, as the conversation does", () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    const account = emptyAccount({ ending: "returned" });
+    account.workers.done = [{ journal_entry_id: "entry-1", seq: 0, label: "reviewer", redispatch_causes: [] }];
+    const returned = detail(run(account));
+    returned.journal = [{
+      id: "entry-1", result: { kind: "agent_call", output: `The rest is with [the fixer](swage://session/${child}).` },
+    } as unknown as WorkflowRunDetailResponse["journal"][number]];
+    const onNavigate = vi.fn();
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: returned, loadState: "loaded", errorMessage: "", onNavigate } });
+    flushSync();
+    const link = document.querySelector<HTMLAnchorElement>(".workers .output a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
+  });
+
   it("keeps a structured answer as the data it is", () => {
     const account = emptyAccount({ ending: "returned" });
     account.workers.done = [{ journal_entry_id: "entry-1", seq: 0, label: "reviewer", redispatch_causes: [] }];

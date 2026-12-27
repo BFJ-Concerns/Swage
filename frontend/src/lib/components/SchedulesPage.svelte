@@ -1090,7 +1090,7 @@
                   {#if reply && run.script?.script.then === "deliver_output"}
                     <p class="run-outcome">{reply}</p>
                   {:else if reply}
-                    <div class="run-outcome reply"><RenderedMarkdown text={reply} /></div>
+                    <div class="run-outcome reply"><RenderedMarkdown text={reply} {onNavigate} /></div>
                   {/if}
                   {#each run.deliveries ?? [] as delivery (targetKey(delivery.target))}
                     {@const target = delivery.target}

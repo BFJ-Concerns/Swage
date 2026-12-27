@@ -422,6 +422,23 @@ describe("SchedulesPage", () => {
     expect(item.querySelector(".run-outcome script")).toBeNull();
   });
 
+  it("opens a session an agent's reply links to, as the conversation does", async () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: `Handed to [the reviewer](swage://session/${child}).` }],
+    });
+    const onNavigate = vi.fn();
+    render({ onNavigate });
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const link = item.querySelector<HTMLAnchorElement>(".run-outcome.reply a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
+  });
+
   it("shows empty successful runs as a visible non-outcome", async () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [EMPTY_RUN] });
     render();

@@ -513,12 +513,12 @@
               {/if}
             {:else if choice}
               <p class="answered">{choice.disposition === "fix" ? "Fix" : choice.disposition === "accept-with-note" ? "Accept with a note" : "Contract question"}</p>
-              {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} /></div>{/if}
+              {#if choice.note}<div class="note"><RenderedMarkdown text={choice.note} {onNavigate} /></div>{/if}
             {/if}
           </section>
         {/each}
       {:else if typeof decision.content === "string"}
-        <RenderedMarkdown text={decision.content} />
+        <RenderedMarkdown text={decision.content} {onNavigate} />
       {:else}
         {@render outputValue(decision.content)}
       {/if}
@@ -527,12 +527,12 @@
       <p class="answered">
         Answered <strong>{decision.verdict}</strong>{#if decision.answeredBy}{" "}by {describeAnswerer(decision.answeredBy)}{/if}{#if decision.answeredAt}{" "}at {@render recordedTime(decision.answeredAt)}{/if}
       </p>
-      {#if decision.note}<div class="note"><RenderedMarkdown text={decision.note} /></div>{/if}
+      {#if decision.note}<div class="note"><RenderedMarkdown text={decision.note} {onNavigate} /></div>{/if}
     {:else if decision.state === "open" && awaited}
       <p class="answered" role="status">
         Sent <strong>{awaited.verdict}</strong>. The run takes it when it next reads its events.
       </p>
-      {#if awaited.note}<div class="note"><RenderedMarkdown text={awaited.note} /></div>{/if}
+      {#if awaited.note}<div class="note"><RenderedMarkdown text={awaited.note} {onNavigate} /></div>{/if}
     {:else if decision.state === "open" && takesAnswers}
       {@const noteId = `note-${decision.key}`}
       <div class="answer">
@@ -585,7 +585,7 @@
 
 {#snippet workerOutput(output: unknown)}
   {#if typeof output === "string"}
-    <div class="output rendered"><RenderedMarkdown text={output} /></div>
+    <div class="output rendered"><RenderedMarkdown text={output} {onNavigate} /></div>
   {:else}
     <span class="output">{renderOutput(output)}</span>
   {/if}
@@ -612,7 +612,7 @@
   {:else if typeof value === "string" && value.includes("\n")}
     <!-- Prose a worker wrote runs over lines; a value on one line is most
          often a name, a path or an address, which Markdown would mangle. -->
-    <RenderedMarkdown text={value} />
+    <RenderedMarkdown text={value} {onNavigate} />
   {:else}
     <span>{value === null ? "None" : String(value)}</span>
   {/if}
