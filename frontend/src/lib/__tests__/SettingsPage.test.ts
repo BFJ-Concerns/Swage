@@ -764,8 +764,13 @@ describe("SettingsPage", () => {
       expect(agreedTo).toContain(handedOver);
     }
 
+    expect(section.textContent).toContain("reads nothing else of it");
+
     vi.mocked(settingsApi.fetchProviderSignIn).mockResolvedValue({ status: "signed_in", account });
     flushSync(() => section.querySelector<HTMLInputElement>("#provider-claude-own-setup")!.click());
+    // Swage reads the person's settings of the program from now on, keys and all.
+    expect(section.textContent).not.toContain("reads nothing else");
+    expect(section.textContent).toContain("can hold an address or a key");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.claude).toMatchObject({ program_setup: true, command: "claude" });
     await vi.waitFor(() => expect(section.textContent).toContain("Turns are billed to what Claude Code is set up with: ANTHROPIC_AUTH_TOKEN."));
