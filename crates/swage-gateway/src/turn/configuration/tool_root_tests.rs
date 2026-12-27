@@ -42,8 +42,10 @@ async fn unattended_turn_rejects_a_relative_managed_scratch_root() {
         session_id,
         None,
         "message".to_string(),
-        mpsc::unbounded_channel().0,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -124,8 +126,10 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
         session_id,
         None,
         "message".to_string(),
-        events,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            events,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -274,7 +278,7 @@ async fn placed_worker_orientation_keeps_its_working_directory() {
         root.path(),
         &policy,
         &topic.location(),
-        session.id,
+        &session,
         worker_placement_path(session.metadata.as_ref()),
     );
     let environment = build_session_environment(&topic, &tool_root, &session, &policy);

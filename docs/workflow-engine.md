@@ -11,10 +11,25 @@ saved script (see [Starting a first run](#starting-a-first-run)), follow it
 on the **Activity** page, and read what it did on its run page
 (`/workflow-runs/{id}`) or from `GET /api/workflow-runs/{id}`.
 
+Under *Running*, **Activity** lists the runs in the order they started, each
+with what it was given (its `args`, in a line) and when it started, so two runs
+of one workflow can be told apart. Its workers are listed under it, each by the
+`label` its call gave it, or by its latest message where the call gave none.
+Open a worker to read its reasoning, calls and text as it writes them.
+
 Swage records every call a script makes to the outside world in the run's
 journal, so a run that the gateway stopped part-way picks up where it left
 off when it resumes, without repeating finished work. The live budget
 reads are the exception; see [Budget reads](#budget-reads).
+
+When your agent starts a run, its card in the conversation follows its
+progress. **Stop** ends the reply and leaves the run going. If you want to
+end that run too, choose **Cancel run** beside the notice. If the agent
+starts a run and gets back a progress update, Swage adds a message with
+a link to the result when the run ends, even if it finishes while the
+agent is still replying. The message does not start another reply.
+The run page names the model that answered each
+worker call where Swage recorded one.
 
 ## Run lifecycle
 
@@ -27,7 +42,7 @@ A run progresses through these states:
 | `failed` | The script threw an error. A handover record preserves diagnostic context. |
 | `cancelled` | An external cancellation stopped the run. |
 | `interrupted` | The gateway shut down mid-run. Relaunched automatically on restart. |
-| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page lists open holds). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
+| `parked` | The run is waiting with nothing else in it live, so its engine was torn down. It waits on one of three things: a timer of a minute or more, relaunched when due (the run detail's `timer_wake_at` gives when); an event, relaunched when one is posted to the run; or a decision hold, relaunched when the hold is answered (the run page shows each open hold and takes its answer). See [Durable run parking](#durable-run-parking), [Waiting for an event](#waiting-for-an-event) and [Decision holds](#decision-holds). |
 
 Start a run over HTTP with inline source
 (`POST /api/topics/{id}/workflow-runs`) or a saved script
@@ -130,15 +145,22 @@ The shipped workflows name no `defaultModel`, so each starts whatever your
 models are called. To put a role on a model of your choice, name it in the
 arguments the workflow's opening comment lists, usually `models`. A workflow
 that checks one reader's work with another says in its result which model
-and family each ran on: name models of two families to have the check cross
-families. `grounding` clears nothing to shed unless its two readers are of
-different families.
+and family answered each side's calls, and how many of those calls answered:
+name models of two families to have the check cross families. Its
+`cross_family` is `true` only where both sides' work came back, from models
+of known families that differ, so a reader whose calls all failed, or whose
+model another family's stood in for, does not make it true. `grounding`
+clears a candidate to shed only where the models that answered as its finder
+and its verifier were of different families.
 
 The gateway captures every applicable role before starting the script. Use
 `workerModel(role)` to read its catalogue key, or `null` for a role left
 without a model, including in a defaults header. `workerFamily(role)` reads
-the vendor family (`claude`, `gpt` or `gemini`) of the model the role runs on,
-or `null` where its name shows none.
+the vendor family (`claude`, `gpt` or `gemini`) of the model the role is set
+up on as the run starts, or `null` where its name shows none. Both say what
+the run started with, which is what a script can choose by before any worker
+has run, such as an effort level. Neither says which model did the work: see
+[Saying which model did the work](#saying-which-model-did-the-work).
 The run records those keys separately from the original arguments and reuses
 them on resume. Each child run captures its own applicable roles. If the
 parent catches a role refusal, replay returns the recorded refusal even if
@@ -156,12 +178,74 @@ the saved workflow's execution scope. Read the captured keys under
 `run.models` in the run detail response, or under `metadata.models` in the
 `workflow_run` start event.
 
+### Saying which model did the work
+
+A role's model is what the run was set up with. The model that answers a call
+can be another: a `fallbackModel` that stood in, or the conversation's own
+model for a role given none. A script that reports what its workers ran on,
+or claims that a second model family checked the first one's work, makes that
+claim from the calls themselves.
+
+Pass `role` in place of `model` to `agent()`, `agentStart()` or `session()`.
+The call runs on that role's model, as `model: workerModel(role)` would, and
+is counted as the role's work. Giving `role` and `model` together throws
+`InvalidAgentOptionError`, as does a role this run does not have. A `role` in
+the defaults header applies to every call that names neither a role nor a
+model of its own. A held worker opened with a `role` counts each `send()` as
+that role's work.
+
+`roleWork(role)` returns what the role's calls have come to so far:
+
+```js
+{
+  calls: 3,              // calls made as this role's work
+  answered: 2,           // those that came back with an answer
+  models: ["opus"],      // the distinct models that answered, by catalogue key
+  families: ["claude"],  // their distinct families
+  model: "opus",         // the one model, or null
+  family: "claude",      // the one family, or null
+}
+```
+
+A call that failed, or whose schema attempts ran out, is counted in `calls`
+and not in `answered`. `model` is `null` where no call answered, more than
+one model did, or one could not be named; `family` likewise, and where a
+model that answered is of no known family. Read it once the work is done.
+
+`familiesDiffer(a, b)` is `true` only where both sides answered, every answer
+on both came from a model of a known family, and no family answered on both.
+Each side is a role name, the `answeredBy` of a single call, or an array of
+either. Use a role name to compare everything two roles did, and `answeredBy`
+values to compare the particular calls a claim rests on:
+
+```js
+const finder = agentStart(findPrompt, { role: "first", schema: findingSchema });
+const finding = await finder.result;
+const verifier = agentStart(verifyPrompt(finding), { role: "second", schema: verdictSchema });
+const verdict = await verifier.result;
+return { finding, verdict, cross_family: familiesDiffer(finder.answeredBy, verifier.answeredBy) };
+```
+
+`answeredBy` is `{ model, family }`: the catalogue key of the model that
+answered and its family, either `null` where it is not known. It is on an
+`agentStart()` handle once the call completes, on an `identity: true`
+envelope, and on a held worker for its latest turn. It is `null` for a call
+that failed or whose schema attempts ran out.
+
+`isModelFamily(word)` says whether a string is the name of a family, for a
+script that is told a family by its caller. Compare such a word only where
+this is `true`: any other word would differ from every family.
+
+The counts are kept in the script's own memory and written nowhere. A resumed
+run executes the script again against the journalled reply to each call, so it
+arrives at the same counts.
+
 ### Agent calls
 
 Await `agent(prompt, options)` to get the agent's output. `agentStart(prompt, options)` dispatches a call
 and returns a handle immediately. Await its `.result` promise to get the same
 result as `agent()`. On success the handle sets `.done` and updates
-`.session` and `.workingDirectory` from the response. The latter is the
+`.session`, `.answeredBy` and `.workingDirectory` from the response. The latter is the
 host-resolved directory where the child ran, including a provisioned isolated
 worktree. `wait({ watches, timerMs })` races a set of handles against a
 journalled timer and reports the first handle to complete or the timer
@@ -181,6 +265,7 @@ Every option may be left out:
 | `agent` | agent id | none: a bare worker | Runs the call as this agent |
 | `task` | task definition id | none | Gives the worker this task definition; refused when the call continues an earlier session |
 | `model` | catalogue key or alias | see [Choosing worker models](#choosing-worker-models) | The model to run on |
+| `role` | model role name | none | Runs the call on that role's model and counts it as the role's work; given in place of `model`. See [Saying which model did the work](#saying-which-model-did-the-work) |
 | `fallbackModel` | catalogue key or alias | none | The model used when `model` cannot begin the call; see [Model fallback](#model-fallback) |
 | `effort` | effort level | the effort recorded on the session it continues, else the model's default | Reasoning effort, from `off` to `max` |
 | `minEffort` | effort level | none | Refuses the call where the model would serve less; see [Effort floor](#effort-floor) |
@@ -193,7 +278,7 @@ Every option may be left out:
 | `maxAttempts` | number | `3` | Attempts at a valid answer, the first included |
 | `label` | string | none | Name shown in the run detail |
 | `phase` | string | none | Groups calls in the journal and the run detail |
-| `identity` | boolean | `false` | Returns `{ label, phase, output, failure }` in place of the answer, so that a failed worker inside `parallel()` or `pipeline()` still says which call it was |
+| `identity` | boolean | `false` | Returns `{ label, phase, output, failure, answeredBy }` in place of the answer, so that a failed worker inside `parallel()` or `pipeline()` still says which call it was |
 | `session` | an earlier handle's `.session` | none | Continues that worker's conversation |
 | `worker` | held worker id | none | Names the [held worker](#held-workers) the turn belongs to. `send()` sets it for you, so a script has no need to |
 | `elements` | array of names | every element found | Loads only these context elements |
@@ -208,7 +293,7 @@ given.
 
 Use `session()` when several stages should return to the same worker and keep
 its accumulated conversation. Creation fixes the worker's agent, tools,
-skills, model, effort, working directory, and isolation. The model and effort
+skills, model or role, effort, working directory, and isolation. The model and effort
 are resolved when the worker opens, so a later settings change cannot move the
 conversation to another route. Per-turn controls remain separate:
 
@@ -253,7 +338,8 @@ tolerates surrounding text and intermediate candidates rather than requiring
 the response to be pure JSON. When no value passes validation after the
 configured attempts (`maxAttempts`, counting the first), `await agent(...)`
 and `await handle.result` both yield `null` by default. With `identity: true`,
-they yield an envelope with `output: null` and a `failure` message. Provider,
+they yield an envelope with `output: null`, a `failure` message and
+`answeredBy: null`. Provider,
 turn, budget and other call failures reject the promise.
 
 ### Model fallback
@@ -264,7 +350,8 @@ of the worker's execution envelope. It is used only when the requested model
 is unavailable or the provider refuses or fails it before output; schema
 exhaustion and failures after output still return the established `null` result
 or throw. The completed call record's `served_model` names the model that
-actually served the call. Continuation calls ignore `fallbackModel` and never
+actually served the call, and its `served_family` that model's family where
+it is known. Continuation calls ignore `fallbackModel` and never
 make a fallback attempt. A continued worker stays on the model it opened on,
 or on the fallback that served it, whatever its task, its agent or the
 Default names by then. If that model has since been switched off or removed,
@@ -602,6 +689,22 @@ letters, digits, `_` and `-`, joined by `.`, `:` or `/` (for example,
 is refused. Calls to the script's `postEvent()` are journalled for replay,
 and the queue assigns events increasing sequence numbers.
 
+A script that asks for a decision this way, as some shipped workflows do,
+posts `decision.needed` with `{ stage, nonce, content, options }` and waits
+for a `decision.answer` event carrying `{ nonce, verdict, note? }`. The run's
+page shows such a question under **Decisions**, beside its holds, with a
+button for each option and a place for a note, and posts the answer for you.
+The page shows the whole question, including a structured restatement or
+review. The script checks the answer itself. A supplied note must be text.
+The page shows the answer as sent until the script has read it.
+
+In Assembly triage, choose an action beside each finding you want to
+address. **Fix** requests repairs and another review. To land, accept each
+severe finding with a note. A contract question requires parking the run.
+The page shows the recorded actions and reasons beside the findings. A
+fresh round has its own choices. For other event formats, post the event
+yourself or ask an agent.
+
 ### Wake-gate evaluation
 
 `gate({ criteria, model? })` evaluates accumulated pending events against the
@@ -654,14 +757,20 @@ nothing else in it is live (see [Parking conditions](#parking-conditions)).
 The script names the question and the verdicts it accepts, at least two
 distinct strings; a hold with fewer is refused when it is raised.
 
-To answer one yourself, send the hold's ID and one of its verdicts. The run
-page shows the question and the verdicts but takes no answer, and
-`GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`:
+To answer one yourself, open the run's page. Under **Decisions** it shows the
+question with a button for each verdict and a place for a note, and once the
+hold is answered it shows the verdict, the note and who gave them. The card
+for the run in the conversation that started it reads *Waiting for a
+decision* while one is open.
+
+The same answer can be sent over HTTP, with the hold's ID and one of its
+verdicts; `GET /api/workflow-runs/{id}` lists each hold's `id` under `holds`,
+and `note` is optional:
 
 ```sh
 curl -X POST http://127.0.0.1:3000/api/workflow-runs/<run-id>/holds \
   -H 'Content-Type: application/json' \
-  -d '{"hold_id": "<hold-id>", "verdict": "approve"}'
+  -d '{"hold_id": "<hold-id>", "verdict": "approve", "note": "after the release"}'
 ```
 
 An agent can answer with one of two tools:
@@ -673,11 +782,14 @@ An agent can answer with one of two tools:
   the agent's own work started. A wildcard never grants it: see [Tools a
   wildcard leaves out](agents-and-permissions.md#tools-a-wildcard-leaves-out).
 
+Both tools accept an optional text `note` with the verdict.
 The script does not choose who answers, and an agent's answer is recorded with
 the session it came from.
 
 An answer outside the set is refused with feedback and the hold keeps waiting.
-The run resumes with `{ verdict }`; cancelling the run releases its holds. The
+The run resumes with `{ verdict, note }`, where `note` is what the answerer
+wrote beside the verdict and `null` where they wrote nothing; cancelling the
+run releases its holds. The
 raise and the answer are journalled, each refused answer is kept on the hold's
 record with its feedback and source, and a replayed `hold` returns its recorded
 verdict. With `awaitEvent` the script has to judge the reply itself; with a
@@ -768,7 +880,15 @@ the response, and `journal` lists the run's journal entries, each with its
 `failed_call.seq`) is the call that failed; its call detail (see
 [Run detail](#run-detail)) gives the worker's dispatch, attempts and
 settlement. The web UI's run page shows the handover under *Handover*, with a
-link to the failed worker's conversation.
+link to the failed worker's conversation. The card for the run in the
+conversation that started it reads *Failed*.
+
+A failed run has ended and is not carried on from the call it failed in:
+starting the workflow again does its work from the beginning. What its
+workers finished stays on the run page, each answer drawn as the Markdown it
+is. A run in the `interrupted` state is a different case: the gateway
+stopped under it, and where the gateway has not relaunched it by itself the
+run page offers **Resume run**.
 
 ### The handover record
 

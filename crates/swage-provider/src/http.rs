@@ -30,6 +30,22 @@ pub(crate) fn provider_read_bound(
     }
 }
 
+/// Reqwest drops Authorization on a change of origin, but keeps custom
+/// authentication headers, including Anthropic's and Google's API keys.
+pub(crate) fn key_redirects(custom_key: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if custom_key
+            && attempt
+                .previous()
+                .first()
+                .is_some_and(|original| original.origin() != attempt.url().origin())
+        {
+            return attempt.stop();
+        }
+        reqwest::redirect::Policy::default().redirect(attempt)
+    })
+}
+
 /// Make the client `configure` describes for `provider_id`'s requests to
 /// `address`, following redirects as `follows` decides where no wrapper
 /// stands around them ([`under_wrapper`]), or the error a turn reports when
@@ -72,6 +88,8 @@ pub fn under_wrapper(
         None => follows,
     };
     builder
+        // An endpoint URL may itself contain credentials.
+        .referer(false)
         .connector_layer(ConnectionWatch)
         .redirect(watching_redirects(follows))
 }
@@ -306,7 +324,7 @@ impl HttpClient {
             &base_url,
             wrapper.as_ref(),
             |builder| provider_read_bound(builder, stream),
-            reqwest::redirect::Policy::default,
+            || key_redirects(default_headers.contains_key("x-api-key")),
         )?;
 
         Ok(Self {
@@ -587,19 +605,18 @@ pub(crate) async fn end_reply(
     terminal: StreamChunk,
     wrapped: Option<&WrappedReply>,
 ) {
-    end_reply_by(tx, events, terminal, wrapped, None).await;
+    let _ = tx.send(settle_reply(events, terminal, wrapped, None).await);
 }
 
 /// [`end_reply`] for an adapter that read on past its provider's last word
 /// and set `deadline` there: the rest is read no later than it, so reading
 /// on never stretches the bound.
-pub(crate) async fn end_reply_by(
-    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+async fn settle_reply(
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
     terminal: StreamChunk,
     wrapped: Option<&WrappedReply>,
     deadline: Option<tokio::time::Instant>,
-) {
+) -> StreamChunk {
     let limit = match (&terminal, wrapped) {
         (StreamChunk::Done { .. }, Some(wrapped)) if wrapped.reads_reply() => {
             Some((WRAPPED_END_LIMIT, wrapped))
@@ -615,7 +632,7 @@ pub(crate) async fn end_reply_by(
         }
         _ => None,
     };
-    let terminal = match limit {
+    match limit {
         Some((limit, wrapped)) => {
             let bound = tokio::time::Instant::now() + limit;
             let bound = deadline.map_or(bound, |deadline| deadline.min(bound));
@@ -634,8 +651,7 @@ pub(crate) async fn end_reply_by(
             stopped.map_or(terminal, failure_chunk)
         }
         None => terminal,
-    };
-    let _ = tx.send(terminal);
+    }
 }
 
 /// How long a wrapped reply closed at its bound is still read for a part a
@@ -677,11 +693,20 @@ impl ReadOn {
         self.settles_by.is_some()
     }
 
-    /// Settle the reply on `terminal` as [`end_reply_by`] does, reading
+    /// Settle the reply on `terminal` as [`end_reply`] does, reading
     /// what remains of `events` no later than the bound set at the last
     /// word. Where that bound has already passed, a wrapped reply is closed
     /// at once and a stop a wrapper was already deciding on is still read
     /// for [`CLOSING_LIMIT`].
+    pub(crate) async fn settle(
+        self,
+        events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+        terminal: StreamChunk,
+        wrapped: Option<&WrappedReply>,
+    ) -> StreamChunk {
+        settle_reply(events, terminal, wrapped, self.settles_by).await
+    }
+
     pub(crate) async fn end(
         self,
         tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
@@ -689,7 +714,7 @@ impl ReadOn {
         terminal: StreamChunk,
         wrapped: Option<&WrappedReply>,
     ) {
-        end_reply_by(tx, events, terminal, wrapped, self.settles_by).await;
+        let _ = tx.send(self.settle(events, terminal, wrapped).await);
     }
 }
 
@@ -748,6 +773,19 @@ pub(crate) fn parse_sse_block(block: &str) -> Option<SseEvent> {
 // ---------------------------------------------------------------------------
 // HTTP error mapping
 // ---------------------------------------------------------------------------
+
+/// Some endpoints report request validation failures as server errors.
+/// Recover only the upstream body formatted by `map_http_error` below,
+/// leaving transport failures and the default retry policy alone.
+pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
+    match error {
+        ProviderError::Network { provider, message } if provider == "upstream" => {
+            let (status, body) = message.split_once(": ")?;
+            matches!(status, "HTTP 500" | "HTTP 502" | "HTTP 503" | "HTTP 504").then_some(body)
+        }
+        _ => None,
+    }
+}
 
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.
 ///
@@ -1326,5 +1364,78 @@ mod tests {
     fn map_422_to_http_error() {
         let err = map_http_error("test-provider", 422, "Unprocessable Entity".into(), None);
         assert!(matches!(err, ProviderError::HttpError { status: 422, .. }));
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn reply(listener: TcpListener, response: String) -> (bool, bool) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut key = false;
+        let mut address = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            key |= line.to_ascii_lowercase().starts_with("x-api-key:");
+            address |= line.to_ascii_lowercase().starts_with("referer:");
+        }
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        (key, address)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_keeps_the_key_at_the_original_origin() {
+        redirected(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_redirect_keeps_the_request_address_at_the_original_origin() {
+        redirected(false).await;
+    }
+
+    async fn redirected(with_key: bool) {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/?key=fixture", first.local_addr().unwrap());
+        let location = format!("http://{}/next", next.local_addr().unwrap());
+        let start = tokio::spawn(reply(
+            first,
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        ));
+        let end = tokio::spawn(reply(
+            next,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(),
+        ));
+        let mut headers = HeaderMap::new();
+        if with_key {
+            headers.insert("x-api-key", "fixture".parse().unwrap());
+        }
+        let client = HttpClient::new("fixture", address.clone(), headers, false, None).unwrap();
+        let result = client
+            .client
+            .post(address)
+            .headers(client.default_headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.await.unwrap(), (with_key, false));
+        if result.status().is_redirection() {
+            end.abort();
+        } else {
+            assert_eq!(end.await.unwrap(), (false, false));
+        }
     }
 }

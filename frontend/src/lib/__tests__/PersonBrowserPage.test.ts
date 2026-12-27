@@ -92,7 +92,7 @@ describe("a page as controls", () => {
     (document.getElementById(labelled("Password").getAttribute("for")!) as HTMLInputElement).focus();
 
     give(showing({ stamp: "s2", title: "Enter your code", parts: [field({ reference: "f2", label: "Code", secret: false })] }));
-    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("The page as a list"));
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("Page controls"));
 
     // It stays where it is while what it is on does.
     const code = document.getElementById(labelled("Code").getAttribute("for")!) as HTMLInputElement;
@@ -105,7 +105,7 @@ describe("a page as controls", () => {
     give(showing({ stamp: "s4", dialog: { id: 1, kind: "alert", message: "Hello", suggestion: null } }));
     await vi.waitFor(() => expect(document.activeElement?.getAttribute("role")).toBe("alertdialog"));
     give(showing({ stamp: "s5", parts: [field({})] }));
-    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("The page as a list"));
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("Page controls"));
   });
 
   it("offers each field by its own name and sends what is typed with Enter", async () => {
@@ -249,14 +249,14 @@ describe("a page as a picture", () => {
     expect(labelled("Type in “Password” on the page")).toBeDefined();
     expect(input.type).toBe("password");
     type(input, "correct-horse");
-    button("Type it").click();
+    button("Send").click();
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "text", text: "correct-horse", into: "f1" }]));
     expect(input.value).toBe("");
 
     // Not taken by the page, it is given back to send again.
     vi.mocked(generated.useBrowserPage).mockRejectedValueOnce(new Error("offline"));
     type(input, "battery");
-    button("Type it").click();
+    button("Send").click();
     await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("may not have reached the page"));
     await vi.waitFor(() => expect(input.value).toBe("battery"));
   });
@@ -273,10 +273,10 @@ describe("a page as a picture", () => {
 
     // Given back once the cursor has moved, it is as hidden, and for as long.
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(refuse("The page did not take all of what you typed.", 8));
-    button("Type it").click();
+    button("Send").click();
     await vi.waitFor(() => expect(typingField().value).toBe("horse"));
     expect(typingField().type).toBe("password");
-    button("Type it").click();
+    button("Send").click();
     await vi.waitFor(() => expect(sent()).toEqual([
       { kind: "text", text: "correct-horse", into: "f1" }, { kind: "text", text: "horse", into: "f1" },
     ]));
@@ -291,7 +291,7 @@ describe("a page as a picture", () => {
     const code = field({ reference: "f2", label: "Code", secret: false, input_type: "text", focused: true });
     give(showing({ stamp: "s2", title: "Enter your code", parts: [code] }));
     await vi.waitFor(() => expect(document.body.textContent).toContain("no longer shows the field this was typed for"));
-    expect(button("Type it").disabled).toBe(true);
+    expect(button("Send").disabled).toBe(true);
     expect(typingField().type).toBe("password");
     button("Clear").click();
     flushSync();
@@ -306,7 +306,7 @@ describe("a page as a picture", () => {
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((_resolve, reject) => { fail = () => reject(new Error("offline")); }));
     for (const word of ["one ", "two "]) {
       type(typingField(), word);
-      button("Type it").click();
+      button("Send").click();
       await settle();
     }
     type(typingField(), "three");
@@ -365,9 +365,9 @@ describe("the ways out", () => {
   it("hands a session's page back to its agent", async () => {
     await open(showing({}));
     expect(document.body.textContent).toContain("The agent sees nothing of the page until you hand it back. It then reads the page as it stands");
-    const told = document.getElementById(button("Hand it back to the agent").getAttribute("aria-describedby")!);
+    const told = document.getElementById(button("Hand back to agent").getAttribute("aria-describedby")!);
     expect(told?.textContent).toContain("the agent may read a password or a code that the page itself still shows");
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/conversations/session-1"));
     expect(generated.closeBrowserPage).toHaveBeenCalledWith("page-1", { finished: true });
   });
@@ -377,7 +377,7 @@ describe("the ways out", () => {
     let reached = () => {};
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { reached = () => resolve({ done: 1, typed: 0 }); }));
     button("Sign in").click();
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await vi.waitFor(() => expect(sent()).toHaveLength(1));
     // Nothing more goes to a page that is being handed back.
     button("Sign in").click();
@@ -391,10 +391,10 @@ describe("the ways out", () => {
     await open(showing({ parts: [{ kind: "button", reference: "b", text: "Sign in", disabled: false }] }));
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(refuse("Try again."));
     button("Sign in").click();
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("Try again."));
     expect(generated.closeBrowserPage).not.toHaveBeenCalled();
-    expect(button("Hand it back to the agent").disabled).toBe(false);
+    expect(button("Hand back to agent").disabled).toBe(false);
   });
 
   it("closes a session's page as not done", async () => {
@@ -408,7 +408,7 @@ describe("the ways out", () => {
     let reached = () => {};
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { reached = () => resolve({ done: 1, typed: 0 }); }));
     button("Sign in").click();
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await settle();
     expect(generated.closeBrowserPage).not.toHaveBeenCalled();
     button("Close without finishing").click();
@@ -423,7 +423,7 @@ describe("the ways out", () => {
     await open(showing({}));
     let answered = () => {};
     vi.mocked(generated.closeBrowserPage).mockReturnValueOnce(new Promise((_, reject) => { answered = () => reject(new Error("offline")); }));
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await vi.waitFor(() => expect(button("Close without finishing").disabled).toBe(true));
     button("Close without finishing").click();
     await settle();
@@ -438,7 +438,7 @@ describe("the ways out", () => {
     let reached = () => {};
     vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { reached = () => resolve({ done: 1, typed: 0 }); }));
     button("Sign in").click();
-    button("Hand it back to the agent").click();
+    button("Hand back to agent").click();
     await settle();
     await unmount(component!);
     component = undefined;
@@ -451,7 +451,7 @@ describe("the ways out", () => {
 
   it("only finishes with a page that no agent asked about", async () => {
     await open(showing({}), null);
-    expect(button("Hand it back to the agent")).toBeUndefined();
+    expect(button("Hand back to agent")).toBeUndefined();
     button("Done").click();
     await vi.waitFor(() => expect(onNavigate).toHaveBeenCalledWith("/browser"));
   });
@@ -463,7 +463,7 @@ describe("the ways out", () => {
     const asked = vi.mocked(generated.viewBrowserPage).mock.calls.length;
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(generated.viewBrowserPage).toHaveBeenCalledTimes(asked);
-    button("Go to the session").click();
+    button("Go to session").click();
     expect(onNavigate).toHaveBeenCalledWith("/conversations/session-1");
   });
 

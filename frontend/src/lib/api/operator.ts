@@ -130,6 +130,11 @@ export async function stopScheduleScript(scheduleId: string): Promise<void> {
   await request(`/api/schedules/${scheduleId}/script/stop`, "POST");
 }
 
+/** Send again what a run could not send, to each destination it did not reach. */
+export async function sendScheduleRunAgain(scheduleId: string, runId: string): Promise<void> {
+  await request(`/api/schedules/${scheduleId}/runs/${runId}/send`, "POST");
+}
+
 export async function pauseSchedule(scheduleId: string): Promise<void> {
   await request(`/api/schedules/${scheduleId}/pause`, "POST");
 }

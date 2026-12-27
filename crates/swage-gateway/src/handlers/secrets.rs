@@ -21,6 +21,15 @@ use crate::{
     state::AppState,
 };
 
+fn saved(state: &AppState, secret: SecretResponse) -> Json<SecretResponse> {
+    if secret.material_kind == "provider_key" {
+        let _ = state
+            .broadcast
+            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+    }
+    Json(secret)
+}
+
 /// `GET /api/secrets` — list governed secrets without revealing raw values.
 pub async fn list_secrets(
     State(state): State<AppState>,
@@ -35,7 +44,10 @@ pub async fn create_secret(
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiError> {
     let secrets = state.secret_manager.made_for(caller.config_change());
-    Ok((StatusCode::CREATED, Json(secrets.create_secret(req).await?)))
+    Ok((
+        StatusCode::CREATED,
+        saved(&state, secrets.create_secret(req).await?),
+    ))
 }
 
 /// `POST /api/secrets/generate` — generate a managed secret material.
@@ -47,7 +59,7 @@ pub async fn generate_secret(
     let secrets = state.secret_manager.made_for(caller.config_change());
     Ok((
         StatusCode::CREATED,
-        Json(secrets.generate_secret(req).await?),
+        saved(&state, secrets.generate_secret(req).await?),
     ))
 }
 
@@ -66,7 +78,8 @@ pub async fn rotate_secret(
     Path(id): Path<Uuid>,
     Json(req): Json<RotateSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    Ok(saved(
+        &state,
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
@@ -83,7 +96,8 @@ pub async fn revoke_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    Ok(saved(
+        &state,
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())
@@ -100,7 +114,8 @@ pub async fn restore_secret(
     caller: RouteCaller,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(
+    Ok(saved(
+        &state,
         crate::provider_keys::rebuild_for_secret(&state, id, move |secrets| async move {
             secrets
                 .made_for(caller.config_change())

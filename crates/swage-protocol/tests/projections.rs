@@ -68,6 +68,7 @@ fn typescript_bindings_are_regenerated() {
     }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
+    write_provider_addresses();
     write_settings_labels();
 
     plugin::ContextCompactionOutput::export_all(&cfg).expect("export context compaction");
@@ -162,6 +163,8 @@ fn typescript_bindings_are_regenerated() {
         .expect("export delete surface annotation");
     client::surface::SaveSurfaceToLibraryRequest::export_all(&cfg)
         .expect("export save surface to library");
+    client::surface::UpdateLibraryEntryRequest::export_all(&cfg)
+        .expect("export update library entry");
     client::surface::LibraryEntryResponse::export_all(&cfg).expect("export library entry");
     client::surface::LibraryListResponse::export_all(&cfg).expect("export library list");
     client::surface::TopicDefaultSurfaceRequest::export_all(&cfg)
@@ -181,6 +184,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export SavePluginSettingsSection");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
+    client::plugin::WebActionModules::export_all(&cfg).expect("export web action modules");
     client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
     client::plugin::InvokeOfferedReplyControlRequest::export_all(&cfg)
         .expect("export offered reply control request");
@@ -306,6 +310,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export workflow event post response");
     client::workflow::WorkflowDecisionEventPayload::export_all(&cfg)
         .expect("export workflow decision event payload");
+    client::workflow::WorkflowRunStanding::export_all(&cfg).expect("export workflow standing");
     client::workflow::WorkflowRunDetailResponse::export_all(&cfg).expect("export workflow detail");
     client::workflow::WorkflowRunListQuery::export_all(&cfg).expect("export workflow runs query");
     client::workflow::WorkflowRunListResponse::export_all(&cfg).expect("export workflow runs");
@@ -577,6 +582,36 @@ fn write_settings_controls() {
     std::fs::write(repo_root().join("frontend/src/lib/protocol/settings-controls.ts"),
         format!("// Generated from the runtime settings schema.\nexport const settingsControls = {body} as const;\n"))
         .expect("write settings controls");
+}
+
+/// The address Settings shows before a key is sent must be the one a
+/// provider uses. Use the wire spelling of each protocol as the index.
+fn write_provider_addresses() {
+    use client::settings::ProviderProtocol as Protocol;
+    let protocols = [
+        Protocol::OpenAi,
+        Protocol::OpenAiResponses,
+        Protocol::Anthropic,
+        Protocol::Google,
+        Protocol::OpenRouter,
+        Protocol::Codex,
+        Protocol::Antigravity,
+        Protocol::ClaudeSubscription,
+        Protocol::Plugin,
+    ];
+    let mut addresses = serde_json::Map::new();
+    for protocol in protocols {
+        let name = serde_json::to_value(&protocol).expect("protocol serialises");
+        addresses.insert(
+            name.as_str().expect("protocol name").to_owned(),
+            protocol.default_base_url().into(),
+        );
+    }
+    let body = serde_json::to_string_pretty(&addresses).expect("addresses serialise");
+    std::fs::write(
+        repo_root().join("frontend/src/lib/protocol/provider-addresses.ts"),
+        format!("// Generated from ProviderProtocol in swage-protocol.\nimport type {{ ProviderProtocol }} from \"./ProviderProtocol\";\nexport const providerAddresses = {body} as const satisfies Record<ProviderProtocol, string>;\n"),
+    ).expect("write provider addresses");
 }
 
 /// Project the Settings document's labels into the browser bundle, so a

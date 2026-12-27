@@ -156,6 +156,9 @@ export type ToolCallView = Omit<
   parent_call_id?: string | null;
   summary?: string | null;
   sub_calls?: ToolCallView[];
+  // When a call still running began, by this page's clock: its time so far
+  // is counted from here, wherever the page was when the call started.
+  started_at_ms?: number;
 };
 
 export type MessageView = Omit<

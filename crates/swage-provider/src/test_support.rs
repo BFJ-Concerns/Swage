@@ -104,22 +104,24 @@ pub(crate) fn local_provider_config() -> ProviderConfig {
     ProviderConfig::new("key", "model", "http://localhost")
 }
 
-/// A local endpoint that answers one request with `body` as an event
-/// stream, for tests that drive a provider's stream end to end.
-pub(crate) struct OneStreamServer {
+/// A local endpoint for tests that exercise the HTTP adapter end to end.
+pub(crate) struct TestServer {
     address: std::net::SocketAddr,
     server: Option<std::thread::JoinHandle<()>>,
 }
 
-impl OneStreamServer {
+impl TestServer {
     /// The base URL an OpenAI-compatible provider is configured with.
     pub(crate) fn base_url(&self) -> String {
         format!("http://{}/v1", self.address)
     }
 }
 
-impl Drop for OneStreamServer {
+impl Drop for TestServer {
     fn drop(&mut self) {
+        // Wake accept if the provider made fewer requests than expected.
+        // The empty connection then fails the request assertion.
+        drop(std::net::TcpStream::connect(self.address));
         if let Some(server) = self.server.take()
             && server.join().is_err()
             && !std::thread::panicking()
@@ -129,7 +131,7 @@ impl Drop for OneStreamServer {
     }
 }
 
-pub(crate) fn serve_sse_once(body: String) -> OneStreamServer {
+pub(crate) fn serve_sse_once(body: String) -> TestServer {
     serve_http_once("200 OK", "text/event-stream", body)
 }
 
@@ -137,39 +139,48 @@ pub(crate) fn serve_http_once(
     status: &'static str,
     content_type: &'static str,
     body: String,
-) -> OneStreamServer {
+) -> TestServer {
+    serve_requests(1, move |_| (status, content_type, body.clone()))
+}
+
+pub(crate) fn serve_requests(
+    count: usize,
+    reply: impl Fn(serde_json::Value) -> (&'static str, &'static str, String) + Send + 'static,
+) -> TestServer {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        for _ in 0..count {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = length.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut request = vec![0; content_length];
+            reader.read_exact(&mut request).unwrap();
+            drop(reader);
+            let (status, content_type, body) = reply(serde_json::from_slice(&request).unwrap());
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
             .unwrap();
-        let mut reader = BufReader::new(&mut socket);
-        let mut content_length = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                content_length = length.trim().parse::<usize>().unwrap();
-            }
         }
-        let mut request = vec![0; content_length];
-        reader.read_exact(&mut request).unwrap();
-        drop(reader);
-        write!(
-            socket,
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
     });
-    OneStreamServer {
+    TestServer {
         address,
         server: Some(server),
     }

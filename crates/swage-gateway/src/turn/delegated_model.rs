@@ -7,6 +7,12 @@
 //! set the work going, at that conversation's effort. Only work that belongs
 //! to no conversation, such as a message sent through the messages API with
 //! no sender turn, falls to the Default.
+//!
+//! A turn the platform makes over what a conversation said takes that
+//! conversation's model by the same reading ([`ModelFrom`]).
+
+use std::path::Path;
+use swage_storage::store::TopicStore;
 
 use swage_config::{
     GenerationPresetConfig, ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig,
@@ -116,26 +122,47 @@ pub(crate) fn own_provider_scope(session: &Session) -> ModelProviderScope {
 /// `scope`'s configuration, read now, or `None` where its topic is gone. A
 /// configuration that cannot be read is an error, never another scope's.
 async fn scope_config(
-    state: &AppState,
+    topics: &dyn TopicStore,
+    root: &Path,
+    active: ResolvedConfig,
     scope: &ModelProviderScope,
 ) -> Result<Option<ResolvedConfig>, GatewayError> {
-    let Some(topic) = state.topic_store.get(scope.topic_id).await? else {
+    let Some(topic) = topics.get(scope.topic_id).await? else {
         return Ok(None);
     };
-    super::load_session_config(state, &topic.location(), &scope.agent_id).map(Some)
+    super::load_session_config_from_root(root, active, &topic.location(), &scope.agent_id).map(Some)
 }
 
-/// What `scope`'s configuration, read now, says of catalogue key `key`.
-pub(crate) async fn origin_model(
-    state: &AppState,
+/// Read a helper's original selection for the composer and for work
+/// using that selection, even when its own catalogue has the same key.
+pub(crate) async fn selected_model_at(
+    topics: &dyn TopicStore,
+    root: &Path,
+    active: ResolvedConfig,
     scope: &ModelProviderScope,
-    key: &str,
+    selection: &DelegatedSelection,
 ) -> Result<ModelStanding, GatewayError> {
-    Ok(scope_config(state, scope)
+    let current = scope_config(topics, root, active, scope)
         .await?
         .map_or(ModelStanding::Gone, |config| {
-            catalogue_standing(&config, key)
-        }))
+            catalogue_standing(&config, &selection.model_key)
+        });
+    Ok(as_selected(current, selection))
+}
+
+async fn origin_model(
+    state: &AppState,
+    scope: &ModelProviderScope,
+    selection: &DelegatedSelection,
+) -> Result<ModelStanding, GatewayError> {
+    selected_model_at(
+        state.topic_store.as_ref(),
+        &state.config_root,
+        state.active_config(),
+        scope,
+        selection,
+    )
+    .await
 }
 
 /// What `config`'s catalogue says of key `key`.
@@ -175,6 +202,46 @@ pub(crate) struct ChildModelRequest {
     pub(crate) light: bool,
 }
 
+/// Until a person chooses a model, the child's creation selection is
+/// its model. The key alone cannot identify a parent-scoped provider.
+pub(crate) fn inherited_selection(session: &Session) -> Option<&DelegatedSelection> {
+    if session.unmatched_model_choice.is_some()
+        || session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    {
+        return None;
+    }
+    session
+        .delegated_selection
+        .as_ref()
+        .filter(|selection| !selection.model_key.is_empty())
+}
+
+/// Keep the entry and preset chosen at creation, checking the model and
+/// refreshing the API and capabilities where the entry came from.
+fn as_selected(standing: ModelStanding, selection: &DelegatedSelection) -> ModelStanding {
+    let Some(pinned) = selection.model.as_deref() else {
+        return standing;
+    };
+    match standing {
+        ModelStanding::Offered {
+            entry, provider, ..
+        } if same_model(&entry, pinned) => ModelStanding::Offered {
+            entry: ModelEndpointConfig {
+                checked: entry.checked,
+                served_api: entry.served_api,
+                ..pinned.clone()
+            },
+            provider,
+            preset: selection.preset.clone(),
+        },
+        ModelStanding::Offered { entry, .. } => ModelStanding::Replaced(entry),
+        other => other,
+    }
+}
+
 /// The model `session` is on: the one chosen for it, else the one a
 /// delegated child was created on, else its agent's configured one, with
 /// what the configuration it came from says of it now. A model that configuration has since switched off or
@@ -186,31 +253,14 @@ pub(crate) async fn conversation_model(
     session: &Session,
 ) -> Result<Option<ConversationModel>, GatewayError> {
     let chosen_effort = crate::conversation_effort::chosen_effort(session);
-    // Delegation leaves a child's own selection empty; only a turn a person
-    // starts there fills it, and the child is on that model from then on.
-    let has_own_choice = session.unmatched_model_choice.is_some()
-        || session
-            .selected_model_id
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty());
-    if let Some(selection) = session
-        .delegated_selection
-        .as_ref()
-        .filter(|selection| !has_own_choice && !selection.model_key.is_empty())
-        && let Some(entry) = selection.model.as_deref()
-    {
+    if let Some(selection) = inherited_selection(session) {
         let provider_scope = selection
             .provider_scope
             .clone()
             .unwrap_or_else(|| own_provider_scope(session));
         // The model a child was handed stands only while the configuration
         // it came from still offers it, as the same model.
-        let standing = match origin_model(state, &provider_scope, &selection.model_key).await? {
-            ModelStanding::Offered { entry: current, .. } if !same_model(&current, entry) => {
-                ModelStanding::Replaced(current)
-            }
-            standing => standing,
-        };
+        let standing = origin_model(state, &provider_scope, selection).await?;
         return Ok(Some(ConversationModel {
             key: selection.model_key.clone(),
             provider_scope,
@@ -243,7 +293,14 @@ pub(crate) async fn conversation_model(
     let catalogue_scope = recorded_catalogue_scope(session);
     if let Some(scope) = catalogue_scope.as_ref() {
         // A scope whose topic is gone offers nothing.
-        let scoped = scope_config(state, scope).await?.unwrap_or_default();
+        let scoped = scope_config(
+            state.topic_store.as_ref(),
+            &state.config_root,
+            state.active_config(),
+            scope,
+        )
+        .await?
+        .unwrap_or_default();
         super::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
     let config = super::effective_session_config(
@@ -385,6 +442,116 @@ pub(crate) fn settle_child_model(
     }
 }
 
+/// A pass holds one catalogue, including the model selected when it started.
+/// Inputs share a snapshot by identity, as they share their held turn end.
+/// Keep the provider configuration out of the input's debug output.
+#[derive(Clone)]
+pub(crate) struct PassCatalogue {
+    catalogue: std::sync::Arc<super::WorkflowModelCatalogue>,
+    followed: bool,
+}
+
+impl std::fmt::Debug for PassCatalogue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PassCatalogue")
+    }
+}
+
+impl PartialEq for PassCatalogue {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.catalogue, &other.catalogue)
+    }
+}
+
+impl Eq for PassCatalogue {}
+
+/// Where a turn's model comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelFrom {
+    /// The session: the model chosen for it, else the one its agent's
+    /// configuration names.
+    Session,
+    /// The agent's configuration, whatever model the session holds, which
+    /// keeps its own. For a turn the platform makes on its own account.
+    AgentConfiguration,
+    /// This other conversation: the model its own next turn would run on,
+    /// whatever model the session holds, which keeps its own. For a turn the
+    /// platform makes over what was said there.
+    Conversation(Uuid),
+    Pass(PassCatalogue),
+}
+
+impl ModelFrom {
+    pub(crate) fn for_pass(config: &ResolvedConfig, session: &Session) -> Self {
+        Self::Pass(PassCatalogue {
+            catalogue: std::sync::Arc::new(super::WorkflowModelCatalogue::capture(config)),
+            followed: session.selected_model_id.is_some(),
+        })
+    }
+
+    /// Leave the model `session` holds out of this reading of it, where the
+    /// turn's comes from elsewhere. The stored session keeps its own.
+    pub(crate) fn leave_out_own_model(&self, session: &mut Session) {
+        if !matches!(self, Self::Session) {
+            session.selected_model_id = None;
+            session.unmatched_model_choice = None;
+        }
+    }
+
+    /// Where the turn follows another conversation, make that
+    /// conversation's model the one this reading of `session` runs on under
+    /// `config`, with the entry, endpoint and generation settings that serve
+    /// it there. A model the conversation's own turn would be refused for is
+    /// refused here for the same reason, never replaced by another.
+    pub(crate) async fn put_in_place(
+        &self,
+        state: &AppState,
+        config: &mut ResolvedConfig,
+        session: &mut Session,
+    ) -> Result<(), GatewayError> {
+        let id = match self {
+            Self::Session | Self::AgentConfiguration => return Ok(()),
+            Self::Pass(snapshot) => {
+                snapshot.catalogue.as_ref().clone().apply(config);
+                if snapshot.followed {
+                    session.selected_model_id = Some(config.models.default.clone());
+                }
+                return Ok(());
+            }
+            Self::Conversation(id) => *id,
+        };
+        let conversation = state
+            .storage
+            .get_session(id)
+            .await?
+            .ok_or(GatewayError::ConversationNotFound { id })?;
+        if let Some(model) = conversation_model(state, &conversation).await? {
+            put_model_in_place(config, &model.key, model.standing);
+            session.selected_model_id = Some(model.key);
+            return Ok(());
+        }
+        // With no model of its own to name, the conversation's turn is
+        // decided by its catalogue as a whole: refused where every model in
+        // it is switched off, and otherwise served by the provider the
+        // gateway started with.
+        let topic = state.topic_store.get(conversation.topic_id).await?.ok_or(
+            GatewayError::TopicNotFound {
+                id: conversation.topic_id,
+            },
+        )?;
+        let followed = super::load_agent_config(
+            state,
+            &topic.location(),
+            &conversation.agent_id,
+            topic.id,
+            None,
+        )
+        .await?;
+        super::WorkflowModelCatalogue::capture(&followed).apply(config);
+        Ok(())
+    }
+}
+
 /// Make `key` the default of `config`, as `standing` says its
 /// configuration holds it: an offered model with the entry, provider
 /// endpoint and generation preset that serve it there, and a model no longer offered as such, so
@@ -423,25 +590,37 @@ fn put_model_in_place(config: &mut ResolvedConfig, key: &str, standing: ModelSta
     key.clone_into(&mut config.models.default);
 }
 
-/// Put a continued child's model back in `config` where it came from its
-/// conversation rather than the child's own configuration, as that
-/// configuration offers it now: so the child is checked against the model
-/// and endpoint it started on, and refused where the person has since
-/// switched that model off, removed it or pointed its key at another model.
-/// Selections on the child's own models are left to be checked against its
-/// configuration as it stands.
-pub(crate) async fn restore_conversation_model(
+/// Resolve both a direct message and a delegation against the same
+/// creation selection. A lost model stays unavailable under its own key.
+pub(crate) async fn restore_child_model(
     state: &AppState,
     config: &mut ResolvedConfig,
     selection: &DelegatedSelection,
 ) -> Result<(), GatewayError> {
-    let (Some(DelegatedModelSource::Conversation), Some(scope)) =
-        (selection.model_source, selection.provider_scope.as_ref())
-    else {
-        return Ok(());
+    let key = &selection.model_key;
+    let standing = match selection.provider_scope.as_ref() {
+        Some(scope) => origin_model(state, scope, selection).await?,
+        None => as_selected(catalogue_standing(config, key), selection),
     };
-    let standing = origin_model(state, scope, &selection.model_key).await?;
-    put_model_in_place(config, &selection.model_key, standing);
+    if matches!(standing, ModelStanding::Replaced(_)) {
+        return Err(GatewayError::ValidationError(format!(
+            "The named child's model '{key}' now points to a different model. Start a new child under a different name."
+        )));
+    }
+    put_model_in_place(config, key, standing);
+    Ok(())
+}
+
+/// Resolve the inherited default only for work using the session's model.
+/// A request that explicitly chooses another entry uses its own catalogue.
+pub(crate) async fn restore_session_model(
+    state: &AppState,
+    config: &mut ResolvedConfig,
+    session: &Session,
+) -> Result<(), GatewayError> {
+    if let Some(selection) = inherited_selection(session) {
+        restore_child_model(state, config, selection).await?;
+    }
     Ok(())
 }
 

@@ -43,6 +43,7 @@
       {id}
       {label}
       {choices}
+      selectedValue={value}
       text={chosen ? choiceLabel(chosen) : value}
       {allowOther}
       takeOnLeave

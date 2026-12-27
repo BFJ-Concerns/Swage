@@ -88,6 +88,7 @@ pub async fn install(
         )
         .await?;
     drop(installing);
+    choices_changed(state);
     Ok(with_placements(state, summary).await)
 }
 
@@ -112,7 +113,26 @@ pub async fn set_enablement(
         .set_enablement_locked(name, topic_id, enabled, session_id)
         .await?;
     drop(installing);
+    choices_changed(state);
     Ok(with_placements(state, summary).await)
+}
+
+/// An open Settings page may be in another browser than the one that
+/// changed the tools. Refresh its pickers just as for a model change.
+fn choices_changed(state: &AppState) {
+    let _ = state
+        .broadcast
+        .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+}
+
+pub(crate) async fn remove(
+    state: &AppState,
+    name: &str,
+    caller: crate::config_change::ConfigChangeCaller<'_>,
+) -> Result<(), PluginServiceError> {
+    state.plugins.remove(name, caller).await?;
+    choices_changed(state);
+    Ok(())
 }
 
 /// Delete a topic and discard its in-memory plugin decisions. Names the

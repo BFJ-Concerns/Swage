@@ -146,7 +146,8 @@ describe("WorkflowRunView", () => {
     expect(text).toContain("Error: no plan");
     expect(text).toContain("Failed in planner agent call, journal entry 3");
     expect(text).toContain("the worker timed out");
-    expect(text).toContain("A replay would repeat the journal up to entry 4.");
+    expect(text).toContain("This run failed and cannot resume.");
+    expect(text).not.toContain("replay");
     expect([...section.querySelectorAll("li")].map((item) => item.textContent!.replace(/\s+/g, " ").trim())).toEqual([
       "worker.escalation delivered to the failed call",
       "decision.answer pending",
@@ -181,11 +182,10 @@ describe("WorkflowRunView", () => {
     component = render(run(account));
     expect(getComputedStyle(document.querySelector(".detail")!).textTransform).toBe("none");
     const text = document.querySelector(".ending")?.textContent;
-    expect(text).toContain("API request");
+    expect(text).toContain("Cancelled by operator");
     expect(text).toContain(new Date("2026-10-15T10:00:00Z").toLocaleString());
     expect(document.querySelector(".ending time")?.getAttribute("datetime")).toBe("2026-10-15T10:00:00Z");
-    expect(text).toContain("operator");
-    expect(text).toContain("session-1");
+    expect(document.querySelector('.ending a[href="/conversations/session-1"]')?.textContent).toBe("its session");
   });
 
   afterEach(() => {
@@ -346,7 +346,7 @@ describe("WorkflowRunView", () => {
     expect(appender.textContent).toContain("Dispatched again after a gateway interruption");
     expect(appender.textContent).toContain("Earlier tool calls may have been applied twice");
     const retried = done.find((item) => item.textContent?.includes("retried worker"))!;
-    expect(retried.textContent).toContain("Dispatched again after a recorded provider failure (provider unavailable)");
+    expect(retried.textContent).toContain("Dispatched again after a provider failure (provider unavailable)");
     expect(retried.textContent).toContain("Earlier tool calls may have been applied twice");
     const clean = done.find((item) => item.textContent?.includes("clean"))!;
     expect(clean.textContent).not.toContain("Dispatched again");
@@ -411,18 +411,19 @@ describe("run page completeness", () => {
       label: `worker ${seq}`, placement: "/Worktrees/MyRun", worktree: null, termination: null,
       redispatch_causes: [] }));
     const shared = detail(run(account));
-    shared.journal = account.workers.done.map((worker, index) => ({ id: worker.journal_entry_id, result: { kind: "agent_call", output: `Worker output ${index}` } } as unknown as WorkflowRunDetailResponse["journal"][number]));
+    shared.journal = account.workers.done.map((worker, index) => ({ id: worker.journal_entry_id, result: { kind: "agent_call", output: `Worker output ${index}`, served_model: `model-${index}` } } as unknown as WorkflowRunDetailResponse["journal"][number]));
     page = mount(WorkflowRunView, { target: document.body, props: { detail: shared, loadState: "loaded", errorMessage: "" } });
     expect(document.body.textContent?.split("/Worktrees/MyRun")).toHaveLength(2);
     const placement = document.querySelector(".placement")!;
     expect(getComputedStyle(placement).textTransform).toBe("none");
     expect(placement.parentElement?.textContent).toContain("worker 0");
+    expect(placement.parentElement?.textContent).toContain("Model: model-0");
     expect(placement.parentElement?.textContent).toContain("worker 1");
     expect(placement.parentElement?.textContent).toContain("Worker output 0");
     expect(placement.parentElement?.textContent).toContain("Worker output 1");
   });
 
-  it.each(["timer", "hold", "event"])("names a parked %s wait read-only", (kind) => {
+  it.each(["timer", "hold", "event"])("names what a parked run waits for: %s", (kind) => {
     const started = "2026-09-02T10:00:00.393288230Z";
     // workflow.rs parks event waits and holds at now + 36,500 days.
     const sentinel = "2126-08-09T10:00:00.393288230Z";
@@ -445,6 +446,17 @@ describe("run page completeness", () => {
     }
     if (kind === "hold") parked.holds = [{ id: "decision", run_id: "run-1", seq: 1, content: "Ship the findings?", verdicts: ["approve", "postpone"], state: "open", raised_at: started, rejections: [] }];
     page = mount(WorkflowRunView, { target: document.body, props: { detail: parked, loadState: "loaded", errorMessage: "" } });
+    if (kind === "hold") {
+      // A decision is answered in its own section, so nothing is left to
+      // list among the waits.
+      expect(document.querySelector(".awaited")).toBeNull();
+      const decision = document.querySelector(".decisions .decision")!;
+      expect(decision.textContent).toContain("Ship the findings?");
+      expect([...decision.querySelectorAll(".verdicts button")].map((button) => button.textContent?.trim()))
+        .toEqual(["approve", "postpone"]);
+      expect(decision.textContent).not.toContain("An agent answers");
+      return;
+    }
     const awaited = document.querySelector(".awaited")!;
     expect(awaited).not.toBeNull();
     if (kind === "timer") {
@@ -455,12 +467,6 @@ describe("run page completeness", () => {
       expect(awaited.textContent).not.toContain("Timer wakes at");
       expect(awaited.querySelector("time")).toBeNull();
       expect(awaited.textContent).not.toContain(sentinel);
-    }
-    if (kind === "hold") {
-      expect(awaited.textContent).toContain("Decision hold");
-      expect(awaited.textContent).toContain("Ship the findings?");
-      expect(awaited.textContent).toContain("approve, postpone");
-      expect(awaited.textContent).toContain("An agent answers");
     }
     if (kind === "event") expect(awaited.textContent).toContain("Awaiting review.finished");
     expect(awaited.querySelector("button, input, select")).toBeNull();
@@ -497,4 +503,343 @@ describe("run page completeness", () => {
     expect(document.querySelector(".workers .worker a")?.getAttribute("href")).toBe("/conversations/recorded-session");
   });
 
+});
+
+describe("a run's decisions", () => {
+  let page: MountedComponent | undefined;
+  afterEach(() => {
+    if (page) unmount(page);
+    page = undefined;
+    document.body.replaceChildren();
+    vi.unstubAllGlobals();
+  });
+
+  const raised = "2026-09-02T10:00:00Z";
+  type Journal = WorkflowRunDetailResponse["journal"];
+
+  function parkedOnHold(): WorkflowRunDetailResponse {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.holds = [{
+      id: "hold-1", run_id: "run-1", seq: 1, content: "Ship the **findings**?",
+      verdicts: ["approve", "postpone"], state: "open", raised_at: raised, rejections: [],
+    }];
+    return parked;
+  }
+
+  /** The script's own question, posted as an event with a nonce to echo. */
+  function asked(nonce: string, options = ["land", "park"], content: unknown = "Land the change?", stage = "verify"): Journal[number] {
+    return {
+      id: `asked-${nonce}`, seq: 1n, kind: "event", status: "completed", request: {}, started_at: raised,
+      completed_at: raised,
+      result: {
+        kind: "event", seq: 1n, event_kind: "decision.needed",
+        payload: { stage, nonce, content, options },
+        source: { surface: "script" },
+      },
+    } as unknown as Journal[number];
+  }
+
+  function taken(nonce: string, verdict: string, note?: string): Journal[number] {
+    return {
+      id: `taken-${nonce}`, seq: 2n, kind: "await_event", status: "completed", request: {}, started_at: raised,
+      completed_at: "2026-09-02T10:07:00Z",
+      result: {
+        kind: "await_event", seq: 2n, event_kind: "decision.answer",
+        payload: { nonce, verdict, ...(note === undefined ? {} : { note }) },
+        source: { surface: "agent", agent_id: "lead" },
+      },
+    } as unknown as Journal[number];
+  }
+
+  function show(shown: WorkflowRunDetailResponse) {
+    const updates = writable(shown);
+    const current = fromStore(updates);
+    page = mount(WorkflowRunView, { target: document.body, props: {
+      get detail() { return current.current; }, loadState: "loaded", errorMessage: "",
+    } });
+    return updates;
+  }
+
+  function verdictButton(label: string): HTMLButtonElement {
+    return [...document.querySelectorAll<HTMLButtonElement>(".verdicts button")]
+      .find((button) => button.textContent?.trim() === label)!;
+  }
+
+  it("answers a hold with the verdict chosen and the note written, then shows what was answered", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    const updates = show(parkedOnHold());
+
+    // The question is drawn as the Markdown it is.
+    expect(document.querySelector(".decision .question strong")?.textContent).toBe("findings");
+    const note = document.querySelector<HTMLTextAreaElement>(".decision textarea")!;
+    expect(document.querySelector(`label[for="${note.id}"]`)?.textContent).toBe("Note (optional)");
+    note.value = "  after the changelog  ";
+    note.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync(() => verdictButton("approve").click());
+
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/holds", {
+      method: "POST",
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ hold_id: "hold-1", verdict: "approve", note: "after the changelog" }),
+    }));
+
+    const answered = parkedOnHold();
+    answered.run = { ...answered.run, state: "running" };
+    answered.holds = [{
+      ...answered.holds[0], state: "answered", verdict: "approve", note: "after the changelog",
+      answered_by: { surface: "operator" }, answered_at: "2026-09-02T10:06:00Z",
+    }];
+    flushSync(() => { updates.set(answered); });
+    const record = document.querySelector(".decision")!;
+    expect(record.querySelector(".answered")?.textContent?.replace(/\s+/g, " ")).toContain("Answered approve by a person at");
+    expect(record.querySelector(".note")?.textContent).toContain("after the changelog");
+    expect(record.querySelector("button, textarea")).toBeNull();
+  });
+
+  it("sends no note where none was written", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    show(parkedOnHold());
+    flushSync(() => verdictButton("postpone").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ hold_id: "hold-1", verdict: "postpone" });
+  });
+
+  it("says why an answer did not go through and leaves the question open", async () => {
+    const refusal = { code: "conflict", message: "workflow run run-1 is already cancelled" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(refusal), {
+      status: 409, headers: { "Content-Type": "application/json" },
+    })));
+    show(parkedOnHold());
+    flushSync(() => verdictButton("approve").click());
+    await vi.waitFor(() => expect(document.querySelector('.decision [role="alert"]')?.textContent).toContain(refusal.message));
+    expect(verdictButton("approve").disabled).toBe(false);
+  });
+
+  it.each([
+    { admission: "ok", restatement: "Update the engine", approach: "Follow the dispatcher", disputes: "Scope unclear" },
+    { restatement: "Update the guide", approach: "Check every example", disputes: "Missing chapter" },
+    { admission: "refused", restatement: "Cover the editor", journeys: ["Open a draft", "Save changes"], disputes: "No editor" },
+  ])("shows the full restatement before offering the decision for $restatement", (content) => {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("restate-1", ["accept", "correct", "kill"], content, "restate")];
+    show(parked);
+    const question = document.querySelector(".decision .question")!;
+    for (const [field, value] of Object.entries(content)) {
+      expect(question.textContent).toContain(field);
+      for (const item of [value].flat()) expect(question.textContent).toContain(item);
+    }
+    expect(verdictButton("accept").disabled).toBe(false);
+  });
+
+  it("renders the evidence and round history of a structured question", () => {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("check-2", ["accept", "correct"], {
+      findings: [{ finding: "Lost note", severity: "severe", evidence: "Read the record" }],
+      autonomous_rounds: [{ fixed: "Restored the page", blocked: ["Storage"] }],
+      examined: "Persistence", complete: false, rounds: 3,
+    })];
+    show(parked);
+    const text = document.querySelector(".decision .question")!.textContent;
+    for (const part of ["Lost note", "severe", "Read the record", "Restored the page", "Storage", "Persistence", "false", "3"]) {
+      expect(text).toContain(part);
+    }
+  });
+
+  function triage(rounds: string, stage = "triage") {
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("triage-2", ["land", "fix", "park"], {
+      examined: "Reviewed the change", fix_rounds_used: rounds,
+      findings: [
+        { finding: "Missing heading", severity: "minor", evidence: "Two sections" },
+        { finding: "Missing verdict", severity: "severe", evidence: "No answer" },
+      ],
+    }, stage)];
+    return parked;
+  }
+
+  function selectAction(index: number, action: string) {
+    const select = document.querySelectorAll<HTMLSelectElement>(".finding select")[index];
+    select.value = action;
+    flushSync(() => select.dispatchEvent(new Event("change", { bubbles: true })));
+  }
+
+  function findingNote(index: number, value: string) {
+    const field = document.querySelectorAll(".finding")[index].querySelector("textarea")!;
+    field.value = value;
+    flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+  }
+
+  it("sends unique findings by original index and keeps the notes with the chosen actions", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    show(triage("1 of 5", "triage1"));
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(true);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "   ");
+    expect(verdictButton("land").disabled).toBe(true);
+    findingNote(1, "  Found the answer  ");
+    expect(verdictButton("land").disabled).toBe(false);
+    selectAction(0, "fix");
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(false);
+    findingNote(0, "Fix both titles");
+    flushSync(() => verdictButton("fix").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      kind: "decision.answer",
+      payload: { nonce: "triage-2", verdict: "fix", dispositions: [
+        { finding: 0, disposition: "fix", note: "Fix both titles" },
+        { finding: 1, disposition: "accept-with-note", note: "Found the answer" },
+      ] },
+    });
+  });
+
+  it("allows parking a contract question and prevents a repair beyond the round limit", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    show(triage("5 of 5", "triage5"));
+    expect(document.querySelector<HTMLOptionElement>(".finding option[value=fix]")!.disabled).toBe(true);
+    selectAction(1, "contract-question");
+    expect(verdictButton("land").disabled).toBe(true);
+    expect(verdictButton("fix").disabled).toBe(true);
+    flushSync(() => verdictButton("park").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    expect(JSON.parse(fetch.mock.calls[0][1].body).payload).toEqual({
+      nonce: "triage-2", verdict: "park", dispositions: [{ finding: 1, disposition: "contract-question" }],
+    });
+  });
+
+  it("shows a recorded agent disposition by index while a fresh decision waits", () => {
+    const parked = triage("1 of 5");
+    const event = taken("triage-2", "fix");
+    if (event.result?.kind !== "await_event") throw new Error("missing answer");
+    event.result.payload = { nonce: "triage-2", verdict: "fix",
+      dispositions: [{ finding: 1, disposition: "fix", note: "Keep the verdict" }] };
+    parked.journal.push(event, asked("triage-3", ["land", "fix", "park"], {
+      findings: [{ finding: "Short label", severity: "moderate" }],
+    }, "triage2"));
+    show(parked);
+    const [fresh, recorded] = document.querySelectorAll(".decision");
+    expect(fresh.querySelector("select")?.value).toBe("");
+    expect(verdictButton("land").disabled).toBe(false);
+    expect(recorded.querySelector("select")).toBeNull();
+    const findings = recorded.querySelectorAll(".finding");
+    expect(findings[0].querySelector(".note")).toBeNull();
+    expect(findings[1].querySelector(".note")?.textContent).toContain("Keep the verdict");
+    expect(findings[1].querySelector(".answered")?.textContent).toBe("Fix");
+  });
+
+  it("answers a question a script posted as an event by echoing its nonce", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    const parked = detail({ ...run(null), state: "parked" });
+    parked.journal = [asked("verify-1")];
+    const updates = show(parked);
+
+    const decision = document.querySelector(".decision")!;
+    expect(decision.querySelector("h4")?.textContent).toBe("verify");
+    expect(decision.textContent).toContain("Land the change?");
+    flushSync(() => verdictButton("land").click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/events", {
+      method: "POST",
+      headers: { "x-swage-page-request": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: "decision.answer", payload: { nonce: "verify-1", verdict: "land" } }),
+    }));
+    // Until the script reads its events the record still shows the question
+    // open, so the page says the answer is on its way and asks nothing more.
+    await vi.waitFor(() => expect(document.querySelector('.decision [role="status"]')?.textContent).toContain("Sent land"));
+    expect(document.querySelector(".verdicts")).toBeNull();
+
+    const read = detail({ ...run(null), state: "running" });
+    read.journal = [asked("verify-1"), taken("verify-1", "land", "tests are green")];
+    flushSync(() => { updates.set(read); });
+    const record = document.querySelector(".decision")!;
+    expect(record.querySelector(".answered")?.textContent?.replace(/\s+/g, " ")).toContain("Answered land by agent lead at");
+    expect(record.querySelector(".note")?.textContent).toContain("tests are green");
+  });
+
+  it("takes no answer for an event question once the run has ended, or from another poster", () => {
+    const ended = detail({ ...run(emptyAccount({ ending: "cancelled" })), state: "cancelled" });
+    const forged = asked("verify-9");
+    (forged.result as unknown as { source: { surface: string } }).source.surface = "agent";
+    ended.journal = [asked("verify-1"), forged];
+    show(ended);
+    const shown = document.querySelectorAll(".decision");
+    expect(shown).toHaveLength(1);
+    expect(shown[0].textContent).toContain("The run ended before this was answered.");
+    expect(document.querySelector(".verdicts")).toBeNull();
+  });
+
+  it("shows an answer the decision refused beside it", () => {
+    const parked = parkedOnHold();
+    parked.holds[0].rejections = [{
+      id: "refusal-1", attempted_verdict: "maybe", feedback: "not accepted",
+      source: { surface: "agent", agent_id: "decider" }, rejected_at: "2026-09-02T10:03:00Z",
+    }];
+    show(parked);
+    expect(document.querySelector(".decision")?.textContent?.replace(/\s+/g, " "))
+      .toContain("An answer of maybe from agent decider at");
+  });
+});
+
+describe("what a run's workers found", () => {
+  let page: MountedComponent | undefined;
+  afterEach(() => { if (page) unmount(page); page = undefined; document.body.replaceChildren(); });
+
+  it("draws a worker's answer as the Markdown it is", () => {
+    const account = emptyAccount({ ending: "returned" });
+    account.workers.done = [{ journal_entry_id: "entry-1", seq: 0, label: "reviewer", redispatch_causes: [] }];
+    const returned = detail(run(account));
+    returned.journal = [{
+      id: "entry-1", result: { kind: "agent_call", output: "## Findings\n\n- the **first** one\n- a second" },
+    } as unknown as WorkflowRunDetailResponse["journal"][number]];
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: returned, loadState: "loaded", errorMessage: "" } });
+    const output = document.querySelector(".workers .output")!;
+    expect(output.querySelector("h2")?.textContent).toBe("Findings");
+    expect(output.querySelectorAll("li")).toHaveLength(2);
+    expect(output.querySelector("strong")?.textContent).toBe("first");
+    expect(output.textContent).not.toContain("**");
+  });
+
+  it("keeps a structured answer as the data it is", () => {
+    const account = emptyAccount({ ending: "returned" });
+    account.workers.done = [{ journal_entry_id: "entry-1", seq: 0, label: "reviewer", redispatch_causes: [] }];
+    const returned = detail(run(account));
+    returned.journal = [{
+      id: "entry-1", result: { kind: "agent_call", output: { verdict: "pass" } },
+    } as unknown as WorkflowRunDetailResponse["journal"][number]];
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: returned, loadState: "loaded", errorMessage: "" } });
+    expect(document.querySelector(".workers .output")?.textContent).toBe('{"verdict":"pass"}');
+  });
+});
+
+describe("a run the gateway stopped under", () => {
+  let page: MountedComponent | undefined;
+  afterEach(() => {
+    if (page) unmount(page);
+    page = undefined;
+    document.body.replaceChildren();
+    vi.unstubAllGlobals();
+  });
+
+  it("is resumed from its page", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    page = render({ ...run(null), state: "interrupted" });
+    const resume = document.querySelector<HTMLButtonElement>("header button")!;
+    expect(resume.textContent).toBe("Resume run");
+    flushSync(() => resume.click());
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-1/resume", {
+      method: "POST", headers: { "x-swage-page-request": "1" },
+    }));
+    await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>("header button")?.disabled).toBe(true));
+  });
+
+  it("offers no resuming of a run that is going or has ended", () => {
+    page = render(run(emptyAccount({ ending: "threw", error: "Error: no plan" })));
+    expect(document.body.textContent).not.toContain("Resume run");
+  });
 });

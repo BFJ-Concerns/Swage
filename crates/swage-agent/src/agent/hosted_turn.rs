@@ -592,6 +592,7 @@ mod tests {
             model_call_steps: None,
             required_step_failure: None,
             interruption: None,
+            restart_completing_turn: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,

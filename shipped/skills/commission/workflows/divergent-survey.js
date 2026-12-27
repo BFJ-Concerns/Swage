@@ -23,21 +23,23 @@ if (typeof run_dir !== "string" || !run_dir.startsWith("/"))
   );
 
 const READERS = ["first", "second"];
-// What each reader ran on, for whoever reads the result: a finding counts as
-// cross-family only where both families are known and differ.
-const readers = Object.fromEntries(
-  READERS.map((name) => [name, { model: workerModel(name), family: workerFamily(name) }]),
-);
-const crossFamily = Boolean(readers.first.family && readers.second.family
-  && readers.first.family !== readers.second.family);
-if (!crossFamily)
-  log("[staffing] the two readers are not known to be of different model families; name one of each in args.models.first and args.models.second for a cross-family survey");
+// Before any reader has run, all that is known is what each is set up on.
+// Which models proposed, criticised and ranked is reported from the calls
+// that came back, at the end of the run.
+const setUpToDiffer = Boolean(workerFamily("first") && workerFamily("second")
+  && workerFamily("first") !== workerFamily("second"));
+if (!setUpToDiffer)
+  log("[staffing] the two readers are not set up on models of different families; name one of each in args.models.first and args.models.second for a cross-family survey");
 
 // Adversarial reading is priced at high effort on a Claude model and at the
-// resting level on any other (references/effort-calibration.md).
-const readerEffort = (name) => (readers[name].family === "claude" ? "high" : "medium");
+// resting level on any other (references/effort-calibration.md). The effort
+// is chosen before the reader runs, so it goes by the model it is set up on.
+const readerEffort = (name) => (workerFamily(name) === "claude" ? "high" : "medium");
+// Every proposal, critique, distillation and ranking is named as its
+// reader's work, so the run can say at its end which models answered for
+// each reader.
 const WORKER = Object.fromEntries(
-  READERS.map((name) => [name, () => ({ model: workerModel(name), effort: readerEffort(name), cwd: run_dir })]),
+  READERS.map((name) => [name, () => ({ role: name, effort: readerEffort(name), cwd: run_dir })]),
 );
 
 // Run this when an important part's option space has not been walked, or when the
@@ -77,7 +79,11 @@ const WORKER = Object.fromEntries(
 //   }
 //
 // OUTPUT (the run's result): { readers, cross_family, brief, angles, research[], approaches[],
-// syntheses[] }. readers gives the model and family each of the two ran on.
+// syntheses[] }. readers gives, for each of the two, the model and family that answered
+// its proposals, critiques, distillations and ranking (null where more than one did, none
+// answered, or the family is not known) and how many of those calls answered. cross_family
+// is true only where both readers' rankings came back and the two readers' answers came
+// from models of known families that are not the same.
 // The main session reads this, relays the ranked options + decisive questions to the
 // human, and they choose. The research digest is worth carrying into that discussion.
 // Nothing is written to disk here.
@@ -461,8 +467,13 @@ const research = (
   await parallel(
     RESEARCH_QUESTIONS.map(({ kind, question }) => () => {
       dispatching(`research:${kind}`, "re-briefed", "each survey question is bounded retrieval on its own; the two questions deliberately look in opposite directions");
+      // The survey of published theory is retrieval for the proposers and
+      // not one of the two reads the cross-family claim is about, so it runs
+      // on the first reader's model without counting as that reader's work.
       return agent(researchPrompt(question), {
-        ...WORKER.first(),
+        model: workerModel("first"),
+        effort: readerEffort("first"),
+        cwd: run_dir,
         schema: researchSchema,
         label: `research:${kind}`,
       }).then((r) => (r ? r.findings.map((f) => ({ kind, ...f })) : []));
@@ -598,10 +609,18 @@ const syntheses = (
         ...WORKER[reader](),
         schema: synthesisSchema,
         label: `synthesise:${reader}`,
-      }).then((s) => (s ? { reader, family: readers[reader].family, ...s } : null));
+      }).then((s) => (s ? { reader, ...s } : null));
     }),
   )
 ).filter(Boolean);
+
+// What each reader ran on, from the calls that answered, for whoever reads
+// the result. Every approach on the table was proposed by one reader and
+// criticised by the other, so the claim needs both rankings back as well.
+const readers = Object.fromEntries(READERS.map((name) => [name, roleWork(name)]));
+const crossFamily = syntheses.length === READERS.length && familiesDiffer("first", "second");
+if (!crossFamily)
+  log(`[staffing] this survey is not one by two model families: ${syntheses.length} of ${READERS.length} rankings came back, and the readers answered from the families [${readers.first.families.join(", ")}] and [${readers.second.families.join(", ")}]`);
 
 return {
   readers,
@@ -617,5 +636,5 @@ return {
     approach,
     critique,
   })),
-  syntheses,
+  syntheses: syntheses.map(({ reader, ...s }) => ({ reader, family: readers[reader].family, ...s })),
 };

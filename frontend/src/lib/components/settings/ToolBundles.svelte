@@ -13,6 +13,8 @@
     labelledBy: string;
     bundles: Record<string, string[]>;
     tools: readonly SettingsChoice[];
+    /** Names protected during a rename, including unavailable plugin tools. */
+    toolNames: ReadonlySet<string>;
     /** Whether the installation's tools have been read. */
     known: boolean;
     /**
@@ -21,11 +23,13 @@
      * so a bundle it names keeps its name and stays until the rule lets go.
      */
     waitingForYes?: readonly string[];
+    /** Lists that would follow a rename onto a tool of the same name. */
+    rules?: readonly (readonly string[])[];
     /** The bundles as changed, and the renaming where the change was one. */
     onchange: (bundles: Record<string, string[]>, renamed?: { from: string; to: string }) => void;
   }
 
-  let { id, labelledBy, bundles, tools, known, waitingForYes = [], onchange }: Props = $props();
+  let { id, labelledBy, bundles, tools, toolNames, known, waitingForYes = [], rules = [], onchange }: Props = $props();
 
   const names = $derived(Object.keys(bundles).sort());
   let adding = $state("");
@@ -35,11 +39,20 @@
   // A name a bundle may take: not blank, and no other bundle's.
   function nameProblem(name: string, renaming?: string): string | null {
     if (name === "") return "A bundle needs a name.";
+    if (/[*?[]/.test(name)) return "Choose a bundle name without pattern characters (*, ? or [).";
+    if (renaming && !known && rules.some((list) => list.includes(renaming))) {
+      return "Wait for the tool list or try loading it again before renaming this bundle. A tool may share either name.";
+    }
+    if (renaming && toolNames.has(name)
+        && rules.some((list) => list.includes(renaming) && !list.includes(name))) {
+      return `Choose another name. Moving this rule to ${name} would change access to the tool called ${name}.`;
+    }
     if (name !== renaming && name in bundles) return `There is already a bundle called ${name}.`;
     return null;
   }
 
   function add(): void {
+    if (!adding.trim()) return;
     const name = adding.trim();
     const problem = nameProblem(name);
     refused = problem ? { bundle: "", message: problem } : null;
@@ -92,7 +105,7 @@
         />
         <button type="button" class="btn small" disabled={kept} aria-label={`Remove the bundle ${name}`} aria-describedby={kept ? `${id}-kept-${index}` : undefined} onclick={() => remove(name)}>Remove bundle</button>
       </div>
-      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>The tools in this bundle wait for your yes, because Security names the bundle. To rename or remove it, take it off that list under Settings → Security first.</small>{/if}
+      {#if kept}<small class="setting-note" id={`${id}-kept-${index}`}>Approval rules under Settings → Security reference this bundle. Remove it there before renaming or deleting it here.</small>{/if}
       {#if refused?.bundle === name}<small class="setting-error" id={`${id}-refused`} role="alert">{refused.message}</small>{/if}
       <ChoiceList
         id={`${id}-tools-${index}`}
@@ -101,13 +114,13 @@
         choices={tools}
         {known}
         allowOther
-        emptyWords="This bundle stands for no tool yet."
+        emptyWords="No tools in this bundle."
         addWords="Find a tool to add…"
         onchange={(held) => onchange({ ...bundles, [name]: held })}
       />
     </div>
   {:else}
-    <p class="setting-note">There are no bundles.</p>
+    <p class="setting-note">No bundles yet.</p>
   {/each}
   <form class="head" onsubmit={(event) => { event.preventDefault(); add(); }}>
     <input
@@ -121,6 +134,8 @@
       aria-invalid={refused?.bundle === "" ? "true" : undefined}
       aria-describedby={refused?.bundle === "" ? `${id}-refused` : undefined}
       placeholder="Name for a new bundle"
+      data-taken-on-leave
+      onchange={add}
       bind:value={adding}
     />
     <button type="submit" class="btn small" disabled={adding.trim() === ""}>Add bundle</button>

@@ -15,6 +15,7 @@ use crate::test_support::{
     MockStorage, MultiRoundMockProvider, make_state_with_session, make_state_with_storage,
     provider_witness_chunks,
 };
+use crate::turn::live_turn::unwatched;
 use crate::turn::{
     TurnInput, delegation_snapshot_recorder_for_state, process_turn,
     process_turn_with_existing_turn,
@@ -29,6 +30,7 @@ fn provider_response_witness_is_appended_without_content_fields() {
         swage_core::ProviderResponseWitness {
             http_status: 200,
             request_id: Some("req-123".into()),
+            model: None,
             terminal_event: Some("message_stop".into()),
             stop_reason: Some("end_turn".into()),
             usage: Some(swage_core::TokenUsage::new(9, 0)),
@@ -60,6 +62,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
     let witness = swage_core::ProviderResponseWitness {
         http_status: 200,
         request_id: Some("request-3".into()),
+        model: None,
         terminal_event: Some("message_stop".into()),
         stop_reason: Some("end_turn".into()),
         usage: Some(swage_core::TokenUsage::new(11, 7)),
@@ -134,7 +137,7 @@ async fn ordinary_and_delegated_snapshot_paths_record_provider_events_identicall
             details: Some(serde_json::json!({"source": "provider"})),
         },
     ] {
-        delegation_snapshot_recorder_for_state(state.clone())
+        delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
             .record_event(session_id, event)
             .await
             .expect("record delegated provider event");
@@ -189,6 +192,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         round: 1,
         witness: swage_core::ProviderResponseWitness {
             http_status: 200,
+            model: Some(format!("served-{secret}")),
             stop_reason: Some(format!("blocked because of {secret}")),
             ..Default::default()
         },
@@ -207,19 +211,25 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             failure_reason: None,
             focus: None,
             calls: vec![SuccessionCall {
-                stage: SuccessionStage::Summary,
+                stage: SuccessionStage::Reader,
                 model: "m".into(),
                 input_tokens: Some(0),
                 output_tokens: Some(0),
                 cost: None,
-                report: None,
+                report: Some(format!("reader {secret}")),
                 failure_reason: Some("filtered".into()),
                 request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
                 response: Some(format!("echo {secret}")),
                 provider_stop_reason: Some(format!("blocked because of {secret}")),
                 duration_ms: None,
             }],
-            diagnosis: None,
+            diagnosis: Some(swage_protocol::client::context::DiagnosisRecord {
+                signal: "retry".into(),
+                walls: vec![],
+                notes: Some(format!("notes {secret}")),
+                synthesis: Some(format!("synthesis {secret}")),
+                reused_from_turn: None,
+            }),
             duration_ms: None,
         });
         report
@@ -232,6 +242,13 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         call.provider_stop_reason.as_deref(),
         Some("blocked because of [REDACTED_SECRET]")
     );
+    assert_eq!(call.report.as_deref(), Some("reader [REDACTED_SECRET]"));
+    let diagnosis = masked.compaction_applied[0].diagnosis.as_ref().unwrap();
+    assert_eq!(diagnosis.notes.as_deref(), Some("notes [REDACTED_SECRET]"));
+    assert_eq!(
+        diagnosis.synthesis.as_deref(),
+        Some("synthesis [REDACTED_SECRET]")
+    );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
     let mut visible = serde_json::json!({});
@@ -242,6 +259,10 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         ProviderSnapshotCapturePath::Ordinary,
     )
     .await;
+    assert_eq!(
+        visible["provider_visible"]["responses"][0]["witness"]["model"],
+        "served-[REDACTED_SECRET]"
+    );
     assert_eq!(
         visible["provider_visible"]["responses"][0]["witness"]["stop_reason"],
         "blocked because of [REDACTED_SECRET]"
@@ -256,6 +277,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
         ProviderSnapshotCapturePath::Ordinary,
     )
     .await;
+    assert!(visible["provider_visible"]["responses"][0]["witness"]["model"].is_null());
     assert!(visible["provider_visible"]["responses"][0]["witness"]["stop_reason"].is_null());
     assert_eq!(
         visible["provider_visible"]["capture_errors"][0]["kind"],
@@ -268,6 +290,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     assert_eq!(call.provider_stop_reason, None);
     assert_eq!(call.response, None);
     assert_eq!(call.request, None);
+    assert!(!serde_json::to_string(&omitted).unwrap().contains(secret));
 }
 
 /// The request an attempt was recorded with when it left stays in the record
@@ -307,7 +330,7 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         provider_id: None,
         contributed_output: false,
         provider: "anthropic".into(),
-        model_id: "m".into(),
+        model_id: format!("served-{secret}"),
         route_id: "direct".into(),
         destination: Some(ProviderAttemptDestination {
             url: format!("https://proxy.example/v1/messages?key={secret}"),
@@ -336,6 +359,10 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
     );
     assert!(!report.to_string().contains(secret));
 
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "served-[REDACTED_SECRET]"
+    );
     storage.fail_secret_reads();
     record.ended_at_ms = Some(2);
     record.outcome = ProviderAttemptOutcome::Succeeded;
@@ -351,6 +378,11 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         report["provider_visible"]["requests"][0]["request"],
         request
     );
+    assert_eq!(
+        report["provider_attempts"][0]["model_id"],
+        "[REDACTED_SECRET]"
+    );
+    assert!(!report.to_string().contains(secret));
     assert_eq!(report["provider_attempts"][0]["request"], request);
     assert!(report["provider_attempts"][0]["destination"].is_null());
     assert_eq!(report["provider_attempts"][0]["outcome"], "succeeded");
@@ -396,7 +428,7 @@ async fn ordinary_and_delegated_snapshot_paths_fail_closed_with_their_audit_word
                 ProviderSnapshotCapturePath::Ordinary,
             )
             .await;
-            delegation_snapshot_recorder_for_state(state.clone())
+            delegation_snapshot_recorder_for_state(state.clone(), unwatched(&state))
                 .record_event(
                     session_id,
                     AgentEvent::ProviderRequestPrepared {
@@ -536,8 +568,10 @@ async fn existing_placeholder_turn_receives_provider_visible_snapshot() {
         session_id,
         Some(thread.id),
         "Async hello".to_string(),
-        tx,
-        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        Some(crate::turn_queue::TurnEventReader::new(
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )),
         None,
         None,
         None,
@@ -909,7 +943,6 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
         serde_json::from_value(report_json.clone()).expect("assembly report");
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
     let activity = crate::lifecycle::ActivityTracker::new();
     let pricing = swage_config::PricingConfig::default();
     let wording = crate::turn::TurnFailureWording::new("mock", None);
@@ -941,7 +974,6 @@ async fn projection_defers_snapshot_writes_across_multiple_reasoning_events() {
             report_json: &mut report_json,
             assembly_report: &assembly_report,
             ws_tx: &ws_tx,
-            subscription: &subscription,
             activity_tracker: &activity,
             pricing_config: &pricing,
             model_name: "mock",

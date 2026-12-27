@@ -205,6 +205,7 @@ pub async fn run_gateway(
     .await;
     let result = match result {
         Ok(RunEnd::ToRestart { .. }) if crate::shutdown::stop_signalled_by_now(&stop).await => {
+            crate::shutdown::clear_pending_restart_notice(&io_root);
             Ok(RunEnd::Stopped)
         }
         result => result,
@@ -541,6 +542,15 @@ async fn run_admitted(
         }
     }
 
+    // Step 8d: If the previous run restarted because an agent was asked for it,
+    // record the one confirmation line on that conversation's thread now that
+    // the fresh gateway is up.
+    match crate::shutdown::announce_completed_restart(&state, &state.config_root).await {
+        Ok(true) => info!("Recorded restart confirmation in the conversation that requested it"),
+        Ok(false) => {}
+        Err(error) => warn!(%error, "Failed to record restart confirmation"),
+    }
+
     // The Codex CLI's auth store lives under a Swage-owned state directory;
     // registering it as file-backed secrets brings the harness's own tokens
     // under governance — audited resolution and redaction — without moving
@@ -782,6 +792,12 @@ async fn run_admitted(
                 .send(crate::websocket::ServerEvent::Shutdown {
                     reason: "gateway shutdown signal".into(),
                 });
+        } else if state_for_shutdown.restart_asked() {
+            let _ = state_for_shutdown
+                .broadcast
+                .send(crate::websocket::ServerEvent::Shutdown {
+                    reason: "the gateway is restarting".into(),
+                });
         }
     })
     .await;
@@ -835,6 +851,9 @@ async fn run_admitted(
     }
     served.map_err(|error| format!("Gateway server failed: {error}"))?;
     Ok(if state.restart_asked() {
+        if let Some(requester) = state.restart_requester() {
+            crate::shutdown::save_pending_restart_notice(&state.config_root, &requester);
+        }
         RunEnd::ToRestart { port: gateway_port }
     } else {
         RunEnd::Stopped
@@ -1858,7 +1877,9 @@ fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
     swage_config::discovery::resolve_root().map(|root| root.join(STORE_FILE))
 }
 
-/// The provider that serves a turn for the configuration's selected model.
+/// Build the provider for the model a turn has already settled. Do not
+/// start discovery here. In particular a Stop during discovery must not
+/// join the same greeting again when preparing hooks.
 ///
 /// The runtime provider routes a request to the first catalogue entry whose
 /// upstream model id it names. Reuse it only when that entry's provider ID,
@@ -1876,15 +1897,9 @@ pub(crate) async fn selected_model_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    let found = Box::pin(crate::settings::model_check::before_use(
-        state,
-        config,
-        &config.models.default,
-        None,
-    ))
-    .await
-    .map(Box::new);
-    let config = found.as_deref().unwrap_or(config);
+    if config.default_provider_protocol().runs_installed_program() {
+        return installed_program_completion_refusal(state, config.default_model_id());
+    }
     let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
     let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
@@ -1913,13 +1928,39 @@ async fn selected_model_provider_now(
     }
     create_provider_with_retry(
         config,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
+}
+
+/// Resolve a provider once the turn exists. An automatic check made by
+/// resolution needs the turn's session and the work that started the turn.
+pub(crate) async fn turn_provider(
+    state: &crate::state::AppState,
+    config: &mut swage_config::ResolvedConfig,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    discover: bool,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+    COMPLETION_ATTRIBUTION
+        .scope(
+            CompletionAttribution {
+                session_id,
+                turn_id: Some(turn_id),
+            },
+            async {
+                if discover {
+                    crate::settings::model_check::prepare_selected_model(state, config, None).await;
+                }
+                selected_model_provider(state, config).await
+            },
+        )
+        .await
 }
 
 /// The completion provider for a conversation. An installed program runs
@@ -1929,10 +1970,16 @@ pub(crate) async fn conversation_completion_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    if !config.default_provider_protocol().runs_installed_program() {
-        return selected_model_provider(state, config).await;
-    }
-    installed_program_completion_refusal(state, config.default_model_id())
+    let found = Box::pin(crate::settings::model_check::before_use(
+        state,
+        config,
+        &config.models.default,
+        None,
+    ))
+    .await
+    .map(Box::new);
+    let config = found.as_deref().unwrap_or(config);
+    selected_model_provider(state, config).await
 }
 
 /// What a completion asking for an installed program's model is answered by:
@@ -1962,24 +2009,12 @@ pub(crate) async fn catalogue_entry_provider(
     config: &swage_config::ResolvedConfig,
     entry_key: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    // An installed program's entry has no completion adapter; built as the
-    // selected entry it would leave the request to another provider's, under
-    // this model's id.
-    if let Some(model) = config.models.entries.get(entry_key)
-        && config
-            .providers
-            .entries
-            .get(&model.provider_id)
-            .is_some_and(|provider| provider.protocol.runs_installed_program())
-    {
-        return installed_program_completion_refusal(state, &model.model_id);
-    }
     if config.models.default == entry_key {
-        return selected_model_provider(state, config).await;
+        return conversation_completion_provider(state, config).await;
     }
     let mut entry_config = config.clone();
     entry_config.models.default = entry_key.to_owned();
-    selected_model_provider(state, &entry_config).await
+    conversation_completion_provider(state, &entry_config).await
 }
 
 /// Build a completion adapter pinned to this catalogue route. Credential
@@ -2039,7 +2074,7 @@ pub(crate) async fn unretried_provider(
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
-        &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        &crate::provider_keys::ProviderKeys::for_call(state),
     )
     .await?;
     let judgement = crate::provider_credential_exposure::judge(
@@ -2071,16 +2106,9 @@ fn runtime_serves_selected_route(
     runtime_config: &swage_config::ResolvedConfig,
     config: &swage_config::ResolvedConfig,
 ) -> bool {
-    let Some(selected) = config.models.entries.get(&config.models.default) else {
-        return false;
-    };
-    config
-        .providers
-        .entries
-        .get(&selected.provider_id)
-        .is_some_and(|endpoint| {
-            runtime_serves_route(runtime_config, &config.models.default, selected, endpoint)
-        })
+    swage_config::resolve_provider_route(&config.models, &config.providers, None).is_some_and(
+        |route| runtime_serves_route(runtime_config, route.model_key, route.model, route.endpoint),
+    )
 }
 
 /// The most output tokens a provider adapter gives the running
@@ -2707,6 +2735,53 @@ mod tests {
         std::fs::remove_file(&named).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &named).unwrap();
         refused("no longer leads to");
+    }
+
+    /// A stop asked for while a restart an agent wants is still being
+    /// prepared stands: the gateway stops, and does not start again.
+    #[tokio::test]
+    async fn a_stop_asked_for_while_a_restart_is_prepared_stays_a_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let mut state = crate::state::AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all([]),
+            None,
+            root.clone(),
+        );
+        state.fresh_start = Some(Arc::new(FreshStart {
+            program: std::env::current_exe().unwrap(),
+            port: None,
+            host: None,
+            named_root: root.clone(),
+            root_identity: directory_identity(&root),
+            key_from_environment: true,
+        }));
+        let agent = crate::config_change::AgentCaller {
+            tool: "settings",
+            session_id: uuid::Uuid::new_v4(),
+            agent_id: "default".into(),
+            policy: None,
+            turn_id: Some(uuid::Uuid::new_v4()),
+        };
+
+        // The store is busy, so the restart waits to read the turn that asked.
+        let busy = storage.db.lock().await;
+        let restarting = tokio::spawn({
+            let state = state.clone();
+            async move { crate::settings::restart_gateway(&state, Some(&agent)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!restarting.is_finished());
+        state.end_run("the gateway is stopping".to_owned(), false);
+        drop(busy);
+
+        assert!(restarting.await.unwrap().is_err());
+        assert!(!state.restart_asked());
     }
 
     /// A 0.0.7 store names a skill's directory beneath the data root as

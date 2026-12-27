@@ -39,6 +39,7 @@
 
   interface Props {
     topic: Topic | null;
+    settingsRevision?: number;
     tab?: TopicSettingsTab;
     onNavigate?: (path: string) => void;
     // The topic's description changed or the topic was deleted: the parent
@@ -50,9 +51,11 @@
     deleteTopic?: (topicId: string) => Promise<unknown>;
     /** What each model is called in place of its catalogue key. */
     modelNames?: Record<string, string>;
+    /** The default topic's current display name. */
+    generalName?: string;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {} }: Props = $props();
+  let { topic, settingsRevision, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {}, generalName = "General" }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -66,7 +69,7 @@
   // Where a library surface was saved from, by name.
   function savedFrom(entry: LibraryEntrySummary): string {
     if (entry.origin_topic_deleted) return "a topic since deleted";
-    if (!entry.origin_topic_id) return topic?.isGeneral ? "this topic" : "the default topic";
+    if (!entry.origin_topic_id) return topic?.isGeneral ? "this topic" : generalName;
     return entry.origin_topic_id === topic?.id ? "this topic" : "another topic";
   }
 
@@ -92,7 +95,7 @@
   let workspaceCanWrite = $state(true);
   let isMutating = $state(false);
   // The surface library and this topic's defaults from it, with the tags
-  // that narrow the catalogue for the topic's sessions.
+  // whose entries an agent in the topic's sessions is shown first.
   let library = $state<LibraryEntrySummary[]>([]);
   let defaultSurfaces = $state<LibraryEntrySummary[]>([]);
   let tagsDraft = $state("");
@@ -104,7 +107,9 @@
   let nameDraft = $state("");
   let aboutDraft = $state("");
   let aboutNotice = $state<string | null>(null);
-  let readTopic: { id: string; name: string; description: string } | null = null;
+  let readTopic = $state.raw<{ id: string; name: string; description: string } | null>(null);
+  let savingAbout = false;
+  let savingTags = false;
   // Replacement paths the person typed or browsed to, for workspaces whose
   // folder is missing. One they have not touched has no entry.
   let typedPlaces = $state<Record<string, string>>({});
@@ -114,6 +119,7 @@
   $effect(() => {
     const next = topic ? { id: topic.id, name: topic.name, description: topic.description ?? "" } : null;
     untrack(() => {
+      if (savingAbout && readTopic?.id === next?.id) return;
       if (readTopic?.id !== next?.id || nameDraft === readTopic?.name) nameDraft = next?.name ?? "";
       if (readTopic?.id !== next?.id || aboutDraft === readTopic?.description) aboutDraft = next?.description ?? "";
       readTopic = next;
@@ -127,6 +133,9 @@
   $effect(() => {
     const selected = topicId;
     untrack(() => {
+      tagsFilled = false;
+      tagsNotice = null;
+      aboutNotice = null;
       workspaceLoad += 1;
       workspaces = [];
       workspacesLoaded = false;
@@ -192,7 +201,7 @@
       } catch (err) {
         if (!current) return;
         if (sessionListLoading) {
-          sessionError = err instanceof Error ? err.message : "The sessions could not be read.";
+          sessionError = err instanceof Error ? err.message : "Could not load sessions.";
         }
       } finally {
         if (current) sessionListLoading = false;
@@ -220,9 +229,25 @@
   // since, so that an older answer never replaces a newer one.
   let firstSurfaceLoad: Promise<void> = Promise.resolve();
   let surfaceReads = 0;
-  // The tags field is filled from the topic once, when the tab is first
-  // shown, so no read of the lists replaces tags being typed.
+  // The tags field is filled from the topic when the tab is first shown,
+  // and again whenever the topic's tags change while the field holds what
+  // it was last filled with: a tag another browser or an agent added then
+  // shows here. Tags being typed are never replaced. tagsRead is the tags
+  // the field was last filled from, which what is typed is measured against.
   let tagsFilled = false;
+  let tagsRead = $state<string[]>([]);
+  const tagsTyped = (text: string): string[] => [...new Set(text.split(",").map((tag) => tag.trim()).filter(Boolean))];
+  const sameTags = (a: string[], b: string[]): boolean => a.length === b.length && a.every((tag) => b.includes(tag));
+  function fillTags(tags: string[]): void {
+    tagsRead = [...tags];
+    tagsDraft = tags.join(", ");
+  }
+  $effect(() => {
+    const held = topic?.tags ?? [];
+    untrack(() => {
+      if (!savingTags && tagsFilled && !sameTags(held, tagsRead) && sameTags(tagsTyped(tagsDraft), tagsRead)) fillTags(held);
+    });
+  });
   $effect(() => {
     const selected = topicId;
     if (!selected || tab !== "surfaces") return;
@@ -231,28 +256,21 @@
       // A change made while the first read was on its way may not be in it.
       await firstSurfaceLoad;
       if (!showing) return;
-      // A first read that failed is tried again; its notice says so if it fails.
-      if (!surfacesLoaded) return loadSurfaceSettings();
-      const read = ++surfaceReads;
-      try {
-        const [catalogue, defaults] = await Promise.all([listLibrary(), listTopicDefaultSurfaces(selected)]);
-        if (!showing || read !== surfaceReads) return;
-        library = catalogue.entries;
-        defaultSurfaces = defaults.entries;
-      } catch {
-        // A failed read leaves the surfaces as they were shown.
-      }
+      await readSurfaceSettings();
     };
     untrack(() => {
       if (!tagsFilled) {
-        tagsDraft = (topic?.tags ?? []).join(", ");
+        fillTags(topic?.tags ?? []);
         tagsFilled = true;
       }
-      void (surfacesLoaded ? readAgain() : loadSurfaceSettings());
+      void loadSurfaceSettings();
     });
     const stop = watchGatewaySignals(SURFACE_SIGNALS, readAgain);
     return () => {
       showing = false;
+      surfaceReads++;
+      isLoadingSurfaces = false;
+      surfaceError = null;
       stop();
     };
   });
@@ -281,7 +299,7 @@
       surfacesLoaded = true;
     } catch (err) {
       if (read !== surfaceReads) return;
-      surfaceError = err instanceof Error ? err.message : "The surface library could not be read.";
+      surfaceError = err instanceof Error ? err.message : "Could not load the surface library.";
     } finally {
       if (read === surfaceReads) isLoadingSurfaces = false;
     }
@@ -293,7 +311,7 @@
     try {
       defaultSurfaces = (await addTopicDefaultSurface(topic.id, entryId)).entries;
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be added to the topic.";
+      error = err instanceof Error ? err.message : "Could not add this surface.";
     } finally {
       isMutating = false;
     }
@@ -306,25 +324,40 @@
       await removeTopicDefaultSurface(topic.id, entryId);
       defaultSurfaces = defaultSurfaces.filter((entry) => entry.id !== entryId);
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be taken off the topic.";
+      error = err instanceof Error ? err.message : "Could not remove this surface.";
     } finally {
       isMutating = false;
     }
   }
 
   async function saveTags(): Promise<void> {
-    if (!topic) return;
+    if (!topic || sameTags(tagsTyped(tagsDraft), tagsRead)) return;
     isMutating = true;
     tagsNotice = null;
+    savingTags = true;
     try {
-      const tags = tagsDraft.split(",").map((tag) => tag.trim()).filter(Boolean);
-      const updated = await updateTopic(topic.id, { tags });
-      tagsDraft = (updated.tags ?? []).join(", ");
-      tagsNotice = "Saved.";
+      // What is saved is what the person added and took away, over the
+      // tags the topic holds now: a tag someone else added since the
+      // field was filled stays, and one they took off stays off.
+      const id = topic.id;
+      const pressed = tagsDraft;
+      const typed = tagsTyped(pressed);
+      const updated = await updateTopic(id, { tags: typed, tags_baseline: tagsRead });
+      if (topic?.id !== id) return;
+      if (tagsDraft === pressed) {
+        fillTags(updated.tags ?? []);
+        tagsNotice = "Saved.";
+      } else {
+        // The person continued from the list submitted, not from the
+        // reply. Unseen tags in that reply cannot count as removals.
+        tagsRead = typed;
+      }
+      savingTags = false;
       await onTopicsChanged?.();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The tags could not be saved.";
+      error = err instanceof Error ? err.message : "Could not save tags.";
     } finally {
+      savingTags = false;
       isMutating = false;
     }
   }
@@ -347,7 +380,7 @@
       error = null;
     } catch (err) {
       if (generation === workspaceLoad && topic?.id === topicId) {
-        error = err instanceof Error ? err.message : "The topic’s settings could not be read.";
+        error = err instanceof Error ? err.message : "Could not load topic settings.";
       }
     } finally {
       if (generation === workspaceLoad && topic?.id === topicId) isLoading = false;
@@ -358,20 +391,30 @@
     if (!topic) return;
     isMutating = true;
     aboutNotice = null;
+    savingAbout = true;
     try {
+      const id = topic.id;
+      const submittedName = nameDraft;
+      const submittedAbout = aboutDraft;
       const name = nameDraft.trim();
       const description = aboutDraft.trim();
       const updated = await updateTopic(topic.id, {
-        name: name !== topic.name ? name : undefined,
-        description: description !== (topic.description ?? "") ? description : undefined,
+        name: name !== readTopic?.name ? name : undefined,
+        description: description !== readTopic?.description ? description : undefined,
       });
-      nameDraft = updated.name;
-      aboutDraft = updated.description ?? "";
-      aboutNotice = "Saved.";
+      if (topic?.id !== id) return;
+      savingAbout = false;
+      readTopic = { id, name: updated.name, description: updated.description ?? "" };
+      const keptName = nameDraft !== submittedName;
+      const keptAbout = aboutDraft !== submittedAbout;
+      if (!keptName) nameDraft = updated.name;
+      if (!keptAbout) aboutDraft = updated.description ?? "";
+      if (!keptName && !keptAbout) aboutNotice = "Saved.";
       await onTopicsChanged?.();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The name and description could not be saved.";
+      error = err instanceof Error ? err.message : "Could not save topic details.";
     } finally {
+      savingAbout = false;
       isMutating = false;
     }
   }
@@ -384,7 +427,7 @@
       await onTopicsChanged?.();
       onNavigate?.("/settings/providers");
     } catch (err) {
-      error = err instanceof Error ? err.message : "The topic could not be deleted.";
+      error = err instanceof Error ? err.message : "Could not delete this topic.";
       isMutating = false;
     }
   }
@@ -408,7 +451,7 @@
       delete typedPlaces[workspace.id];
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The folder could not be pointed at the new place.";
+      error = err instanceof Error ? err.message : "Could not update the folder path.";
     } finally {
       relinkingWorkspaceId = null;
       isMutating = false;
@@ -429,7 +472,7 @@
       workspaceCanWrite = true;
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The folder could not be attached.";
+      error = err instanceof Error ? err.message : "Could not attach the folder.";
     } finally {
       isMutating = false;
     }
@@ -442,7 +485,7 @@
       await updateTopicWorkspaceTrust(topic.id, workspace.id, { is_trusted: isTrusted });
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The folder’s trust could not be changed.";
+      error = err instanceof Error ? err.message : "Could not update folder trust.";
     } finally {
       isMutating = false;
     }
@@ -455,7 +498,7 @@
       await detachTopicWorkspace(topic.id, workspace.id);
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The folder could not be detached.";
+      error = err instanceof Error ? err.message : "Could not detach the folder.";
     } finally {
       isMutating = false;
     }
@@ -463,10 +506,12 @@
 </script>
 
 <div class="settings-pane topic-settings-pane" aria-label="Topic settings">
-  {#if !topic}
+  {#if !topic && pendingDelete && isMutating}
+    <p role="status">Deleting the topic…</p>
+  {:else if !topic}
     <header class="settings-head">
-      <h1>No such topic</h1>
-      <p class="summary">This address names a topic that does not exist. It may have been renamed or deleted; the topics are listed on the left.</p>
+      <h1>Topic not found</h1>
+      <p class="summary">This topic does not exist. It may have been deleted; topics are listed on the left.</p>
     </header>
   {:else}
     <header class="settings-head">
@@ -474,7 +519,7 @@
       <h1>{topic.name}</h1>
       <p class="summary">{topic.isGeneral
         ? "These settings apply to sessions started without choosing another topic."
-        : "Settings that belong to this topic alone. Its agents, skills, plugins and channels are on their own pages, under “Showing”."}</p>
+        : "Settings for this topic only. Topic-specific agents, skills, plugins, and channels are on their own Settings pages under “Showing”."}</p>
     </header>
     {#if onNavigate}
       <nav class="segmented topic-tabs" aria-label="This topic’s settings">
@@ -487,10 +532,10 @@
     {#if displayedError}
       <p class="notice error" role="alert">
         <span>{displayedError}</span>
-        <button type="button" class="text-btn" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Read it again</button>
+        <button type="button" class="text-btn" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Reload</button>
       </p>
     {:else if isLoading}
-      <p class="settings-empty" aria-live="polite">Reading the topic’s settings…</p>
+      <p class="settings-empty" aria-live="polite">Loading topic settings…</p>
     {/if}
 
     {#if tab === "overview"}
@@ -503,21 +548,21 @@
       >
         <div class="setting">
           <label class="setting-text" for="topic-name">{labels.name}</label>
-          <div class="setting-control"><input id="topic-name" class="input" required bind:value={nameDraft} /></div>
+          <div class="setting-control"><input id="topic-name" class="input" required bind:value={nameDraft} oninput={() => aboutNotice = null} /></div>
         </div>
         <div class="setting">
           <label class="setting-text" for="topic-about">
             {labels.description}
-            <small>What the topic is for. Agents in its sessions read this to get their bearings.</small>
+            <small>What this topic is for. Shown to agents in this topic's sessions.</small>
           </label>
           <div class="setting-control">
-            <textarea id="topic-about" class="input" aria-label="Topic about text" rows="3" bind:value={aboutDraft}></textarea>
+            <textarea id="topic-about" class="input" aria-label="Topic about text" rows="3" bind:value={aboutDraft} oninput={() => aboutNotice = null}></textarea>
           </div>
         </div>
         <div class="setting">
           <span class="setting-text"></span>
           <div class="setting-control">
-            <button type="submit" class="btn primary" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === topic.name && aboutDraft.trim() === (topic.description ?? ""))}>Save</button>
+            <button type="submit" class="btn primary" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === readTopic?.name && aboutDraft.trim() === readTopic?.description)}>Save</button>
             {#if aboutNotice}<span class="saved" role="status">{aboutNotice}</span>{/if}
           </div>
         </div>
@@ -528,7 +573,7 @@
         <dl class="facts">
           <div>
             <dt>Model</dt>
-            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "No model is set"}</dd>
+            <dd title={topic.configuration_error ? undefined : topic.effective_default_model ?? undefined}>{topic.configuration_error ? "Configuration error" : topic.effective_default_model ? nameOrKey(topic.effective_default_model, modelNames) : "None"}</dd>
           </div>
           <div><dt>Folders</dt><dd>{workspaces.length}</dd></div>
           <div><dt>Sessions</dt><dd>{sessionCount}</dd></div>
@@ -539,11 +584,12 @@
       {#if !topic.isGeneral}
         <section class="settings-group">
           <h2>Delete this topic</h2>
-          <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces, and stops any work running in them. The folder Swage made for a session's agent to keep files in is deleted with the session, unless something else uses it. Schedules that run in this topic are deleted. Folders you attached stay as they are, and surfaces saved from the topic to the library are kept.</p>
+          <p class="settings-group-lead">Deleting this topic stops running work and deletes its sessions, surfaces, schedules, and Swage-created session folders (unless used elsewhere). Attached folders and surfaces saved to the library are kept.</p>
           {#if pendingDelete}
+            <p>The topic’s settings, agents and memory stay in <code>topics/{topic.slug}</code> under the Swage data folder. Files from schedules and earlier work can stay in <code>scratch/topics/{topic.slug}/sessions</code>. Swage will list the folders it keeps. A new topic with this name starts fresh.</p>
             <div class="row-actions">
               <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
-              <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
+              <button type="button" class="btn quiet" disabled={isMutating} onclick={() => (pendingDelete = false)}>Cancel</button>
             </div>
           {:else}
             <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
@@ -555,7 +601,7 @@
     {:else if tab === "workspaces"}
       <section class="settings-group">
         <h2>Folders agents work in</h2>
-        <p class="settings-group-lead">Attaching a folder trusts it: agents in this topic work in its files and follow its instruction files. Taking trust away takes the folder from them, files and instructions both, until you trust it again.</p>
+        <p class="settings-group-lead">Attached folders are trusted by default: agents in this topic can access their files and follow their instruction files. Untrusting a folder blocks access to both until you trust it again.</p>
         <ul class="ruled-list">
           {#each workspaces as workspace (workspace.id)}
             <li class="record workspace-record">
@@ -569,9 +615,9 @@
                 {#if workspace.is_missing}
                   <div class="missing-workspace">
                     {#if workspace.leads_to}
-                      <p class="notice warning"><span>This path now leads to <span class="path">{workspace.leads_to}</span>, which is not the folder you attached. It gives agents no access there until its path is changed, by you here or by an agent you allow to change it.{workspace.permissions.includes("write") ? "" : " Files there stay read-only."}</span></p>
+                      <p class="notice warning"><span>This path now points to <span class="path">{workspace.leads_to}</span>, not the folder you attached. Agents cannot access it until you update the path below or approve an agent's request to relink it.{workspace.permissions.includes("write") ? "" : " Files there stay read-only."}</span></p>
                     {:else}
-                      <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
+                      <p class="notice warning"><span>This folder is no longer at this path. Enter its new path if it moved.</span></p>
                     {/if}
                     <div class="relink-row">
                       <DirectoryPicker
@@ -588,7 +634,7 @@
                         onclick={() => void relinkWorkspace(workspace)}
                         disabled={relinkingWorkspaceId === workspace.id || !replacementPlace(workspace).trim()}
                       >
-                        {relinkingWorkspaceId === workspace.id ? "Pointing it there…" : "Use this path"}
+                        {relinkingWorkspaceId === workspace.id ? "Updating…" : "Use this path"}
                       </button>
                     </div>
                   </div>
@@ -605,7 +651,7 @@
             </li>
           {:else}
             {#if workspacesLoaded && !isLoading}
-              <li class="settings-empty">No folder is attached to this topic.</li>
+              <li class="settings-empty">No folders attached.</li>
             {/if}
           {/each}
         </ul>
@@ -616,7 +662,7 @@
         <div class="setting">
           <label class="setting-text" for="workspace-path">
             Folder
-            <small>Browse for it on the machine the gateway runs on, or type its full path there.</small>
+            <small>Browse or enter the full path on the gateway machine.</small>
           </label>
           <div class="setting-control">
             <DirectoryPicker id="workspace-path" bind:value={workspacePath} placeholder="/path/to/folder" disabled={isMutating} />
@@ -625,7 +671,7 @@
         <div class="setting">
           <label class="setting-text" for="workspace-label">
             Name
-            <small>What to call it here. Left empty, the folder’s own name is used.</small>
+            <small>Display name. Leave empty to use the folder's name.</small>
           </label>
           <div class="setting-control">
             <input id="workspace-label" class="input" bind:value={workspaceLabel} disabled={isMutating} />
@@ -636,13 +682,13 @@
           <div class="setting-control stack">
             <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
             <button type="submit" class="btn primary" disabled={isMutating || !workspacesLoaded || !workspacePath.trim()}>
-              {isMutating ? "Saving…" : "Attach the folder"}
+              {isMutating ? "Saving…" : "Attach folder"}
             </button>
           </div>
         </div>
       </form>
     {:else if tab === "security"}
-      {#key topic.id}<SecuritySettingsPanel topicId={topic.id} />{/key}
+      {#key topic.id}<SecuritySettingsPanel {settingsRevision} topicId={topic.id} />{/key}
     {:else if tab === "surfaces"}
       <section class="settings-group">
         <h2>Open in every new session</h2>
@@ -653,14 +699,16 @@
               <div class="record-text">
                 <strong>{entry.name}</strong>
                 {#if entry.description}<span>{entry.description}</span>{/if}
-                <span class="record-meta">Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}</span>
+                <span class="record-meta">Saved <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time> from {savedFrom(entry)}</span>
               </div>
               <div class="row-actions">
-                <button type="button" class="btn small" disabled={isMutating} onclick={() => void withdrawDefault(entry.id)}>Take off</button>
+                <button type="button" class="btn small" disabled={isMutating} onclick={() => void withdrawDefault(entry.id)}>Remove</button>
               </div>
             </li>
           {:else}
-            <li class="settings-empty">{surfacesLoaded ? "New sessions in this topic start with no surfaces." : "Reading the library…"}</li>
+            {#if !surfaceError}
+              <li class="settings-empty">{surfacesLoaded && !isLoadingSurfaces ? "No default surfaces." : "Loading library…"}</li>
+            {/if}
           {/each}
         </ul>
       </section>
@@ -684,7 +732,7 @@
                 <strong>{entry.name}</strong>
                 {#if entry.description}<span>{entry.description}</span>{/if}
                 <span class="record-meta">
-                  Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}{entry.tags.length > 0 ? ` · ${entry.tags.join(", ")}` : ""}
+                  Saved <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time> from {savedFrom(entry)}{entry.tags.length > 0 ? ` · ${entry.tags.join(", ")}` : ""}
                 </span>
               </div>
               <div class="row-actions">
@@ -692,15 +740,17 @@
               </div>
             </li>
           {:else}
-            <li class="settings-empty">
-              {#if !surfacesLoaded}
-                Reading the library…
-              {:else if library.length === 0}
-                The library is empty. Save a surface from a session and it appears here.
-              {:else}
-                Every surface in the library already opens in this topic’s new sessions.
-              {/if}
-            </li>
+            {#if !surfaceError}
+              <li class="settings-empty">
+                {#if !surfacesLoaded || isLoadingSurfaces}
+                  Loading library…
+                {:else if library.length === 0}
+                  The library is empty. Save a surface from a session and it appears here.
+                {:else}
+                  All library surfaces already open in new sessions.
+                {/if}
+              </li>
+            {/if}
           {/each}
         </ul>
       </section>
@@ -717,8 +767,8 @@
             <small>Library surfaces carrying one of these tags are listed first for agents in this topic. A tag gives access to nothing.</small>
           </label>
           <div class="setting-control">
-            <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} />
-            <button type="submit" class="btn" disabled={isMutating}>Save tags</button>
+            <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} oninput={() => tagsNotice = null} />
+            <button type="submit" class="btn" disabled={isMutating || sameTags(tagsTyped(tagsDraft), tagsRead)}>Save tags</button>
             {#if tagsNotice}<span class="saved" role="status">{tagsNotice}</span>{/if}
             <p class="setting-note">Separate tags with commas.</p>
           </div>
@@ -730,10 +780,10 @@
         {#if sessionError}
           <p class="notice error" role="alert">
             <span>{sessionError}</span>
-            <button type="button" class="text-btn" onclick={() => { sessionRetry += 1; }}>Read them again</button>
+            <button type="button" class="text-btn" onclick={() => { sessionRetry += 1; }}>Reload</button>
           </p>
         {:else if sessionListLoading}
-          <p class="settings-empty" aria-live="polite">Reading the sessions…</p>
+          <p class="settings-empty" aria-live="polite">Loading sessions…</p>
         {:else}
           <ul class="ruled-list">
             {#each sessions as session (session.id)}
@@ -752,7 +802,7 @@
                 {/if}
               </li>
             {:else}
-              <li class="settings-empty">This topic has no sessions yet.</li>
+              <li class="settings-empty">No sessions yet.</li>
             {/each}
           </ul>
         {/if}

@@ -125,13 +125,16 @@ import type { TurnGraphResponse } from "./TurnGraphResponse";
 import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
 import type { TurnPollResponse } from "./TurnPollResponse";
+import type { UpdateLibraryEntryRequest } from "./UpdateLibraryEntryRequest";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
 import type { UpdateWorkspaceTrustRequest } from "./UpdateWorkspaceTrustRequest";
+import type { WebActionModules } from "./WebActionModules";
 import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
 import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
+import type { WorkflowRunStanding } from "./WorkflowRunStanding";
 import type { WorkflowScriptDetail } from "./WorkflowScriptDetail";
 import type { WorkflowScriptListResponse } from "./WorkflowScriptListResponse";
 import type { WorkspaceAttachmentListResponse } from "./WorkspaceAttachmentListResponse";
@@ -403,6 +406,11 @@ export async function getWorkflowRun(id: string): Promise<WorkflowRunDetailRespo
   return request<WorkflowRunDetailResponse>("GET", `/api/workflow-runs/${encodeURIComponent(id)}`);
 }
 
+/** Read the state and number of open decisions on a workflow run. */
+export async function getWorkflowRunStanding(id: string): Promise<WorkflowRunStanding> {
+  return request<WorkflowRunStanding>("GET", `/api/workflow-runs/${encodeURIComponent(id)}/standing`);
+}
+
 /** Post an event to a workflow run. */
 export async function postWorkflowRunEvent(id: string, body: PostWorkflowRunEventRequest): Promise<PostWorkflowRunEventResponse> {
   return request<PostWorkflowRunEventResponse>("POST", `/api/workflow-runs/${encodeURIComponent(id)}/events`, body);
@@ -546,6 +554,11 @@ export async function savePluginSettingsSection(name: string, section: string, b
   return request<PluginSettingsSectionValues>("PUT", `/api/plugins/${encodeURIComponent(name)}/settings/${encodeURIComponent(section)}${suffix}`, body);
 }
 
+/** Select and record web action replacements for this conversation. */
+export async function selectWebActions(id: string): Promise<WebActionModules> {
+  return request<WebActionModules>("POST", `/api/conversations/${encodeURIComponent(id)}/web-actions`);
+}
+
 /** List the reply controls offered to this conversation. */
 export async function listReplyControls(id: string): Promise<ReplyControlOffers> {
   return request<ReplyControlOffers>("GET", `/api/conversations/${encodeURIComponent(id)}/reply-controls`);
@@ -571,7 +584,7 @@ export async function createSurface(sessionId: string, body: CreateSurfaceReques
   return request<SurfaceResponse>("POST", `/api/sessions/${encodeURIComponent(sessionId)}/surfaces`, body);
 }
 
-/** The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it. */
+/** List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`. */
 export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
   const query = new URLSearchParams();
   if (tag !== undefined) query.set("tag", tag);
@@ -582,6 +595,11 @@ export async function listLibrary(tag?: string): Promise<LibraryListResponse> {
 /** Read a library entry with its module rows. */
 export async function getLibraryEntry(entryId: string): Promise<LibraryEntryResponse> {
   return request<LibraryEntryResponse>("GET", `/api/surface-library/${encodeURIComponent(entryId)}`);
+}
+
+/** Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched. */
+export async function updateLibraryEntry(entryId: string, body: UpdateLibraryEntryRequest): Promise<LibraryEntryResponse> {
+  return request<LibraryEntryResponse>("PUT", `/api/surface-library/${encodeURIComponent(entryId)}`, body);
 }
 
 /** Remove an entry from the library. Surfaces seeded from it are untouched. */

@@ -94,7 +94,7 @@
       oninput={(event) => write(event.currentTarget.value)}
       aria-describedby={gone ? "browser-page-typing-gone" : undefined}
     />
-    <button type="submit" class="btn" disabled={!text || gone}>Type it</button>
+    <button type="submit" class="btn" disabled={!text || gone}>Send</button>
     {#if gone}<button type="button" class="btn" onclick={() => write("")}>Clear</button>{/if}
   </div>
   {#if gone}

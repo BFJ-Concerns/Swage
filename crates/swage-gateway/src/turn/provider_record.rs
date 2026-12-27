@@ -14,7 +14,7 @@
 use super::{
     AgentEvent, AppState, GatewayError, Uuid, WorkflowProviderRoundOutcome, record_durability,
 };
-use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text, mask_text};
+use swage_core::secret_masking::{REDACTED_SECRET, mask_json_strings, mask_record_text};
 use swage_protocol::client::provider_account::{
     EffectiveModel, ProviderCaptureError, ProviderCaptureErrorKind, ProviderReasoningCapture,
     ProviderRequestCapture, ProviderResponseCapture,
@@ -124,20 +124,20 @@ pub(crate) async fn apply_provider_snapshot_event(
                     }
                 }
             }
-            let secrets = if record.request.is_some()
-                || record.destination.is_some()
-                || record.error.is_some()
-            {
-                known_secret_values(state).await.ok()
+            // Even a settlement with no request can name a model supplied
+            // by the provider.
+            let secrets = known_secret_values(state).await.ok();
+            if let Some(values) = &secrets {
+                mask_record_text(&mut record.model_id, values);
             } else {
-                None
-            };
+                record.model_id = REDACTED_SECRET.into();
+            }
             if secrets.is_none() && (record.request.is_some() || record.destination.is_some()) {
                 append_provider_visible_capture_error(report_json, record.round);
             }
             if let Some(destination) = &mut record.destination {
                 if let Some(secrets) = &secrets {
-                    mask_text(&mut destination.url, secrets);
+                    mask_record_text(&mut destination.url, secrets);
                 } else {
                     record.destination = None;
                 }
@@ -198,7 +198,7 @@ pub(crate) async fn apply_provider_snapshot_event(
             if let Some(error) = &mut record.error {
                 match &secrets {
                     Some(secrets) => {
-                        mask_text(error, secrets);
+                        mask_record_text(error, secrets);
                     }
                     None => {
                         *error =
@@ -245,13 +245,18 @@ pub(crate) async fn apply_provider_snapshot_event(
         AgentEvent::ProviderResponseCaptured {
             round, mut witness, ..
         } => {
-            if let Some(mut reason) = witness.stop_reason.take() {
+            if witness.stop_reason.is_some() || witness.model.is_some() {
                 match known_secret_values(state).await {
                     Ok(secrets) => {
-                        mask_text(&mut reason, &secrets);
-                        witness.stop_reason = Some(reason);
+                        for text in witness.stop_reason.iter_mut().chain(&mut witness.model) {
+                            mask_record_text(text, &secrets);
+                        }
                     }
-                    Err(_) => append_provider_visible_capture_error(report_json, round),
+                    Err(_) => {
+                        witness.stop_reason = None;
+                        witness.model = None;
+                        append_provider_visible_capture_error(report_json, round);
+                    }
                 }
             }
             append_provider_visible_response(report_json, round, witness);
@@ -510,7 +515,7 @@ pub(crate) async fn redact_report_texts(
         for element in elements {
             if let Some(secrets) = secrets {
                 if let Some(text) = &mut element.full_text {
-                    mask_text(text, secrets);
+                    mask_record_text(text, secrets);
                 }
             } else {
                 element.full_text = None;
@@ -531,27 +536,7 @@ pub(crate) async fn redact_report_texts(
     if let Some(opening) = &mut report.opening {
         opening.told.iter_mut().for_each(redact);
     }
-    for record in &mut report.compaction_applied {
-        record.failure_reason.iter_mut().for_each(redact);
-        for call in &mut record.calls {
-            redact(&mut call.model);
-            call.failure_reason.iter_mut().for_each(redact);
-            match &secrets {
-                Some(secrets) => {
-                    if let Some(request) = &mut call.request {
-                        mask_json_strings(request, secrets);
-                    }
-                    call.response.iter_mut().for_each(redact);
-                    call.provider_stop_reason.iter_mut().for_each(redact);
-                }
-                None => {
-                    call.request = None;
-                    call.response = None;
-                    call.provider_stop_reason = None;
-                }
-            }
-        }
-    }
+    swage_storage::mask_succession(&mut report.compaction_applied, secrets.as_deref());
     if secrets.is_none() {
         report.warnings.push(
             "Element and succession text capture omitted because secret redaction was unavailable"

@@ -4,17 +4,26 @@
   Each entry carries the name, description and tags written when it was
   saved; the catalogue never carries content. From a session, an entry is
   added as a new surface of that session (with its saved content inside the
-  entry's origin topic, the bare shape elsewhere). From the front door the
-  catalogue is read-only: an entry needs a session to be added to. Entries
+  entry's origin topic, the bare shape elsewhere). Entries
   can be removed here; removal leaves every surface seeded from the entry
-  untouched.
+  untouched. An entry's name, description and tags can be changed here too:
+  the entry stays the one it was, with what it saved.
+
+  A change being made to an entry is not the page's to hold. It is kept in
+  the store's drafts by its entry, so changing a second entry leaves the
+  first's as it was typed, and so does a look at the session and back. It
+  goes when the person saves it or drops it.
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { deleteLibraryEntry } from "../api/surfaces";
+  import { onDestroy, onMount } from "svelte";
+  import { ApiError } from "../api/error";
+  import { deleteLibraryEntry, updateLibraryEntry } from "../api/surfaces";
   import { momentWords } from "../schedule-words";
   import Icon from "./Icon.svelte";
   import type { SurfacesStore } from "../stores/surfaces";
+  import type { EntryEdit } from "../stores/surface-drafts";
+  import type { LibraryEntryResponse } from "../protocol/LibraryEntryResponse";
+  import type { LibraryEntrySummary } from "../protocol/LibraryEntrySummary";
   import type { Topic } from "../types";
 
   interface Props {
@@ -31,6 +40,13 @@
 
   let { store, sessionId, topics = [], generalName = "General", onClose, onSurfaceAdded }: Props = $props();
 
+  // Why something was refused, in the gateway's words. A request that got
+  // no answer fails in the browser's ("Failed to fetch"), which say nothing
+  // of what the person was doing: `otherwise` says that.
+  function said(error: unknown, otherwise: string): string {
+    return error instanceof ApiError ? error.message : otherwise;
+  }
+
   function originName(topicId: string | undefined): string {
     if (!topicId) return generalName;
     return topics.find((topic) => topic.id === topicId)?.name ?? "another topic";
@@ -39,10 +55,32 @@
   let filter = $state("");
   let busyEntryId = $state<string | null>(null);
   let pendingRemove = $state<string | null>(null);
+  // Why adding or removing an entry was refused. A change to an entry that
+  // was refused says so in its own form.
   let error = $state<string | null>(null);
 
+  // The change being made to each entry, read from the store each time: a
+  // save can settle after the person has left this page.
+  const edits = $derived(store.drafts.entries.all);
+  // Changes begun on entries the library no longer has: someone removed the
+  // entry meanwhile. Each is shown, for the person to read and drop.
+  const editsOfRemoved = $derived(
+    store.libraryRead === "read"
+      ? Object.entries(edits).filter(([entryId]) => !store.library.some((entry) => entry.id === entryId))
+      : [],
+  );
+
   onMount(() => {
+    // A read that fails is said on the page, from the store's own account of it.
     void store.refreshLibrary();
+  });
+
+  // The person left the library. A surface still being added is added, and
+  // is in the session's list when they go there; it does not take them out
+  // of where they went.
+  let left = false;
+  onDestroy(() => {
+    left = true;
   });
 
   const entries = $derived.by(() => {
@@ -62,12 +100,93 @@
     error = null;
     try {
       const surface = await store.createSurface(sessionId, name, entryId);
-      if (surface) onSurfaceAdded?.(surface.id);
+      if (!surface || left || surface.session_id !== sessionId) return;
+      void store.openSurface(surface);
+      onSurfaceAdded?.(surface.id);
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be added to the session.";
+      error = said(err, "Could not add this surface to the session.");
     } finally {
       busyEntryId = null;
     }
+  }
+
+  function startEditing(entry: LibraryEntrySummary): void {
+    const { name, description } = entry;
+    const tags = [...entry.tags];
+    store.drafts.entries.open(entry.id, {
+      from: { name, description, tags },
+      name,
+      description,
+      tags,
+      newTags: "",
+      saving: false,
+      error: null,
+    });
+    pendingRemove = null;
+  }
+
+  function changeEdit(entryId: string, change: Partial<EntryEdit>): void {
+    store.drafts.entries.change(entryId, change);
+  }
+
+  // Save the edit as a change to the entry itself. Only what the person
+  // altered is sent, so a field somebody else changed meanwhile is kept.
+  async function saveEdit(entryId: string): Promise<void> {
+    // The form as it is sent. Its fields stay open to typing while the save
+    // is out, and what is typed then is not in it.
+    const sent = edits[entryId];
+    if (!sent || sent.saving) return;
+    const name = sent.name.trim();
+    const description = sent.description.trim();
+    if (!name || !description) return;
+    const tags = [...sent.tags, ...sent.newTags.split(",").map((tag) => tag.trim()).filter(Boolean)];
+    const tagsChanged = tags.length !== sent.from.tags.length || tags.some((tag, at) => tag !== sent.from.tags[at]);
+    changeEdit(entryId, { saving: true, error: null });
+    let saved: LibraryEntryResponse;
+    try {
+      saved = await updateLibraryEntry(entryId, {
+        name: name === sent.from.name ? undefined : name,
+        description: description === sent.from.description ? undefined : description,
+        tags: tagsChanged ? tags : undefined,
+      });
+    } catch (err) {
+      if (store.drafts.entries.all[entryId]?.from === sent.from) {
+        changeEdit(entryId, { saving: false, error: said(err, "Could not save this change.") });
+      }
+      return;
+    }
+    // The answer is for the form that sent it. One opened since, after a
+    // Cancel while the save was out, began from the entry as the page then
+    // showed it and is measured against that: this answer is none of its
+    // own, and would have its next save send the older name back.
+    const held = store.drafts.entries.all[entryId];
+    if (held && held.from === sent.from) {
+      const tagsAsSent = held.tags === sent.tags && held.newTags === sent.newTags;
+      if (held.name === sent.name && held.description === sent.description && tagsAsSent) {
+        store.drafts.entries.close(entryId);
+      } else {
+        // Something was typed since. It stays, measured from here on
+        // against the entry as just saved, so the next save sends it alone.
+        // A field that is still as it was sent takes what the entry now
+        // holds with the measure. Where the person had changed it, that is
+        // what they typed, as the gateway keeps it. Where they had not,
+        // somebody else may have changed it meanwhile, and the next save
+        // would otherwise send the older text back over theirs. A field
+        // typed in since the save went out is theirs, even where they have
+        // put it back as it was before.
+        const from = { name: saved.name, description: saved.description, tags: [...saved.tags] };
+        changeEdit(entryId, {
+          saving: false,
+          from,
+          ...(held.name === sent.name ? { name: from.name } : {}),
+          ...(held.description === sent.description ? { description: from.description } : {}),
+          ...(tagsAsSent ? { tags: from.tags, newTags: "" } : {}),
+        });
+      }
+    }
+    // The change is saved, whatever comes of reading the catalogue again:
+    // the store reads it again itself, and on the signal the change sends.
+    await store.refreshLibrary();
   }
 
   async function remove(entryId: string): Promise<void> {
@@ -75,9 +194,11 @@
     error = null;
     try {
       await deleteLibraryEntry(entryId);
+      // A change the person was making to it goes with it, by their own act.
+      store.drafts.entries.close(entryId);
       await store.refreshLibrary();
     } catch (err) {
-      error = err instanceof Error ? err.message : "The surface could not be removed from the library.";
+      error = said(err, "Could not remove this surface from the library.");
     } finally {
       busyEntryId = null;
       pendingRemove = null;
@@ -95,7 +216,7 @@
     </div>
     {#if onClose}
       <button type="button" class="btn quiet" onclick={onClose} aria-label="Close library">
-        <Icon name="back" /><span>Back to the session</span>
+        <Icon name="back" /><span>Back to session</span>
       </button>
     {/if}
   </header>
@@ -117,23 +238,52 @@
     <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
 
-  {#if store.library.length === 0}
+  {#if store.libraryRead === "failed"}
+    <p class="notice error" role="alert">
+      <span>{store.library.length ? "Could not refresh the library. Showing the last list." : "Could not load the library."}</span>
+      <button type="button" class="text-btn" onclick={() => void store.refreshLibrary()}>Try again</button>
+    </p>
+  {/if}
+
+  {#each editsOfRemoved as [entryId, edit] (entryId)}
+    <div class="removed-edit" role="group" aria-label={`Your change to ${edit.from.name}, which was removed`}>
+      <p class="notice warning">
+        <span>“{edit.from.name}” was removed from the library while you were changing it. What you had typed for it is below.</span>
+        <button type="button" class="text-btn" onclick={() => store.drafts.entries.close(entryId)}>Discard</button>
+      </p>
+      <dl>
+        <dt>Name</dt>
+        <dd>{edit.name}</dd>
+        <dt>Description</dt>
+        <dd>{edit.description}</dd>
+        {#if edit.tags.length > 0 || edit.newTags.trim()}
+          <dt>Tags</dt>
+          <dd>{[...edit.tags, edit.newTags.trim()].filter(Boolean).join(", ")}</dd>
+        {/if}
+      </dl>
+    </div>
+  {/each}
+
+  {#if store.libraryRead === "pending"}
+    <p class="empty" role="status">Loading library…</p>
+  {:else if store.libraryRead === "read" && store.library.length === 0}
     <div class="empty">
-      <p class="empty-title">Nothing is saved yet</p>
+      <p class="empty-title">No saved surfaces yet</p>
       <p>In a session, open a surface and save it to the library. It is then listed here for every session to use.</p>
     </div>
-  {:else if entries.length === 0}
+  {:else if store.libraryRead === "read" && entries.length === 0}
     <p class="empty">Nothing in the library matches “{filter.trim()}”.</p>
-  {:else}
+  {:else if entries.length > 0}
     <ul class="ruled-list entries">
       {#each entries as entry (entry.id)}
+        {@const edit = edits[entry.id]}
         <li class="entry">
           <div class="entry-text">
             <strong class="entry-name">{entry.name}</strong>
             {#if entry.description}<span class="entry-description">{entry.description}</span>{/if}
             <span class="entry-meta">
               <span class="entry-origin">Saved from {entry.origin_topic_deleted ? "a topic since deleted" : originName(entry.origin_topic_id ?? undefined)}</span>
-              <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time>
+              <time datetime={entry.created_at}>{momentWords(entry.created_at)}</time>
               {#each entry.tags as tag (tag)}
                 <span class="tag">{tag}</span>
               {/each}
@@ -143,7 +293,7 @@
             {#if pendingRemove === entry.id}
               <span class="confirm">Remove it from the library? Copies in sessions are kept.</span>
               <button type="button" class="btn small danger" disabled={busyEntryId === entry.id} onclick={() => void remove(entry.id)}>Remove</button>
-              <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Keep</button>
+              <button type="button" class="btn small quiet" onclick={() => (pendingRemove = null)}>Cancel</button>
             {:else}
               {#if sessionId}
                 <button
@@ -155,9 +305,45 @@
                   <Icon name="plus" /><span>Add to session</span>
                 </button>
               {/if}
+              {#if !edit}
+                <button type="button" class="text-btn" onclick={() => startEditing(entry)}>Edit</button>
+              {/if}
               <button type="button" class="text-btn" onclick={() => (pendingRemove = entry.id)}>Remove…</button>
             {/if}
           </div>
+          {#if edit}
+            <form
+              class="entry-edit"
+              aria-label={`Edit ${entry.name}`}
+              onsubmit={(event) => {
+                event.preventDefault();
+                void saveEdit(entry.id);
+              }}
+            >
+              <label><span>Name</span><input class="input" aria-label="Entry name" bind:value={() => edit.name, (name: string) => changeEdit(entry.id, { name })} /></label>
+              <label><span>Description</span><textarea class="input" aria-label="Entry description" rows="3" bind:value={() => edit.description, (description: string) => changeEdit(entry.id, { description })}></textarea></label>
+              <div class="entry-tags" role="group" aria-label="Entry tags">
+                <span>Tags</span>
+                {#if edit.tags.length > 0}
+                  <ul class="kept-tags" aria-label="Tags on this entry">
+                    {#each edit.tags as tag (tag)}
+                      <li class="tag">
+                        <span>{tag}</span>
+                        <button type="button" class="icon-btn" aria-label={`Remove tag ${tag}`} title="Remove this tag" onclick={() => changeEdit(entry.id, { tags: edit.tags.filter((kept) => kept !== tag) })}><Icon name="close" size={0.75} /></button>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+                <label><span>Add tags, separated by commas</span><input class="input" aria-label="Tags to add" bind:value={() => edit.newTags, (newTags: string) => changeEdit(entry.id, { newTags })} /></label>
+              </div>
+              <p class="note">Surfaces already started from this entry are not changed.</p>
+              {#if edit.error}<p class="notice error" role="alert"><span>{edit.error}</span></p>{/if}
+              <div class="edit-actions">
+                <button type="submit" class="btn small primary" disabled={edit.saving || !edit.name.trim() || !edit.description.trim()}>{edit.saving ? "Saving…" : "Save"}</button>
+                <button type="button" class="btn small quiet" onclick={() => store.drafts.entries.close(entry.id)}>Cancel</button>
+              </div>
+            </form>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -198,9 +384,76 @@
 
   .entry {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     gap: var(--space-4);
     padding: var(--space-4) 0;
+  }
+
+  /* The form takes a row of its own under the entry. Its width is the
+     row's, so that it wraps there, and its fields keep to the measure: a
+     form no wider than the measure fits beside the entry's text on a wide
+     page and squeezes it to a few letters a line. */
+  .entry-edit {
+    flex: none;
+    width: 100%;
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  .entry-edit > * {
+    max-width: var(--measure);
+  }
+
+  .entry-edit label,
+  .entry-tags {
+    display: grid;
+    gap: var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .kept-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: 0;
+    list-style: none;
+  }
+
+  .kept-tags .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .edit-actions {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .removed-edit {
+    display: grid;
+    gap: var(--space-2);
+    max-width: var(--measure);
+    padding-bottom: var(--space-4);
+  }
+
+  .removed-edit dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: var(--space-1) var(--space-3);
+    font-size: var(--font-body-sm);
+  }
+
+  .removed-edit dt {
+    color: var(--ink-mute);
+  }
+
+  .removed-edit dd {
+    color: var(--ink-soft);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
 
   .entry-text {

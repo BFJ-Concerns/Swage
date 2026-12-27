@@ -58,7 +58,7 @@ use super::{
         PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
         PluginSettingsSectionValues, PluginSummary, ProviderWrapperSettings, ReplyControlOffers,
         ReplyControlOutcome, SavePluginSettingsSection, SaveProviderWrappersRequest,
-        SetPluginSecretBinding,
+        SetPluginSecretBinding, WebActionModules,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -78,7 +78,8 @@ use super::{
         DeleteSurfaceModuleResponse, LibraryEntryResponse, LibraryListResponse,
         MoveSurfaceModuleRequest, RenameSurfaceRequest, SaveSurfaceToLibraryRequest,
         SurfaceAnnotationView, SurfaceListResponse, SurfaceResponse, TopicDefaultSurfaceRequest,
-        UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
+        UpdateLibraryEntryRequest, UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest,
+        WriteSurfaceModuleResponse,
     },
     topic::{
         CreateTopicRequest, CreateWorkspaceAttachmentRequest, DirectoryListing, DirectoryQuery,
@@ -93,7 +94,8 @@ use super::{
     workflow::{
         AnswerWorkflowRunHoldRequest, AnswerWorkflowRunHoldResponse, PostWorkflowRunEventRequest,
         PostWorkflowRunEventResponse, WorkflowRun, WorkflowRunDetailResponse, WorkflowRunListQuery,
-        WorkflowRunListResponse, WorkflowScriptDetail, WorkflowScriptListResponse,
+        WorkflowRunListResponse, WorkflowRunStanding, WorkflowScriptDetail,
+        WorkflowScriptListResponse,
     },
 };
 
@@ -101,6 +103,7 @@ use super::{
 pub const CONVERSATION_TURNS_PATH: &str = "/api/conversations/{id}/turns";
 pub const PAGE_TOKEN_PATH: &str = "/api/page-token";
 pub const WORKFLOW_RUN_LIST_PATH: &str = "/api/topics/{id}/workflow-runs";
+pub const WORKFLOW_RUN_STANDING_PATH: &str = "/api/workflow-runs/{id}/standing";
 pub const WORKFLOW_RUN_PATH: &str = "/api/workflow-runs/{id}";
 pub const WORKFLOW_RUN_EVENTS_PATH: &str = "/api/workflow-runs/{id}/events";
 pub const WORKFLOW_RUN_HOLDS_PATH: &str = "/api/workflow-runs/{id}/holds";
@@ -1072,6 +1075,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_workflow_run_standing",
+            method: Method::Get,
+            path: WORKFLOW_RUN_STANDING_PATH,
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Read the state and number of open decisions on a workflow run.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowRunStanding>(),
+            },
+        },
+        Route {
             operation_id: "post_workflow_run_event",
             method: Method::Post,
             path: WORKFLOW_RUN_EVENTS_PATH,
@@ -1524,6 +1544,23 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "select_web_actions",
+            method: Method::Post,
+            path: "/api/conversations/{id}/web-actions",
+            path_parameters: vec![Parameter {
+                name: "id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Select and record web action replacements for this conversation.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WebActionModules>(),
+            },
+        },
+        Route {
             operation_id: "list_reply_controls",
             method: Method::Get,
             path: "/api/conversations/{id}/reply-controls",
@@ -1646,7 +1683,7 @@ pub fn routes() -> Vec<Route> {
                 required: false,
                 nullable: false,
             }],
-            summary: "The shared surface library's catalogue: names, descriptions and tags, never module content. `tag` narrows to entries carrying it.",
+            summary: "List all entries in the shared surface library with their ids, names, descriptions and tags, without module content. Pass `tag` to list only entries carrying that whole tag, ignoring case. For agents, entries sharing at least one tag with the calling session's topic come first, and `entries_not_shown` counts the entries excluded by `tag`.",
             request_optional: false,
 
             request: None,
@@ -1668,6 +1705,24 @@ pub fn routes() -> Vec<Route> {
             request_optional: false,
 
             request: None,
+            response: Response {
+                status: 200,
+                body: schema::<LibraryEntryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "update_library_entry",
+            method: Method::Put,
+            path: "/api/surface-library/{entry_id}",
+            path_parameters: vec![Parameter {
+                name: "entry_id",
+                kind: ParameterType::Uuid,
+            }],
+            query_parameters: vec![],
+            summary: "Change a library entry's name, description or tags in place; a field left out stays as it is. The modules it saved, and surfaces seeded from it, are untouched.",
+            request_optional: false,
+
+            request: schema::<UpdateLibraryEntryRequest>(),
             response: Response {
                 status: 200,
                 body: schema::<LibraryEntryResponse>(),

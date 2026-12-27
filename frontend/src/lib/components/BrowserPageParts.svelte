@@ -47,7 +47,7 @@
 </script>
 
 <section class="parts" aria-labelledby="browser-page-parts">
-  <h2 id="browser-page-parts" tabindex="-1">The page as a list</h2>
+  <h2 id="browser-page-parts" tabindex="-1">Page controls</h2>
   <p class="about">The same page, for a keyboard, a screen reader or your voice.</p>
   {#if missing}
     <p class="notice"><span>Some of this page is in the picture only.</span></p>
@@ -60,9 +60,9 @@
     {:else if part.kind === "alert"}
       <p class="notice warning" role="alert"><span>{part.text}</span></p>
     {:else if part.kind === "link"}
-      <button type="button" role="link" class="text-btn link" onclick={() => press(part.reference)}>{part.text || "Link with no name"}</button>
+      <button type="button" role="link" class="text-btn link" onclick={() => press(part.reference)}>{part.text || "Unnamed link"}</button>
     {:else if part.kind === "button"}
-      <button type="button" class="btn" disabled={part.disabled} onclick={() => press(part.reference)}>{part.text || "Button with no name"}</button>
+      <button type="button" class="btn" disabled={part.disabled} onclick={() => press(part.reference)}>{part.text || "Unnamed button"}</button>
     {:else if part.kind === "field"}
       <BrowserPageField field={part} {onInput} />
     {:else if part.kind === "check"}
@@ -73,11 +73,11 @@
           disabled={part.disabled}
           onclick={(event) => check(event, part.reference)}
         />
-        <span>{part.label || (part.single ? "Choice with no name" : "Checkbox with no name")}</span>
+        <span>{part.label || (part.single ? "Unnamed radio button" : "Unnamed checkbox")}</span>
       </label>
     {:else if part.kind === "choice"}
       <label class="choice">
-        <span>{part.label || "List with no name"}</span>
+        <span>{part.label || "Unnamed list"}</span>
         <select
           class="input"
           value={String(part.options.findIndex((option) => option.chosen))}

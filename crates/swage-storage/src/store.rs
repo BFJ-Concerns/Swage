@@ -9,26 +9,27 @@ use crate::model::{
     ApprovalState, Attachment, AttachmentStatus, AuditEvent, AuditEventFilter, BackgroundJob,
     ChannelInboundMessage, ChannelLink, ContextSnapshotRecord, CurationAssertion, DeliveryRecord,
     DeviceRegistration, DrainedTurnQueue, ExtractionDerivation, GatewayInterruptionCounts,
-    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryModule,
-    LibrarySeeding, Material, MaterialTitle, Message, MessageHistory, ModuleDelivery,
-    ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage, NewApprovalRequest,
-    NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage, NewChannelLink,
-    NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration, NewKnowledgeCitation,
-    NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage, NewOrientationCard,
-    NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord, NewSession,
-    NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule, NewTaskDefinition,
-    NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision, NewWorkflowJournalIntent,
-    NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold, NewWorkflowRunHoldRejection,
-    NewWorkflowScript, NewWorkspaceAttachment, OrientationCard, OrientationCardLifecycle,
-    PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord, PluginSecretDeclaration,
-    PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord, ProviderRoundReasoning,
-    ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission, QueuedMessageRefusal,
-    RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate, ScriptRun, SecretChangeMaker,
-    SecretRecord, SecretRotation, Session, SessionActivity, SessionDispatchBounds, SessionListing,
-    SessionRuntime, SessionVariable, SkillSwitchRecord, SourceCapture, SourceObservation,
-    StoredRememberedAnswer, Surface, SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread,
-    ThreadBranch, ThreadState, ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution,
-    TurnGraphRevisionRecord, TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule,
+    InboundAudit, KnowledgeCitation, KnowledgeSearchHit, LibraryEntry, LibraryEntryChange,
+    LibraryEntryModule, LibraryEntryUpdate, LibrarySeeding, Material, MaterialTitle, Message,
+    MessageHistory, ModuleDelivery, ModuleSourceReplacement, NewAgentDefinition, NewAgentMessage,
+    NewApprovalRequest, NewAttachment, NewAuditEvent, NewBackgroundJob, NewChannelInboundMessage,
+    NewChannelLink, NewCurationAssertion, NewDeliveryRecord, NewDeviceRegistration,
+    NewKnowledgeCitation, NewLibraryEntry, NewLibraryEntryModule, NewMaterial, NewMessage,
+    NewOrientationCard, NewPluginRevision, NewSchedule, NewScheduleRun, NewSecretRecord,
+    NewSession, NewSourceObservation, NewSurface, NewSurfaceAnnotation, NewSurfaceModule,
+    NewTaskDefinition, NewThread, NewToolCall, NewTopic, NewTurn, NewTurnGraphRevision,
+    NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent, NewWorkflowRunHold,
+    NewWorkflowRunHoldRejection, NewWorkflowScript, NewWorkspaceAttachment, OrientationCard,
+    OrientationCardLifecycle, PendingChannelOrigin, PluginEnablementRecord, PluginRevisionRecord,
+    PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
+    ProviderRoundReasoning, ProviderRoundRecord, ProviderRoundText, QueuedInputAdmission,
+    QueuedMessageRefusal, RemovedSurfaceModule, Schedule, ScheduleRun, ScheduleRunUpdate,
+    ScheduleTrouble, ScriptRun, SecretChangeMaker, SecretRecord, SecretRotation, Session,
+    SessionActivity, SessionDispatchBounds, SessionListing, SessionRuntime, SessionVariable,
+    SkillSwitchRecord, SourceCapture, SourceObservation, StoredRememberedAnswer, Surface,
+    SurfaceAnnotation, SurfaceModule, TaskDefinition, Thread, ThreadBranch, ThreadState,
+    ToolCallRecord, Topic, TopicSlug, Turn, TurnAttribution, TurnGraphRevisionRecord,
+    TurnIsolation, TurnOpeningRecord, TurnState, UpdateSchedule, VetoedMessage,
     WorkflowHoldSettlement, WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer,
     WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
     WorkflowScriptVersion, WorkspaceAttachment,
@@ -41,6 +42,23 @@ use crate::model::{
 // ---------------------------------------------------------------------------
 // Store sub-traits
 // ---------------------------------------------------------------------------
+
+/// A replacement list, or the differences from the tags shown to the editor.
+pub struct TopicTags {
+    pub tags: Vec<String>,
+    pub baseline: Option<Vec<String>>,
+}
+
+impl TopicTags {
+    pub fn apply(self, held: Vec<String>) -> Vec<String> {
+        match self.baseline {
+            Some(read) => {
+                swage_protocol::client::settings_change::edited_choices(&read, &self.tags, &held)
+            }
+            None => self.tags,
+        }
+    }
+}
 
 #[async_trait]
 pub trait TopicStore: Send + Sync {
@@ -67,7 +85,7 @@ pub trait TopicStore: Send + Sync {
         name: Option<String>,
         description: Option<String>,
         slug: Option<TopicSlug>,
-        tags: Option<Vec<String>>,
+        tags: Option<TopicTags>,
     ) -> Result<Topic, StorageError>;
     /// Whether [`TopicStore::delete`] would refuse the topic for what it is
     /// or holds, found by deleting it and putting everything back. A refusal
@@ -231,7 +249,8 @@ pub trait SessionStore: Send + Sync {
     -> Result<Vec<Session>, StorageError>;
     /// A session with every session its work set going, itself first and
     /// the rest oldest first: the sessions a turn of it delegated to, the
-    /// memory passes attending it, the workers of each workflow run it
+    /// memory passes attending it, fresh sessions its schedules started,
+    /// the workers of each workflow run it
     /// dispatched and of each run composed from one, and whatever those
     /// sessions set going in turn. Empty where the session is not stored.
     async fn list_sessions_set_going_by(
@@ -380,16 +399,44 @@ pub trait ChannelLinkStore: Send + Sync {
     ) -> Result<bool, StorageError>;
 }
 
+/// Explain what remains unsent, or return None if everything arrived.
+pub type DeliveryProblem = fn(Vec<DeliveryRecord>) -> Option<String>;
+
 #[async_trait]
 pub trait DeliveryStore: Send + Sync {
     async fn create_delivery_record(
         &self,
         delivery: NewDeliveryRecord,
+    ) -> Result<DeliveryRecord, StorageError> {
+        self.record_delivery_attempt(delivery, None).await
+    }
+    /// When retrying a run that failed only on delivery, settle its state
+    /// and explanation in the same transaction as each new attempt.
+    async fn record_delivery_attempt(
+        &self,
+        delivery: NewDeliveryRecord,
+        problem: Option<DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError>;
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError>;
     async fn list_delivery_records_by_session(
         &self,
         session_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of one schedule run, oldest first.
+    async fn list_delivery_records_by_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of every run kept of a schedule, oldest first.
+    async fn list_delivery_records_by_schedule(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError>;
+    /// The deliveries of the schedule's latest run to have sent anything or
+    /// tried to, oldest first.
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
     ) -> Result<Vec<DeliveryRecord>, StorageError>;
 }
 
@@ -991,7 +1038,17 @@ pub trait TurnStore: Send + Sync {
     /// When to call it is the caller's: the agent loop calls it each time a
     /// provider round reports usage, so its turns keep their counts however
     /// they end.
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError>;
+    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        self.update_reported_tokens(id, Some(input), Some(output))
+            .await
+    }
+    /// Preserve a provider's independently missing counts during a stream.
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError>;
     /// Fold a completed delegated child's spend (the child's own tokens plus
     /// its own delegated aggregate, so roll-up is transitive) into this
     /// turn's delegated billing aggregate. Accumulating: NULL columns start
@@ -1082,11 +1139,12 @@ pub trait MessageStore: Send + Sync {
     ) -> Result<(), StorageError>;
 
     /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    /// Returns the messages it removed.
     async fn fail_inbound_veto(
         &self,
         _turn_id: Uuid,
         _reason: &str,
-    ) -> Result<Vec<Uuid>, StorageError> {
+    ) -> Result<Vec<VetoedMessage>, StorageError> {
         Err(StorageError::QueryFailed(
             "atomic inbound veto is unsupported".into(),
         ))
@@ -1107,6 +1165,14 @@ pub trait MessageStore: Send + Sync {
         refusal: QueuedMessageRefusal,
         explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
+
+    /// Read a thread and its session queue in one snapshot. A Stop can move
+    /// a message back to the queue just as a new turn can take it out.
+    async fn thread_snapshot(
+        &self,
+        session_id: Uuid,
+        thread_id: Uuid,
+    ) -> Result<crate::model::ThreadSnapshot, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
     async fn list_messages_by_thread(&self, thread_id: Uuid) -> Result<Vec<Message>, StorageError>;
@@ -2030,6 +2096,35 @@ pub trait ScheduleStore: Send + Sync {
         update: ScheduleRunUpdate,
     ) -> Result<(), StorageError>;
 
+    /// A topic definition this schedule used was deleted. A global
+    /// namesake cannot stand in for it.
+    async fn requires_topic_agent(&self, id: Uuid) -> Result<bool, StorageError>;
+
+    /// Whether this problem has already been reported since it began.
+    async fn schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<bool, StorageError>;
+
+    /// Associate a notice with its run before attempting delivery.
+    async fn begin_schedule_notice(
+        &self,
+        run_id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
+    /// Count delivery or retry only for a notice whose trouble persists.
+    async fn record_schedule_notice_sent(&self, run_id: Uuid) -> Result<(), StorageError>;
+
+    /// Record that `trouble` is over, so that word is sent if it begins
+    /// again. Another trouble told since is left.
+    async fn clear_schedule_trouble_told(
+        &self,
+        id: Uuid,
+        trouble: ScheduleTrouble,
+    ) -> Result<(), StorageError>;
+
     /// Reap terminal schedule-run rows outside the configured local history
     /// window. Pending and running rows are always retained.
     async fn prune_schedule_runs(
@@ -2164,7 +2259,31 @@ pub trait WorkflowStore: Send + Sync {
     async fn create_workflow_run(
         &self,
         run: NewWorkflowRun,
+    ) -> Result<WorkflowRunRecord, StorageError> {
+        self.create_workflow_run_for_turn(run, None).await
+    }
+
+    async fn create_workflow_run_for_turn(
+        &self,
+        run: NewWorkflowRun,
+        turn_id: Option<Uuid>,
     ) -> Result<WorkflowRunRecord, StorageError>;
+
+    /// Undelivered notices for a thread at a turn boundary, a single run
+    /// on arrival, or all threads on recovery.
+    async fn pending_workflow_notices(
+        &self,
+        thread_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError>;
+
+    async fn append_workflow_notice(
+        &self,
+        run_id: Uuid,
+        message: crate::model::AppendMessage,
+    ) -> Result<crate::model::Message, StorageError>;
+    /// What a conversation card needs, without loading worker instructions or results.
+    async fn workflow_run_standing(&self, id: Uuid) -> Result<Option<(String, u32)>, StorageError>;
     async fn get_workflow_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, StorageError>;
 
     /// The child run a parent's journalled `workflow()` call already started,
@@ -2567,6 +2686,21 @@ pub trait SurfaceStore: Send + Sync {
         &self,
         entry_id: Uuid,
     ) -> Result<Vec<LibraryEntryModule>, StorageError>;
+    /// Change a library entry's name, description or tags, and record the
+    /// change, in one transaction. What the entry had and what it has now
+    /// are both settled here, from the one read the transaction makes, so
+    /// that two changes arriving together each leave a true record: the
+    /// name, description and tags it now has are written to
+    /// `audit.metadata` under those names, and the ones it had under
+    /// `prior`. The summary ends with the resulting name.
+    /// Where the entry already has everything asked for, nothing
+    /// is written or recorded. `None` when there is no such entry.
+    async fn update_library_entry(
+        &self,
+        id: Uuid,
+        change: LibraryEntryChange,
+        audit: NewAuditEvent,
+    ) -> Result<Option<LibraryEntryUpdate>, StorageError>;
     /// Delete a library entry and its modules. Surfaces seeded from it keep
     /// their rows and their recorded origin. Returns true if it existed.
     async fn delete_library_entry(&self, id: Uuid) -> Result<bool, StorageError>;
@@ -2777,7 +2911,7 @@ mod tests {
             _: Option<String>,
             _: Option<String>,
             _: Option<TopicSlug>,
-            _: Option<Vec<String>>,
+            _: Option<TopicTags>,
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }
@@ -2987,9 +3121,10 @@ mod tests {
 
     #[async_trait]
     impl DeliveryStore for StubStorage {
-        async fn create_delivery_record(
+        async fn record_delivery_attempt(
             &self,
             _: NewDeliveryRecord,
+            _: Option<crate::store::DeliveryProblem>,
         ) -> Result<DeliveryRecord, StorageError> {
             unimplemented!()
         }
@@ -2997,6 +3132,24 @@ mod tests {
             unimplemented!()
         }
         async fn list_delivery_records_by_session(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_run(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_delivery_records_by_schedule(
+            &self,
+            _: Uuid,
+        ) -> Result<Vec<DeliveryRecord>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_latest_schedule_deliveries(
             &self,
             _: Uuid,
         ) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -3730,6 +3883,14 @@ mod tests {
         ) -> Result<Vec<LibraryEntryModule>, StorageError> {
             unimplemented!()
         }
+        async fn update_library_entry(
+            &self,
+            _: Uuid,
+            _: LibraryEntryChange,
+            _: NewAuditEvent,
+        ) -> Result<Option<LibraryEntryUpdate>, StorageError> {
+            unimplemented!()
+        }
         async fn delete_library_entry(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -3860,11 +4021,11 @@ mod tests {
         async fn update_response(&self, _id: Uuid, _response: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn update_tokens(
+        async fn update_reported_tokens(
             &self,
             _id: Uuid,
-            _input: i64,
-            _output: i64,
+            _input: Option<i64>,
+            _output: Option<i64>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
@@ -3974,6 +4135,14 @@ mod tests {
         ) -> Result<Message, StorageError> {
             unimplemented!()
         }
+        async fn thread_snapshot(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<crate::model::ThreadSnapshot, StorageError> {
+            unimplemented!()
+        }
+
         async fn list_messages_by_thread(&self, _: Uuid) -> Result<Vec<Message>, StorageError> {
             unimplemented!()
         }
@@ -4400,6 +4569,33 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
+        async fn requires_topic_agent(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn record_schedule_notice_sent(&self, _: Uuid) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn begin_schedule_notice(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn clear_schedule_trouble_told(
+            &self,
+            _: Uuid,
+            _: ScheduleTrouble,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
 
         async fn prune_schedule_runs(
             &self,
@@ -4525,11 +4721,32 @@ mod tests {
         ) -> Result<Vec<WorkflowScriptRecord>, StorageError> {
             unimplemented!()
         }
-        async fn create_workflow_run(
+        async fn create_workflow_run_for_turn(
             &self,
             _: NewWorkflowRun,
+            _: Option<Uuid>,
         ) -> Result<WorkflowRunRecord, StorageError> {
             unimplemented!()
+        }
+        async fn pending_workflow_notices(
+            &self,
+            _: Option<Uuid>,
+            _: Option<Uuid>,
+        ) -> Result<Vec<crate::model::WorkflowNotice>, StorageError> {
+            Ok(Vec::new())
+        }
+        async fn append_workflow_notice(
+            &self,
+            _: Uuid,
+            _: crate::model::AppendMessage,
+        ) -> Result<crate::model::Message, StorageError> {
+            unimplemented!()
+        }
+        async fn workflow_run_standing(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<(String, u32)>, StorageError> {
+            Ok(None)
         }
         async fn get_workflow_run(
             &self,

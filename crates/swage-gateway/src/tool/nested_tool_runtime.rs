@@ -109,6 +109,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             arguments: arguments.clone(),
             parent_call_id: Some(self.parent_call_id.clone()),
             summary: display_summary.clone(),
+            began_ms_ago: None,
         });
 
         let new_call = NewToolCall {

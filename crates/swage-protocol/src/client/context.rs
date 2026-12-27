@@ -378,6 +378,11 @@ pub struct TurnContextResponse {
     /// Whether the turn's commands ran sandboxed, as the turn recorded when
     /// its tools were set up; absent until then.
     pub execution_isolation: Option<super::turn::TurnIsolationView>,
+    /// What the turn cost in microcents, as stored on the turn once it ended;
+    /// absent while running or where no price or usage was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
 }
 
 /// One actual stream attempt, including the initial request and any retries.
