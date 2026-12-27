@@ -14,12 +14,16 @@
   only there, is found again on coming back, and goes only when the person
   saves it or drops it. A save that fails says so beside what was typed.
 
+  A module or a note is removed at a press, with nothing asked. What it said
+  stands where it was with a way to put it back, until the person takes it or
+  dismisses it.
+
   A save's answer is for the draft that sent it. Whatever was typed into
   that draft while the save was out stays in it, and a draft begun in its
   place meanwhile, after a Cancel, is left exactly as it is.
 -->
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import DOMPurify from "dompurify";
   import Icon from "./Icon.svelte";
   import TagsField from "./TagsField.svelte";
@@ -27,6 +31,7 @@
   import { ApiError } from "../api/error";
   import type { SurfacesStore } from "../stores/surfaces";
   import { NOTHING_WRITTEN, NO_NEW_SURFACE, writing } from "../stores/surface-drafts";
+  import type { Removed } from "../stores/surface-drafts";
   import { withTag } from "../tag-lists";
   import type { SurfaceAnnotationView } from "../protocol/SurfaceAnnotationView";
   import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
@@ -139,8 +144,12 @@
     onOpenSurface?.(surfaceId);
   }
 
+  function moduleHeading(module: SurfaceModuleView): string | undefined {
+    return module.source.match(/^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/m)?.[1];
+  }
+
   function moduleLabel(module: SurfaceModuleView, index: number): string {
-    const heading = module.source.match(/^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/m)?.[1];
+    const heading = moduleHeading(module);
     return heading ? `${index + 1}. ${heading}` : `Module ${index + 1}`;
   }
 
@@ -238,14 +247,107 @@
 
   // Something done to a surface that leaves nothing typed behind: a move, a
   // removal, a note resolved. A refusal is said at the head of the surface.
-  async function act(surfaceId: string, change: () => Promise<unknown>, otherwise: string): Promise<void> {
+  // Gives back whether it was done.
+  async function act(surfaceId: string, change: () => Promise<unknown>, otherwise: string): Promise<boolean> {
     sayOfSurface(surfaceId, null);
     try {
       await change();
+      return true;
     } catch (error) {
       sayOfSurface(surfaceId, said(error, otherwise));
       await readAgain(surfaceId);
+      return false;
     }
+  }
+
+  // --- Removing, and putting back ---
+
+  // What was removed and can be put back here. A module that is on the
+  // surface again needs no offer, and a note has nowhere to go back to while
+  // its module is gone.
+  const offers = $derived.by(() => {
+    const modules = store.activeSurface?.modules ?? [];
+    const ids = new Set(modules.map((module) => module.id));
+    const notes = new Set(modules.flatMap((module) => module.annotations.map((note) => note.id)));
+    const atModule: Record<string, Removed[]> = {};
+    const atEnd: Removed[] = [];
+    const onModule: Record<string, Removed[]> = {};
+    for (const offer of written.removed) {
+      if (offer.noteOn !== null) {
+        if (ids.has(offer.noteOn) && !notes.has(offer.id)) (onModule[offer.noteOn] ??= []).push(offer);
+        continue;
+      }
+      if (ids.has(offer.id)) continue;
+      const next = offer.before.find((id) => ids.has(id));
+      if (next === undefined) atEnd.push(offer);
+      else (atModule[next] ??= []).push(offer);
+    }
+    return { atModule, atEnd, onModule };
+  });
+
+  // The removals still out, so that a second press of the same button asks
+  // for nothing.
+  const removing = new Set<string>();
+
+  async function remove(surfaceId: string, change: () => Promise<unknown>, otherwise: string, offer: Pick<Removed, "id" | "noteOn" | "said" | "before">): Promise<void> {
+    if (removing.has(offer.id)) return;
+    removing.add(offer.id);
+    try {
+      if (!(await act(surfaceId, change, otherwise))) return;
+    } finally {
+      removing.delete(offer.id);
+    }
+    store.drafts.offerBack(surfaceId, { ...offer, undoing: false, error: null });
+    await takeKeyboard(undoId(offer.id));
+  }
+
+  function removeModule(surface: SurfaceResponse, module: SurfaceModuleView): Promise<void> {
+    const heading = moduleHeading(module);
+    const notes = module.annotations.length;
+    const what = heading ? `“${heading}” was deleted` : "The module was deleted";
+    return remove(surface.id, () => store.deleteModule(surface.id, module.id), "Could not delete this module.", {
+      id: module.id,
+      noteOn: null,
+      said: notes === 0 ? `${what}.` : `${what}, with ${notes === 1 ? "its note" : `its ${notes} notes`}.`,
+      before: surface.modules.slice(surface.modules.indexOf(module) + 1).map((later) => later.id),
+    });
+  }
+
+  function removeNote(surfaceId: string, moduleId: string, note: SurfaceAnnotationView): Promise<void> {
+    return remove(surfaceId, () => store.removeAnnotation(surfaceId, note.id), "Could not remove this note.", {
+      id: note.id,
+      noteOn: moduleId,
+      said: "The note was removed.",
+      before: [],
+    });
+  }
+
+  async function putBack(surfaceId: string, offer: Removed): Promise<void> {
+    if (offer.undoing) return;
+    store.drafts.changeOffer(surfaceId, offer.id, { undoing: true, error: null });
+    try {
+      if (offer.noteOn === null) await store.restoreModule(surfaceId, offer.id);
+      else await store.restoreAnnotation(surfaceId, offer.id);
+    } catch (error) {
+      store.drafts.changeOffer(surfaceId, offer.id, { undoing: false, error: said(error, "Could not put it back.") });
+      await readAgain(surfaceId);
+      return;
+    }
+    store.drafts.changeOffer(surfaceId, offer.id, null);
+    await takeKeyboard(offer.noteOn === null ? `surface-module-${offer.id}` : `surface-note-kept-${offer.id}`);
+  }
+
+  function undoId(id: string): string {
+    return `surface-undo-${id}`;
+  }
+
+  // The button just pressed has gone from the page, and the keyboard with
+  // it. It goes to what took the button's place, unless the person has put
+  // it somewhere else by now.
+  async function takeKeyboard(id: string): Promise<void> {
+    await tick();
+    if (document.activeElement && document.activeElement !== document.body) return;
+    document.getElementById(id)?.focus({ preventScroll: true });
   }
 
   // --- A new surface ---
@@ -486,6 +588,17 @@
   }
 </script>
 
+{#snippet offerBack(surfaceId: string, offer: Removed)}
+  <div class="offer">
+    <p class="notice" role="status">
+      <span>{offer.said}</span>
+      <button type="button" class="text-btn" id={undoId(offer.id)} disabled={offer.undoing} onclick={() => void putBack(surfaceId, offer)}>{offer.undoing ? "Putting it back…" : "Undo"}</button>
+      <button type="button" class="text-btn" disabled={offer.undoing} onclick={() => store.drafts.changeOffer(surfaceId, offer.id, null)}>Dismiss</button>
+    </p>
+    {#if offer.error}<p class="notice error" role="alert">{offer.error}</p>{/if}
+  </div>
+{/snippet}
+
 <div class="pane">
   <header class="pane-head">
     <h2>Surfaces</h2>
@@ -709,7 +822,8 @@
         {@const openNotes = module.annotations.filter((annotation) => !annotation.resolved_at)}
         {@const edit = written.edits[module.id]}
         {@const note = written.notes[module.id]}
-        <article class="module" id={`surface-module-${module.id}`} data-kind={module.kind}>
+        {#each offers.atModule[module.id] ?? [] as offer (offer.id)}{@render offerBack(surface.id, offer)}{/each}
+        <article class="module" id={`surface-module-${module.id}`} data-kind={module.kind} tabindex="-1">
           {#if module.delivery}
             <p class="module-delivery">
               {deliveredBy(module.delivery)},
@@ -764,7 +878,7 @@
                 disabled={index === surface.modules.length - 1}
                 onclick={() => void act(surface.id, () => store.moveModule(surface.id, module.id, index + 1), "Could not move this module.")}
               ><Icon name="chevron-down" /></button>
-              <button type="button" class="icon-btn" aria-label="Delete module" title="Delete" onclick={() => void act(surface.id, () => store.deleteModule(surface.id, module.id), "Could not delete this module.")}><Icon name="trash" /></button>
+              <button type="button" class="icon-btn" aria-label="Delete module" title="Delete" onclick={() => void removeModule(surface, module)}><Icon name="trash" /></button>
             </div>
           {/if}
 
@@ -772,7 +886,7 @@
             <ul class="annotations" aria-label="Notes on this module">
               {#each openNotes as annotation (annotation.id)}
                 {@const rewording = written.rewordings[annotation.id]}
-                <li data-annotation-id={annotation.id}>
+                <li data-annotation-id={annotation.id} id={`surface-note-kept-${annotation.id}`} tabindex="-1">
                   <span class="annotation-author">{annotation.author}{annotation.edited_by && annotation.edited_by !== annotation.author ? `, edited by ${annotation.edited_by}` : ""}</span>
                   {#if rewording}
                     <form
@@ -808,7 +922,7 @@
                       <button
                         type="button"
                         class="text-btn annotation-remove"
-                        onclick={() => void act(surface.id, () => store.removeAnnotation(surface.id, annotation.id), "Could not remove this note.")}
+                        onclick={() => void removeNote(surface.id, module.id, annotation)}
                       >Remove</button>
                     </span>
                   {/if}
@@ -816,6 +930,8 @@
               {/each}
             </ul>
           {/if}
+
+          {#each offers.onModule[module.id] ?? [] as offer (offer.id)}{@render offerBack(surface.id, offer)}{/each}
 
           {#if note}
             <form
@@ -840,6 +956,7 @@
           {/if}
         </article>
       {/each}
+      {#each offers.atEnd as offer (offer.id)}{@render offerBack(surface.id, offer)}{/each}
       <button type="button" class="btn small quiet append" onclick={() => void act(surface.id, () => store.writeModule(surface.id, null, "", null), "Could not add a module.")}><Icon name="plus" size={0.75} /><span>Add module</span></button>
     {:else if store.selectedSurfaceId && store.activeRead === "pending"}
       <p class="empty" role="status">Loading surface…</p>

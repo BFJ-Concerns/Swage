@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
@@ -97,6 +97,32 @@ pub(super) fn insert_audit_event_at(
         [&event.id],
         |row| row_to_audit_event(conn, row),
     )
+}
+
+/// What the last `event_kind` event of `surface_id` whose metadata names `id`
+/// at `named_at` says was removed. `None` where there is no such event, or
+/// where it does not hold the whole of what went, as one 0.3.0 wrote does
+/// not.
+pub(super) fn last_removal<T: serde::de::DeserializeOwned>(
+    conn: &rusqlite::Connection,
+    surface_id: Uuid,
+    event_kind: &str,
+    named_at: &str,
+    id: Uuid,
+) -> rusqlite::Result<Option<T>> {
+    let event = conn
+        .query_row(
+            "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json,
+                    created_at
+             FROM audit_events
+             WHERE entity_kind = 'surface' AND entity_id = ?1 AND event_kind = ?2
+               AND json_extract(metadata_json, ?3) = ?4
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![surface_id.to_string(), event_kind, named_at, id.to_string()],
+            |row| row_to_audit_event(conn, row),
+        )
+        .optional()?;
+    Ok(event.and_then(|event| serde_json::from_value(event.metadata).ok()))
 }
 
 /// The columns of `model_calls` a list reads, in the order

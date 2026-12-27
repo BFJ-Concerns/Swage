@@ -56,6 +56,38 @@ pub(crate) fn row_to_annotation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sur
 pub(crate) const COLUMNS: &str = "id, surface_id, module_id, body, tags, author, created_at, updated_at, \
      resolved_at, edited_by";
 
+/// Write a note back as it was, its times and author with it.
+pub(crate) fn insert_annotation(
+    conn: &rusqlite::Connection,
+    annotation: &SurfaceAnnotation,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO surface_annotations ({COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        params![
+            annotation.id.to_string(),
+            annotation.surface_id.to_string(),
+            annotation.module_id.to_string(),
+            &annotation.body,
+            encode_tags(&annotation.tags),
+            &annotation.author,
+            annotation.created_at.to_rfc3339(),
+            annotation.updated_at.to_rfc3339(),
+            annotation.resolved_at.map(|at| at.to_rfc3339()),
+            &annotation.edited_by,
+        ],
+    )?;
+    Ok(())
+}
+
+/// A note as the event of its removal holds it.
+#[derive(serde::Deserialize)]
+struct RemovedAnnotation {
+    removed: SurfaceAnnotation,
+}
+
 #[async_trait]
 impl SurfaceAnnotationStore for SqliteStorage {
     async fn create_surface_annotation(
@@ -218,6 +250,56 @@ impl SurfaceAnnotationStore for SqliteStorage {
             super::audit::insert_audit_event_at(&tx, audit_event, now)?;
             tx.commit()?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn restore_surface_annotation(
+        &self,
+        surface_id: Uuid,
+        annotation_id: Uuid,
+        audit: NewAuditEvent,
+    ) -> Result<Option<SurfaceAnnotation>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let note = |conn: &rusqlite::Connection| {
+                conn.query_row(
+                    &format!("SELECT {COLUMNS} FROM surface_annotations WHERE id = ?1"),
+                    [annotation_id.to_string()],
+                    row_to_annotation,
+                )
+                .optional()
+            };
+            if let Some(note) = note(&tx)? {
+                return Ok((note.surface_id == surface_id).then_some(note));
+            }
+            let Some(RemovedAnnotation { removed }) = super::audit::last_removal(
+                &tx,
+                surface_id,
+                "surface_annotation_deleted",
+                "$.annotation_id",
+                annotation_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            let module_is_there: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM surface_modules WHERE id = ?1 AND surface_id = ?2)",
+                params![removed.module_id.to_string(), surface_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if !module_is_there {
+                return Ok(None);
+            }
+            insert_annotation(&tx, &removed)?;
+            tx.execute(
+                "UPDATE surfaces SET updated_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), surface_id.to_string()],
+            )?;
+            super::audit::insert_audit_event(&tx, audit)?;
+            let restored = note(&tx)?;
+            tx.commit()?;
+            Ok(restored)
         })
         .await
     }

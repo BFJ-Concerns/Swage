@@ -100,6 +100,14 @@ export async function deleteSurfaceModule(
   return generated.deleteSurfaceModule(surfaceId, moduleId);
 }
 
+/** Put a module that was deleted back, with its notes and in its old place. */
+export async function restoreSurfaceModule(
+  surfaceId: string,
+  moduleId: string,
+): Promise<SurfaceResponse> {
+  return generated.restoreSurfaceModule(surfaceId, moduleId);
+}
+
 export async function moveSurfaceModule(
   surfaceId: string,
   moduleId: string,
@@ -126,6 +134,14 @@ export async function deleteSurfaceAnnotation(
   annotationId: string,
 ): Promise<void> {
   await generated.deleteSurfaceAnnotation(annotationId);
+}
+
+/** Put a note that was removed back on its module. */
+export async function restoreSurfaceAnnotation(
+  surfaceId: string,
+  annotationId: string,
+): Promise<SurfaceAnnotationView> {
+  return generated.restoreSurfaceAnnotation(surfaceId, annotationId);
 }
 
 export async function renameSurface(surfaceId: string, title: string): Promise<SurfaceResponse> {
