@@ -915,11 +915,13 @@ pub trait SecretStore: AuditStore + Send + Sync {
         version: Option<DateTime<Utc>>,
     ) -> Result<SecretRecord, StorageError>;
     /// Delete a secret and its value, taking back every grant of it to a
-    /// plugin, forgetting every remembered yes to it, and recording each.
+    /// plugin, forgetting every remembered yes to it, and recording each. The
+    /// removal is recorded with `event`, and does not happen without it.
     async fn remove_secret(
         &self,
         id: Uuid,
         maker: SecretChangeMaker<'_>,
+        event: NewAuditEvent,
     ) -> Result<(), StorageError>;
     /// The secrets that have reached their end: a date at or before `now`, a
     /// conversation that is archived or gone, or a schedule that has made its
@@ -3837,6 +3839,7 @@ mod tests {
             &self,
             _: Uuid,
             _: SecretChangeMaker<'_>,
+            _: NewAuditEvent,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

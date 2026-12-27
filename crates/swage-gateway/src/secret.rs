@@ -815,10 +815,6 @@ impl SecretManager {
         record: &SecretRecord,
         why: &str,
     ) -> Result<Option<String>, GatewayError> {
-        self.storage
-            .remove_secret(record.id, self.caller.caller().secret_change_maker())
-            .await
-            .map_err(GatewayError::Storage)?;
         let mut event = self.management_event(
             SecretAuditSubject::from(record),
             "removed",
@@ -827,7 +823,7 @@ impl SecretManager {
         event.metadata["name"] = json!(record.name);
         event.metadata["why"] = json!(why);
         self.storage
-            .create_audit_event(event)
+            .remove_secret(record.id, self.caller.caller().secret_change_maker(), event)
             .await
             .map_err(GatewayError::Storage)?;
         if other_store::keeps(&self.store, record) && self.discard_removed(record).await {

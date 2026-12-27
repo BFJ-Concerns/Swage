@@ -6420,16 +6420,19 @@ impl swage_storage::store::SecretStore for MockStorage {
         &self,
         id: Uuid,
         _maker: swage_storage::model::SecretChangeMaker<'_>,
+        event: swage_storage::NewAuditEvent,
     ) -> Result<(), StorageError> {
-        let mut db = self.db.lock().await;
-        db.managed_secret_values.remove(&id);
-        db.secrets
-            .remove(&id)
-            .map(|_| ())
-            .ok_or_else(|| StorageError::NotFound {
+        if !self.db.lock().await.secrets.contains_key(&id) {
+            return Err(StorageError::NotFound {
                 entity: "secret".into(),
                 id: id.to_string(),
-            })
+            });
+        }
+        swage_storage::store::AuditStore::create_audit_event(self, event).await?;
+        let mut db = self.db.lock().await;
+        db.managed_secret_values.remove(&id);
+        db.secrets.remove(&id);
+        Ok(())
     }
 
     async fn ended_secrets(

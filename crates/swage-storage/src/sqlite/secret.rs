@@ -972,6 +972,7 @@ impl SecretStore for SqliteStorage {
         &self,
         id: Uuid,
         maker: SecretChangeMaker<'_>,
+        event: NewAuditEvent,
     ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             let transaction = conn.unchecked_transaction()?;
@@ -987,6 +988,7 @@ impl SecretStore for SqliteStorage {
             if transaction.changes() == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            super::audit::insert_audit_event(&transaction, event)?;
             transaction.commit()
         })
         .await
@@ -1216,6 +1218,18 @@ mod tests {
         session_id: None,
         by_agent: false,
     };
+
+    fn removed(id: Uuid) -> NewAuditEvent {
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "secret".into(),
+            entity_id: id.to_string(),
+            event_kind: "removed".into(),
+            summary: "Removed a login".into(),
+            metadata: json!({}),
+        }
+    }
 
     // These tests mutate process-wide environment variables. The guard is
     // intentionally held across awaits so concurrent secret tests cannot race
@@ -1466,7 +1480,10 @@ mod tests {
         assert_eq!(changed.details, nobodys);
         assert_eq!(changed.last_used_at, Some(noon));
 
-        storage.remove_secret(stored.id, PERSON).await.unwrap();
+        storage
+            .remove_secret(stored.id, PERSON, removed(stored.id))
+            .await
+            .unwrap();
         assert!(storage.get_secret(stored.id).await.unwrap().is_none());
         assert_eq!(
             storage.get_managed_secret_value(stored.id).await.unwrap(),
