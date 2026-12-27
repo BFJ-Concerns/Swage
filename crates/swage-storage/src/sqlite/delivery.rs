@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
@@ -92,14 +92,84 @@ pub(super) fn insert_delivery_record(
     })
 }
 
+/// Gaps supersede the last recorded attempt at the same destination.
+/// Keep the earlier records in order so Send again and the card see the
+/// same latest outcome, including a newer failure that was not logged.
+fn run_records(
+    conn: &rusqlite::Connection,
+    selection: &str,
+    id: &str,
+) -> rusqlite::Result<Vec<DeliveryRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at
+         FROM (
+             SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at,
+                    0 AS gap, rowid AS position FROM delivery_records WHERE {selection}
+             UNION ALL
+             SELECT id, session_id, run_id, turn_id, target_json, content, status, error, delivered_at,
+                    1 AS gap, rowid AS position FROM schedule_delivery_gaps WHERE {selection}
+         ) ORDER BY gap, delivered_at, position"
+    ))?;
+    stmt.query_map([id], row_to_delivery)?.collect()
+}
+
 #[async_trait]
 impl DeliveryStore for SqliteStorage {
-    async fn create_delivery_record(
+    async fn record_delivery_attempt(
         &self,
         delivery: NewDeliveryRecord,
+        problem: Option<crate::store::DeliveryProblem>,
     ) -> Result<DeliveryRecord, StorageError> {
-        self.with_conn(move |conn| insert_delivery_record(conn, delivery))
-            .await
+        self.with_conn(move |conn| {
+            let Some(run_id) = delivery.run_id.filter(|_| matches!(delivery.status.as_str(), "sent" | "failed")) else {
+                return insert_delivery_record(conn, delivery);
+            };
+            let tx = conn.unchecked_transaction()?;
+            let target = delivery.target.to_string();
+            let result = insert_delivery_record(&tx, delivery.clone());
+            if result.is_ok() {
+                tx.execute(
+                    "DELETE FROM schedule_delivery_gaps WHERE run_id = ?1 AND target_json = ?2",
+                    params![run_id.to_string(), target],
+                )?;
+            } else {
+                // The gateway's own log only receives the output if the
+                // insert succeeded. A failed external send is retryable too.
+                let local = delivery.target["kind"] == "local_storage";
+                let failed = local || delivery.status == "failed";
+                let reason = if local {
+                    Some("The gateway could not save the message in its own log.".to_owned())
+                } else {
+                    delivery.error
+                };
+                tx.execute(
+                    "INSERT OR REPLACE INTO schedule_delivery_gaps
+                     (id, run_id, target_json, session_id, turn_id, content, status, error, delivered_at)
+                     SELECT ?1, id, ?3, (SELECT id FROM sessions WHERE id = ?4),
+                            (SELECT id FROM turns WHERE id = ?5), ?6, ?7, ?8, ?9
+                     FROM schedule_runs WHERE id = ?2",
+                    params![Uuid::new_v4().to_string(), run_id.to_string(), target,
+                        delivery.session_id.map(|id| id.to_string()),
+                        delivery.turn_id.map(|id| id.to_string()),
+                        if failed { delivery.content.as_str() } else { "" },
+                        if failed { "failed" } else { "missing_receipt" },
+                        reason, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if let Some(problem) = problem {
+                let id = run_id.to_string();
+                let remaining = problem(run_records(&tx, "run_id = ?1", &id)?);
+                tx.execute(
+                    "UPDATE schedule_runs SET error_message = ?2,
+                     state = CASE WHEN ?2 IS NULL THEN 'completed' ELSE 'failed' END
+                     WHERE id = ?1 AND state = 'failed'",
+                    params![id, remaining],
+                )?;
+            }
+            tx.commit()?;
+            result
+        })
+        .await
     }
 
     async fn list_delivery_records(&self) -> Result<Vec<DeliveryRecord>, StorageError> {
@@ -128,6 +198,55 @@ impl DeliveryStore for SqliteStorage {
             )?;
             let rows = stmt.query_map(params![session_id.to_string()], row_to_delivery)?;
             rows.collect()
+        })
+        .await
+    }
+
+    async fn list_delivery_records_by_run(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| run_records(conn, "run_id = ?1", &run_id.to_string()))
+            .await
+    }
+
+    async fn list_delivery_records_by_schedule(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            run_records(
+                conn,
+                "run_id IN (SELECT id FROM schedule_runs WHERE schedule_id = ?1)",
+                &schedule_id.to_string(),
+            )
+        })
+        .await
+    }
+
+    async fn list_latest_schedule_deliveries(
+        &self,
+        schedule_id: Uuid,
+    ) -> Result<Vec<DeliveryRecord>, StorageError> {
+        self.with_conn(move |conn| {
+            // A run that sent nothing has a record of its own saying so.
+            let run_id: Option<String> = conn
+                .query_row(
+                    "SELECT run.id FROM schedule_runs AS run
+                 WHERE run.schedule_id = ?1
+                   AND (EXISTS (
+                       SELECT 1 FROM delivery_records AS sent
+                       WHERE sent.run_id = run.id AND sent.status <> 'not_delivered')
+                     OR EXISTS (SELECT 1 FROM schedule_delivery_gaps g WHERE g.run_id = run.id))
+                 ORDER BY run.created_at DESC LIMIT 1",
+                    [schedule_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match run_id {
+                Some(id) => run_records(conn, "run_id = ?1", &id),
+                None => Ok(Vec::new()),
+            }
         })
         .await
     }

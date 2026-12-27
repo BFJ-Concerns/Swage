@@ -5,13 +5,11 @@
 //! sandbox, and no others, and is held to the permission presets of the work
 //! behind its run as the woken agent is. What it comes to is decided here.
 //!
-//! Only two endings keep a woken agent from following. A script that ends
-//! with exit status 0 and says, on the last line it writes, that there is
-//! nothing to do ends its run as skipped; a script that is the whole job
-//! ends its run itself. Every other ending with status 0 wakes the agent,
-//! one that wrote nothing included, so that a script saying nothing by
-//! mistake costs a model call and never hides something. Any ending without
-//! status 0, or none at all, fails the run.
+//! A successful script can skip the run by saying on its last line that
+//! there is nothing to do. Otherwise a script that is the whole job ends
+//! the run itself. Other successful scripts let the run continue, even
+//! with no output. A gate can still skip the run before the agent starts.
+//! A non-zero exit status or a timeout fails the run.
 //!
 //! The run's row keeps the script as it ran and what it wrote, from its
 //! start, and its ending also lands in `audit_events`.
@@ -24,8 +22,8 @@ use serde_json::Value;
 use swage_core::GatewayError;
 use swage_protocol::client::schedule::MAX_SCRIPT_TIMEOUT_SECS;
 use swage_storage::{
-    NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScriptFollowUp,
-    ScriptResult, ScriptRun, SessionPolicy,
+    NewAuditEvent, Schedule, ScheduleKind, ScheduleRunUpdate, ScheduleScript, ScheduleTrouble,
+    ScriptFollowUp, ScriptResult, ScriptRun, SessionPolicy,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -50,14 +48,11 @@ const RUN_LOOKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 /// How much of what a failed script wrote its notice carries, in characters.
 const NOTICE_EXCERPT_CHARS: usize = 1_000;
 
-/// How much of a schedule's instruction names it in a notice, in characters.
-const NOTICE_NAME_CHARS: usize = 120;
-
 /// What a script came to, for the run that carried it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ScriptOutcome {
     NothingToDo,
-    /// Wake the agent with what the script wrote.
+    /// Pass the output to the check and, if allowed, the agent.
     Wake {
         output: String,
     },
@@ -70,6 +65,11 @@ pub(super) enum ScriptOutcome {
         message: String,
         /// Whether whoever the schedule delivers to has been told.
         told: bool,
+    },
+    /// It was stopped before it finished, by whoever or whatever `message`
+    /// says.
+    Stopped {
+        message: String,
     },
 }
 
@@ -240,28 +240,51 @@ pub(super) async fn run_script(
     secrets.mask(&mut record.errors);
     secrets.mask_option(&mut record.problem);
     keep(state, run_id, &record).await?;
+    // Whoever is looking on is still offered a way to stop it, and what
+    // follows the script can take a while.
+    super::notify_schedules_changed(state);
     record_ending(state, schedule, &running, &record).await?;
+    // Deleting the schedule takes the run with it, and what the script came
+    // to is then nobody's: it is neither sent nor given to an agent.
+    super::fetch_run(state, run_id).await?;
+    if matches!(
+        judged.result,
+        ScriptResult::NothingToDo | ScriptResult::WakeAgent | ScriptResult::Done
+    ) {
+        state
+            .storage
+            .clear_schedule_trouble_told(schedule.id, ScheduleTrouble::ScriptFailed)
+            .await?;
+    }
 
     Ok(match judged.result {
         ScriptResult::NothingToDo => ScriptOutcome::NothingToDo,
         ScriptResult::WakeAgent => ScriptOutcome::Wake {
             output: read_wake_line(&record.output).1.to_owned(),
         },
+        // Only the false signal suppresses delivery, handled above.
         ScriptResult::Done => ScriptOutcome::Done {
             output: record.output,
         },
         ScriptResult::Failed => {
-            let told = tell_of_failure(state, schedule, run_id, &record).await?;
+            let told = super::tell_of_trouble(
+                state,
+                schedule,
+                run_id,
+                ScheduleTrouble::ScriptFailed,
+                &failure_notice(schedule, &record),
+            )
+            .await?;
             let problem = record.problem.unwrap_or_default();
             ScriptOutcome::Failed {
                 message: format!("The schedule's script failed. {problem}"),
                 told,
             }
         }
-        // Nothing went wrong with the script, so nobody is sent word of it.
-        ScriptResult::Stopped => ScriptOutcome::Failed {
+        // Nothing went wrong with the script, so nobody is sent word of it,
+        // and a row of failures goes on past it.
+        ScriptResult::Stopped => ScriptOutcome::Stopped {
             message: stopped_words(state, &running),
-            told: false,
         },
     })
 }
@@ -378,11 +401,9 @@ fn judge(then: ScriptFollowUp, ending: Result<CommandEnding, GatewayError>) -> J
     // known to have been good.
     let result = match (exit_code, then) {
         _ if ran["stopped"] == true => ScriptResult::Stopped,
+        (Some(0), _) if read_wake_line(output).0 == Some(false) => ScriptResult::NothingToDo,
         (Some(0), ScriptFollowUp::DeliverOutput) => ScriptResult::Done,
-        (Some(0), ScriptFollowUp::WakeAgent) => match read_wake_line(output).0 {
-            Some(false) => ScriptResult::NothingToDo,
-            _ => ScriptResult::WakeAgent,
-        },
+        (Some(0), ScriptFollowUp::WakeAgent) => ScriptResult::WakeAgent,
         _ => ScriptResult::Failed,
     };
     Judged {
@@ -426,13 +447,15 @@ fn problem_words(ran: &Value, exit_code: Option<i32>) -> String {
 }
 
 /// What a script says on its last line about waking the agent, and what it
-/// wrote without that line: `{"wakeAgent": false}` for nothing to do. Any
-/// other last line is output like the rest.
+/// wrote without that line: `{"wakeAgent": false}` for nothing to do. A line
+/// that holds anything besides is something the script wrote for its reader,
+/// and is output like the rest.
 fn read_wake_line(output: &str) -> (Option<bool>, &str) {
     let written = output.trim_end();
     let start = written.rfind('\n').map_or(0, |end| end + 1);
-    let said = serde_json::from_str::<Value>(written[start..].trim())
+    let said = serde_json::from_str::<serde_json::Map<String, Value>>(written[start..].trim())
         .ok()
+        .filter(|line| line.len() == 1)
         .and_then(|line| {
             line.get("wakeAgent")
                 .or_else(|| line.get("wake_agent"))
@@ -455,7 +478,7 @@ async fn record_ending(
     let took = record.ended_at.map(|ended| ended - record.started_at);
     let summary = match record.result {
         Some(ScriptResult::NothingToDo) => "schedule script found nothing to do",
-        Some(ScriptResult::WakeAgent) => "schedule script left the work to the agent",
+        Some(ScriptResult::WakeAgent) => "schedule script finished successfully",
         Some(ScriptResult::Done) => "schedule script did the whole job",
         Some(ScriptResult::Stopped) => "schedule script was stopped",
         Some(ScriptResult::Failed) | None => "schedule script failed",
@@ -483,48 +506,16 @@ async fn record_ending(
     Ok(())
 }
 
-/// Send word of a failed script to wherever the schedule delivers. Only the
-/// first of a row of failures is sent: a script run every minute that stays
-/// broken would otherwise send as many messages. Each failure is on the
-/// schedule's page whether or not it was sent. A script that was stopped
-/// says nothing either way, so the row goes on past it.
-async fn tell_of_failure(
-    state: &AppState,
-    schedule: &Schedule,
-    run_id: Uuid,
-    record: &ScriptRun,
-) -> Result<bool, GatewayError> {
-    let already_failing = state
-        .storage
-        .list_schedule_runs(schedule.id)
-        .await?
-        .into_iter()
-        .rev()
-        .filter(|run| run.id != run_id)
-        .filter_map(|run| run.script.and_then(|script| script.result))
-        .find(|result| *result != ScriptResult::Stopped)
-        == Some(ScriptResult::Failed);
-    if already_failing {
-        return Ok(false);
-    }
-    let sent = deliver(state, schedule, run_id, &failure_notice(schedule, record)).await;
-    if let Err(error) = sent {
-        // The attempt is on the delivery record; the run fails for the
-        // script's own reason, not for this one.
-        tracing::warn!(schedule_id = %schedule.id, %run_id, %error, "word of a failed schedule script was not sent");
-    }
-    Ok(true)
-}
-
-/// Deliver what a script leaves to send through the schedule's routing.
+/// Send `text` where the schedule's output goes, as what `run_id` had to say
+/// with no turn behind it.
 pub(super) async fn deliver(
     state: &AppState,
     schedule: &Schedule,
     run_id: Uuid,
     text: &str,
-) -> Result<(), GatewayError> {
+) -> Result<super::DeliveryReport, GatewayError> {
     let targets = super::schedule_targets(schedule)?;
-    crate::channel_gateway::deliver_to_targets(
+    Ok(crate::channel_gateway::deliver_and_record(
         state,
         super::continued_session(&schedule.session_policy),
         DeliveryAttribution {
@@ -536,15 +527,13 @@ pub(super) async fn deliver(
         },
         &targets,
         text,
+        None,
     )
-    .await
+    .await)
 }
 
 fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
-    let name = super::excerpt(
-        schedule.message.lines().next().unwrap_or_default().trim(),
-        NOTICE_NAME_CHARS,
-    );
+    let name = super::name_in_notice(schedule);
     let mut notice = format!(
         "The script for the schedule “{name}” failed.\n\n{}",
         record.problem.as_deref().unwrap_or_default()

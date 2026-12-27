@@ -2530,6 +2530,39 @@ pub enum ScheduleKind {
     Cron,
 }
 
+/// What keeps a schedule's runs from starting well, once whoever it delivers
+/// to has been sent word of it. Kept with the schedule so that the word is
+/// sent once for each time the trouble begins, however few runs are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTrouble {
+    /// Its script fails.
+    ScriptFailed,
+    /// The agent it runs as was deleted.
+    AgentMissing,
+}
+
+impl std::fmt::Display for ScheduleTrouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ScriptFailed => "script_failed",
+            Self::AgentMissing => "agent_missing",
+        })
+    }
+}
+
+impl FromStr for ScheduleTrouble {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "script_failed" => Ok(Self::ScriptFailed),
+            "agent_missing" => Ok(Self::AgentMissing),
+            other => Err(format!("unknown schedule trouble: {other}")),
+        }
+    }
+}
+
 impl std::fmt::Display for ScheduleKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -3005,6 +3038,8 @@ pub struct UpdateSchedule {
     pub kind: Option<ScheduleKind>,
     pub expression: Option<String>,
     pub delivery_routing: Option<serde_json::Value>,
+    /// Match the routing read before validation, even if another field changed.
+    pub expected_delivery_routing: Option<serde_json::Value>,
     /// `Some(None)` removes the gate; `Some(Some(_))` replaces it.
     pub gate: Option<Option<GateConfig>>,
     /// `Some(None)` removes the script; `Some(Some(_))` replaces it.

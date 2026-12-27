@@ -3109,15 +3109,18 @@ async fn delivery_failure_preserves_output_on_the_failed_run() {
         Some("hard-won output"),
         "output the turn produced stays on the failed run"
     );
-    assert!(run.error_message.as_deref().unwrap().starts_with(
-        "This run could not send its output: validation error: invalid webhook target URL:"
-    ));
+    assert!(
+        run.error_message.as_deref().unwrap().starts_with(
+            "This run could not send its output: The destination is not a web address"
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/schedule-output", listener.local_addr().unwrap());
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{origin}/schedule-output?key=private");
     drop(listener);
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(
@@ -3154,12 +3157,14 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     assert_eq!(run.state, ScheduleRunState::Failed);
     assert_eq!(run.output_text.as_deref(), Some("retained output"));
     let message = run.error_message.unwrap();
-    assert_eq!(message.matches("delivery failed").count(), 1, "{message}");
-    assert!(
-        message.starts_with("This run could not send its output: webhook delivery failed: "),
+    assert_eq!(
+        message.matches("could not be reached").count(),
+        1,
         "{message}"
     );
-    assert!(message.contains(&url), "{message}");
+    assert!(message.contains(&origin), "{message}");
+    assert!(!message.contains("schedule-output"), "{message}");
+    assert!(!message.contains("private"), "{message}");
     let records = state.storage.list_delivery_records().await.unwrap();
     let delivery = records
         .iter()
@@ -3169,7 +3174,8 @@ async fn webhook_failure_names_its_target_without_repeating_the_reason() {
     assert_eq!(
         message,
         format!(
-            "This run could not send its output: {}.",
+            "This run could not send its output: {}. What it was to send is kept, and can be sent \
+             again.",
             delivery.error.as_ref().unwrap()
         )
     );
@@ -3686,7 +3692,7 @@ async fn queued_schedule_failures_settle_the_run_and_preserve_completed_output()
                 Some("retained queued output")
             );
             assert!(settled.error_message.unwrap().starts_with(
-                "This run could not send its output: validation error: invalid webhook target URL:"
+                "This run could not send its output: The destination is not a web address"
             ));
         } else {
             assert!(

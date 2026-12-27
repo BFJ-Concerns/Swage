@@ -8,6 +8,7 @@ import {
   pauseSchedule,
   rejectPendingAction,
   resumeSchedule,
+  sendScheduleRunAgain,
   setOperatorBaseUrl,
 } from "../api/operator";
 
@@ -180,6 +181,17 @@ describe("operator actions", () => {
       method: "GET",
     });
     expect(response.runs).toEqual([]);
+  });
+
+  it("sends again what a run could not send", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(mockResponse({}, 200));
+
+    await sendScheduleRunAgain("schedule-1", "run-1");
+
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/schedules/schedule-1/runs/run-1/send",
+      expect.objectContaining({ method: "POST" }),
+    );
   });
 
   it("prepends the configured base URL", async () => {

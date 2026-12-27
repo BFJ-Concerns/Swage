@@ -1398,6 +1398,21 @@ async fn coordinate_turn(
     } else {
         Vec::new()
     };
+    let accounts = if awaiting_admission.is_empty() {
+        Vec::new()
+    } else {
+        record_failed_turn_on_error(
+            state,
+            session_id,
+            prepared_turn_id,
+            state
+                .storage
+                .turn_input_accounts(prepared_turn_id)
+                .await
+                .map_err(GatewayError::from),
+        )
+        .await?
+    };
     // Each queued message is admitted on its own, as it would have been sent
     // directly. One refused while others pass takes a failed turn of its own
     // and the rest go on; when none passes, the turn ends on the last one's
@@ -1407,6 +1422,10 @@ async fn coordinate_turn(
     let mut modified_by_hooks = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
+        let schedule_run = accounts
+            .iter()
+            .find(|account| account.message_id == message.id)
+            .and_then(|account| account.source.schedule_run_id);
         match heap_future::build(|| {
             admit_queued_message(
                 state,
@@ -1414,6 +1433,7 @@ async fn coordinate_turn(
                 session_id,
                 &inbound_plugin_hooks,
                 message,
+                schedule_run,
                 &cancel_token,
             )
         })
@@ -1503,13 +1523,7 @@ async fn coordinate_turn(
     let skill_names = if awaiting_admission.is_empty() {
         skill_names
     } else {
-        record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            admitted_skill_names(state, prepared_turn_id, &admitted).await,
-        )
-        .await?
+        admitted_skill_names(accounts, &admitted)
     };
     let activations = record_failed_turn_on_error(
         state,
@@ -2705,13 +2719,12 @@ fn agent_task_failure_message(error: tokio::task::JoinError) -> String {
 mod approval_decision_tests;
 /// The skills the admitted messages of a drained batch named, in the order
 /// the messages were sent.
-async fn admitted_skill_names(
-    state: &AppState,
-    batch_turn_id: Uuid,
+fn admitted_skill_names(
+    accounts: Vec<swage_storage::turn_input_account::TurnInputAccount>,
     admitted: &[(Uuid, String)],
-) -> Result<Vec<String>, GatewayError> {
+) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for account in state.storage.turn_input_accounts(batch_turn_id).await? {
+    for account in accounts {
         if !admitted.iter().any(|(id, _)| *id == account.message_id) {
             continue;
         }
@@ -2721,7 +2734,7 @@ async fn admitted_skill_names(
             }
         }
     }
-    Ok(names)
+    names
 }
 
 #[cfg(test)]

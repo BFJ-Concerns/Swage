@@ -321,13 +321,11 @@ fn delete_topic_rows(tx: &rusqlite::Transaction<'_>, id: Uuid) -> rusqlite::Resu
         crate::sqlite::turn_queue::QueueRemoval::Topic,
         id,
     )?;
-    // A schedule outlives the session its run is in where it has since been
-    // pointed elsewhere. A run left open would hold it for good.
-    super::schedule::end_open_runs(
+    super::schedule::before_conversations_deleted(
         tx,
-        "session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
-        params![id.to_string()],
-        super::schedule::CONVERSATION_DELETED,
+        "SELECT id FROM sessions WHERE topic_id = ?1",
+        id,
+        Some(id),
     )?;
     // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
     if tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])? == 0 {
