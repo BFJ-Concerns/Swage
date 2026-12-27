@@ -289,6 +289,12 @@ impl MessageBoxes {
         }
     }
 
+    /// Resolves once no box is open.
+    pub(super) async fn all_answered(&self) {
+        // The sender lasts as long as this does.
+        let _ = self.open.subscribe().wait_for(Vec::is_empty).await;
+    }
+
     /// Carry out `use_of_page`, given up where the page is showing a box or
     /// opens one first: until that is answered nothing else will be.
     pub(super) async fn unless_open<T>(&self, use_of_page: impl Future<Output = T>) -> Option<T> {

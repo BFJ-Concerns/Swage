@@ -77,6 +77,8 @@ pub struct BrowserPageView {
     /// The address of the page shown.
     pub address: String,
     pub title: String,
+    /// Names the page or the window shown, for the inputs done on it.
+    pub window: String,
     /// Whether this is a window the page opened, over the page itself.
     pub popup: bool,
     /// The page as a picture. Absent while it cannot be drawn, as when it is
@@ -220,8 +222,13 @@ pub enum BrowserPageDialogKind {
 /// Do things on a page, in order: `POST /api/browser-pages/{id}/input`. The
 /// first that cannot be done ends them, and the answer says how far they got.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
 pub struct BrowserPageInputRequest {
     pub inputs: Vec<BrowserPageInput>,
+    /// The `window` of the view these were done on. They reach that one alone:
+    /// where it has closed, nothing that was meant for it is done to what is
+    /// beneath. Without it they are for whatever is on top as they arrive.
+    pub window: Option<String>,
 }
 
 /// How far the inputs of a [`BrowserPageInputRequest`] got, so that only what
@@ -380,6 +387,7 @@ mod tests {
     fn what_was_typed_is_in_no_debug_output() {
         let typed = "correct-horse-battery";
         let request = BrowserPageInputRequest {
+            window: None,
             inputs: vec![
                 BrowserPageInput::Text {
                     text: typed.into(),

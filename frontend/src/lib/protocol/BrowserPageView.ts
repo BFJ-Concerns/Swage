@@ -16,6 +16,10 @@ stamp: string,
  */
 address: string, title: string,
 /**
+ * Names the page or the window shown, for the inputs done on it.
+ */
+window: string,
+/**
  * Whether this is a window the page opened, over the page itself.
  */
 popup: boolean,

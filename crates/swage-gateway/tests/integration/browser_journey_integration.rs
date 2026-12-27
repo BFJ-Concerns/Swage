@@ -4535,6 +4535,21 @@ async fn typing_that_is_cut_short_says_how_much_was_taken() {
     pages.host.shutdown().await;
 }
 
+/// Follow what the person sees of `page` in the background, as a client does.
+fn watching(router: &Router, page: &str) -> AbortOnDropHandle<()> {
+    let (router, page) = (router.clone(), page.to_owned());
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut seen = String::new();
+        loop {
+            let uri = format!("/api/browser-pages/{page}/view{seen}");
+            let (_, view) = http(&router, "GET", &uri).await;
+            if let Some(stamp) = view["stamp"].as_str() {
+                seen = format!("?seen={stamp}");
+            }
+        }
+    }))
+}
+
 /// A message that opens as Swage hides a field puts that off and does not
 /// undo it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4558,6 +4573,167 @@ async fn a_field_is_hidden_whole_though_a_message_opens_meanwhile() {
     assert!(
         !pictured(&given.agent).await,
         "a picture would show the code"
+    );
+    pages.host.shutdown().await;
+}
+
+/// What a person does in a window is done there or nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_meant_for_a_window_goes_to_no_other() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/opens-windows").await;
+    let opens = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Open to finish").is_some()
+    })
+    .await;
+    let input = |window: &Value, inputs: Value| {
+        let (router, uri) = (
+            pages.router.clone(),
+            format!("/api/browser-pages/{page}/input"),
+        );
+        let body = json!({"window": window, "inputs": inputs});
+        async move {
+            let (status, got) = send_json(&router, &uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            got
+        }
+    };
+    let enter = json!([{"kind": "key", "key": "Enter"}]);
+    for together in [true, false] {
+        // The button keeps the cursor of the page beneath, where Enter would
+        // open the window again.
+        act(&pages.router, &page, press("Open to finish")(&opens)).await;
+        let window = view_until(&pages.router, &page, |view| {
+            part(view, "button", "Finish").is_some()
+        })
+        .await;
+        let finish = press("Finish")(&window);
+        let got = if together {
+            let mut both = finish.as_array().expect("inputs").clone();
+            both.push(enter[0].clone());
+            input(&Value::Null, Value::Array(both)).await
+        } else {
+            act(&pages.router, &page, finish).await;
+            view_until(&pages.router, &page, |view| view["popup"] == false).await;
+            input(&window["window"], enter.clone()).await
+        };
+        assert_eq!(got["done"], u32::from(together), "{got}");
+        assert!(got["stopped"].to_string().contains("window"), "{got}");
+        // Closing it again closes nothing else.
+        let closed = input(&window["window"], json!([{"kind": "close_popup"}])).await;
+        assert_eq!(closed["done"], 1, "{closed}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let shown = view_until(&pages.router, &page, |_| true).await;
+        assert_eq!(shown["popup"], false, "Enter went to the page beneath");
+    }
+
+    // One that opens over the page takes nothing that was meant for the page.
+    let beneath = opens["window"].clone();
+    act(&pages.router, &page, press("Open to finish")(&opens)).await;
+    view_until(&pages.router, &page, |view| view["popup"] == true).await;
+    let got = input(&beneath, press("Count")(&opens)).await;
+    assert_eq!(got["done"], 1, "{got}");
+    act(&pages.router, &page, json!([{"kind": "close_popup"}])).await;
+    view_until(&pages.router, &page, |view| {
+        part(view, "text", "Counted 1").is_some()
+    })
+    .await;
+    pages.host.shutdown().await;
+}
+
+/// A window is given the room the person has, though the page that opened it
+/// then showed a message that held everything up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_is_set_up_though_a_message_opens_with_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/opens-touch").await;
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Open and ask").is_some()
+    })
+    .await;
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "resize", "width": 640, "height": 480, "scale": 1.0}]),
+    )
+    .await;
+    // A picture asked for while the page works is still to come when the
+    // message opens, and nothing is laid out in the middle of one.
+    let watched = watching(&pages.router, &page);
+    act(&pages.router, &page, press("Open and ask")(&shown)).await;
+    let asked = view_until(&pages.router, &page, |view| {
+        view["popup"] == true && view["dialog"].is_object()
+    })
+    .await;
+    act(&pages.router, &page, answer_box(&asked)).await;
+    view_until(&pages.router, &page, |view| {
+        view["popup"] == true && part(view, "text", "640 wide").is_some()
+    })
+    .await;
+    drop(watched);
+    pages.host.shutdown().await;
+}
+
+/// An input that arrives as a page is being handed back is refused, or keeps
+/// the page with the person: it is never carried out and then thrown away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_slips_in_as_a_page_is_handed_back() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
+    let session = body["id"].as_str().expect("conversation id").to_owned();
+    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
+    agent
+        .navigate(&pages.site.url("/opens-windows"))
+        .await
+        .expect("open");
+    let (_, taken) = send_json(
+        &pages.router,
+        "/api/browser-pages",
+        json!({"session_id": session}),
+    )
+    .await;
+    let page = taken["id"].as_str().expect("page id").to_owned();
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "button", "Count").is_some()
+    })
+    .await;
+    // Each waits its turn behind the one before.
+    let input = |inputs: Value| {
+        let (router, uri) = (
+            pages.router.clone(),
+            format!("/api/browser-pages/{page}/input"),
+        );
+        tokio::spawn(async move { send_json(&router, &uri, json!({ "inputs": inputs })).await })
+    };
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(40));
+    let count = press("Count")(&shown)[0].clone();
+    let first = input(Value::Array(vec![count; 40]));
+    pause().await;
+    let handing_back = {
+        let (router, page) = (pages.router.clone(), page.clone());
+        tokio::spawn(async move { close_page(&router, &page, true).await })
+    };
+    pause().await;
+    let last = input(press("Open to finish")(&shown));
+    let (_, counted) = first.await.expect("the first inputs");
+    assert_eq!(counted["done"], 40, "{counted}");
+    let (closed, body) = handing_back.await.expect("handing back");
+    let (_, slipped) = last.await.expect("the last input");
+    assert!(
+        closed != StatusCode::NO_CONTENT || slipped["done"] != 1,
+        "handed back ({body}) with a window the person had just opened"
     );
     pages.host.shutdown().await;
 }
@@ -7428,6 +7604,20 @@ impl SignInSite {
             )
             .route("/framed-email", get(framed_email_page))
             .route("/touch", get(touch_page))
+            .route("/opens-touch", get(|| async {
+                Html(r#"<title>Opens a window</title>
+                    <button onclick="open('/touch', '_blank', 'width=300,height=300')">Open</button>
+                    <button onclick="port2.postMessage(null)">Open and ask</button>
+                    <script>
+                    const { port1, port2 } = new MessageChannel();
+                    port1.onmessage = () => {
+                        open('/touch', '_blank', 'noopener,width=300,height=300');
+                        const until = Date.now() + 1500;
+                        while (Date.now() < until);
+                        alert('Go on in the window');
+                    };
+                    </script>"#)
+            }))
             .route("/boxes", get(boxes_page))
             .route("/digits", get(digits_page))
             .route("/restore-code", get(|| async {

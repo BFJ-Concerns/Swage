@@ -31,7 +31,7 @@ use swage_protocol::client::browser_page::{
     BrowserPageInput, BrowserPageInputResponse, BrowserPagePicture, BrowserPageSummary,
     BrowserPageView, BrowserPointerPhase,
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
@@ -58,6 +58,8 @@ const CLOSE_WATCH: Duration = Duration::from_secs(3);
 const ADDRESS_WAIT: Duration = Duration::from_secs(2);
 /// How long a page has to draw itself, and to take one input.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
+/// How long after a page did not take its setting-up it is tried again.
+const SET_UP_AGAIN: Duration = Duration::from_secs(2);
 /// How long a page has to be made the agent's again.
 const HAND_BACK_WAIT: Duration = Duration::from_secs(20);
 /// The most messages answered for the person as their page closes.
@@ -120,7 +122,7 @@ pub(crate) struct PersonPage {
     /// An answer the agent started in a box before handing the page over.
     reply: Option<(u32, String)>,
     /// Held while inputs are carried out, so that two requests' never mix.
-    acting: Mutex<()>,
+    acting: Arc<Mutex<()>>,
     /// Held while the browser draws a page, sets its size or takes a pointer
     /// to it. The browser gives a page another scale while it draws it, and
     /// then puts back the size the page had. A pointer that came meanwhile
@@ -135,9 +137,11 @@ pub(crate) struct PersonPage {
 struct Now {
     size: Size,
     /// The windows the page has opened, newest last, which is on top.
-    popups: Vec<Page>,
+    popups: Vec<Window>,
     /// The windows that were closed here and that the browser still lists.
     closed: Vec<TargetId>,
+    /// The page's own setting-up, for as long as that takes.
+    setting_up: Option<AbortOnDropHandle<()>>,
     /// The address being opened.
     opening: Option<AbortOnDropHandle<()>>,
     typed: Typed,
@@ -148,6 +152,13 @@ struct Now {
     problem: Option<String>,
     last_input: Instant,
     last_view: Instant,
+}
+
+/// A window the page has opened.
+struct Window {
+    page: Page,
+    /// Goes on until it has been set up, whoever asked for it to be.
+    _setting_up: AbortOnDropHandle<()>,
 }
 
 /// The button held down on a page, which has to be let go there.
@@ -191,6 +202,9 @@ pub(super) enum Leaving {
     Unused,
 }
 
+/// Held while nothing may be done on a page.
+pub(super) struct Still(#[expect(dead_code, reason = "held, not read")] OwnedMutexGuard<()>);
+
 /// Why an input was not carried out, and how much of a text went before.
 struct Stopped {
     typed: usize,
@@ -205,6 +219,13 @@ impl From<PersonPageError> for Stopped {
 
 fn refused(message: &str) -> PersonPageError {
     PersonPageError::Refused(message.to_owned())
+}
+
+impl Now {
+    /// The windows the page has opened.
+    fn windows(&self) -> Vec<Page> {
+        self.popups.iter().map(|popup| popup.page.clone()).collect()
+    }
 }
 
 impl PersonPage {
@@ -241,12 +262,13 @@ impl PersonPage {
                 (told.number, reply)
             }),
             session: Mutex::new(Some(session)),
-            acting: Mutex::new(()),
+            acting: Arc::default(),
             drawing: Arc::default(),
             now: std::sync::Mutex::new(Now {
                 size: AGENTS_SIZE,
                 popups: Vec::new(),
                 closed: Vec::new(),
+                setting_up: None,
                 opening: None,
                 typed: Typed::default(),
                 pressed: None,
@@ -262,7 +284,9 @@ impl PersonPage {
         person.gate().with_person = true;
         person.slot.free_with_browser(person.closed.clone());
         // A page that takes no commands is told as such by the first view.
-        person.take_up(&person.page).await;
+        let (setting_up, set_up) = person.set_up(&person.page);
+        person.now().setting_up = Some(setting_up);
+        person.until_set_up(set_up).await;
         if let Some(open) = person.boxes.now() {
             person.now().site = open.url.as_deref().and_then(site_of);
         } else if let Ok(Some(address)) = person.page.url().await {
@@ -296,26 +320,56 @@ impl PersonPage {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Set up `page`, or a window it opened, for the person.
-    async fn take_up(&self, page: &Page) {
-        // The page is in no window, and so in none that has the focus. Without
-        // focus it draws no cursor and may ignore what is typed. A page that
-        // is showing a box takes both of these once that is answered, so
-        // neither waits for the other to be sent.
+    /// Set up `page`, or a window it opened, for the person. That goes on until
+    /// the page has taken it: a message can put it off, and whoever is waiting
+    /// for it can go away.
+    fn set_up(self: &Arc<Self>, page: &Page) -> (AbortOnDropHandle<()>, oneshot::Receiver<()>) {
+        let (done, set_up) = oneshot::channel();
+        let person = Arc::downgrade(self);
+        let page = page.clone();
+        let setting_up = tokio::spawn(async move {
+            while let Some(person) = person.upgrade() {
+                // The page is in no window, and so in none that has the focus.
+                // Without focus it draws no cursor and may ignore what is
+                // typed. A page that is showing a box takes both of these once
+                // that is answered, so neither waits for the other to be sent.
+                let taken = person
+                    .answer(async {
+                        let (laid_out, focused) = tokio::join!(
+                            person.lay_out(&page),
+                            page.execute(SetFocusEmulationEnabledParams::new(true))
+                        );
+                        laid_out?;
+                        focused.map(drop)
+                    })
+                    .await;
+                if taken.is_some() || person.has_closed(&page).await {
+                    break;
+                }
+                let boxes = Arc::clone(&person.boxes);
+                drop(person);
+                boxes.all_answered().await;
+                tokio::time::sleep(SET_UP_AGAIN).await;
+            }
+            // Nobody may be waiting any more.
+            let _ = done.send(());
+        });
+        (AbortOnDropHandle::new(setting_up), set_up)
+    }
+
+    /// Wait for a page to be set up, for as long as it may be able to be.
+    async fn until_set_up(&self, set_up: oneshot::Receiver<()>) {
         self.answer(async {
-            let (laid_out, focused) = tokio::join!(
-                self.lay_out(page),
-                page.execute(SetFocusEmulationEnabledParams::new(true))
-            );
-            laid_out?;
-            focused.map(drop)
+            set_up
+                .await
+                .map_err(|error| CdpError::msg(error.to_string()))
         })
         .await;
     }
 
     /// The page the person sees: the newest window the page has opened, as a
     /// site's sign-in through another often does, or the page itself.
-    async fn on_top(&self) -> Result<Page, CdpError> {
+    async fn on_top(self: &Arc<Self>) -> Result<Page, CdpError> {
         let mut open = self.process.browser.read().await.pages().await?;
         let mut opened = Vec::new();
         {
@@ -325,28 +379,51 @@ impl PersonPage {
             open.retain(|page| !now.closed.contains(page.target_id()));
             now.popups.retain(|popup| {
                 open.iter()
-                    .any(|page| page.target_id() == popup.target_id())
+                    .any(|page| page.target_id() == popup.page.target_id())
             });
             for page in &open {
-                let ours = page.opener_id().as_ref().is_some_and(|opener| {
-                    opener == self.page.target_id()
-                        || now.popups.iter().any(|popup| popup.target_id() == opener)
-                });
-                let known = page.target_id() == self.page.target_id()
-                    || now
-                        .popups
+                let is_popup = |target: &TargetId| {
+                    now.popups
                         .iter()
-                        .any(|popup| popup.target_id() == page.target_id());
+                        .any(|popup| popup.page.target_id() == target)
+                };
+                let ours = page
+                    .opener_id()
+                    .as_ref()
+                    .is_some_and(|opener| opener == self.page.target_id() || is_popup(opener));
+                let known = page.target_id() == self.page.target_id() || is_popup(page.target_id());
                 if ours && !known {
-                    now.popups.push(page.clone());
-                    opened.push(page.clone());
+                    let (setting_up, set_up) = self.set_up(page);
+                    now.popups.push(Window {
+                        page: page.clone(),
+                        _setting_up: setting_up,
+                    });
+                    opened.push(set_up);
                 }
             }
         }
-        for page in opened {
-            self.take_up(&page).await;
+        for set_up in opened {
+            self.until_set_up(set_up).await;
         }
-        Ok(self.now().popups.last().unwrap_or(&self.page).clone())
+        Ok(self
+            .now()
+            .popups
+            .last()
+            .map_or(&self.page, |popup| &popup.page)
+            .clone())
+    }
+
+    /// The page or the window that `target` names, where it is still open.
+    fn window(&self, target: &str) -> Option<Page> {
+        if self.page.target_id().as_ref() == target {
+            return Some(self.page.clone());
+        }
+        self.now()
+            .popups
+            .iter()
+            .map(|popup| &popup.page)
+            .find(|page| page.target_id().as_ref() == target)
+            .cloned()
     }
 
     /// Wait for the page to answer `command`, for as long as it may be able to.
@@ -434,7 +511,7 @@ impl PersonPage {
         .await
     }
 
-    async fn look(&self) -> Result<BrowserPageView, PersonPageError> {
+    async fn look(self: &Arc<Self>) -> Result<BrowserPageView, PersonPageError> {
         let (page, address) = loop {
             let page = self.on_top().await.map_err(not_answering)?;
             match tokio::time::timeout(ADDRESS_WAIT, page.url()).await {
@@ -498,6 +575,7 @@ impl PersonPage {
             stamp: String::new(),
             address: address.unwrap_or_default(),
             title,
+            window: page.target_id().as_ref().to_owned(),
             popup: page.target_id() != self.page.target_id(),
             picture,
             parts,
@@ -554,16 +632,20 @@ impl PersonPage {
         .map(drop)
     }
 
-    /// Carry out `inputs` in order, as far as the first that cannot be done.
+    /// Carry out `inputs` in order, as far as the first that cannot be done,
+    /// on the window `on` names: the one that the person saw as they did them.
     pub(crate) async fn act(
         self: &Arc<Self>,
         inputs: Vec<BrowserPageInput>,
+        on: Option<String>,
     ) -> Result<BrowserPageInputResponse, PersonPageError> {
         let _acting = self.acting.lock().await;
         self.while_open(async {
+            let on_top = self.on_top().await.map_err(not_answering)?;
+            let on = on.unwrap_or_else(|| on_top.target_id().as_ref().to_owned());
             let mut done = 0;
             for input in inputs {
-                let carried_out = self.act_on_one(input).await;
+                let carried_out = self.act_on_one(input, &on).await;
                 self.now().last_input = Instant::now();
                 self.changed.notify_waiters();
                 match carried_out {
@@ -590,8 +672,46 @@ impl PersonPage {
         .await
     }
 
-    async fn act_on_one(self: &Arc<Self>, input: BrowserPageInput) -> Result<(), Stopped> {
-        let page = self.on_top().await.map_err(not_answering)?;
+    async fn act_on_one(
+        self: &Arc<Self>,
+        input: BrowserPageInput,
+        on: &str,
+    ) -> Result<(), Stopped> {
+        // A window opened since is set up before anything is done in it.
+        self.on_top().await.map_err(not_answering)?;
+        let page = match (self.window(on), &input) {
+            (Some(page), _) => page,
+            // These are for the page as a whole.
+            (
+                None,
+                BrowserPageInput::Open { .. }
+                | BrowserPageInput::Resize { .. }
+                | BrowserPageInput::AnswerDialog { .. },
+            ) => self.page.clone(),
+            // The window was to close, or did as the button went down.
+            (
+                None,
+                BrowserPageInput::ClosePopup
+                | BrowserPageInput::Scroll { .. }
+                | BrowserPageInput::Pointer {
+                    phase: BrowserPointerPhase::Move | BrowserPointerPhase::Up,
+                    ..
+                },
+            ) => {
+                // The button may be down on the page beneath.
+                if matches!(
+                    input,
+                    BrowserPageInput::Pointer {
+                        phase: BrowserPointerPhase::Up,
+                        ..
+                    }
+                ) {
+                    self.let_go().await?;
+                }
+                return Ok(());
+            }
+            (None, _) => return Err(refused(WINDOW_GONE).into()),
+        };
         if self.boxes.now().is_some() {
             match input {
                 BrowserPageInput::AnswerDialog { .. }
@@ -674,8 +794,8 @@ impl PersonPage {
                     .await?;
             }
             BrowserPageInput::ClosePopup => {
-                if page.target_id() != self.page.target_id() {
-                    self.close_target(&page).await;
+                if page.target_id() != self.page.target_id() && !self.close_target(&page).await {
+                    return Err(refused(WINDOW_STAYS).into());
                 }
             }
             BrowserPageInput::AnswerDialog { id, accept, text } => {
@@ -691,7 +811,7 @@ impl PersonPage {
                 let popups = {
                     let mut now = self.now();
                     now.size = size;
-                    now.popups.clone()
+                    now.windows()
                 };
                 for page in std::iter::once(&self.page).chain(&popups) {
                     self.answer(self.lay_out(page)).await;
@@ -1035,7 +1155,7 @@ impl PersonPage {
             let mut now = self.now();
             now.problem = None;
             now.opening = None;
-            now.popups.clone()
+            now.windows()
         };
         for popup in popups {
             self.close_target(&popup).await;
@@ -1129,26 +1249,37 @@ impl PersonPage {
         }
     }
 
-    /// Close `page` whatever it would say to being left.
-    async fn close_target(&self, page: &Page) {
+    /// Close `page` whatever it would say to being left. Gives whether it
+    /// closed: one that has not is still the person's to see and to close.
+    async fn close_target(&self, page: &Page) -> bool {
         let target = page.target_id().clone();
-        let close = self.process.close_page(target.clone());
-        match tokio::time::timeout(ANSWER_WAIT, close).await {
+        // Goes on though it takes longer than anyone waits.
+        let closing = tokio::spawn({
+            let (process, target) = (Arc::clone(&self.process), target.clone());
+            async move { process.close_page(target).await }
+        });
+        match tokio::time::timeout(ANSWER_WAIT, closing).await {
             // Chromium answers a moment before the page is gone.
-            Ok(Ok(())) => self.now().closed.push(target.clone()),
-            Ok(Err(error)) => debug!(%error, "a page the person used could not be closed"),
-            Err(_) => debug!("a page the person used did not close in time"),
+            Ok(Ok(Ok(()))) => {}
+            failed => {
+                debug!(?failed, "a page the person used did not close");
+                if !self.has_closed(page).await {
+                    return false;
+                }
+            }
         }
-        self.now()
-            .popups
-            .retain(|popup| *popup.target_id() != target);
+        let mut now = self.now();
+        now.closed.push(target.clone());
+        now.popups.retain(|popup| *popup.page.target_id() != target);
+        true
     }
 
     /// Whether the page can go back to its agent as it stands: what it is
     /// showing over itself would be lost, or be the agent's to deal with.
-    pub(super) async fn may_be_handed_back(&self) -> Result<(), PersonPageError> {
+    /// Nothing more is done on it for as long as the answer is held.
+    pub(super) async fn may_be_handed_back(self: &Arc<Self>) -> Result<Still, PersonPageError> {
         // The last input can itself open a window or leave a message.
-        let _acting = self.acting.lock().await;
+        let still = Still(Arc::clone(&self.acting).lock_owned().await);
         let top = self
             .while_open(async { self.on_top().await.map_err(not_answering) })
             .await?;
@@ -1158,24 +1289,29 @@ impl PersonPage {
         if top.target_id() != self.page.target_id() {
             return Err(refused(WINDOW_BEFORE_HANDING_BACK));
         }
-        Ok(())
+        Ok(still)
     }
 
     /// End the person's use of the page. One they finished with goes back to
     /// the conversation it came from, without the passwords and codes they
     /// typed; any other closes.
-    /// `give` is told the host a page goes back on, before any call of the
-    /// agent's can reach it.
+    /// `still` is held from when the page was found fit to go back, where it
+    /// was asked. `give` is told the host a page goes back on, before any call
+    /// of the agent's can reach it.
     pub(super) async fn close(
-        &self,
+        self: &Arc<Self>,
         leaving: Leaving,
+        still: Option<Still>,
         idle: Duration,
         give: impl FnOnce(Uuid, String),
     ) -> ClosedPage {
         if leaving != Leaving::Finished {
             self.closed.cancel();
         }
-        let _acting = self.acting.lock().await;
+        let _still = match still {
+            Some(still) => still,
+            None => Still(Arc::clone(&self.acting).lock_owned().await),
+        };
         self.closed.cancel();
         // A box holds up what is asked of the page as it closes.
         // A page may put up another as soon as one is answered, and go on.
@@ -1195,7 +1331,8 @@ impl PersonPage {
         let popups = {
             let mut now = self.now();
             now.opening = None;
-            now.popups.clone()
+            now.setting_up = None;
+            now.windows()
         };
         for popup in popups {
             self.close_target(&popup).await;
@@ -1416,6 +1553,9 @@ const NOT_TAKEN_IN_TIME: &str =
 const MESSAGE_FIRST: &str = "The page showed a message before it had taken all of what you typed. \
      Answer it, then check the page and type what is missing.";
 const WINDOW_CLOSED: &str = "The window closed before it had taken all of what you typed.";
+const WINDOW_GONE: &str =
+    "The window this was meant for has closed. Check the page before you go on.";
+const WINDOW_STAYS: &str = "The window has not closed yet. Try again in a moment.";
 const MESSAGE_CLOSED: &str = "That message had closed already. Check the page before you go on.";
 const NO_ANSWER_TAKEN: &str =
     "The page did not confirm your answer. Check the page before you try again.";
@@ -1487,6 +1627,7 @@ fn stamp(view: &BrowserPageView) -> String {
     let told = (
         &view.address,
         &view.title,
+        &view.window,
         view.popup,
         &view.parts,
         view.parts_missing,
@@ -1527,6 +1668,7 @@ mod tests {
             stamp: String::new(),
             address: "https://example.org/".into(),
             title: "Example".into(),
+            window: "page".into(),
             popup: false,
             picture: Some(BrowserPagePicture {
                 jpeg_base64: "AAAA".into(),

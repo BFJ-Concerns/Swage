@@ -1015,6 +1015,13 @@
             "$ref": "#/$defs/BrowserPageInput"
           },
           "type": "array"
+        },
+        "window": {
+          "description": "The `window` of the view these were done on. They reach that one alone:\nwhere it has closed, nothing that was meant for it is done to what is\nbeneath. Without it they are for whatever is on top as they arrive.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1457,12 +1464,17 @@
         },
         "title": {
           "type": "string"
+        },
+        "window": {
+          "description": "Names the page or the window shown, for the inputs done on it.",
+          "type": "string"
         }
       },
       "required": [
         "stamp",
         "address",
         "title",
+        "window",
         "popup",
         "parts",
         "parts_missing"

@@ -55,12 +55,13 @@
   const moved = $derived(address !== null && !!view?.address && view.address !== address.from);
 
   const queue = new InputQueue(
-    (inputs) => generated.useBrowserPage(id, { inputs }),
+    (inputs, window) => generated.useBrowserPage(id, { inputs, window }),
     (error) => {
       if (typeof error === "string") refused = error;
       else if (error instanceof ApiError) refused = error.message;
       else refused = "Swage did not answer, so that may not have reached the page. Check the page before you try again.";
     },
+    () => view?.window,
   );
 
   /** Resolves to what the page did not take, once that is known. */

@@ -19,7 +19,7 @@ const field = (over: Partial<Extract<BrowserPagePart, { kind: "field" }>>): Brow
   disabled: false, invalid: false, focused: false, ...over,
 });
 const showing = (over: Partial<BrowserPageView>): BrowserPageView => ({
-  stamp: "s1", address: "https://example.org/sign-in", title: "Sign in", popup: false,
+  stamp: "s1", address: "https://example.org/sign-in", title: "Sign in", window: "w1", popup: false,
   picture: { jpeg_base64: "AAAA", width: 800, height: 600 }, parts: [], parts_missing: false,
   dialog: null, problem: null, ...over,
 });
@@ -263,6 +263,26 @@ describe("a page as a picture", () => {
     await vi.waitFor(() => expect(sent()).toEqual([
       { kind: "text", text: "h" }, { ...ENTER, key: "Tab" },
     ]));
+  });
+
+  it("sends each thing to the window it was done on", async () => {
+    await open(showing({ parts: [{ kind: "button", reference: "b", text: "Finish", disabled: false }], window: "w2", popup: true }));
+    let finished = () => {};
+    vi.mocked(generated.useBrowserPage).mockReturnValueOnce(new Promise((resolve) => { finished = () => resolve({ done: 1, typed: 0 }); }));
+    button("Finish").click();
+    await settle();
+    const enter = () => Array.from(document.querySelectorAll("button")).find((one) => one.textContent === "Enter")!;
+    enter().click();
+    give(showing({ stamp: "s2", title: "Beneath" }));
+    await vi.waitFor(() => expect(document.querySelector("h1")!.textContent).toBe("Beneath"));
+    enter().click();
+    finished();
+    await vi.waitFor(() => expect(generated.useBrowserPage).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(generated.useBrowserPage).mock.calls.map(([, body]) => body)).toEqual([
+      { window: "w2", inputs: [{ kind: "press", reference: "b" }] },
+      { window: "w2", inputs: [ENTER] },
+      { window: "w1", inputs: [ENTER] },
+    ]);
   });
 
   it("gives a phone's keyboard a field of its own", async () => {
