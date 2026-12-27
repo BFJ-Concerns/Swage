@@ -145,6 +145,51 @@ pub struct ApiFindings {
     pub upstreams: BTreeMap<String, CheckedCapabilities>,
 }
 
+impl ApiFindings {
+    /// A relay may stop naming its upstream and start again. Compare the
+    /// named providers' agreement with the unnamed result question by
+    /// question, since a check may have asked only some of them.
+    fn current(&self) -> CheckedCapabilities {
+        if self.upstreams.is_empty() {
+            return self.found.clone();
+        }
+        let named = CheckedCapabilities::agreed(&self.upstreams);
+        let unnamed = &self.found;
+        fn latest(
+            named: Option<Checked<bool>>,
+            unnamed: Option<Checked<bool>>,
+        ) -> Option<Checked<bool>> {
+            if named.map(|n| n.checked_at) > unnamed.map(|u| u.checked_at) {
+                Checked::newest(unnamed, named)
+            } else {
+                Checked::newest(named, unnamed)
+            }
+        }
+
+        let mut current = CheckedCapabilities {
+            asked_over: named.asked_over,
+            accepts_supplied_reasoning: latest(
+                named.accepts_supplied_reasoning,
+                unnamed.accepts_supplied_reasoning,
+            ),
+            drops_earlier_reasoning: latest(
+                named.drops_earlier_reasoning,
+                unnamed.drops_earlier_reasoning,
+            ),
+            reads_images: latest(named.reads_images, unnamed.reads_images),
+            supports_tools: latest(named.supports_tools, unnamed.supports_tools),
+            several_tool_calls: latest(named.several_tool_calls, unnamed.several_tool_calls),
+            api: None,
+            through: Vec::new(),
+        };
+        // Only name upstreams if they contributed to the current findings.
+        if current != *unnamed {
+            current.through = named.through;
+        }
+        current
+    }
+}
+
 /// What makes two provider entries reach the same listing: the same
 /// protocol, address, adapter and credential.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,10 +349,9 @@ impl ModelListings {
 
     /// What is known of `model_id` from checks while `provider_id` reaches
     /// `provider`, and which of OpenAI's APIs it is spoken to in for that:
-    /// what the endpoint itself answered, or where a relay named the
-    /// upstream providers that did, what they all answered, since which of
-    /// them serves the next request is the relay's to choose. An answer
-    /// asked over the API the model is not spoken to in is left out.
+    /// the latest finding for each question, requiring agreement among
+    /// named upstreams since the relay chooses which serves the next
+    /// request. Answers from another API are left out.
     pub fn found_of(
         &self,
         provider_id: &str,
@@ -326,11 +370,10 @@ impl ModelListings {
             Protocol::OpenAiResponses => Some(OpenAiApi::Responses),
             _ => None,
         };
-        let mut found = match model.and_then(|model| model.findings.get(&spoken.into())) {
-            None => CheckedCapabilities::default(),
-            Some(on_api) if on_api.upstreams.is_empty() => on_api.found.clone(),
-            Some(on_api) => CheckedCapabilities::agreed(&on_api.upstreams),
-        };
+        let mut found = model
+            .and_then(|model| model.findings.get(&spoken.into()))
+            .map(ApiFindings::current)
+            .unwrap_or_default();
         found.api = answered;
         (found, api)
     }
@@ -797,6 +840,149 @@ mod tests {
         let (found, _) = listings.found_of("local", &responses, "alpha");
         assert_eq!(found.through, ["one"]);
         assert_eq!(found.drops_earlier_reasoning.unwrap().answer, Some(false));
+    }
+
+    fn relay_routes() -> [ProviderEndpointConfig; 3] {
+        [
+            ProviderEndpointConfig {
+                api: Some(OpenAiApi::ChatCompletions),
+                ..provider("http://a/v1")
+            },
+            ProviderEndpointConfig {
+                api: Some(OpenAiApi::Responses),
+                ..provider("http://a/v1")
+            },
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenRouter,
+                ..provider("http://a/v1")
+            },
+        ]
+    }
+
+    fn answer(second: i64, value: bool) -> Option<Checked<bool>> {
+        Some(Checked {
+            checked_at: chrono::DateTime::from_timestamp(second, 0).unwrap(),
+            answer: Some(value),
+            failed: false,
+        })
+    }
+
+    #[test]
+    fn named_tools_leave_an_unnamed_image_answer_settled_on_every_use() {
+        for endpoint in relay_routes() {
+            let mut listings = ModelListings::default();
+            let tools = CheckedCapabilities {
+                asked_over: endpoint.api,
+                supports_tools: answer(1, true),
+                ..Default::default()
+            };
+            listings.record_check("local", &endpoint, "alpha", Some("one"), tools);
+            let images = CheckedCapabilities {
+                asked_over: endpoint.api,
+                reads_images: answer(2, true),
+                ..Default::default()
+            };
+            listings.record_check("local", &endpoint, "alpha", None, images);
+            let mut models = catalogue(
+                &[("mine", row("alpha"))],
+                serde_json::from_str(&listings.to_json()).unwrap(),
+            );
+            let providers = ProviderCatalogConfig {
+                default: "local".into(),
+                entries: HashMap::from([("local".into(), endpoint)]),
+            };
+            // A present, successful check closes the question at each use.
+            for _ in 0..2 {
+                models.serve(&providers);
+                let checked = &models.entries["mine"].checked;
+                assert_eq!(checked.reads_images, answer(2, true));
+                assert_eq!(checked.supports_tools, answer(1, true));
+                assert_eq!(checked.through, ["one"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_unnamed_image_answer_wins_in_either_direction() {
+        for endpoint in relay_routes() {
+            for earlier in [false, true] {
+                let mut listings = ModelListings::default();
+                for (name, reads_images) in [
+                    (Some("one"), answer(1, earlier)),
+                    (None, answer(2, !earlier)),
+                ] {
+                    let finding = CheckedCapabilities {
+                        asked_over: endpoint.api,
+                        reads_images,
+                        ..Default::default()
+                    };
+                    listings.record_check("local", &endpoint, "alpha", name, finding);
+                }
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(found.reads_images, answer(2, !earlier));
+                assert!(found.through.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn when_names_return_the_named_answers_must_still_agree() {
+        for endpoint in relay_routes() {
+            let mut listings = ModelListings::default();
+            for (second, name, value, expected) in [
+                (1, Some("one"), false, Some(false)),
+                (2, None, true, Some(true)),
+                (3, Some("one"), false, Some(false)),
+                (4, Some("two"), true, None),
+                (5, Some("one"), true, Some(true)),
+            ] {
+                let finding = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    reads_images: answer(second, value),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", name, finding);
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(
+                    found.reads_images.unwrap().answer,
+                    expected,
+                    "check {second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_request_keeps_the_answer_even_if_the_relay_changes_what_it_names() {
+        for endpoint in relay_routes() {
+            for (first, next) in [(None, Some("one")), (Some("one"), None)] {
+                let mut listings = ModelListings::default();
+                let earlier = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    accepts_supplied_reasoning: answer(1, true),
+                    drops_earlier_reasoning: answer(1, false),
+                    several_tool_calls: answer(1, false),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", first, earlier);
+                let later = CheckedCapabilities {
+                    asked_over: endpoint.api,
+                    accepts_supplied_reasoning: Some(Checked {
+                        checked_at: chrono::DateTime::from_timestamp(2, 0).unwrap(),
+                        failed: true,
+                        answer: None,
+                    }),
+                    drops_earlier_reasoning: answer(2, true),
+                    several_tool_calls: answer(2, true),
+                    ..Default::default()
+                };
+                listings.record_check("local", &endpoint, "alpha", next, later);
+                let (found, _) = listings.found_of("local", &endpoint, "alpha");
+                assert_eq!(found.accepts_supplied_reasoning, answer(1, true));
+                assert_eq!(found.drops_earlier_reasoning, answer(2, true));
+                assert_eq!(found.several_tool_calls, answer(2, true));
+            }
+        }
     }
 
     #[test]
