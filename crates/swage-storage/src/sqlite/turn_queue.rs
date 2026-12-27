@@ -630,6 +630,7 @@ impl TurnQueueStore for SqliteStorage {
                     delegated_output_tokens: None,
                     execution_isolation: None,
                     failure_message: None,
+                    provider_failure: None,
                     step_failure_notices: Vec::new(),
                     branch_source_turn_id: None,
                     attribution,

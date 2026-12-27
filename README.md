@@ -154,7 +154,7 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    every chat model it names, each on a row that opens with a switch: on,
    the model is offered wherever a model is chosen. Until you choose a
    default, Swage chooses one, at first the first offered model by key, and
-   Settings says so. Choose **Read listing** to read the listing again.
+   Settings says so. Choose **Refresh models** to read the listing again.
    Where the provider serves no listing, enter a model ID it serves beside
    **Add model**. Choose **Make default** on a model's row to make it the
    default, or **Keep as default** on the row Swage chose to keep that one,

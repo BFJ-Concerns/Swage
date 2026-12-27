@@ -28,7 +28,6 @@ use swage_storage::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::channel_gateway::{DeliveryAttribution, ScheduleRunAttribution};
 use crate::config_change::RouteCaller;
 use crate::state::AppState;
 use crate::tool::program_output::split_streams;
@@ -506,32 +505,6 @@ async fn record_ending(
     Ok(())
 }
 
-/// Send `text` where the schedule's output goes, as what `run_id` had to say
-/// with no turn behind it.
-pub(super) async fn deliver(
-    state: &AppState,
-    schedule: &Schedule,
-    run_id: Uuid,
-    text: &str,
-) -> Result<super::DeliveryReport, GatewayError> {
-    let targets = super::schedule_targets(schedule)?;
-    Ok(crate::channel_gateway::deliver_and_record(
-        state,
-        super::continued_session(&schedule.session_policy),
-        DeliveryAttribution {
-            schedule_run: Some(ScheduleRunAttribution {
-                run_id,
-                schedule_id: schedule.id,
-            }),
-            turn_id: None,
-        },
-        &targets,
-        text,
-        None,
-    )
-    .await)
-}
-
 fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
     let name = super::name_in_notice(schedule);
     let mut notice = format!(
@@ -556,4 +529,4 @@ fn failure_notice(schedule: &Schedule, record: &ScriptRun) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -2145,9 +2145,18 @@ impl Agent {
                 context
             }
             Some(Err(error)) => {
-                let failed = AgentEvent::Error {
-                    message: error.to_string(),
-                    provider_failure: false,
+                let failed = match error.key_failure(
+                    self.config
+                        .model_id
+                        .as_deref()
+                        .unwrap_or_else(|| self.provider.model_id()),
+                    self.provider.configured_provider_id(),
+                ) {
+                    Some(failure) => AgentEvent::ProviderFailure(failure),
+                    None => AgentEvent::Error {
+                        message: error.to_string(),
+                        provider_failure: false,
+                    },
                 };
                 self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
                     .await;
@@ -2811,6 +2820,9 @@ impl Agent {
         let mut tokens_dirty = false;
         let mut last_tokens_flush: Option<std::time::Instant> = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+        // The attempt settles before the error arrives. Keep the route it
+        // actually used, which can differ from the first one requested.
+        let mut serving_route = None;
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
         let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
@@ -2992,6 +3004,7 @@ impl Agent {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    serving_route = Some((record.provider_id.clone(), record.model_id.clone()));
                                     totals.begin_attempt();
                                     flush_reasoning(&mut pending_reasoning);
                                     record_witness(&mut latest_witness);
@@ -3041,12 +3054,28 @@ impl Agent {
                                 success,
                             });
                         }
-                        Some(
-                            StreamChunk::Error { message }
-                            | StreamChunk::ProviderClientUnavailable { message }
-                            | StreamChunk::ProviderRedirected { message }
-                            | StreamChunk::ProviderCallStopped { message, .. },
-                        ) => {
+                        Some(chunk @ (
+                            StreamChunk::Error { .. }
+                            | StreamChunk::ProviderFailure(_)
+                            | StreamChunk::ProviderClientUnavailable { .. }
+                            | StreamChunk::ProviderRedirected { .. }
+                            | StreamChunk::ProviderCallStopped { .. }
+                        )) => {
+                            use swage_core::ProviderError;
+                            let (error, message, show_cause) = match chunk {
+                                StreamChunk::ProviderFailure(error) => {
+                                    let show = !matches!(error, ProviderError::HttpError { .. });
+                                    let message = error.to_string();
+                                    (error, message, show)
+                                }
+                                StreamChunk::ProviderCallStopped { message, .. } =>
+                                    (ProviderError::StreamError(message.clone()), message, true),
+                                StreamChunk::Error { message }
+                                | StreamChunk::ProviderClientUnavailable { message }
+                                | StreamChunk::ProviderRedirected { message } =>
+                                    (ProviderError::StreamError(message.clone()), message, false),
+                                _ => unreachable!(),
+                            };
                             flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
                             if tokens_dirty {
@@ -3072,12 +3101,19 @@ impl Agent {
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
                             ).await;
-                            let failure = AgentError::ProviderFailed(
-                                swage_core::ProviderError::StreamError(message.clone()),
-                            );
-                            let failed = AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
+                            let failure = AgentError::ProviderFailed(error);
+                            let failed = if show_cause {
+                                let (provider_id, model) = serving_route.unwrap_or_else(|| (
+                                    self.provider.configured_provider_id().map(str::to_owned),
+                                    request.model.clone().unwrap_or_else(|| self.provider.model_id().to_owned()),
+                                ));
+                                AgentEvent::ProviderFailure(swage_protocol::client::conversation::ProviderFailure {
+                                    cause: message.clone(),
+                                    provider_id,
+                                    model,
+                                })
+                            } else {
+                                AgentEvent::Error { message: message.clone(), provider_failure: true }
                             };
                             self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -5408,12 +5444,19 @@ impl Agent {
         explanation: &str,
         failure: &AgentEvent,
     ) -> swage_storage::model::TurnEnding {
-        swage_storage::model::TurnEnding::Failed(
-            self.failure_explanation
-                .as_ref()
-                .and_then(|wording| wording.explain(failure))
-                .unwrap_or_else(|| explanation.to_owned()),
-        )
+        use swage_storage::model::TurnEnding;
+        let reason = self
+            .failure_explanation
+            .as_ref()
+            .and_then(|wording| wording.explain(failure))
+            .unwrap_or_else(|| explanation.to_owned());
+        match failure {
+            AgentEvent::ProviderFailure(failure) => TurnEnding::ProviderFailed {
+                reason,
+                failure: failure.clone(),
+            },
+            _ => TurnEnding::Failed(reason),
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -6,6 +6,9 @@
   declares.
 -->
 <script lang="ts">
+  import { previewPluginControls } from "../protocol/client";
+  import type { PluginControlPreview } from "../protocol/PluginControlPreview";
+  import type { ProvidedWebAction } from "../protocol/ProvidedWebAction";
   import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
   import { offeredModelKeys } from "./settings/offered-models";
@@ -37,6 +40,33 @@
   /** Set while the list could not be re-read after a change, so other plugins' outcomes may be out of date. */
   let refreshError = $state<string | null>(null);
   let sourcePath = $state("");
+  let preview = $state<PluginControlPreview | null>(null);
+  let previewError = $state<string | null>(null);
+  let retryPreview = $state(0);
+
+  // Ignore answers for a previous directory or enablement scope.
+  $effect(() => {
+    const path = sourcePath.trim();
+    const enable = installEnablement();
+    void retryPreview;
+    preview = null;
+    previewError = null;
+    if (!path) return;
+    let current = true;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await previewPluginControls({ source_path: path, enable });
+        if (current) preview = result;
+      } catch (err) {
+        if (current) previewError = err instanceof Error ? err.message : "Could not read the package.";
+      }
+    }, 200);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  });
+
   /** Where the install enables the package: the whole install unless the person picks otherwise. */
   let enableIn = $state<"install" | "topic" | "unchanged">("install");
   let installing = $state(false);
@@ -54,8 +84,10 @@
   $effect(() => {
     const generation = ++loadGeneration;
     loading = true;
+    plugins = [];
+    refreshError = null;
     error = null;
-    void listPlugins()
+    void listPlugins(topicId)
       .then((loaded) => {
         if (generation === loadGeneration) show(loaded);
       })
@@ -100,18 +132,24 @@
    * cannot be read, `updated` — the gateway's answer for the changed
    * plugin — still shows, and the panel says the rest may be out of date.
    */
-  async function reload(updated?: PluginSummary) {
+  async function reload(updated?: PluginSummary, updatedTopic: string | null = null) {
     readChoices?.();
     const generation = ++loadGeneration;
     try {
-      const loaded = await listPlugins();
+      const loaded = await listPlugins(topicId);
       if (generation !== loadGeneration) return;
       show(loaded);
       refreshError = null;
     } catch {
       if (generation !== loadGeneration) return;
       refreshError = "Could not refresh the plugin list after this change; other plugins may show stale status. Reopen Plugins to refresh.";
-      if (updated) replace(updated);
+      if (updated) {
+        // A response for a previous topic cannot describe the one now shown.
+        if (updatedTopic !== topicId) {
+          for (const action of updated.provides.web_actions ?? []) action.topic_choice = null;
+        }
+        replace(updated);
+      }
     } finally {
       if (generation === loadGeneration) loading = false;
     }
@@ -119,12 +157,13 @@
 
   async function install() {
     const path = sourcePath.trim();
-    if (!path || installing || changing) return;
+    if (!path || !preview || installing || changing) return;
     installing = true;
     error = null;
     try {
-      const installed = await installPlugin(path, installEnablement());
-      await reload(installed);
+      const enable = installEnablement();
+      const installed = await installPlugin(path, enable);
+      await reload(installed, enable.scope === "topic" ? enable.topic_id : null);
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
@@ -145,7 +184,7 @@
     changing = plugin.name;
     error = null;
     try {
-      await reload(await setPluginEnablement(plugin.name, scope, enabled));
+      await reload(await setPluginEnablement(plugin.name, scope, enabled), scope);
     } catch (err: unknown) {
       error = err instanceof Error ? err.message : "Could not update plugin enablement.";
       input.checked = !enabled;
@@ -159,12 +198,17 @@
     changing = plugin.name;
     bindingError = null;
     try {
-      replace(await setPluginSecretBinding(plugin.name, binding));
+      const updated = await setPluginSecretBinding(plugin.name, binding);
+      if (topicId && updated.provides.web_actions?.length) await reload(updated);
+      else replace(updated);
     } catch (err: unknown) {
       bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Could not update the secret grant." };
       if (err instanceof ApiError && err.status === 409) {
         try {
-          show(await listPlugins());
+          const generation = loadGeneration;
+          const loaded = await listPlugins(topicId);
+          if (generation !== loadGeneration) return;
+          show(loaded);
           refreshError = null;
         } catch {
           bindingError = { plugin: plugin.name, message: "The plugin revision changed and could not be reloaded. Reopen Plugins to try again." };
@@ -237,15 +281,16 @@
   function serviceLabel(plugin: PluginSummary, topic: string | null): string {
     const service = runtimeLabel(plugin);
     if (plugin.provides.provider_wrappers?.length) return service;
+    const subject = plugin.provides.web_actions?.length ? "Plugin" : "Turn functions";
     if (topic) {
-      return `Turn functions ${enabledInTopic(plugin, topic) ? "on" : "off"} in this topic · ${service}`;
+      return `${subject} ${enabledInTopic(plugin, topic) ? "on" : "off"} in this topic · ${service}`;
     }
     const state = plugin.enabled_for_install ? "on" : "off";
     const exceptions = plugin.enabled_for_install ? plugin.disabled_topics : plugin.enabled_topics;
     const overrides = exceptions.length
       ? `, ${plugin.enabled_for_install ? "off" : "on"} in ${exceptions.length} ${exceptions.length === 1 ? "topic" : "topics"}`
       : "";
-    return `Turn functions ${state} for the install${overrides} · ${service}`;
+    return `${subject} ${state} for the install${overrides} · ${service}`;
   }
 
   function runtimeLabel(plugin: PluginSummary): string {
@@ -261,6 +306,23 @@
     }
   }
 </script>
+
+{#snippet controls(name: string, actions: ProvidedWebAction[], showTopic: boolean)}
+  <div class="controls">
+    <p><strong>{name}</strong> can replace these browser controls when enabled and selected.</p>
+    <ul class="plain">
+      {#each actions as action (action.name)}
+        <li>
+          <strong>{action.label}</strong> — installation setting: {action.installation_choice ?? "unknown"}
+          {#if showTopic}
+            <div>This topic: {action.topic_choice ?? "could not read settings"}</div>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    <p class="catalogue-meta">{showTopic ? "Agents can have their own settings." : "Topic and agent settings can differ."} Conversations keep their previous choices.</p>
+  </div>
+{/snippet}
 
 <section class="plugins" aria-label="Installed plugins">
   {#if error}
@@ -300,6 +362,9 @@
             </div>
           </header>
 
+          {#if selected.provides.web_actions?.length}
+            {@render controls(selected.name, selected.provides.web_actions, !!topicId)}
+          {/if}
           {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
             <label class="check">
@@ -487,7 +552,7 @@
       </div>
     </div>
     <div class="setting">
-      <label class="setting-text" for="plugin-enable">Enable turn functions for</label>
+      <label class="setting-text" for="plugin-enable">Enable plugin for</label>
       <div class="setting-control">
         <select id="plugin-enable" class="input" bind:value={enableIn}>
           <option value="install">This installation</option>
@@ -496,7 +561,16 @@
         </select>
       </div>
     </div>
-    <button type="submit" class="btn primary reactive" disabled={installing || changing !== null || !sourcePath.trim()}>
+    <div role="status">
+      {#if previewError}
+        <p class="notice warning">{previewError} <button type="button" class="btn small" onclick={() => retryPreview++}>Retry</button></p>
+      {:else if preview?.web_actions.length}
+        {@render controls(preview.name, preview.web_actions, enableIn === "topic" && !!topicId)}
+      {:else if sourcePath.trim() && !preview}
+        Reading package…
+      {/if}
+    </div>
+    <button type="submit" class="btn primary reactive" disabled={installing || changing !== null || !preview}>
       {installing ? "Installing…" : "Install"}
     </button>
   </form>
@@ -507,6 +581,13 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--space-4);
+  }
+
+  .controls {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) 0;
+    overflow-wrap: anywhere;
   }
 
   .enablement {

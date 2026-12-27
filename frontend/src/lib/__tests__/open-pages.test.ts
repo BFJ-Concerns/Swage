@@ -82,16 +82,17 @@ describe.each([
   });
 
   it("take over one at a time, and the next when that one goes too", async () => {
-    const successors = ["a", "b"].map((id) => {
+    const successors = ["a", "b", "c"].map((id) => {
       const page = open(id);
       return { page, took: succession(page, "gone") };
     });
     await vi.advanceTimersByTimeAsync(30_000);
-    const first = successors.filter(({ took }) => took.done);
-    expect(first).toHaveLength(1);
-
-    first[0].page.close();
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(successors.every(({ took }) => took.done)).toBe(true);
+    while (successors.length) {
+      const first = successors.filter(({ took }) => took.done);
+      expect(first).toHaveLength(1);
+      first[0].page.close();
+      successors.splice(successors.indexOf(first[0]), 1);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
   });
 });

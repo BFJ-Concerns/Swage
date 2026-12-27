@@ -375,6 +375,10 @@ fn api_routes() -> Router<AppState> {
             get(handlers::plugins::list_plugins).post(handlers::plugins::install_plugin),
         )
         .route(
+            "/api/plugins/package/controls",
+            post(handlers::plugins::preview_plugin_controls),
+        )
+        .route(
             "/api/plugins/{name}",
             delete(handlers::plugins::remove_plugin),
         )

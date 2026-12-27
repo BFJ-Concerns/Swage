@@ -777,13 +777,17 @@ fn stream_usage(usage: &Usage) -> StreamChunk {
 }
 
 /// Any counts reported on an error frame precede the provider's reason.
-fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
+fn error_frame_chunks(
+    provider: &str,
+    error: &serde_json::Value,
+    usage: Option<&Usage>,
+) -> Vec<StreamChunk> {
     usage
         .map(stream_usage)
         .into_iter()
-        .chain([StreamChunk::Error {
-            message: stream_error_message(error),
-        }])
+        .chain([crate::http::stream_failure(provider, error, || {
+            stream_error_message(error)
+        })])
         .collect()
 }
 
@@ -1010,6 +1014,7 @@ impl OpenAiProvider {
             }
             Err(
                 error @ (ProviderError::CallStopped { .. }
+                | ProviderError::Auth { .. }
                 | ProviderError::Redirect { .. }
                 | ProviderError::ClientUnavailable { .. }),
             ) => Err(error),
@@ -1739,7 +1744,7 @@ impl OpenAiProvider {
     ) -> Vec<StreamChunk> {
         match Self::decode_event(event, false) {
             Ok(chunk) => match &chunk.error {
-                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                Some(error) => error_frame_chunks(ADAPTER, error, chunk.usage.as_ref()),
                 None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
             },
             Err(chunks) => chunks,
@@ -2215,11 +2220,9 @@ impl LlmProvider for OpenAiProvider {
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
         let model_key = api_key.clone();
-        let without_key = move |chunk: StreamChunk| match chunk {
-            StreamChunk::Error { message } => StreamChunk::Error {
-                message: crate::provider::without_key(&message, api_key.as_deref()),
-            },
-            chunk => chunk,
+        let without_key = move |mut chunk: StreamChunk| {
+            crate::provider::mask_failure(&mut chunk, api_key.as_deref());
+            chunk
         };
 
         let provider = self.clone();
@@ -2330,7 +2333,11 @@ impl LlmProvider for OpenAiProvider {
                                 if finish.is_none() {
                                     embedded_refusal = body.embedded_refusal(error);
                                 }
-                                error_frame_chunks(error, chunk.usage.as_ref())
+                                error_frame_chunks(
+                                    origin.provider_id(),
+                                    error,
+                                    chunk.usage.as_ref(),
+                                )
                             } else if finish.is_some() {
                                 OpenAiProvider::parse_late_event_chunks(
                                     chunk,
@@ -2362,7 +2369,9 @@ impl LlmProvider for OpenAiProvider {
                             finish = Some(chunk);
                             read_on.heard();
                         }
-                        StreamChunk::Error { .. } if finish.is_some() => {
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                            if finish.is_some() =>
+                        {
                             for held in reply_pieces(inline_thinking.finish()) {
                                 if let Some(held) = output.observe(held)
                                     && tx.send(held).is_err()
@@ -2383,6 +2392,7 @@ impl LlmProvider for OpenAiProvider {
                         // Text the splitter still holds is the reply's or
                         // its reasoning's, however the stream ends.
                         StreamChunk::Error { .. }
+                        | StreamChunk::ProviderFailure(_)
                         | StreamChunk::ProviderCallStopped { .. }
                         | StreamChunk::ProviderClientUnavailable { .. }
                         | StreamChunk::ProviderRedirected { .. } => {
@@ -3864,10 +3874,11 @@ mod tests {
         let original = provider.provider_request_snapshot(&request, stream);
         let error = if stream {
             let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
-            let Some(StreamChunk::Error { message }) = chunks.last() else {
-                panic!("{chunks:?}")
-            };
-            message.clone()
+            match chunks.last() {
+                Some(StreamChunk::Error { message }) => message.clone(),
+                Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
+                _ => panic!("{chunks:?}"),
+            }
         } else {
             caller
                 .complete(request.clone())

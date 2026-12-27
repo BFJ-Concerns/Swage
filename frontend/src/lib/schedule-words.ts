@@ -4,6 +4,7 @@ import { channelName } from "./channel-names";
 import type { Register } from "./components/StatusBadge.svelte";
 import { messagePreview } from "./message-preview";
 import type { DeliveryTarget } from "./protocol/DeliveryTarget";
+import type { GateDecision } from "./protocol/GateDecision";
 import type { RunDelivery } from "./protocol/RunDelivery";
 import type { Schedule } from "./protocol/Schedule";
 import type { ScheduleRun } from "./protocol/ScheduleRun";
@@ -91,19 +92,37 @@ export function destinationWords(target: DeliveryTarget, addresses: string[] = [
 export function deliveryWords(delivery: RunDelivery, addresses: string[] = []): string {
   const to = destinationWords(delivery.target, addresses);
   if (delivery.status === "sent") return `Sent to ${to}`;
-  if (delivery.status === "missing_receipt") return `${to} accepted the message, but the receipt is incomplete.`;
   if (delivery.status === "not_sent") return `Not sent to ${to}, which takes no messages`;
-  return `Could not be sent to ${to}${problemWords(delivery)}`;
+  if (delivery.status === "sending") return `Being sent to ${to}`;
+  if (delivery.status === "waiting") return `Not sent to ${to} yet`;
+  if (delivery.status === "uncertain") {
+    return `May have reached ${to}${problemWords(delivery)} Check there before sending it again.${partWords(delivery)}`;
+  }
+  return `Could not be sent to ${to}${problemWords(delivery)}${partWords(delivery)}`;
 }
 
-/** What a schedule last sent that did not arrive, and why; null when all of it did. */
+/** Whether a destination still lacks what a run was to send it, or may. */
+export function canSendAgain({ status }: RunDelivery): boolean {
+  return status === "failed" || status === "waiting" || status === "uncertain";
+}
+
+/** What a schedule last sent that did not arrive or may not have, and why; null when all of it did. */
 export function undeliveredWords(schedule: Schedule): string | null {
   const missed = schedule.undelivered?.deliveries ?? [];
   if (missed.length === 0) return null;
   const addresses = webAddresses(scheduleDestinations(schedule));
   return missed
-    .map((delivery) => `What it last sent did not reach ${destinationWords(delivery.target, addresses)}${problemWords(delivery)}`)
+    .map((delivery) => {
+      const to = destinationWords(delivery.target, addresses);
+      if (delivery.status === "waiting") return `What it last had to send has not been sent to ${to} yet.`;
+      const reached = delivery.status === "uncertain" ? "may not have reached" : "did not reach";
+      return `What it last sent ${reached} ${to}${problemWords(delivery)}`;
+    })
     .join(" ");
+}
+
+function partWords(delivery: RunDelivery): string {
+  return delivery.partly_received ? " The first part arrived. Send again sends the rest." : "";
 }
 
 function problemWords(delivery: RunDelivery): string {
@@ -136,6 +155,22 @@ const SCRIPT_RESULT_WORDS: Record<ScriptResult, string> = {
 /** When a script last ran and what came of it: "11 Dec 2026, 14:00, found nothing to do". */
 export function scriptRunWords(run: ScriptRun): string {
   return `${momentWords(run.started_at)}, ${run.result ? SCRIPT_RESULT_WORDS[run.result] : "still running"}`;
+}
+
+/**
+ * Said of a run whose script ended well and whose agent then started. A
+ * script wakes the agent by not saying there is nothing to do, whatever it
+ * wrote, so nothing here says that it found anything.
+ */
+export const SCRIPT_WOKE_AGENT = "The script ran first and did not say there was nothing to do, so the agent was woken.";
+
+/**
+ * What the check came to on a run it did not skip. A run also goes ahead
+ * where the check's reply could not be read, and the gateway's reasoning
+ * then says so, so this never says the check passed.
+ */
+export function checkWords(gate: GateDecision): string {
+  return `The check did not skip this run. ${gate.reasoning.trim()}`;
 }
 
 /** What a script wrote, errors and all; empty when it wrote nothing. */

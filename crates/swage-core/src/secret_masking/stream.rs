@@ -1,7 +1,7 @@
 //! Release text only here. A consumer chooses whether it needs complete
 //! documents and signals pauses and the end of input.
 
-use super::{MAX_LAYERS, Matcher, RecordMask, Scope, decoded_layers, recognise};
+use super::{MAX_LAYERS, Matcher, RecordMask, Scope, decoded_layers, open_document, recognise};
 
 /// A stream of fragments, such as a preview of tool arguments. Use
 /// [Self::records] for a stream that must preserve whole JSON documents.
@@ -179,11 +179,7 @@ impl Matcher<'_> {
         layer: Option<recognise::JsonLayer>,
         depth: usize,
     ) -> usize {
-        let mut held = if self.documents.is_empty() {
-            text.len()
-        } else {
-            recognise::unfinished_document(text)
-        };
+        let mut held = open_document::unfinished_registered_document(text, &self.documents);
         if let Some(json) = layer {
             for decoded in json.decodings(text) {
                 let start = self.prefix_start(&decoded.text, depth + 1);

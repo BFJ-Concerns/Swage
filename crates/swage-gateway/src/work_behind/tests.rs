@@ -355,7 +355,7 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
     crate::schedule::fire_now(state, schedule, agent_in(agent))
         .await
         .expect("fired")
-        .begun()
+        .begun(state)
         .await
         .expect("begun");
     on.delete_schedule(schedule).await;
@@ -396,7 +396,7 @@ async fn model_calls_follow_immediate_and_queued_continuations_without_sharing_t
         crate::schedule::fire_now(&on.state, schedule, agent_in(runner))
             .await
             .unwrap()
-            .begun()
+            .begun(&on.state)
             .await
             .unwrap();
         if queued {

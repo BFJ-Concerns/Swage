@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { bundleToolNames, keepsOwnRule, renamedRules, type BundleOrigins } from "../../bundle-renames";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import ToolBundles from "./ToolBundles.svelte";
@@ -18,8 +19,8 @@
   // savedSearch is the web search the gateway holds, apart from the draft.
   // choices is what the installation offers for the settings that name one
   // of its own things, and null until that has been read.
-  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
-  let { refusals = {}, settings = $bindable(), savedSearch = null, choices = null, choicesCurrent = true, onNavigate }: Props = $props();
+  interface Props { refusals?: Partial<Record<RefusedField, string>>; settings: SettingsResponse; savedTools?: SettingsResponse["tools"]; bundleNames?: BundleOrigins; savedSearch?: SettingsResponse["tools"]["search"]; choices?: SettingsChoicesResponse | null; choicesCurrent?: boolean; onNavigate?: (path: string) => void; }
+  let { refusals = {}, settings = $bindable(), savedTools, bundleNames = new Map(), savedSearch = null, choices = null, choicesCurrent = true, onNavigate }: Props = $props();
   const id = $props.id();
   function changed(): void { settings = { ...settings }; }
 
@@ -46,7 +47,7 @@
   const tools = $derived(choicesOf(choices, "tool"));
   // A plugin that cannot serve still owns its name in existing rules.
   // Keep these names out of the picker while protecting both ends of a rename.
-  const toolNames = $derived(new Set([...tools.map((tool) => tool.value), ...(choices?.unavailable_tool_names ?? [])]));
+  const toolNames = $derived(bundleToolNames(choices));
   // A shared name selects both the tool and the bundle in a single rule.
   const ruleChoices = $derived.by(() => {
     const byName = new Map(tools.map((tool) => [tool.value, tool]));
@@ -66,17 +67,51 @@
     ...ruleChoices,
   ]);
 
-  function renamedRules(rules: string[], from: string, to: string): string[] {
-    const keep = /[*?[]/.test(from) || toolNames.has(from);
-    return [...new Set(rules.flatMap((entry) => entry !== from ? [entry] : keep ? [from, to] : [to]))];
+  function savedName(name: string): string | undefined {
+    const origin = bundleNames.get(name);
+    if (origin !== undefined) return typeof origin === "string" ? origin : undefined;
+    return Object.hasOwn(savedTools?.bundles ?? {}, name) ? name : undefined;
   }
+
+  function changeBundles(bundles: SettingsResponse["tools"]["bundles"], renamed?: { from: string; to: string }): void {
+    const removed = Object.keys(settings.tools.bundles).find(name => !Object.hasOwn(bundles, name));
+    if (removed) {
+      const original = savedName(removed);
+      const origin = bundleNames.get(removed) ?? original;
+      bundleNames.delete(removed);
+      const undo = original && original !== removed && (!renamed || renamed.to === original);
+      const to = undo ? original : renamed?.to;
+      if (to) {
+        if (!undo) bundleNames.set(to, origin ?? Symbol());
+        // Removing a draft name undoes its rule moves too. An entry
+        // already present at the destination belongs there independently.
+        for (const list of ["allow", "deny"] as const) {
+          const independent = original !== removed && savedTools?.[list].includes(removed);
+          if (independent && original && !savedTools?.[list].includes(original)) continue;
+          const keep = independent || (!undo && keepsOwnRule(removed, toolNames));
+          const moved = renamedRules(settings.tools[list], removed, to, keep);
+          const saved = savedTools?.[list];
+          // Splitting one entry back into two can otherwise cause a
+          // save just to change the order of an unchanged list.
+          settings.tools[list] = undo && saved && saved.length === moved.length && saved.every(entry => moved.includes(entry))
+            ? [...saved] : moved;
+        }
+      }
+    } else {
+      for (const name of Object.keys(bundles)) {
+        if (!Object.hasOwn(settings.tools.bundles, name) && !savedName(name)) bundleNames.set(name, Symbol());
+      }
+    }
+    settings.tools.bundles = bundles;
+    changed();
+  }
+
   // The bundles an approval rule names. Security keeps that list and saves
   // it apart from this page, so a change of name here could not take the
   // rule with it, and the bundle's tools would stop waiting for a yes.
   const bundlesWaitingForYes = $derived(
     (settings.tools.require_approval ?? [])
-      .map((entry) => typeof entry === "string" ? entry : entry.tool)
-      .filter((name) => name in settings.tools.bundles),
+      .map((entry) => typeof entry === "string" ? entry : entry.tool),
   );
   // Only describe the simple wildcards unconditionally. The gateway checks
   // the full glob syntax on save. Older files can contain rejected patterns.
@@ -142,15 +177,8 @@
   <div class="setting">
     <div class="setting-text"><span id={`${id}-bundles-label`}>{settingsLabels["tools.bundles"]}</span><small>Named sets of tools. A bundle's name in the rules above stands for every tool in it.</small></div>
     <div class="setting-control">
-      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} {tools} {toolNames} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={[settings.tools.allow, settings.tools.deny]}
-        onchange={(bundles, renamed) => {
-          settings.tools.bundles = bundles;
-          if (renamed) {
-            settings.tools.allow = renamedRules(settings.tools.allow, renamed.from, renamed.to);
-            settings.tools.deny = renamedRules(settings.tools.deny, renamed.from, renamed.to);
-          }
-          changed();
-        }} />
+      <ToolBundles id={`${id}-bundles`} labelledBy={`${id}-bundles-label`} bundles={settings.tools.bundles} savedBundles={savedTools?.bundles ?? settings.tools.bundles} {savedName} {tools} {toolNames} known={choices !== null && choicesCurrent} waitingForYes={bundlesWaitingForYes} rules={{ allow: settings.tools.allow, deny: settings.tools.deny }}
+        onchange={changeBundles} />
     </div>
   </div>
   <RuntimeSettingsFields panel="automation" sections={["tools"]} bind:settings {refusals} />

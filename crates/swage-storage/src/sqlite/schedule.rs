@@ -862,6 +862,7 @@ impl ScheduleStore for SqliteStorage {
         let error_message = error_message.to_string();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            super::delivery::settle_interrupted_sends(&tx)?;
             // A run whose brief still waits in the turn queue is left to its
             // drain.
             let ended = end_open_runs(
@@ -926,6 +927,7 @@ pub(super) fn end_open_runs(
     let open = tx
         .prepare(&format!(
             "SELECT id, EXISTS (SELECT 1 FROM delivery_records WHERE run_id = schedule_runs.id)
+                 OR EXISTS (SELECT 1 FROM schedule_deliveries WHERE run_id = schedule_runs.id)
              FROM schedule_runs
              WHERE state IN ('pending', 'running') AND {which}"
         ))?
@@ -1277,7 +1279,9 @@ mod tests {
     /// one that sent nothing, and a run whose output has arrived is done.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schedules_deliveries_are_read_by_run_and_settle_it() {
+        use crate::model::NewScheduleDeliveries;
         use crate::store::DeliveryStore;
+        use swage_protocol::client::schedule::RunDeliveryStatus;
 
         let (storage, topic_id, _) = make_storage_with_session().await;
         let schedule = storage
@@ -1285,10 +1289,10 @@ mod tests {
             .await
             .unwrap();
         let mut runs = Vec::new();
-        for (state, target, status) in [
-            (ScheduleRunState::Completed, "local_storage", "sent"),
-            (ScheduleRunState::Failed, "local_storage", "failed"),
-            (ScheduleRunState::Skipped, "no_delivery", "not_delivered"),
+        for (state, sends) in [
+            (ScheduleRunState::Completed, true),
+            (ScheduleRunState::Failed, true),
+            (ScheduleRunState::Skipped, false),
         ] {
             let run = storage
                 .create_schedule_run(NewScheduleRun::pending(
@@ -1298,6 +1302,23 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            if sends {
+                let new = NewScheduleDeliveries {
+                    run_id: run.id,
+                    session_id: None,
+                    turn_id: None,
+                    targets: vec![serde_json::json!({ "kind": "local_storage" })],
+                    content: "said".into(),
+                    is_output: true,
+                };
+                let begun = storage
+                    .begin_schedule_deliveries(new.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(begun[0].status, RunDeliveryStatus::Waiting);
+                // Beginning the same message anew keeps what is known.
+                assert_eq!(storage.begin_schedule_deliveries(new).await.unwrap(), begun);
+            }
             storage
                 .update_schedule_run(
                     run.id,
@@ -1309,18 +1330,6 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            storage
-                .create_delivery_record(NewDeliveryRecord {
-                    session_id: None,
-                    run_id: Some(run.id),
-                    turn_id: None,
-                    target: serde_json::json!({ "kind": target }),
-                    content: "said".into(),
-                    status: status.into(),
-                    error: None,
-                })
-                .await
-                .unwrap();
             runs.push(run.id);
         }
 
@@ -1329,33 +1338,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(latest.len(), 1);
-        assert_eq!(latest[0].run_id, Some(runs[1]));
-        let of_run = storage.list_delivery_records_by_run(runs[0]).await.unwrap();
-        assert_eq!(of_run.len(), 1);
-        assert_eq!(of_run[0].status, "sent");
-        let all = storage
-            .list_delivery_records_by_schedule(schedule.id)
-            .await
-            .unwrap();
-        assert_eq!(
-            all.iter().map(|record| record.run_id).collect::<Vec<_>>(),
-            runs.iter().copied().map(Some).collect::<Vec<_>>()
-        );
+        assert_eq!(latest[0].run_id, runs[1]);
+        let all = storage.list_schedule_deliveries(schedule.id).await.unwrap();
+        assert_eq!(all.len(), 2);
 
-        for id in &runs {
+        for mut delivery in all {
+            delivery.status = RunDeliveryStatus::Sent;
             storage
-                .record_delivery_attempt(
-                    NewDeliveryRecord {
-                        session_id: None,
-                        run_id: Some(*id),
-                        turn_id: None,
-                        target: serde_json::json!({ "kind": "local_storage" }),
-                        content: "said".into(),
-                        status: "sent".into(),
-                        error: None,
-                    },
-                    Some(|records| {
-                        assert_eq!(records.last().unwrap().status, "sent");
+                .settle_schedule_delivery(
+                    &delivery,
+                    Some(|deliveries| {
+                        assert_eq!(deliveries[0].status, RunDeliveryStatus::Sent);
                         None
                     }),
                 )
@@ -1365,8 +1358,8 @@ mod tests {
         let delivered = storage.get_schedule_run(runs[1]).await.unwrap().unwrap();
         assert_eq!(delivered.state, ScheduleRunState::Completed);
         assert_eq!(delivered.error_message, None);
-        let skipped = storage.get_schedule_run(runs[2]).await.unwrap().unwrap();
-        assert_eq!(skipped.state, ScheduleRunState::Skipped);
+        assert_eq!(delivered.output_text.as_deref(), Some("said"));
+        assert_eq!(storage.list_delivery_records().await.unwrap().len(), 2);
     }
 
     async fn make_storage_with_session() -> (SqliteStorage, Uuid, Uuid) {

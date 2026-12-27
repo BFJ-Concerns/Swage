@@ -159,6 +159,11 @@ impl ListingCall {
                     "model discovery at {} was withdrawn before it was sent",
                     self.endpoint
                 )),
+                failure @ SendError::AfterRedirect(_) => listing_failure(format!(
+                    "model discovery at {} failed: {}",
+                    self.endpoint,
+                    swage_core::ProviderError::from(failure)
+                )),
                 SendError::Transport(error) => self.failed(error),
                 SendError::Connection(error) => listing_failure(format!(
                     "model discovery at {} failed: {}",
@@ -240,7 +245,7 @@ impl ListingCall {
     /// A reply with a failure status. Its body is read so that what stands
     /// around the call reads it whole, and may stop the call there, and
     /// where the status alone does not say whether the key is what the
-    /// endpoint refused ([`says_the_key_is_not_valid`]). None of it is
+    /// endpoint refused ([`swage_provider::http::key_refused`]). None of it is
     /// repeated in the error.
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
@@ -254,11 +259,7 @@ impl ListingCall {
         } else {
             String::new()
         };
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) || (status == reqwest::StatusCode::BAD_REQUEST && says_the_key_is_not_valid(&said))
-        {
+        if swage_provider::http::key_refused(status.as_u16(), &said, true) {
             return key_refused(&self.endpoint, format_args!("HTTP {status}"));
         }
         listing_failure(format!(
@@ -283,29 +284,6 @@ impl ListingCall {
     fn stopped(&self, reason: &str) -> String {
         format!("model discovery at {} was stopped: {reason}", self.endpoint)
     }
-}
-
-/// Whether a reply that refused a request as malformed says the key is what
-/// is wrong with it. Most endpoints answer a key they do not know with HTTP
-/// 401; Google's answer HTTP 400, as an error in Google's form whose reason
-/// is `API_KEY_INVALID`, or, at the address where it speaks OpenAI's
-/// protocol, as an invalid argument whose message speaks of the API key.
-fn says_the_key_is_not_valid(reply: &str) -> bool {
-    let Ok(reply) = serde_json::from_str::<serde_json::Value>(reply) else {
-        return false;
-    };
-    // That address wraps its error in a list of one.
-    let error = &reply.get(0).unwrap_or(&reply)["error"];
-    let reason_says_so = error["details"].as_array().is_some_and(|details| {
-        details
-            .iter()
-            .any(|detail| detail["reason"] == "API_KEY_INVALID")
-    });
-    let message_says_so = error["status"] == "INVALID_ARGUMENT"
-        && error["message"]
-            .as_str()
-            .is_some_and(|message| message.to_ascii_lowercase().contains("api key"));
-    reason_says_so || message_says_so
 }
 
 /// A listing's reply cut off at the listing's deadline, saying so.
@@ -442,6 +420,31 @@ mod tests {
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_listing_says_the_request_arrived_before_the_next_connection_failed() {
+        let (origin, next) = crate::test_support::spawn_redirect_to_closed_port().await;
+        let url = reqwest::Url::parse(&format!("{origin}/v1/models")).unwrap();
+        let call = ListingCall::new("office: backup", &url, url.as_str(), None);
+        let client = call
+            .client(&url, reqwest::redirect::Policy::default)
+            .unwrap();
+        let error = call.send(client.get(url)).await.unwrap_err();
+        let words = error.to_string();
+        for expected in [
+            origin.as_str(),
+            "received the request",
+            "redirected",
+            next.as_str(),
+            "nothing is listening",
+        ] {
+            assert!(words.contains(expected), "{words}");
+        }
+        assert!(
+            !words.contains("private") && !words.contains("hidden"),
+            "{words}"
+        );
     }
 
     #[tokio::test]

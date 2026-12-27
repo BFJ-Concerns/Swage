@@ -450,6 +450,7 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
             // stop, a reply cut off — is named, so an empty reply says why.
             chunk @ (StreamChunk::Done { .. }
             | StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderAnomaly { .. }
             | StreamChunk::ProviderClientUnavailable { .. }

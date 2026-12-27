@@ -422,6 +422,23 @@ describe("SchedulesPage", () => {
     expect(item.querySelector(".run-outcome script")).toBeNull();
   });
 
+  it("opens a session an agent's reply links to, as the conversation does", async () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: `Handed to [the reviewer](swage://session/${child}).` }],
+    });
+    const onNavigate = vi.fn();
+    render({ onNavigate });
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const link = item.querySelector<HTMLAnchorElement>(".run-outcome.reply a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
+  });
+
   it("shows empty successful runs as a visible non-outcome", async () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [EMPTY_RUN] });
     render();
@@ -1000,6 +1017,30 @@ describe("SchedulesPage", () => {
     });
   });
 
+  it("sends to a second web address once one is added", async () => {
+    const first = { kind: "webhook", url: "https://hooks.example/one" } as const;
+    const routing = { deliver_to_origin: false, explicit_targets: [first], store_local_output: false };
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({ schedules: [{ ...SCHEDULE, routing }] });
+    render();
+    await flushUi();
+    buttonIn(scheduleItem(SCHEDULE.message), "Edit")!.click();
+    await flushUi();
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.activeElement).toBe(fieldLabelled("Web address 2"));
+    // The empty field is the one to fill, however often it is asked for.
+    buttonContaining("Add web address").click();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("Web address 3");
+    setFieldValue(fieldLabelled("Web address 2"), "https://hooks.example/two");
+    buttonContaining("Save changes").click();
+    await flushUi();
+    expect(operatorApi.updateSchedule).toHaveBeenCalledExactlyOnceWith(SCHEDULE.id, {
+      expected_routing: routing,
+      routing: { ...routing, explicit_targets: [first, { kind: "webhook", url: "https://hooks.example/two" }] },
+    });
+  });
+
   it.each(["add", "remove", "replace"])("keeps concurrent destination changes on save (%s)", async (change) => {
     const old = { kind: "webhook", url: "https://hooks.example/old" } as const;
     const other = { kind: "webhook", url: "https://hooks.example/other" } as const;
@@ -1167,7 +1208,7 @@ describe("SchedulesPage", () => {
     }] });
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [
       { ...RUN, id: "gap", state: "failed", deliveries: [
-        { target: removed, status: "missing_receipt", at: RUN.created_at }, failed,
+        { target: removed, status: "uncertain", problem: "it did not answer in time", at: RUN.created_at }, failed,
       ] },
       { ...RUN, state: "failed", error_message: "Web address 2 refused the message.", deliveries: [
         { target: removed, status: "sent", at: RUN.created_at }, failed,
@@ -1184,7 +1225,7 @@ describe("SchedulesPage", () => {
     expect(run.textContent).toContain("Web address 2 refused the message.");
     expect(run.textContent).toContain("Sent to hooks.example (web address 1)");
     expect(run.textContent).not.toContain("Send again will still send here");
-    expect(gap.textContent).toContain("hooks.example (web address 1) accepted the message");
+    expect(gap.textContent).toContain("May have reached hooks.example (web address 1): it did not answer in time.");
     for (const row of [run, gap]) {
       expect(row.textContent).toContain("Removed from this schedule.");
       expect(row.textContent).toContain("Could not be sent to hooks.example (web address 2)");
@@ -1293,8 +1334,8 @@ describe("SchedulesPage", () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
       runs: [
         {
-          ...RUN, id: "run-script", session_id: null, output_text: "**2** files",
-          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "**2** files", errors: "" },
+          ...RUN, id: "run-script", session_id: null, output_text: "# Report\n**2** files",
+          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "# Report\n**2** files\n", errors: "" },
         },
         { ...RUN, id: "run-agent", output_text: "**Three** items <img src=x onerror=alert(1)>" },
       ],
@@ -1307,7 +1348,9 @@ describe("SchedulesPage", () => {
     const [agentRun, scriptRun] = item.querySelectorAll("ol li.run");
     expect(agentRun.querySelector("strong")?.textContent).toBe("Three");
     expect(agentRun.querySelector("[onerror]")).toBeNull();
-    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("**2** files");
+    // A line that opens with "# " is the script's own, never a heading.
+    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("# Report\n**2** files");
+    expect(scriptRun.querySelector("h1, h2, strong")).toBeNull();
   });
 
   it("does not say a run woke the agent where the check turned it down", async () => {
@@ -1330,8 +1373,34 @@ describe("SchedulesPage", () => {
     buttonIn(item, "Show runs")!.click();
     await flushUi();
     const [wokeRun, skippedRun] = item.querySelectorAll("ol li.run");
-    expect(wokeRun.textContent).toContain("found work to do");
-    expect(skippedRun.textContent).not.toContain("found work to do");
+    // The script wrote nothing, so the page says only what it did not say.
+    expect(wokeRun.textContent).toContain("The script ran first and did not say there was nothing to do, so the agent was woken.");
+    expect(wokeRun.textContent).not.toContain("found work");
+    expect(skippedRun.textContent).not.toContain("the agent was woken");
+  });
+
+  it("says of a check that let a run go ahead only that it did not skip it", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        // As the gateway records a reply it could not read (`parse_gate_reply`).
+        {
+          ...RUN, id: "run-unread",
+          gate: { model: "cheap", verdict: "run", reasoning: "The check's reply could not be read, so the run went ahead: I cannot decide." },
+        },
+        { ...RUN, id: "run-decided", gate: { model: "cheap", verdict: "run", reasoning: "Two new files are in the inbox." } },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [decided, unread] = item.querySelectorAll("ol li.run");
+    expect(unread.textContent).toContain(
+      "The check did not skip this run. The check's reply could not be read, so the run went ahead: I cannot decide.",
+    );
+    expect(decided.textContent).toContain("The check did not skip this run. Two new files are in the inbox.");
+    expect(item.textContent).not.toContain("passed");
   });
 
   it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {

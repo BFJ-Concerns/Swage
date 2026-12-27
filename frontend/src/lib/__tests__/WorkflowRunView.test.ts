@@ -175,17 +175,38 @@ describe("WorkflowRunView", () => {
 
   it("run accounts render cancellation provenance", () => {
     const account = emptyAccount({ ending: "cancelled" });
-    account.cancellation = { source: "API request", actor: "operator", session_id: "session-1", requested_at: "2026-10-15T10:00:00Z" };
+    account.cancellation = { source: "agent request", actor: "reviewer", session_id: "session-1", requested_at: "2026-10-15T10:00:00Z" };
     account.workers.cut_short.push({ journal_entry_id: "cut-short", seq: 1, label: "worker", agent_definition_id: null, placement: null, worktree: null,
       redispatch_causes: [],
       termination: { termination: "cut_short", cause: "run_cancelled", detail: "WorkflowCancelledError: run cancelled" } });
     component = render(run(account));
     expect(getComputedStyle(document.querySelector(".detail")!).textTransform).toBe("none");
     const text = document.querySelector(".ending")?.textContent;
-    expect(text).toContain("Cancelled by operator");
+    expect(text).toContain("Cancelled by agent reviewer");
     expect(text).toContain(new Date("2026-10-15T10:00:00Z").toLocaleString());
     expect(document.querySelector(".ending time")?.getAttribute("datetime")).toBe("2026-10-15T10:00:00Z");
     expect(document.querySelector('.ending a[href="/conversations/session-1"]')?.textContent).toBe("its session");
+  });
+
+  // Each cancellation as the gateway records it: `cancel_run`, a topic's
+  // deletion (`stop_workflow_runs`) and a child stopped with its parent.
+  it.each([
+    [{ source: "API request", actor: null, session_id: null },
+      "Cancelled by a person, from the web UI or another client signed in as them at "],
+    [{ source: "topic deletion", actor: null, session_id: null }, "Cancelled when a person asked to delete its topic at "],
+    [{ source: "topic deletion", actor: "tidier", session_id: "session-1" },
+      "Cancelled when agent tidier asked to delete its topic at "],
+    [{ source: "parent run cancelled", actor: null, session_id: null },
+      "Cancelled because its parent run had ended or been stopped at "],
+  ])("says what asked for a cancellation and no more than its record holds: %j", (cancellation, words) => {
+    const account = emptyAccount({ ending: "cancelled" });
+    account.cancellation = { ...cancellation, requested_at: "2026-10-15T10:00:00Z" };
+    component = render(run(account));
+    const text = document.querySelector(".ending p:not(.ending-line)")?.textContent?.replace(/\s+/g, " ").trim();
+    expect(text?.startsWith(words)).toBe(true);
+    // The page is read while the topic stands and the parent may have finished.
+    expect(text).not.toContain("was deleted");
+    expect(text).not.toContain("was cancelled");
   });
 
   afterEach(() => {
@@ -732,6 +753,19 @@ describe("a run's decisions", () => {
     expect(findings[1].querySelector(".answered")?.textContent).toBe("Fix");
   });
 
+  it("shows no choice the run never received once it ends with the question open", () => {
+    const parked = triage("1 of 5");
+    const updates = show(parked);
+    selectAction(1, "accept-with-note");
+    findingNote(1, "Never sent");
+    flushSync(() => { updates.set({ ...parked, run: { ...parked.run, state: "cancelled" } }); });
+    const closed = document.querySelector(".decision")!;
+    expect(closed.textContent).toContain("The run ended before this was answered.");
+    expect(closed.querySelector("select")).toBeNull();
+    expect(closed.textContent).not.toContain("Never sent");
+    expect(closed.querySelector(".finding .answered")).toBeNull();
+  });
+
   it("answers a question a script posted as an event by echoing its nonce", async () => {
     const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetch);
@@ -802,6 +836,23 @@ describe("what a run's workers found", () => {
     expect(output.querySelectorAll("li")).toHaveLength(2);
     expect(output.querySelector("strong")?.textContent).toBe("first");
     expect(output.textContent).not.toContain("**");
+  });
+
+  it("opens a session a worker's answer links to, as the conversation does", () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    const account = emptyAccount({ ending: "returned" });
+    account.workers.done = [{ journal_entry_id: "entry-1", seq: 0, label: "reviewer", redispatch_causes: [] }];
+    const returned = detail(run(account));
+    returned.journal = [{
+      id: "entry-1", result: { kind: "agent_call", output: `The rest is with [the fixer](swage://session/${child}).` },
+    } as unknown as WorkflowRunDetailResponse["journal"][number]];
+    const onNavigate = vi.fn();
+    page = mount(WorkflowRunView, { target: document.body, props: { detail: returned, loadState: "loaded", errorMessage: "", onNavigate } });
+    flushSync();
+    const link = document.querySelector<HTMLAnchorElement>(".workers .output a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
   });
 
   it("keeps a structured answer as the data it is", () => {

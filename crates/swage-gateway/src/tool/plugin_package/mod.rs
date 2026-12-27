@@ -34,7 +34,7 @@ use swage_tool::{
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
-use crate::plugin::{PluginServiceError, installation};
+use crate::plugin::{PluginServiceError, installation, web_action::ControlSettings};
 use crate::state::AppState;
 use crate::tool::workspace::{location_approval_error, resolve_context_path};
 use crate::tool_executor::GatewayToolContext;
@@ -145,17 +145,17 @@ impl super::Tool for PluginPackageTool {
             Request::Install { source_path, scope } => {
                 let target = resolve(state, context, scope, true).await.ok()?;
                 Some(match readable_source(context, &source_path).await {
-                    Ok(source) => install_note(state, &source, &target).await,
+                    Ok(source) => install_note(state, &source, &target, context.session_id()).await,
                     Err(reason) => format!("The install will be refused: {reason}"),
                 })
             }
             Request::Enable { plugin, scope } => {
                 let target = resolve(state, context, scope, false).await.ok()?;
-                Some(enablement_note(state, &plugin, &target, true).await)
+                Some(enablement_note(state, &plugin, &target, context.session_id(), true).await)
             }
             Request::Disable { plugin, scope } => {
                 let target = resolve(state, context, scope, false).await.ok()?;
-                Some(enablement_note(state, &plugin, &target, false).await)
+                Some(enablement_note(state, &plugin, &target, context.session_id(), false).await)
             }
             Request::Remove { plugin } => Some(format!(
                 "Remove plugin {plugin}: its tools, steps and hooks stop serving everywhere, and \
@@ -271,7 +271,7 @@ async fn bind(
         .set_secret_binding(plugin, request, caller)
         .await
         .map_err(service_error)?;
-    Ok(installation::with_placements(state, summary).await)
+    Ok(installation::with_placements(state, summary, None).await)
 }
 
 /// Enable or disable `plugin` where `scope` resolves to.
@@ -511,12 +511,67 @@ async fn through_remembered_read(
         .map(|resolved| resolved.path)
 }
 
+async fn describe_controls(
+    state: &AppState,
+    target: &PluginInstallEnablement,
+    session_id: &str,
+    lines: &mut Vec<String>,
+    actions: &mut [swage_protocol::client::plugin::ProvidedWebAction],
+) {
+    if actions.is_empty() {
+        return;
+    }
+    let topic_id = topic_of(target);
+    let settings = ControlSettings::read(state, topic_id, None).await;
+    settings.describe(actions);
+    let mut agent_settings = None;
+    if let Some(id) = topic_id
+        && let Ok(session_id) = session_id.parse()
+        && let Ok(Some(session)) = state.storage.get_session(session_id).await
+        && session.topic_id == id
+    {
+        let effective = ControlSettings::read(state, topic_id, Some(&session.agent_id)).await;
+        agent_settings = Some((session.agent_id, effective));
+    }
+    lines.push("Browser controls this plugin can replace when enabled and selected:".into());
+    for action in actions {
+        let (scope, setting) = if topic_id.is_some() {
+            ("topic", &action.topic_choice)
+        } else {
+            ("installation", &action.installation_choice)
+        };
+        lines.push(format!(
+            "• {} — {scope} setting: {}",
+            action.label,
+            setting.as_deref().unwrap_or("could not read settings")
+        ));
+        if let Some((agent, effective)) = &agent_settings {
+            let agent_choice = effective.topic_choice(&action.name);
+            if agent_choice != *setting {
+                lines.push(format!(
+                    "  For agent {agent}: {}",
+                    agent_choice.as_deref().unwrap_or("could not read settings")
+                ));
+            }
+        }
+    }
+    lines.push(
+        if topic_id.is_some() {
+            "Agents can have their own settings. Conversations keep their previous choices."
+        } else {
+            "Topic and agent settings can differ. Conversations keep their previous choices."
+        }
+        .into(),
+    );
+}
+
 /// What installing the package at `path` would bring in, read from the
 /// package as it is now.
 async fn install_note(
     state: &AppState,
     path: &std::path::Path,
     target: &PluginInstallEnablement,
+    session_id: &str,
 ) -> String {
     let package = match swage_plugin::read_package(path) {
         Ok(package) => package,
@@ -589,6 +644,14 @@ async fn install_note(
                 .collect()
         )
     ));
+    describe_controls(
+        state,
+        target,
+        session_id,
+        &mut lines,
+        &mut crate::plugin::web_action::offers(manifest),
+    )
+    .await;
     if !manifest.secrets.is_empty() {
         lines.push(format!(
             "Secrets it asks for: {}",
@@ -630,10 +693,11 @@ async fn enablement_note(
     state: &AppState,
     name: &str,
     target: &PluginInstallEnablement,
+    session_id: &str,
     enabled: bool,
 ) -> String {
     let scope = scope_line(state, target).await;
-    let plugin = match installed_plugin(state, name).await {
+    let mut plugin = match installed_plugin(state, name).await {
         Ok(Some(plugin)) => plugin,
         Ok(None) => {
             return format!("No plugin named {name} is installed; the call will be refused.");
@@ -705,6 +769,14 @@ async fn enablement_note(
             )
         ),
     ];
+    describe_controls(
+        state,
+        target,
+        session_id,
+        &mut lines,
+        &mut plugin.provides.web_actions,
+    )
+    .await;
     if !plugin.secrets.is_empty() {
         lines.push(format!(
             "Secrets it asks for: {}",

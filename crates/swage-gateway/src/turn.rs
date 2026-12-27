@@ -56,7 +56,7 @@ mod context_selection;
 mod delegated_model;
 mod delegation;
 mod detached_delivery;
-pub(crate) use detached_delivery::deliver_workflow_arrivals;
+pub(crate) use detached_delivery::{deliver_workflow_arrivals, retry_workflow_notices};
 mod dispatcher;
 mod dispatcher_settlement;
 mod entry_points;
@@ -81,7 +81,6 @@ pub(crate) use unattended_command::{
     CommandEnding, CommandPlace, UnattendedCommand, run_unattended_command,
 };
 mod workspace;
-pub(crate) use workspace::expand_require_approval_entries;
 
 pub(crate) use configuration::*;
 pub(crate) use context::*;
@@ -158,10 +157,10 @@ pub(crate) enum TurnAuthority {
     /// The caller claimed the session and started this turn.
     Owned(ownership::OwnedTurn),
     /// The session's queue claimed the session and started this turn on the
-    /// messages it held, named by the ids they were queued under.
+    /// messages it held.
     Drained {
         owner: ownership::OwnedTurn,
-        queued_ids: Vec<Uuid>,
+        batch: Box<swage_storage::DrainedTurnQueue>,
     },
 }
 
@@ -213,15 +212,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
     // for all of them rather than at each exit.
     let mut prepared_turn_id = authority.turn_id();
     let mut held = None;
-    let mut drained_ids = None;
+    let mut drained = None;
     let authority = match authority {
         TurnAuthority::Owned(owner) => {
             held = Some(owner);
             None
         }
-        TurnAuthority::Drained { owner, queued_ids } => {
+        TurnAuthority::Drained { owner, batch } => {
             held = Some(owner);
-            drained_ids = Some(queued_ids);
+            drained = Some(batch);
             None
         }
         // Held before admission, so that a turn refused there hands its
@@ -254,7 +253,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
         effort_override,
         authority,
         &mut held,
-        drained_ids,
+        drained,
         attendance,
         composition,
         agent_call_scope,
@@ -737,7 +736,7 @@ async fn coordinate_turn(
     effort_override: Option<swage_core::Effort>,
     authority: Option<TurnAuthority>,
     held: &mut Option<ownership::OwnedTurn>,
-    drained_ids: Option<Vec<Uuid>>,
+    drained: Option<Box<swage_storage::DrainedTurnQueue>>,
     mut attendance: TurnAttendance,
     composition: DispatchContextComposition,
     agent_call_scope: Option<Uuid>,
@@ -786,6 +785,11 @@ async fn coordinate_turn(
     // follows is new.
     let mut reader = reader;
     let mut opened = None;
+    // Raised once the turn is open, so that the views hear how it ended.
+    let announced = match &drained {
+        Some(batch) => crate::turn_queue::announce_taken(state, session_id, batch).await,
+        None => Ok(()),
+    };
     if let Some(turn_id) = held.as_ref().map(ownership::OwnedTurn::id) {
         let thread_id = match target_thread_id {
             Some(thread_id) => thread_id,
@@ -800,12 +804,12 @@ async fn coordinate_turn(
                     .thread_id
             }
         };
-        let opening = match drained_ids {
-            Some(queued_ids) => ServerEvent::QueueDrained {
+        let opening = match &drained {
+            Some(batch) => ServerEvent::QueueDrained {
                 session_id,
                 turn_id,
                 thread_id,
-                queued_ids,
+                queued_ids: batch.inputs.iter().map(|input| input.id).collect(),
                 began_ms_ago: None,
             },
             None => ServerEvent::TurnStarted {
@@ -834,6 +838,11 @@ async fn coordinate_turn(
     // Early exits settle outside this function. Carry the cause of a stop
     // there too, without having the switch look up a possibly different turn.
     *admission_slot = Some(Arc::clone(&admission));
+
+    announced?;
+    if let Some(batch) = &drained {
+        heap_future::build(|| crate::turn_queue::keep_origins(state, session_id, batch)).await?;
+    }
 
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
@@ -1114,14 +1123,16 @@ async fn coordinate_turn(
 
     // What the model has to be asked before it is first used is asked while
     // the turn holds the session, so a Stop reaches the wait.
-    if !matches!(model_from, ModelFrom::Pass(_)) {
+    let discovery_failure = if matches!(model_from, ModelFrom::Pass(_)) {
+        None
+    } else {
         tokio::select! {
-            () = provider_withdrawal.cancelled() => {}
-            () = heap_future::build(|| {
+            () = provider_withdrawal.cancelled() => None,
+            result = heap_future::build(|| {
                 crate::settings::model_check::prepare_selected_model(state, &mut config, Some(std::iter::once(session_id).chain(behind.requested().iter().copied()).collect()))
-            }) => {}
+            }) => result.err(),
         }
-    }
+    };
 
     // A session settles its preset at its first turn, which this one is
     // where the copy read above has none.
@@ -1327,8 +1338,14 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider =
-        heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await;
+    // A failed greeting still leaves the input to be admitted and recorded.
+    // Hooks sharing this provider must not send the key again in the meantime.
+    let hook_provider = match &discovery_failure {
+        Some(error) => crate::startup::unavailable_model(&config, error.clone()),
+        None => {
+            heap_future::build(|| crate::startup::selected_model_provider(state, &config)).await
+        }
+    };
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),
@@ -1718,6 +1735,25 @@ async fn coordinate_turn(
     ))
     .await;
 
+    if let Some(error) = discovery_failure {
+        let error = AgentError::ProviderFailed(error);
+        return heap_future::build(|| {
+            end_before_runtime(
+                state,
+                session_id,
+                prepared_turn_id,
+                &config,
+                &error,
+                &ws_tx,
+                !reuse_persisted_input,
+                prepared_turn_slot,
+                held,
+                pending_turn_end,
+            )
+        })
+        .await;
+    }
+
     // A placed worker works in the directory it was given, whatever becomes
     // of the topic's folders.
     if tool_root.source != ToolRootSource::WorkerPlacement {
@@ -2045,13 +2081,15 @@ async fn coordinate_turn(
     let output = match opening.assemble(&mut context_program).await {
         Ok(output) => output,
         Err(reason) => {
+            let error = AgentError::RequiredStepFailed(reason);
             shutdown_sandbox_guard(&sandbox_guard, "context preparation failed").await;
             return heap_future::build(|| {
                 end_before_runtime(
                     state,
                     session_id,
                     prepared_turn_id,
-                    &reason,
+                    &config,
+                    &error,
                     &ws_tx,
                     !reuse_persisted_input,
                     prepared_turn_slot,
@@ -2100,6 +2138,7 @@ async fn coordinate_turn(
                     state,
                     session_id,
                     prepared_turn_id,
+                    &config,
                     &reason,
                     &ws_tx,
                     !reuse_persisted_input,
@@ -2606,7 +2645,8 @@ async fn end_before_runtime(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    reason: &str,
+    config: &swage_config::ResolvedConfig,
+    error: &AgentError,
     events: &mpsc::UnboundedSender<ServerEvent>,
     announce_request_with_reply: bool,
     prepared_turn_slot: &mut Option<Uuid>,
@@ -2614,7 +2654,8 @@ async fn end_before_runtime(
     turn_end_hooks: &mut TurnEnd,
 ) -> Result<(), GatewayError> {
     let final_state =
-        turn_release::end_on_required_step(state, session_id, turn_id, reason, events).await?;
+        turn_release::end_on_preparation_failure(state, session_id, turn_id, config, error, events)
+            .await?;
     finish_ended_turn(
         state,
         session_id,

@@ -523,6 +523,46 @@ pub struct DeliveryRecord {
     pub delivered_at: DateTime<Utc>,
 }
 
+/// What one destination of a schedule's run has received so far.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleDelivery {
+    pub run_id: Uuid,
+    /// The destination's place in the order the run sends in.
+    pub position: u32,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub target: serde_json::Value,
+    pub content: String,
+    /// How many bytes from the start of `content` are known to have arrived.
+    pub received_bytes: usize,
+    pub status: RunDeliveryStatus,
+    pub error: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ScheduleDelivery {
+    /// Whether it is certain that some of the message has yet to arrive.
+    pub fn is_unsent(&self) -> bool {
+        matches!(
+            self.status,
+            RunDeliveryStatus::Waiting | RunDeliveryStatus::Failed
+        )
+    }
+}
+
+/// What a schedule's run is about to send, and where.
+#[derive(Debug, Clone)]
+pub struct NewScheduleDeliveries {
+    pub run_id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub targets: Vec<serde_json::Value>,
+    pub content: String,
+    /// Whether `content` is what the run's work produced, which the run then
+    /// keeps, and not word that it went wrong.
+    pub is_output: bool,
+}
+
 /// Durable inbound channel message state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChannelInboundMessageState {
@@ -1687,6 +1727,9 @@ pub struct Turn {
     /// The explanation the person was shown when the turn ended without a
     /// reply; `None` for a turn that never failed with one.
     pub failure_message: Option<String>,
+    /// A provider failure to show alongside its complete diagnostic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<swage_protocol::client::conversation::ProviderFailure>,
     /// How the turn was started and who continues it after a restart.
     pub attribution: TurnAttribution,
     /// A graceful shutdown interrupted this turn while it was delegating.
@@ -2129,6 +2172,10 @@ pub enum TurnEnding {
     Cancelled,
     Interrupted(String),
     ShutDown(String),
+    ProviderFailed {
+        reason: String,
+        failure: swage_protocol::client::conversation::ProviderFailure,
+    },
     Failed(String),
 }
 
@@ -2139,7 +2186,7 @@ impl TurnEnding {
             Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
-            Self::Failed(_) => TurnState::Failed,
+            Self::Failed(_) | Self::ProviderFailed { .. } => TurnState::Failed,
         }
     }
 
@@ -2147,9 +2194,10 @@ impl TurnEnding {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Completed | Self::Cancelled => None,
-            Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
-                Some(reason)
-            }
+            Self::Interrupted(reason)
+            | Self::ShutDown(reason)
+            | Self::Failed(reason)
+            | Self::ProviderFailed { reason, .. } => Some(reason),
         }
     }
 }
@@ -2544,6 +2592,7 @@ pub fn plugin_settings_audit_state(
 
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
+use swage_protocol::client::schedule::RunDeliveryStatus;
 pub use swage_protocol::client::schedule::{
     GateConfig, GateDecision, GateObservation, GateVerdict, ScheduleCreator, ScheduleRunState,
     ScheduleRunTrigger, ScheduleScript, ScheduleStatus, ScriptFollowUp, ScriptResult, ScriptRun,
@@ -3439,6 +3488,9 @@ pub struct WorkflowNotice {
     pub thread_id: Uuid,
     pub run_id: Uuid,
     pub state: String,
+    /// The run was interrupted and accounted for as one that cannot resume.
+    /// It has ended, though its stored state still reads `interrupted`.
+    pub not_resumable: bool,
     /// A notice of continuing work belongs to the cancelled turn. A later
     /// ending stands on its own.
     pub stopped_turn: Option<Uuid>,
@@ -4298,6 +4350,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4360,6 +4413,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4397,6 +4451,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4436,6 +4491,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4473,6 +4529,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),

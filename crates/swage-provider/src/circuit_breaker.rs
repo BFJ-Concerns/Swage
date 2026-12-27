@@ -422,12 +422,8 @@ impl LlmProvider for CircuitBreakerProvider {
                     Some(chunk) => {
                         if let Some(probe) = &unsettled {
                             match &chunk {
-                                // A permanent rejection, such as a 401,
-                                // says nothing of the backend's health, as
-                                // `record_failure` has it.
-                                StreamChunk::Error { message }
-                                    if crate::retry::is_permanent_stream_error(message) =>
-                                {
+                                StreamChunk::ProviderFailure(error) => {
+                                    probe.failed(error);
                                     drop(unsettled.take());
                                 }
                                 StreamChunk::Error { message } => {
@@ -1081,20 +1077,16 @@ mod tests {
     #[tokio::test]
     async fn streamed_permanent_rejections_do_not_open_the_circuit() {
         let rejection = || {
-            vec![StreamChunk::Error {
-                message: ProviderError::Auth {
-                    provider: "house".into(),
-                }
-                .to_string(),
-            }]
+            vec![StreamChunk::ProviderFailure(ProviderError::Auth {
+                provider: "office: backup".into(),
+            })]
         };
         let mock = MockStreamProvider::new(vec![rejection(), rejection(), vec![delta(), done()]]);
         let calls = mock.stream_call_count.clone();
         let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(2));
         for _ in 0..2 {
             let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
-            assert!(matches!(chunks.as_slice(), [StreamChunk::Error { message }]
-                if message.ends_with(swage_core::KEY_REFUSED)));
+            assert_eq!(chunks, rejection());
         }
         let chunks: Vec<_> = breaker.stream(test_request()).collect().await;
         assert!(

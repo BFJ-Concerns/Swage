@@ -215,6 +215,22 @@ export function prepareAppendToDraft(
   });
 }
 
+/** Move a deleted session's draft and the messages still kept for it
+ *  in one transfer. Leave both boxes alone until the move is safe. */
+export function prepareRescue(
+  session: string,
+  sends: readonly { content: string; attachments?: readonly { url: string }[] }[],
+): () => void {
+  const draft = draftOf(get(all), session);
+  const text = [draft.text, ...sends.map((send) => send.content)].filter(Boolean).join("\n\n");
+  const pictures = [...draft.pictures, ...sends.flatMap((send) => send.attachments ?? []).map(
+    ({ url }, index) => ({ name: `Attachment ${index + 1}`, url }),
+  )];
+  const append = prepareAppendToDraft(UNSTARTED_SESSION, text, pictures);
+  const clear = prepareSentDraft(session, draft.text, draft.pictures.map(({ id }) => id));
+  return () => { append(); clear(); };
+}
+
 /** Clear any retry link held on `conversation`'s draft without touching its text. */
 export function clearDraftRetry(conversation: string): void {
   const draft = draftOf(get(all), conversation);
