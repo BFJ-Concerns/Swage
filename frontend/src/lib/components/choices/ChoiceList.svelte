@@ -83,6 +83,7 @@
     label={`Add to ${label}`}
     choices={remaining}
     {allowOther}
+    takeOnLeave={allowOther}
     otherVerb="Add"
     mono
     placeholder={addWords}

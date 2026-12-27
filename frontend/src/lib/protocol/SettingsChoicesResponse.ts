@@ -4,4 +4,9 @@ import type { OfferedCatalogue } from "./OfferedCatalogue";
 /**
  * Every catalogue, as the installation stands when it is read.
  */
-export type SettingsChoicesResponse = { catalogues: Array<OfferedCatalogue>, };
+export type SettingsChoicesResponse = { catalogues: Array<OfferedCatalogue>,
+/**
+ * Previously declared plugin tools absent from the picker. Their
+ * names still have meaning in a rule when a bundle is renamed.
+ */
+unavailable_tool_names?: Array<string> | null, };

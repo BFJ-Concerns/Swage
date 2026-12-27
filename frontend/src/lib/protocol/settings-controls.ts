@@ -971,7 +971,7 @@ export const settingsControls = [
         "type": "object"
       },
       "deny": {
-        "description": "Tool names or patterns withheld even when allowed.",
+        "description": "Tool names, bundles or patterns withheld even when allowed.",
         "items": {
           "type": "string"
         },
