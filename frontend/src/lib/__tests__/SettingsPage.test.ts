@@ -3616,10 +3616,19 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].tools?.bundles).toEqual({ reading: [] });
   });
 
-  it.each(["allow", "deny"] as const)("keeps a withdrawn %s rule out of a refused rename and its undo", async (list) => {
+  it.each([
+    { before: ["reading"], refreshes: [["shell"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "undo" },
+    { before: ["reading"], refreshes: [["reading", "looking"], ["reading"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [[]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading", "looking"]], via: "undo" },
+    { before: ["reading", "looking"], refreshes: [["reading"]], via: "restore" },
+  ])("keeps allow and deny rules from $before through $refreshes and $via", async ({ before, refreshes, via }) => {
     const initial = emptySettings();
     initial.tools.bundles = { reading: ["file_read"] };
-    initial.tools[list] = ["shell", "reading"];
+    initial.tools.allow = [...before];
+    initial.tools.deny = [...before];
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
     const save = vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Nothing was saved."));
     const revision = writable(0);
@@ -3628,18 +3637,60 @@ describe("SettingsPage", () => {
     await flushUi();
     renameBundle("reading", "looking");
     await waitForSaveCall();
-    const live = structuredClone(initial);
-    live.tools[list] = ["shell"];
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
-    revision.set(1);
-    await flushUi();
-    renameBundle("looking", "reading");
+    for (const [index, rules] of refreshes.entries()) {
+      const live = structuredClone(initial);
+      live.tools.allow = [...rules];
+      live.tools.deny = [...rules];
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+      revision.set(index + 1);
+      await flushUi();
+    }
+    if (via === "undo") renameBundle("looking", "reading");
+    else {
+      document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle looking"]')!.click();
+      flushSync();
+      addBundle("reading");
+      buttonNamed("Restore saved bundle reading").click();
+    }
     await flushUi();
     expect(save).toHaveBeenCalledTimes(1);
     save.mockClear();
-    pick(`Add to Tool ${list} rules`, "url_fetch");
+    pick("Add to Tool deny rules", "browser_*");
     await waitForSaveCall();
-    expect(save.mock.calls[0][0].tools?.[list]).toEqual(["shell", "url_fetch"]);
+    const expected = refreshes.at(-1)!;
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      bundles: initial.tools.bundles, allow: expected, deny: [...expected, "browser_*"],
+    });
+  });
+
+  it("keeps separate rule edits when a save answer removes one of two overlapping names", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    initial.tools.allow = ["reading", "looking"];
+    initial.tools.deny = ["reading", "looking"];
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const pending = Promise.withResolvers<SettingsResponse>();
+    const save = vi.mocked(settingsApi.saveSettings).mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Nothing was saved."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    addBundle("writing");
+    await waitForSaveCall();
+    renameBundle("reading", "looking");
+    pick("Add to Tool deny rules", "browser_*");
+    const live = structuredClone(initial);
+    live.tools.bundles.writing = [];
+    live.tools.allow = ["looking"];
+    live.tools.deny = ["reading"];
+    pending.resolve(live);
+    await flushUi();
+    expect(save.mock.calls[1][0].tools?.deny).toEqual(["looking", "browser_*"]);
+    renameBundle("looking", "reading");
+    save.mockClear();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools).toMatchObject({
+      allow: ["looking"], deny: ["reading", "browser_*"], bundles: live.tools.bundles,
+    });
   });
 
   it("restores after a refresh without reviving a withdrawn rule or losing separate edits", async () => {

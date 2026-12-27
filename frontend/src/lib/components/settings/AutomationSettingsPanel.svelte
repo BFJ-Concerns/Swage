@@ -89,7 +89,12 @@
           const independent = original !== removed && savedTools?.[list].includes(removed);
           if (independent && original && !savedTools?.[list].includes(original)) continue;
           const keep = independent || (!undo && (/[*?[]/.test(removed) || toolNames.has(removed)));
-          settings.tools[list] = renamedRules(settings.tools[list], removed, to, keep);
+          const moved = renamedRules(settings.tools[list], removed, to, keep);
+          const saved = savedTools?.[list];
+          // Splitting one entry back into two can otherwise cause a
+          // save just to change the order of an unchanged list.
+          settings.tools[list] = undo && saved && saved.length === moved.length && saved.every(entry => moved.includes(entry))
+            ? [...saved] : moved;
         }
       }
     }

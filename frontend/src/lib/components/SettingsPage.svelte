@@ -13,7 +13,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
-  import { acceptBundleRenames, withdrawMovedRules } from "../bundle-renames";
+  import { acceptBundleRenames, rulesUnderDraftNames } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -562,8 +562,14 @@
 
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
-  function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
-    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, runtimeSections(live), ""));
+  function adoptRuntime(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse, baseline = runtimeSections(read)): void {
+    const current = runtimeSections(live);
+    if (bundleNames.size) {
+      const rules = (reading: SettingsResponse) => rulesUnderDraftNames(bundleNames, draft.tools, read.tools, reading.tools);
+      baseline.tools = { ...baseline.tools, ...rules(read) };
+      current.tools = { ...current.tools, ...rules(live) };
+    }
+    Object.assign(draft, adoptFields(runtimeSections(draft), baseline, current, ""));
   }
 
   // Leave out each runtime section nothing here changed, and send each of
@@ -621,8 +627,7 @@
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
-        withdrawMovedRules(bundleNames, draft.tools, baseline.tools, live.tools);
-        adoptRuntime(draft, runtimeSections(baseline), live);
+        adoptRuntime(draft, baseline, live);
         draft.sandbox = live.sandbox;
         draft.restart_required = live.restart_required;
         draft.listed_model_counts = live.listed_model_counts;
@@ -704,8 +709,7 @@
         draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
         acceptBundleRenames(bundleNames, sentNames, previous.tools, sentCopy.tools, draft.tools);
-        withdrawMovedRules(bundleNames, draft.tools, sentCopy.tools, answer.tools);
-        adoptRuntime(draft, sentRuntime, answer);
+        adoptRuntime(draft, sentCopy, answer, sentRuntime);
         draft.restart_required = answer.restart_required;
         draft.listed_model_counts = answer.listed_model_counts;
         draft.agent_set_addresses = answer.agent_set_addresses;

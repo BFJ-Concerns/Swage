@@ -7,19 +7,22 @@ export function renamedRules(rules: string[], from: string, to: string, keep: bo
   return [...new Set(rules.flatMap((entry) => entry !== from ? [entry] : keep ? [from, to] : [to]))];
 }
 
-// The list merger sees a moved rule as an independent addition.
-// Drop its draft copy when the saved rule it came from is withdrawn.
-export function withdrawMovedRules(bundleNames: Names, draft: Tools, read: Tools, live: Tools): void {
+// Compare both readings under the names the draft uses. A single
+// displayed entry may stand for the moved rule, a separate rule on
+// the destination, or both. It survives while either rule survives.
+// Keep the actual readings intact for the gateway and for undo.
+export function rulesUnderDraftNames(bundleNames: Names, draft: Tools, read: Tools, reading: Tools) {
+  const rules = { allow: reading.allow, deny: reading.deny };
   for (const [name, history] of bundleNames) {
     const source = history.findLast(key => Object.hasOwn(read.bundles, key));
     if (!source || source === name) continue;
     for (const list of ["allow", "deny"] as const) {
-      const before = read[list];
-      if (before.includes(source) && !before.includes(name) && !live[list].includes(source)) {
-        draft[list] = draft[list].filter(entry => entry !== name);
-      }
+      if (!read[list].includes(source)) continue;
+      // A tool can share the original name and keep its own rule.
+      rules[list] = renamedRules(rules[list], source, name, draft[list].includes(source));
     }
   }
+  return rules;
 }
 
 // A successful save changes which name a later undo or removal
