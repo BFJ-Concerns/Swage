@@ -3782,6 +3782,14 @@ impl Agent {
                 }
             };
             tokio::pin!(dispatch);
+            let reports = ctx.progress.each_report(|mut message| {
+                self.storage.registered_secret_values().mask(&mut message);
+                let _ = event_tx.send(AgentEvent::ToolProgress {
+                    call_id: call.call_id.clone(),
+                    message: self.scan_output(&dispatcher.scan_output_text(&message)),
+                });
+            });
+            tokio::pin!(reports);
             loop {
                 // The stop is looked at first, so a call is never polled on
                 // past a stop it has not been asked about.
@@ -3802,6 +3810,7 @@ impl Agent {
                             result => result?,
                         }
                     }
+                    never = &mut reports => match never {},
                 }
             }
             // Whatever is running the call hears the stop and may still answer

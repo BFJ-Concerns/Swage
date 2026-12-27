@@ -2477,6 +2477,19 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
     let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
 
     started.notified().await;
+    // The conversation is told while the call runs, before anything ends it.
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::ToolProgress { call_id, message } =
+                event_rx.recv().await.expect("the turn is still running")
+            {
+                break (call_id, message);
+            }
+        }
+    })
+    .await
+    .expect("the running call's report is shown");
+    assert_eq!(shown, ("call-report".into(), "opened the vault".into()));
     cancel.cancel();
     let outcome = turn.await.expect("turn task");
     assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");

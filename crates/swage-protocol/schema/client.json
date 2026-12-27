@@ -12275,6 +12275,34 @@
           "type": "object"
         },
         {
+          "description": "What a running call says it has done so far, in words for the person,\nin place of what it said before. A call that says nothing has none.",
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "parent_call_id": {
+              "description": "call_id of the enclosing tool if this is a sub-tool invocation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "tool_progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "call_id",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A tool call has finished. Contains the result and execution metadata.",
           "properties": {
             "admitted_as": {

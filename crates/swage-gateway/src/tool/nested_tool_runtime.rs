@@ -220,21 +220,31 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
         // waits on this call, so the call answers with what it had done. A
         // program stopped before the call could start runs none of it.
         let stop = swage_tool::call_stop::CallStop::default();
-        let run = self
-            .stops
-            .run(
+        let reports = cut_short.progress().each_report(|mut message| {
+            self.storage.registered_secret_values().mask(&mut message);
+            let _ = self.ws_tx.send(ServerEvent::ToolProgress {
+                call_id: call_id.clone(),
+                message: self.dispatcher.scan_output_text(&message),
+                parent_call_id: Some(self.parent_call_id.clone()),
+            });
+        });
+        let run = self.stops.run(
+            &stop,
+            self.dispatch_reviewed(
+                &ctx,
+                tool_name,
+                arguments.clone(),
+                &agent_id,
+                &admission,
+                cut_short.progress(),
                 &stop,
-                self.dispatch_reviewed(
-                    &ctx,
-                    tool_name,
-                    arguments.clone(),
-                    &agent_id,
-                    &admission,
-                    cut_short.progress(),
-                    &stop,
-                ),
-            )
-            .await;
+            ),
+        );
+        let run = tokio::select! {
+            biased;
+            run = run => run,
+            never = reports => match never {},
+        };
         let dispatched = match run {
             NestedRun::Ran(dispatched) => dispatched,
             // Dropped where it was; the armed record settles it as cut

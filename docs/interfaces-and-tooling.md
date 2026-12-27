@@ -3226,6 +3226,21 @@ A handler's return value is the tool's result. To hand the model an image,
 return it under `images`, as a file the call saved or as base64 `data` with
 its `media_type` (see [Images in tool results](#images-in-tool-results)).
 
+A tool that runs for a while can say how far it has got:
+
+```js
+swage.progress("Read 20 of 40 pages");
+```
+
+The conversation shows the message against the running call, and each message
+takes the place of the last. Report as often as suits the tool: messages
+closer together than half a second are shown as the latest of them, and one
+longer than 300 characters is cut. The model is not told of them, unless the
+call is stopped before it returns: the call's record, and the model, are then
+told the last thing it said. Progress needs no grant, and only a tool's
+handler can report it. A process plugin reports it by sending a `call` named
+`progress`, with the message as its payload.
+
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
 to install it (see [Installing from a
@@ -3258,8 +3273,8 @@ with its own heap and execution-time limits and no ambient access: it
 registers a handler per tool with `swage.provide.tool(name, handler)`, and
 reaches the session only through the host API — `swage.callTool(name,
 arguments)` under the `tools` grant, which runs the named tool through the
-session's own dispatcher with the session's grants, approvals and record, and
-`swage.log(message)`. `callTool` reaches built-in tools only: naming a tool
+session's own dispatcher with the session's grants, approvals and record,
+`swage.progress(message)` and `swage.log(message)`. `callTool` reaches built-in tools only: naming a tool
 any plugin provides is refused, since plugins' tools are the model's to call,
 not another plugin's. The same holds in a reply control's handler. A handler's parameters are the model's arguments; its
 second argument carries the session, agent, call id and working directory,

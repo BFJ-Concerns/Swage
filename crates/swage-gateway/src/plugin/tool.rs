@@ -209,6 +209,7 @@ impl Tool for PluginTool {
             nested,
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            progress: ctx.call_progress().cloned(),
             completion_config: gateway_ctx.plugin_completion_config().cloned(),
             caller: CompletionCaller {
                 causes: Vec::new(),
@@ -293,12 +294,18 @@ impl Tool for PluginTool {
     }
 }
 
+/// The most of one progress message that is kept: a line or two against the
+/// call, not a second result.
+const MAX_PROGRESS_CHARS: usize = 300;
+
 /// The host for one plugin call: the session's tools through the turn's
 /// dispatcher, and the gateway's log.
 struct GatewayPluginHost {
     nested: Option<NestedToolRuntime>,
     state: crate::state::AppState,
     lifetime: Arc<InvocationLifetime>,
+    /// Where the call says what it has done so far, as any tool's call does.
+    progress: Option<swage_tool::context::CallProgress>,
     completion_config: Option<Arc<swage_config::ResolvedConfig>>,
     caller: CompletionCaller,
 }
@@ -372,6 +379,16 @@ impl PluginHost for GatewayPluginHost {
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         super::secrets::read_secret(&self.state.storage, &self.lifetime, name).await
+    }
+
+    fn progress(&self, message: &str) -> Result<(), HostCallFailure> {
+        let message = message.trim();
+        if let Some(progress) = &self.progress
+            && !message.is_empty()
+        {
+            progress.report(message.chars().take(MAX_PROGRESS_CHARS).collect::<String>());
+        }
+        Ok(())
     }
 
     fn log(&self, message: &str) {
@@ -528,6 +545,7 @@ mod tests {
             nested: Some(nested),
             state: state.clone(),
             lifetime: Arc::clone(&lifetime),
+            progress: None,
             completion_config: None,
             caller: CompletionCaller {
                 causes: Vec::new(),
@@ -671,6 +689,8 @@ mod tests {
         let runtime = swage_plugin::PluginRuntime::start(
             manifest.clone(),
             r#"swage.provide.tool("probe", async () => {
+                swage.progress("  Asking the shell  ");
+                swage.progress("");
                 const ran = await swage.callTool("probe_shell", {});
                 let denied = null;
                 try { await swage.callTool("probe_denied", {}); } catch (error) { denied = error.name + ": " + error.message; }
@@ -752,17 +772,24 @@ mod tests {
         ctx.turn_id = Some(turn_id);
 
         let answers = Arc::new(Answers::default());
+        let progress = swage_tool::context::CallProgress::default();
         let ctx = crate::tool_executor::GatewayToolContext::new(
             &ctx,
             tokio::sync::mpsc::unbounded_channel().0,
             Arc::clone(&storage) as Arc<dyn Storage>,
         )
-        .with_questions(Some(Arc::clone(&answers) as Arc<dyn AskQuestion>));
+        .with_questions(Some(Arc::clone(&answers) as Arc<dyn AskQuestion>))
+        .with_call_progress(progress.clone());
 
         let result = turn_strategy
             .execute(&probe, "probe", &serde_json::json!({}), &ctx)
             .await
             .expect("the plugin's call is served");
+        assert_eq!(
+            progress.cut_short_account().as_deref(),
+            Some("Asking the shell"),
+            "what the handler said stands as the call's progress"
+        );
         assert_eq!(result["ran"], serde_json::json!({ "ran": "probe_shell" }));
         assert_eq!(
             *answers.subjects.lock().unwrap(),

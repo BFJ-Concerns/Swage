@@ -2501,8 +2501,8 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 - `context` adds context assembly reports and available usage fields on
   `turn_complete`.
 - `tools` adds `skills_loaded` (the turn ID and the names of skills in its
-  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
-  and `tool_end`.
+  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`,
+  `tool_progress` and `tool_end`.
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
@@ -2564,7 +2564,7 @@ frames open with `turn_started` or `queue_drained` and close with
 or a runtime failure; a request-level `error`, such as `request_failed`,
 leaves any running turn carrying on). The `token`,
 `reasoning`, `context_compaction`, `tool_preparing`, `tool_arguments`,
-`tool_preparation_ended`, `tool_start` and `tool_end` frames belong
+`tool_preparation_ended`, `tool_start`, `tool_progress` and `tool_end` frames belong
 to the turn opened last. A `context_compaction` frame's `active` flag
 marks preparation of a shorter history. Draw the `content` of each
 `reasoning` frame as a separate passage from the `token` reply text,
@@ -2586,7 +2586,9 @@ append subsequent fragments with `replace: false`. Unsubscribe when the
 preview closes. The text may be incomplete or truncated. Clear all previews
 on `tool_preparation_ended` or when the turn ends. A provider can abandon
 a call before execution. Only `tool_start` means the call is running and
-supplies its complete arguments. A matching `tool_end` settles it.
+supplies its complete arguments. A `tool_progress` frame gives a running
+call's latest `message` on what it has done so far, in place of any before it.
+A matching `tool_end` settles the call.
 
 The text of a `send_message` frame activates skills by the same slash-name
 rule as `swage run` ([Follow one submission](#follow-one-submission)).
@@ -3894,8 +3896,11 @@ that omits it silently drops the call. Provider-adapter hosts
 `rendered_messages` and `messages` are typed as `StepMessage` and read one
 at a time through `swage_core::step_message_value`.
 
-Always present: `swage.log(message)` and the registration functions. Every
-declared item needs its handler, or loading fails naming it:
+Always present: `swage.log(message)`, `swage.progress(message)` and the
+registration functions. `progress` says what the tool call being served has
+done so far (`PluginHost::progress`, `CallProgress::report`); outside a tool's
+handler it throws `HostCapabilityError`. See [Call progress](#call-progress).
+Every declared item needs its handler, or loading fails naming it:
 
 | Manifest `[[provides.*]]` | Script registration |
 |---|---|
@@ -3966,6 +3971,17 @@ The location names are `tools.<name>`, `providers.<name>`,
 `reply_controls.<name>`, `web_actions.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
 `provider_wrappers.<name>`. A session chooses independently at each location.
 
+### Call progress
+
+Any tool reports through `ToolContext::call_progress()`; the latest report
+stands. While the call runs, `CallProgress::each_report` hands each to
+`race_tool_dispatch` (`swage-agent`) or `NestedToolRuntime`, at most one each
+500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
+frame. A replayed turn sends the latest for each running call. A call cut
+short is settled with it (`cut_short_result`). A plugin's message is trimmed,
+an empty one is ignored, and it is cut at 300 characters
+(`MAX_PROGRESS_CHARS`). Reports are not stored otherwise.
+
 ### Plugin process messages
 
 The process connects to the Unix socket in `SWAGE_PLUGIN_SOCKET`. Each side
@@ -3980,7 +3996,7 @@ send `ready`.
 | `ready` | `tools`: string array; first message. A declared tool missing from it fails the start |
 | `result` | `id` of the invoke, `value`: any JSON; an object may carry `images` ([Images in tool results](#images-in-tool-results)) |
 | `failure` | `id` of the invoke, `name`, `message` |
-| `call` | `id` of its own, `invocation` (the invoke's `id`), `name`, `payload` |
+| `call` | `id` of its own, `invocation` (the invoke's `id`), `name`, `payload`. `callTool` takes `{name, arguments}`; `log` and `progress` take a string |
 
 | Gateway sends | Fields |
 |---|---|
