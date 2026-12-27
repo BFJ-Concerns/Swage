@@ -232,7 +232,8 @@ pub trait SessionStore: Send + Sync {
     -> Result<Vec<Session>, StorageError>;
     /// A session with every session its work set going, itself first and
     /// the rest oldest first: the sessions a turn of it delegated to, the
-    /// memory passes attending it, the workers of each workflow run it
+    /// memory passes attending it, fresh sessions its schedules started,
+    /// the workers of each workflow run it
     /// dispatched and of each run composed from one, and whatever those
     /// sessions set going in turn. Empty where the session is not stored.
     async fn list_sessions_set_going_by(
@@ -992,7 +993,17 @@ pub trait TurnStore: Send + Sync {
     /// When to call it is the caller's: the agent loop calls it each time a
     /// provider round reports usage, so its turns keep their counts however
     /// they end.
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError>;
+    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        self.update_reported_tokens(id, Some(input), Some(output))
+            .await
+    }
+    /// Preserve a provider's independently missing counts during a stream.
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError>;
     /// Fold a completed delegated child's spend (the child's own tokens plus
     /// its own delegated aggregate, so roll-up is transitive) into this
     /// turn's delegated billing aggregate. Accumulating: NULL columns start
@@ -3884,11 +3895,11 @@ mod tests {
         async fn update_response(&self, _id: Uuid, _response: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn update_tokens(
+        async fn update_reported_tokens(
             &self,
             _id: Uuid,
-            _input: i64,
-            _output: i64,
+            _input: Option<i64>,
+            _output: Option<i64>,
         ) -> Result<(), StorageError> {
             unimplemented!()
         }

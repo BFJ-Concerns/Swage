@@ -379,6 +379,7 @@ impl LlmProvider for RetryProvider {
                 let mut stream = opening_attempt(AttemptId(attempt_record.id.clone()), || {
                     inner.stream(request.clone())
                 });
+                let mut usage = crate::CallUsage::default();
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
@@ -393,16 +394,37 @@ impl LlmProvider for RetryProvider {
                     chunk = stream.next() => chunk,
                 } {
                     match &chunk {
-                        StreamChunk::Usage(usage) => {
-                            // The attempt's record keeps the cache counts
-                            // the provider reported with its tokens.
-                            attempt_record
-                                .usage
-                                .get_or_insert_with(Default::default)
-                                .add(usage);
+                        StreamChunk::Usage(increment) => {
+                            usage.add_increment(increment);
+                            attempt_record.usage = usage.totals();
                             if tx
                                 .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
                                 .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        StreamChunk::ProviderResponseWitness(witness)
+                            if attempt_record.ended_at_ms.is_none() =>
+                        {
+                            let mut changed = false;
+                            if let Some(totals) = &witness.usage {
+                                usage.report_totals(totals);
+                                let reported = usage.totals();
+                                changed = reported != attempt_record.usage;
+                                attempt_record.usage = reported;
+                            }
+                            if let Some(model) =
+                                witness.model.as_deref().filter(|model| !model.is_empty())
+                                && attempt_record.model_id != model
+                            {
+                                attempt_record.model_id = model.to_owned();
+                                changed = true;
+                            }
+                            if changed
+                                && tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
                             {
                                 return;
                             }
@@ -1197,9 +1219,7 @@ mod tests {
     fn ok_completion() -> CompletionResponse {
         CompletionResponse {
             content: "success".into(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
+            usage: Some(TokenUsage::new(10, 5)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -1270,9 +1290,7 @@ mod tests {
             } else {
                 Ok(ToolCompletionResponse {
                     content: "success".into(),
-                    input_tokens: 10,
-                    output_tokens: 5,
-                    usage_reported: true,
+                    usage: Some(TokenUsage::new(10, 5)),
                     finish_reason: FinishReason::Stop,
                     cost: None,
                     tool_calls: vec![],
@@ -1673,6 +1691,10 @@ mod tests {
                     StreamChunk::Delta {
                         content: "answer".into(),
                     },
+                    StreamChunk::ProviderResponseWitness(ProviderResponseWitness {
+                        model: Some("serving-model".into()),
+                        ..Default::default()
+                    }),
                     StreamChunk::Usage(TokenUsage::new(0, 20)),
                     StreamChunk::Done {
                         finish_reason: None,
@@ -1696,8 +1718,12 @@ mod tests {
             })
             .next_back()
             .expect("the attempt is recorded");
+        assert_eq!(settled.model_id, "serving-model");
         let usage = settled.usage.as_ref().expect("the attempt reported usage");
-        assert_eq!((usage.input_tokens, usage.output_tokens), (1000, 20));
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (Some(1000), Some(20))
+        );
         assert_eq!(usage.cache_read_input_tokens, Some(800));
         assert_eq!(usage.cache_write_input_tokens, Some(150));
         assert_eq!(usage.cache_write_long_input_tokens, Some(50));
@@ -1760,8 +1786,8 @@ mod tests {
             })
             .collect();
         assert_eq!(usage.len(), 1, "discarded attempts must not report usage");
-        assert_eq!(usage[0].input_tokens, 10);
-        assert_eq!(usage[0].output_tokens, 5);
+        assert_eq!(usage[0].input_tokens, Some(10));
+        assert_eq!(usage[0].output_tokens, Some(5));
         let request_ids: Vec<_> = chunks
             .iter()
             .filter_map(|chunk| match chunk {

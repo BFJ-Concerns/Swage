@@ -95,6 +95,7 @@ pub async fn get_turn_context(
         .await
         .map_err(|e| ApiError::from(GatewayError::Storage(e)))?;
     let running = turn.as_ref().is_some_and(|turn| !turn.state.is_terminal());
+    let cost_microcents = turn.as_ref().and_then(|turn| turn.cost_microcents);
     let execution_isolation = turn
         .and_then(|turn| turn.execution_isolation)
         .map(isolation_view);
@@ -117,6 +118,7 @@ pub async fn get_turn_context(
                     report,
                     running,
                     execution_isolation,
+                    cost_microcents,
                 },
                 |response, secrets| {
                     swage_storage::mask_context_report(&mut response.report, secrets)

@@ -321,7 +321,7 @@ pub(super) async fn launch_turn_runtime(
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
-    let provider = crate::startup::conversation_completion_provider(state, config).await;
+    let provider = crate::startup::turn_provider(state, config, session_id, prepared_turn_id).await;
     let mut agent_config = agent_config;
     let runs_installed_program = config.default_provider_protocol().runs_installed_program();
     if !runs_installed_program {

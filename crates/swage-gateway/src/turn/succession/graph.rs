@@ -70,6 +70,24 @@ pub(in crate::turn) async fn apply_succession(
     output: AssemblyOutput,
     assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
 ) -> Result<SuccessionOutcome, String> {
+    // The session provider and each diagnosis stage may need a check
+    // before it can serve a call. Include resolution in the turn.
+    Box::pin(COMPLETION_ATTRIBUTION.scope(
+        CompletionAttribution {
+            session_id: turn.session_id,
+            turn_id: Some(turn.turn_id),
+        },
+        attributed_succession(turn, elements, output, assembler),
+    ))
+    .await
+}
+
+async fn attributed_succession(
+    turn: SuccessionTurn<'_>,
+    elements: Vec<Box<dyn ContextElement>>,
+    output: AssemblyOutput,
+    assembler: &mut dyn crate::turn::context_selection::TurnAssembler,
+) -> Result<SuccessionOutcome, String> {
     let Some(step) = turn.graph.graph.live_step(TurnSlot::Succession) else {
         return Ok(SuccessionOutcome {
             output,
@@ -182,14 +200,7 @@ pub(in crate::turn) async fn apply_succession(
         shadows,
         summary_instructions: &instructions,
     };
-    let output = Box::pin(COMPLETION_ATTRIBUTION.scope(
-        CompletionAttribution {
-            session_id: turn.session_id,
-            turn_id: Some(turn.turn_id),
-        },
-        succeed_over_threshold(site, elements, output, assembler),
-    ))
-    .await;
+    let output = Box::pin(succeed_over_threshold(site, elements, output, assembler)).await;
     if output
         .as_ref()
         .map_or(true, |output| !output.report.compaction_applied.is_empty())

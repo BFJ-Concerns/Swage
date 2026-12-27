@@ -230,10 +230,14 @@ pub(super) async fn worker_turn_spend(
                     }
                     match attempt.usage {
                         Some(usage) => {
-                            let tokens =
-                                u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
-                            spend.tokens = spend.tokens.saturating_add(tokens);
-                            spend.reported_usage = true;
+                            for count in [usage.input_tokens, usage.output_tokens] {
+                                if let Some(count) = count {
+                                    spend.tokens = spend.tokens.saturating_add(u64::from(count));
+                                    spend.reported_usage = true;
+                                } else {
+                                    spend.incomplete = true;
+                                }
+                            }
                         }
                         None => spend.incomplete = true,
                     }
