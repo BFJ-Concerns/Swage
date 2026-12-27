@@ -333,6 +333,13 @@ struct Matcher<'a> {
     documents: Vec<serde_json::Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Scope {
+    Field,
+    #[default]
+    Fragment,
+}
+
 impl<'a> Matcher<'a> {
     fn new(values: &'a [String]) -> Self {
         Self {
@@ -383,7 +390,6 @@ impl<'a> Matcher<'a> {
         if self.values.is_empty() || text.is_empty() {
             return RecordMask::Unchanged;
         }
-        let documents = &self.documents;
 
         let trimmed = text.trim_start();
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
@@ -415,14 +421,18 @@ impl<'a> Matcher<'a> {
             }
             return changed;
         }
+        self.mask_spans(text, Scope::Field)
+    }
+
+    fn mask_spans(&self, text: &mut String, scope: Scope) -> RecordMask {
         let mut spans = Vec::new();
-        let encoded = self.matches(text, &mut spans, 0);
+        let encoded = self.matches(text, &mut spans, 0, scope);
         if encoded == RecordMask::Secret {
             *text = REDACTED_SECRET.to_owned();
             return RecordMask::Secret;
         }
         if encoded == RecordMask::DecodeLimit {
-            let found = self.holds(text) || document_spans(text, documents).next().is_some();
+            let found = self.holds(text) || document_spans(text, &self.documents).next().is_some();
             *text = REDACTED_SECRET.to_owned();
             return if found {
                 RecordMask::Secret
@@ -458,10 +468,30 @@ impl<'a> Matcher<'a> {
         text: &str,
         spans: &mut Vec<std::ops::Range<usize>>,
         depth: usize,
+        scope: Scope,
     ) -> RecordMask {
-        let encoded = encoded_secret(text, self, depth);
-        if encoded != RecordMask::Unchanged {
-            return encoded;
+        if scope == Scope::Field {
+            let encoded = encoded_secret(text, self, depth);
+            if encoded != RecordMask::Unchanged {
+                return encoded;
+            }
+        } else if depth <= MAX_LAYERS {
+            // Provider fragments have no field boundaries. Map each match
+            // through the URL layer just as we do through JSON below.
+            for layer in decoded_layers(text) {
+                if depth == MAX_LAYERS && !layer.ends.is_empty() {
+                    return RecordMask::DecodeLimit;
+                }
+                let mut nested = Vec::new();
+                let found = self.matches(&layer.text, &mut nested, depth + 1, scope);
+                if found != RecordMask::Unchanged {
+                    return found;
+                }
+                spans.extend(nested.into_iter().filter_map(|span| {
+                    touches_change(&layer.changed, span.clone())
+                        .then(|| layer.offset(span.start)..layer.offset(span.end))
+                }));
+            }
         }
         spans.extend(document_spans(text, &self.documents));
         self.any_match(text, |span| {
@@ -473,7 +503,7 @@ impl<'a> Matcher<'a> {
         {
             for layer in json.decodings(text) {
                 let mut nested = Vec::new();
-                let result = self.matches(&layer.text, &mut nested, depth + 1);
+                let result = self.matches(&layer.text, &mut nested, depth + 1, scope);
                 if result != RecordMask::Unchanged {
                     return result;
                 }
@@ -722,12 +752,26 @@ fn has_nested_document_match(
 
 /// One decoding pass, with the byte offsets that the pass changed. A
 /// match elsewhere in the decoded text has the same spelling as before.
-fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
+struct UrlLayer {
+    text: String,
+    changed: Vec<usize>,
+    // Decoded end offsets and cumulative bytes removed by percent escapes.
+    ends: Vec<(usize, usize)>,
+}
+
+impl UrlLayer {
+    fn offset(&self, at: usize) -> usize {
+        recognise::source_offset(&self.ends, at)
+    }
+}
+
+fn decode_layer(text: &str, form: bool) -> Option<UrlLayer> {
     use percent_encoding::percent_decode;
 
     let mut bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut changed = Vec::new();
+    let mut ends = Vec::new();
     while let Some((&byte, rest)) = bytes.split_first() {
         match byte {
             b'+' if form => {
@@ -741,6 +785,7 @@ fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
             {
                 changed.push(decoded.len());
                 decoded.extend(percent_decode(&bytes[..3]));
+                ends.push((decoded.len(), (ends.len() + 1) * 2));
                 bytes = &rest[2..];
             }
             _ => {
@@ -757,18 +802,29 @@ fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
         return None;
     }
     match String::from_utf8(decoded) {
-        Ok(text) => Some((text, changed)),
+        Ok(text) => Some(UrlLayer {
+            text,
+            changed,
+            ends,
+        }),
         Err(error) => {
             // A decoded byte can be invalid UTF-8. Keep scanning after it,
             // and keep match offsets aligned with the replacement character.
             let mut text = String::new();
             let mut offsets = Vec::new();
             let mut consumed = 0;
+            let mut mapped = Vec::new();
+            let mut escapes = ends.into_iter().peekable();
+            let mut extra = 0;
             let mut changed = changed.into_iter().peekable();
             for chunk in error.as_bytes().utf8_chunks() {
                 let valid_end = consumed + chunk.valid().len();
                 while let Some(index) = changed.next_if(|index| *index < valid_end) {
                     offsets.push(text.len() + index - consumed);
+                }
+                while let Some((end, _)) = escapes.next_if(|&(end, _)| end <= valid_end) {
+                    extra += 2;
+                    mapped.push((text.len() + end - consumed, extra));
                 }
                 text.push_str(chunk.valid());
                 consumed = valid_end + chunk.invalid().len();
@@ -776,9 +832,17 @@ fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
                     while changed.next_if(|index| *index < consumed).is_some() {}
                     offsets.push(text.len());
                     text.push(char::REPLACEMENT_CHARACTER);
+                    // Each invalid byte came from a three-byte %XX escape.
+                    while escapes.next_if(|&(end, _)| end <= consumed).is_some() {}
+                    extra += 3 * (chunk.invalid().len() - 1);
+                    mapped.push((text.len(), extra));
                 }
             }
-            Some((text, offsets))
+            Some(UrlLayer {
+                text,
+                changed: offsets,
+                ends: mapped,
+            })
         }
     }
 }
@@ -809,7 +873,7 @@ fn decoded_layer_matches(
     {
         for layer in json.decodings(text) {
             let mut spans = Vec::new();
-            let found = matcher.matches(&layer.text, &mut spans, depth + 1);
+            let found = matcher.matches(&layer.text, &mut spans, depth + 1, Scope::Field);
             if found != RecordMask::Unchanged {
                 return found;
             }
@@ -896,7 +960,7 @@ const MAX_LAYERS: usize = 8;
 
 /// Keep the percent and form interpretations separate: a literal plus
 /// may be a space while one uncovered later still means a plus.
-fn decoded_layers(text: &str) -> impl Iterator<Item = (String, Vec<usize>)> + '_ {
+fn decoded_layers(text: &str) -> impl Iterator<Item = UrlLayer> + '_ {
     [false, true].into_iter().filter_map(move |form| {
         text.contains(if form { '+' } else { '%' })
             .then(|| decode_layer(text, form))
@@ -906,7 +970,12 @@ fn decoded_layers(text: &str) -> impl Iterator<Item = (String, Vec<usize>)> + '_
 
 fn encoded_secret(text: &str, matcher: &Matcher, depth: usize) -> RecordMask {
     let mut result = RecordMask::Unchanged;
-    for (decoded, changed) in decoded_layers(text) {
+    for UrlLayer {
+        text: decoded,
+        changed,
+        ..
+    } in decoded_layers(text)
+    {
         let found = decoded_layer_matches(&decoded, &changed, matcher, depth);
         if found == RecordMask::Secret {
             return found;
@@ -977,7 +1046,7 @@ fn same_text(text: &str, secret: &str, depth: usize) -> bool {
     if depth > MAX_LAYERS {
         return false;
     }
-    decoded_layers(text).any(|(next, _)| {
+    decoded_layers(text).any(|UrlLayer { text: next, .. }| {
         same_text(&next, secret, depth + 1)
             || (next.contains('\\')
                 && serde_json::from_str::<String>(&format!("\"{next}\""))

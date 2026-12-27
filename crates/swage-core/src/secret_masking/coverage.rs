@@ -44,7 +44,21 @@ fn form_decoding_can_precede_another_percent_pass() {
 
 #[test]
 fn decoding_continues_after_a_json_string() {
-    check_encoded("pass/word", r#"%22pass%5Cu00252Fword%22"#);
+    let input = "%22pass%5Cu00252Fword%22";
+    let values = ["pass/word".into()];
+    let mut record = input.to_owned();
+    assert!(mask_record_text(&mut record, &values));
+    assert_eq!(record, REDACTED_SECRET);
+    // Encoded delimiters are public in a live fragment. A follower
+    // still withholds the complete field.
+    check_delivery(input, &values, |records, shown| {
+        shown
+            == if records {
+                REDACTED_SECRET
+            } else {
+                "%22[REDACTED_SECRET]%22"
+            }
+    });
 }
 
 #[test]
@@ -249,6 +263,10 @@ fn check_all_pieces(value: &str, input: &str) {
 }
 
 fn check_streams(input: &str, values: &[String], safe: impl Fn(&str) -> bool) {
+    check_delivery(input, values, |_, shown| safe(shown));
+}
+
+fn check_delivery(input: &str, values: &[String], safe: impl Fn(bool, &str) -> bool) {
     for pieces in (0..=input.len())
         .filter(|&cut| input.is_char_boundary(cut))
         .map(|cut| vec![&input[..cut], &input[cut..]])
@@ -257,7 +275,10 @@ fn check_streams(input: &str, values: &[String], safe: impl Fn(&str) -> bool) {
             .map(|(i, c)| &input[i..i + c.len_utf8()])
             .collect()])
     {
-        for mut stream in [StreamMasking::default(), StreamMasking::records()] {
+        for (records, mut stream) in [
+            (false, StreamMasking::default()),
+            (true, StreamMasking::records()),
+        ] {
             let mut shown = String::new();
             for piece in &pieces {
                 shown += &stream.push(piece, values);
@@ -268,7 +289,10 @@ fn check_streams(input: &str, values: &[String], safe: impl Fn(&str) -> bool) {
                 !mask_record_text(&mut checked, values),
                 "joined stream still needs masking: {pieces:?} gave {shown:?} then {checked:?}"
             );
-            assert!(safe(&shown), "pieces {pieces:?} gave {shown}");
+            assert!(
+                safe(records, &shown),
+                "records={records} pieces {pieces:?} gave {shown}"
+            );
         }
     }
 }
@@ -438,8 +462,8 @@ fn overwritten_members_cannot_leave_a_secret_in_the_source() {
                 serde_json::from_str::<serde_json::Value>(&input).unwrap()
             );
             check_streams(&input, &values, |shown| {
-                // A fragment preview can withhold an entire URL-encoded
-                // field. A complete document keeps the final member.
+                // A fragment preview masks the earlier member in place.
+                // A complete document keeps the final member.
                 shown == record || (shown.contains(REDACTED_SECRET) && !shown.contains(value))
             });
         }
@@ -549,4 +573,42 @@ fn shell_quoted_json_does_not_change_similar_public_text() {
     let public = r#"blue\ sky now; result=\{\"key\":\ \"Say\ \\\"caf\\u00e8\\\"\"\}"#;
     assert!(!mask_record_text(&mut public.to_string(), &values));
     check_splits(public, &values, public);
+}
+
+#[test]
+fn live_url_matches_preserve_every_public_byte() {
+    for (secret, spelling) in [
+        ("pass/word", "pass%2Fword"),
+        ("pass/word", "pass%5Cu002Fword"),
+        ("pass/word", r"pass\u00252Fword"),
+        ("pass/word", "pass%252Fword"),
+        ("two words", "two+words"),
+        ("two words", "two%2Bwords"),
+        ("café bleu", "caf%C3%A9+bleu"),
+        ("blue sky", "blue%5C%20sky"),
+        ("Fpass/", "Fpass%5C%2F"),
+    ] {
+        let values = [secret.to_owned()];
+        for (before, after) in [
+            ("Public start ", " Public end."),
+            ("https://example.test/?q=", "&other=kept"),
+            (r#"{ "key": "start "#, r#" end", "other": 1 }"#),
+            ("é %FF %F0%9F + ", " %20 public"),
+        ] {
+            let input = format!("{before}{spelling}{after}");
+            let expected = format!("{before}{REDACTED_SECRET}{after}");
+            check_delivery(&input, &values, |records, shown| {
+                records || shown == expected
+            });
+        }
+    }
+
+    let values = ["pass/word".to_string(), "word more".into()];
+    check_delivery(
+        "a pass%2Fword+more b pass/word c pass%2Fword d",
+        &values,
+        |records, shown| {
+            records || shown == "a [REDACTED_SECRET] b [REDACTED_SECRET] c [REDACTED_SECRET] d"
+        },
+    );
 }

@@ -219,7 +219,13 @@ impl JsonLayer {
     }
 
     pub fn offset(&self, at: usize) -> usize {
-        let prior = self.ends.partition_point(|&(end, _)| end <= at);
-        at + self.ends[..prior].last().map_or(0, |&(_, extra)| extra)
+        source_offset(&self.ends, at)
     }
+}
+
+/// JSON and percent escapes shorten the source. The last escape ending
+/// at or before this boundary supplies the cumulative difference.
+pub(super) fn source_offset(ends: &[(usize, usize)], at: usize) -> usize {
+    let prior = ends.partition_point(|&(end, _)| end <= at);
+    at + ends[..prior].last().map_or(0, |&(_, extra)| extra)
 }

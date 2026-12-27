@@ -649,6 +649,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_page_keeps_text_beside_encoded_values() {
+        use swage_agent::AgentEvent;
+        let store = store_masking(&["pass/word"]);
+        let (events, mut shown) = mpsc::unbounded_channel();
+        let mut live = crate::turn::LiveTurn::new(events, store, "model");
+        let turn = Uuid::new_v4();
+        let content = "Public start pass%5Cu002Fword Public end.";
+        for event in [
+            AgentEvent::Token {
+                content: content.into(),
+            },
+            AgentEvent::Reasoning {
+                content: content.into(),
+            },
+            AgentEvent::ToolPreparing {
+                index: 0,
+                name: Some("shell".into()),
+                arguments: content.into(),
+            },
+        ] {
+            assert!(live.show(turn, event).is_none());
+        }
+        let mut streams = [String::new(), String::new(), String::new()];
+        while let Ok(event) = shown.try_recv() {
+            match event {
+                ServerEvent::Token { content } => streams[0] += &content,
+                ServerEvent::Reasoning { content } => streams[1] += &content,
+                ServerEvent::ToolArguments { content, .. } => streams[2] += &content,
+                ServerEvent::ToolPreparing { .. } => {}
+                _ => panic!("unexpected event {event:?}"),
+            }
+        }
+        for text in streams {
+            assert_eq!(text, "Public start [REDACTED_SECRET] Public end.");
+        }
+    }
+
+    #[tokio::test]
     async fn the_page_shows_long_json_as_it_is_written() {
         use std::fmt::Write;
         use swage_agent::AgentEvent;

@@ -1,14 +1,14 @@
 //! Release text only here. A consumer chooses whether it needs complete
 //! documents and signals pauses and the end of input.
 
-use super::{MAX_LAYERS, Matcher, RecordMask, decoded_layers, recognise};
+use super::{MAX_LAYERS, Matcher, RecordMask, Scope, decoded_layers, recognise};
 
 /// A stream of fragments, such as a preview of tool arguments. Use
 /// [Self::records] for a stream that must preserve whole JSON documents.
 #[derive(Default)]
 pub struct StreamMasking {
     pending: String,
-    records: bool,
+    scope: Scope,
     matcher: Option<Matcher<'static>>,
 }
 
@@ -16,7 +16,7 @@ impl std::fmt::Debug for StreamMasking {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamMasking")
             .field("pending_bytes", &self.pending.len())
-            .field("records", &self.records)
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
 }
@@ -32,7 +32,7 @@ impl StreamMasking {
     /// Keep a document together so record masking sees its structure.
     pub fn records() -> Self {
         Self {
-            records: true,
+            scope: Scope::Field,
             ..Self::default()
         }
     }
@@ -72,18 +72,21 @@ impl StreamMasking {
         let end = if matches!(boundary, Boundary::End) {
             self.pending.len()
         } else {
-            matcher.ready_end(&self.pending, self.records)
+            matcher.ready_end(&self.pending, self.scope)
         };
         if end == 0 {
             return String::new();
         }
         let mut ready: String = self.pending.drain(..end).collect();
+        if self.scope == Scope::Fragment {
+            matcher.mask_spans(&mut ready, Scope::Fragment);
+            return ready;
+        }
         // A held prefix can precede a fresh document. Preserve the
         // document's syntax unless a match crosses the boundary.
-        if self.records
-            && let Some(start) = ready.find(['{', '['])
+        if let Some(start) = ready.find(['{', '['])
             && start > 0
-            && matcher.before_matches(&ready, start) == start
+            && matcher.before_matches(&ready, start, Scope::Field) == start
             && let recognise::Candidate::Complete { source, .. } =
                 recognise::json::<serde::de::IgnoredAny>(&ready, start)
             && source.end == ready.len()
@@ -118,24 +121,22 @@ impl Matcher<'_> {
 
     /// Work on the original spelling until a boundary is safe. Replacing
     /// a complete short match first can reveal the rest of a longer one.
-    fn ready_end(&self, text: &str, records: bool) -> usize {
-        let end = if records {
+    fn ready_end(&self, text: &str, scope: Scope) -> usize {
+        let end = if scope == Scope::Field {
             recognise::unfinished_document(text)
         } else {
             text.len()
         };
         let held = self.prefix_start(&text[..end], 0);
-        self.before_matches(text, held)
+        self.before_matches(text, held, scope)
     }
 
-    fn before_matches(&self, text: &str, mut held: usize) -> usize {
+    fn before_matches(&self, text: &str, mut held: usize, scope: Scope) -> usize {
         if held > 0 && held < text.len() {
             // Walk complete matches from right to left. Moving the
             // boundary can put it inside another, earlier match.
             let mut matches = Vec::new();
-            // URL matches cover the entire field. JSON matches have
-            // already been mapped back to their original byte ranges.
-            if self.matches(text, &mut matches, 0) != RecordMask::Unchanged {
+            if self.matches(text, &mut matches, 0, scope) != RecordMask::Unchanged {
                 return 0;
             }
             matches.sort_unstable_by_key(|span| std::cmp::Reverse(span.end));
@@ -189,8 +190,10 @@ impl Matcher<'_> {
                 held = held.min(decoded.offset(start));
             }
         }
-        for (decoded, changed) in decoded_layers(text) {
-            let start = self.prefix_start(&decoded, depth + 1);
+        for layer in decoded_layers(text) {
+            let decoded = layer.text.as_str();
+            let changed = &layer.changed;
+            let start = self.prefix_start(decoded, depth + 1);
             // A percent-encoded opening quote can activate an escape
             // in a quoted value. Keep it while its body is a candidate.
             if changed.first() == Some(&0)
@@ -204,18 +207,7 @@ impl Matcher<'_> {
                 return 0;
             }
             if start < decoded.len() {
-                // A percent escape consumed two extra bytes. A form '+'
-                // took just one. Invalid UTF-8 has no one-to-one mapping.
-                if decoded.contains(char::REPLACEMENT_CHARACTER) {
-                    return 0;
-                }
-                let mut extra = 0;
-                for at in changed.into_iter().take_while(|&at| at < start) {
-                    if text.as_bytes()[at + extra] == b'%' {
-                        extra += 2;
-                    }
-                }
-                held = held.min(start + extra);
+                held = held.min(layer.offset(start));
             }
         }
         held
