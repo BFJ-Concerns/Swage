@@ -7,7 +7,11 @@ import type { SaveProviderSettings } from "./SaveProviderSettings";
  * Providers, models, generation presets and defaults the Settings page
  * read before editing.
  */
-export type ModelCatalogueBaseline = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, default_model_automatic?: boolean,
+export type ModelCatalogueBaseline = {
+/**
+ * Stored key change times as read by the page, by provider.
+ */
+key_updates?: { [key in string]: string }, default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, default_model_automatic?: boolean,
 /**
  * The Light work model the page read; absent, the page did not read one.
  */

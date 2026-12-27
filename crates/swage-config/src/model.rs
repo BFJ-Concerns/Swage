@@ -700,16 +700,26 @@ impl ProviderEndpointConfig {
     /// Base URL, else the protocol's own public endpoint. Empty for an
     /// installed program and for plugin providers, which have no default.
     pub fn request_base_url(&self) -> &str {
-        self.base_url.as_deref().unwrap_or(match self.protocol {
-            Protocol::OpenAi | Protocol::OpenAiResponses => "https://api.openai.com/v1",
-            Protocol::Anthropic => "https://api.anthropic.com",
-            Protocol::Google => "https://generativelanguage.googleapis.com",
-            Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-            Protocol::Codex
-            | Protocol::Antigravity
-            | Protocol::ClaudeSubscription
-            | Protocol::Plugin => "",
+        self.base_url.as_deref().unwrap_or_else(|| {
+            swage_protocol::client::settings::ProviderProtocol::from(&self.protocol)
+                .default_base_url()
         })
+    }
+}
+
+impl From<&Protocol> for swage_protocol::client::settings::ProviderProtocol {
+    fn from(protocol: &Protocol) -> Self {
+        match protocol {
+            Protocol::OpenAi => Self::OpenAi,
+            Protocol::OpenAiResponses => Self::OpenAiResponses,
+            Protocol::Anthropic => Self::Anthropic,
+            Protocol::Google => Self::Google,
+            Protocol::OpenRouter => Self::OpenRouter,
+            Protocol::Codex => Self::Codex,
+            Protocol::Antigravity => Self::Antigravity,
+            Protocol::ClaudeSubscription => Self::ClaudeSubscription,
+            Protocol::Plugin => Self::Plugin,
+        }
     }
 }
 
@@ -1883,6 +1893,32 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_and_requests_use_the_same_provider_addresses() {
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenAiResponses,
+            Protocol::Anthropic,
+            Protocol::Google,
+            Protocol::OpenRouter,
+            Protocol::Plugin,
+            Protocol::Antigravity,
+            Protocol::ClaudeSubscription,
+            Protocol::Codex,
+        ] {
+            let shown: swage_protocol::client::settings::ProviderProtocol =
+                serde_json::from_value(serde_json::to_value(&protocol).unwrap()).unwrap();
+            let mut provider = ProviderEndpointConfig {
+                protocol,
+                base_url: None,
+                ..ProviderEndpointConfig::default()
+            };
+            assert_eq!(provider.request_base_url(), shown.default_base_url());
+            provider.base_url = Some("https://proxy.example".into());
+            assert_eq!(provider.request_base_url(), "https://proxy.example");
+        }
+    }
 
     /// A model is called by the name its owner gave it, then by the name
     /// its listing gives it, and whatever it is called it answers to.

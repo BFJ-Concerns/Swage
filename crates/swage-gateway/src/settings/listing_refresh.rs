@@ -203,7 +203,7 @@ pub(crate) async fn follow_listing_for(
         caller,
         SettingsEntity::ModelProvider(provider_id),
         &[],
-        |document, listings| {
+        |document, listings, _| {
             let saved = document
                 .providers
                 .get(provider_id)
@@ -2698,6 +2698,7 @@ mod tests {
     ) -> swage_protocol::client::settings::ModelCatalogueBaseline {
         let document = super::super::saved_document(page);
         swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: Default::default(),
             light_model: None,
             default_provider: document.default_provider,
             providers: document.providers,
