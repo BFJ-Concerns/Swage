@@ -139,7 +139,7 @@ async fn evaluate_run_gate(
     let made_for = crate::model_calls::outside_a_session_for_any(
         state,
         swage_provider::attribution::ModelCallPurpose::WorkflowWakeCheck,
-        &behind.sessions,
+        behind.requested(),
     )
     .await;
     let completion = swage_provider::attribution::made_for(made_for, async {

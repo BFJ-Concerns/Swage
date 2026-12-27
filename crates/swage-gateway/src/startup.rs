@@ -22,6 +22,7 @@ use swage_storage::{ChannelQueueStore, WorkflowStore};
 use tokio_util::sync::CancellationToken;
 
 use crate::self_restart::{RunEnd, StartedAs};
+use crate::settings::model_check::{ModelChecks, PendingChecks};
 
 /// Why a provider whose turns run in an installed program answers no single
 /// completion ([`swage_config::Protocol::runs_installed_program`]).
@@ -252,15 +253,29 @@ async fn read_launch_config(
     }
 }
 
+/// Build the initial adapters with the same check queue the gateway will
+/// start. Without plugin providers these adapters stay in use after startup.
 /// Keep the file startup read alive for every sandbox derived from this state.
-pub(crate) fn gateway_state(
+pub(crate) async fn gateway_state(
     storage: Arc<swage_storage::SqliteStorage>,
-    provider: Arc<dyn swage_provider::LlmProvider>,
+    keys: &crate::provider_keys::ProviderKeys,
+    call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     config: swage_config::ResolvedConfig,
     tool_dispatcher: crate::tool::ToolDispatcher,
     root: PathBuf,
     placement_file: swage_sandbox::HeldFile,
 ) -> crate::state::AppState {
+    let checks = Arc::new(ModelChecks::default());
+    let provider = create_provider_with_retry(
+        &config,
+        keys,
+        &(storage.clone() as Arc<dyn swage_storage::store::Storage>),
+        &checks,
+        None,
+        call_wrapper,
+        swage_provider::retry::RetryConfig::default(),
+    )
+    .await;
     let mut state = crate::state::AppState::new_with_config_root(
         storage.clone(),
         storage,
@@ -270,6 +285,7 @@ pub(crate) fn gateway_state(
         None,
         root,
     );
+    state.model_checks = checks;
     state.provider_call_placement_file = Some(Arc::new(placement_file));
     state
 }
@@ -329,18 +345,27 @@ async fn run_admitted(
         .clone()
         .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>);
 
-    // Step 5: Create provider clients from governed credential resolution.
+    // Step 5: Build the tool dispatch pipeline from the root selected above.
+    let tool_dispatcher = build_tool_dispatcher(
+        &config,
+        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
+    );
+
+    // Step 6: Create provider clients from governed credential resolution.
     // Every part of the start that sends a provider's key shares one read
     // of it: the adapters, the voice provider, a rebuild once plugins load,
     // and the first read of the providers' listings.
     let startup_keys = crate::provider_keys::ProviderKeys::new(&startup_secret_manager);
-    let provider = create_provider_with_retry(
-        &config,
+    // Step 7: Assemble application state, including the message router
+    // and hooks that startup recovery and live turns share. No work starts yet.
+    let mut state = gateway_state(
+        raw_storage.clone(),
         &startup_keys,
-        &(Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>),
-        None,
         provider_call_wrapper.clone(),
-        swage_provider::retry::RetryConfig::default(),
+        config.clone(),
+        tool_dispatcher,
+        root,
+        placement_file,
     )
     .await;
     let voice_provider = create_voice_provider(
@@ -351,22 +376,6 @@ async fn run_admitted(
     )
     .await;
 
-    // Step 6: Build the tool dispatch pipeline from the root selected above.
-    let tool_dispatcher = build_tool_dispatcher(
-        &config,
-        Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>,
-    );
-
-    // Step 7: Assemble application state, including the message router
-    // and hooks that startup recovery and live turns share. No work starts yet.
-    let mut state = gateway_state(
-        raw_storage.clone(),
-        provider,
-        config.clone(),
-        tool_dispatcher,
-        root,
-        placement_file,
-    );
     state.replace_voice_provider(voice_provider);
     state.secret_manager = Arc::new(startup_secret_manager);
     state.telegram = create_telegram_client(&state);
@@ -472,6 +481,14 @@ async fn run_admitted(
         Ok(n) => info!("Recorded {n} reply control(s) as interrupted by a previous shutdown"),
         Err(e) => {
             return Err(format!("Reply control startup recovery failed: {e}"));
+        }
+    }
+
+    match crate::completion_record::turn_cost::settle_after_restart(&state).await {
+        Ok(0) => {}
+        Ok(n) => info!("Settled what {n} turn(s) from before this start are known to have cost"),
+        Err(e) => {
+            return Err(format!("Turn cost startup recovery failed: {e}"));
         }
     }
 
@@ -1008,17 +1025,26 @@ pub(crate) async fn read_provider_api_key(
     provider: &swage_config::ProviderEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
 ) -> Result<ProviderKeyRead, swage_core::ProviderError> {
+    use swage_core::ProviderError::KeyUnavailable;
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
-            swage_core::ProviderError::Auth {
-                provider: format!("failed to resolve provider credential {reference}: {error}"),
-            }
+            // A malformed reference may be the key itself pasted in
+            // the wrong field. Never echo it in a startup warning.
+            let message = if crate::secret::parse_secret_reference(reference).is_err() {
+                "The saved key reference is invalid. Choose a provider key in Settings.".into()
+            } else {
+                let detail = match error {
+                    swage_core::GatewayError::ValidationError(detail) => detail,
+                    other => other.to_string(),
+                };
+                format!("Could not read '{reference}': {detail}.")
+            };
+            KeyUnavailable { message }
         })?;
         if resolved.record.material_kind != "provider_key" {
-            return Err(swage_core::ProviderError::Auth {
-                provider: format!(
-                    "provider credential {reference} has material_kind '{}', expected 'provider_key'",
-                    resolved.record.material_kind
+            return Err(KeyUnavailable {
+                message: format!(
+                    "'{reference}' is not a provider key. Choose a provider key in Settings."
                 ),
             });
         }
@@ -1029,16 +1055,11 @@ pub(crate) async fn read_provider_api_key(
             secret_changed_at: Some(resolved.record.updated_at),
         });
     }
-    let key = match provider.api_key_env.as_deref() {
-        Some(api_key_env) => {
-            Some(
-                std::env::var(api_key_env).map_err(|_| swage_core::ProviderError::Auth {
-                    provider: format!("environment variable '{api_key_env}' is not set"),
-                })?,
-            )
-        }
-        None => None,
-    };
+    let key = provider
+        .api_key_env
+        .as_deref()
+        .map(swage_provider::ProviderConfig::environment_key)
+        .transpose()?;
     Ok(ProviderKeyRead {
         key,
         secret_changed_at: None,
@@ -1939,6 +1960,7 @@ async fn selected_model_provider_now(
         config,
         &crate::provider_keys::ProviderKeys::for_call(state),
         &state.storage,
+        &state.model_checks,
         Some((state, false)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -1963,13 +1985,29 @@ pub(crate) async fn turn_provider(
                 turn_id: Some(turn_id),
             },
             async {
-                if discover {
-                    crate::settings::model_check::prepare_selected_model(state, config, None).await;
+                if discover
+                    && let Err(error) =
+                        crate::settings::model_check::prepare_selected_model(state, config, None)
+                            .await
+                {
+                    return unavailable_model(config, error);
                 }
                 selected_model_provider(state, config).await
             },
         )
         .await
+}
+
+/// An API greeting has already failed. The caller can report the same
+/// cause through its usual provider interface without sending another call.
+pub(crate) fn unavailable_model(
+    config: &swage_config::ResolvedConfig,
+    error: swage_core::ProviderError,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    Arc::new(swage_provider::UnsupportedLlmProvider::unavailable(
+        error,
+        config.default_model_id(),
+    ))
 }
 
 /// The completion provider for a conversation. An installed program runs
@@ -1979,14 +2017,17 @@ pub(crate) async fn conversation_completion_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    let found = Box::pin(crate::settings::model_check::before_use(
+    let found = match Box::pin(crate::settings::model_check::before_use(
         state,
         config,
         &config.models.default,
         None,
     ))
     .await
-    .map(Box::new);
+    {
+        Ok(found) => found,
+        Err(error) => return unavailable_model(config, error),
+    };
     let config = found.as_deref().unwrap_or(config);
     selected_model_provider(state, config).await
 }
@@ -2039,8 +2080,7 @@ pub(crate) async fn pinned_completion_provider(
         route.model_key,
         None,
     ))
-    .await
-    .map(Box::new);
+    .await?;
     let config = found.as_deref().unwrap_or(config);
     let route = swage_config::ProviderRoute {
         model: config
@@ -2094,16 +2134,19 @@ pub(crate) async fn unretried_provider(
     .await;
     Ok(recorded_completion_adapter(
         route,
-        judgement.map(|()| {
-            adjusted(provider_config).with_call_wrapper(
-                swage_provider::endpoint_reach::around_calls(
-                    config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
-                    state.provider_call_wrapper(),
-                ),
-            )
-        }),
+        judgement
+            .map_err(|message| swage_core::ProviderError::InvalidConfig { message })
+            .map(|()| {
+                adjusted(provider_config).with_call_wrapper(
+                    swage_provider::endpoint_reach::around_calls(
+                        config.provider_endpoint_chosen_by(route.provider_id, route.endpoint),
+                        state.provider_call_wrapper(),
+                    ),
+                )
+            }),
         &state.secret_manager,
         &state.storage,
+        &state.model_checks,
         Some((state, false)),
         config,
         Some(&limits),
@@ -2250,10 +2293,11 @@ pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> 
     if provider.protocol.runs_installed_program() {
         return None;
     }
+    let address = provider.request_base_url();
     Some(format!(
         "provider '{}' at {}",
         model.provider_id,
-        provider.request_base_url()
+        swage_provider::call_wrapper::mask_address_credentials(address, address)
     ))
 }
 
@@ -2273,6 +2317,7 @@ pub(crate) async fn create_provider(
         config,
         keys,
         storage,
+        &Arc::default(),
         None,
         None,
         swage_provider::retry::RetryConfig::default(),
@@ -2292,6 +2337,7 @@ pub(crate) async fn create_state_provider(
         config,
         keys,
         &state.storage,
+        &state.model_checks,
         Some((state, true)),
         state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
@@ -2303,6 +2349,7 @@ async fn create_provider_with_retry(
     config: &swage_config::ResolvedConfig,
     keys: &crate::provider_keys::ProviderKeys,
     storage: &Arc<dyn swage_storage::store::Storage>,
+    checks: &Arc<ModelChecks>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     retry: swage_provider::retry::RetryConfig,
@@ -2324,8 +2371,10 @@ async fn create_provider_with_retry(
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
     // Each provider's key as this build read it, or why it could not be.
-    let mut build_keys: std::collections::HashMap<String, Result<Option<String>, String>> =
-        std::collections::HashMap::new();
+    let mut build_keys: std::collections::HashMap<
+        String,
+        Result<Option<String>, swage_core::ProviderError>,
+    > = std::collections::HashMap::new();
     // Each provider's plaintext-credential judgement, made once for all of
     // its models: they share its endpoint and key.
     let mut judged = std::collections::HashMap::new();
@@ -2374,14 +2423,12 @@ async fn create_provider_with_retry(
                 let api_key = keys
                     .chat_key(&model_endpoint.provider_id, provider_endpoint)
                     .await
-                    .map_err(|e| {
+                    .inspect_err(|error| {
                         tracing::warn!(
                             provider_id = %model_endpoint.provider_id,
-                            "Provider not fully configured: {e}. \
-                             The server will start, but this provider's models \
-                             will refuse every request until its API key can be read."
+                            "Provider '{}': {error} The server will start, but calls to this provider are unavailable until its configuration is corrected.",
+                            model_endpoint.provider_id
                         );
-                        e.to_string()
                     });
                 build_keys.insert(model_endpoint.provider_id.clone(), api_key.clone());
                 api_key
@@ -2414,19 +2461,22 @@ async fn create_provider_with_retry(
                 };
                 recorded_completion_adapter(
                     route,
-                    judgement.map(|()| {
-                        provider_config.with_call_wrapper(
-                            swage_provider::endpoint_reach::around_calls(
-                                config.provider_endpoint_chosen_by(
-                                    &model_endpoint.provider_id,
-                                    provider_endpoint,
+                    judgement
+                        .map_err(|message| swage_core::ProviderError::InvalidConfig { message })
+                        .map(|()| {
+                            provider_config.with_call_wrapper(
+                                swage_provider::endpoint_reach::around_calls(
+                                    config.provider_endpoint_chosen_by(
+                                        &model_endpoint.provider_id,
+                                        provider_endpoint,
+                                    ),
+                                    call_wrapper.clone(),
                                 ),
-                                call_wrapper.clone(),
-                            ),
-                        )
-                    }),
+                            )
+                        }),
                     keys.secret_manager(),
                     storage,
+                    checks,
                     plugin_host,
                     config,
                     limits.as_deref(),
@@ -2436,19 +2486,19 @@ async fn create_provider_with_retry(
             // A provider configured with a key that cannot be read sends
             // nothing in its name: it is not the keyless endpoint a
             // provider configured with no key is.
-            Err(reason) => recorded_completion_adapter(
-                route,
-                Err(format!(
-                    "provider '{}' cannot send this request: its API key cannot be read ({reason})",
-                    model_endpoint.provider_id
-                )),
-                keys.secret_manager(),
-                storage,
-                plugin_host,
-                config,
-                limits.as_deref(),
-            )
-            .await,
+            Err(reason) => {
+                recorded_completion_adapter(
+                    route,
+                    Err(reason),
+                    keys.secret_manager(),
+                    storage,
+                    checks,
+                    plugin_host,
+                    config,
+                    limits.as_deref(),
+                )
+                .await
+            }
         });
     }
 
@@ -2468,9 +2518,10 @@ async fn create_provider_with_retry(
 /// ([`crate::provider_credential_exposure::judge`]).
 async fn recorded_completion_adapter(
     route: swage_config::ProviderRoute<'_>,
-    provider_config: Result<swage_provider::ProviderConfig, String>,
+    provider_config: Result<swage_provider::ProviderConfig, swage_core::ProviderError>,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
+    checks: &Arc<ModelChecks>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
     limits: Option<&crate::state::RouteOutputLimits>,
@@ -2500,7 +2551,7 @@ async fn recorded_completion_adapter(
                 .filter(|_| endpoint.protocol == swage_config::Protocol::Anthropic)
                 .map(|limits| limits.for_endpoint(provider_id, endpoint.request_base_url())),
         ),
-        Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
+        Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::unavailable(
             reason,
             &model.model_id,
         )),
@@ -2513,6 +2564,7 @@ async fn recorded_completion_adapter(
             secret_manager.clone(),
         )
         .with_provider_id(provider_id)
+        .with_pending_checks(PendingChecks::new(checks, provider_id, endpoint))
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }
@@ -2776,6 +2828,7 @@ mod tests {
             agent_id: "default".into(),
             policy: None,
             turn_id: Some(uuid::Uuid::new_v4()),
+            reply_control: None,
         };
 
         // The store is busy, so the restart waits to read the turn that asked.
@@ -3838,6 +3891,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             retry,
@@ -4277,6 +4331,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4310,6 +4365,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4349,6 +4405,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                &Arc::default(),
                 None,
                 None,
                 no_retry(),
@@ -4408,6 +4465,7 @@ mod tests {
                 &crate::provider_keys::ProviderKeys::new(&secret_manager),
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                &Arc::default(),
                 None,
                 None,
                 no_retry(),
@@ -4443,6 +4501,7 @@ mod tests {
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&allow_storage)
                 as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4574,6 +4633,7 @@ mod tests {
                         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
                     )),
                     &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                    &Arc::default(),
                     None,
                     None,
                     no_retry(),
@@ -4691,6 +4751,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4778,6 +4839,7 @@ mod tests {
             &config,
             &keys,
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4883,6 +4945,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -4997,6 +5060,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5028,9 +5092,12 @@ mod tests {
             "no reply may arrive from another provider: {chunks:?}"
         );
         assert!(
-            chunks
-                .iter()
-                .any(|chunk| matches!(chunk, swage_core::StreamChunk::Error { .. })),
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                swage_core::StreamChunk::ProviderFailure(swage_core::ProviderError::NotConnected(
+                    _
+                ))
+            )),
             "the streamed turn must end in an error: {chunks:?}"
         );
 
@@ -5093,6 +5160,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5167,6 +5235,7 @@ mod tests {
             &config,
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            &Arc::default(),
             None,
             None,
             no_retry(),
@@ -5834,6 +5903,64 @@ mod tests {
                 .any(|event| event.event_kind == "accessed"),
             "secret access should be audited"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_key_failure_never_echoes_a_key_in_place_of_a_reference() {
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let manager = crate::secret::SecretManager::new(storage);
+        let endpoint = swage_config::ProviderEndpointConfig {
+            api_key_secret_ref: Some("private-value".to_owned()),
+            ..Default::default()
+        };
+        let Err(swage_core::ProviderError::KeyUnavailable { message }) =
+            super::read_provider_api_key(&endpoint, &manager).await
+        else {
+            panic!("a malformed key reference must stop the call locally");
+        };
+        assert!(message.contains("reference is invalid"));
+        assert!(!message.contains("private-value"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_key_failure_names_a_wrong_kind_without_printing_its_value() {
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let manager = crate::secret::SecretManager::new(storage);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "private-token-material").unwrap();
+        let secret = manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "Channel".into(),
+                material_kind: "channel_token".into(),
+                owner_kind: "service".into(),
+                backend_kind: "file".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some(file.path().to_string_lossy().into_owned()),
+                details: Default::default(),
+            })
+            .await
+            .unwrap();
+        let endpoint = swage_config::ProviderEndpointConfig {
+            api_key_secret_ref: Some(secret.reference.clone()),
+            ..Default::default()
+        };
+        let error = crate::provider_keys::ProviderKeys::new(&manager)
+            .key(&endpoint)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            swage_core::ProviderError::KeyUnavailable { .. }
+        ));
+        let words = error.to_string();
+        assert!(
+            words.contains(&secret.reference) && words.contains("not a provider key"),
+            "{words}"
+        );
+        assert!(!words.contains("private-token-material"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

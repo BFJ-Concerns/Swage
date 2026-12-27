@@ -115,7 +115,7 @@ pub(crate) async fn run_unattended_command(
     let build = crate::model_calls::checking_for(
         session_id
             .into_iter()
-            .chain(command.behind.sessions.iter().copied()),
+            .chain(command.behind.requested().iter().copied()),
         build_gateway_dispatcher_for_unattended_execution(
             state,
             GatewayDispatcherRequest {

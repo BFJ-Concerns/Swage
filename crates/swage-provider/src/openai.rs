@@ -515,6 +515,10 @@ struct ChatCompletionsResponse {
     /// where it is a name: another endpoint may put something else here.
     #[serde(default, deserialize_with = "upstream_name")]
     provider: Option<String>,
+    /// `usage` as every reader is given it, under the terms of the cache
+    /// the request reached.
+    #[serde(skip)]
+    reported: Option<swage_core::TokenUsage>,
 }
 
 pub(crate) fn upstream_name<'de, D: serde::Deserializer<'de>>(
@@ -693,8 +697,14 @@ impl RoutedCacheTerms {
 
     /// `usage` under these terms: the lifetime is the writes' where the
     /// call wrote, and replaces any the usage gave; whether reads renew it
-    /// is said of a usage that reports the cache.
-    fn applied_to(self, usage: swage_core::TokenUsage) -> swage_core::TokenUsage {
+    /// is said of a usage that reports the cache. Every write marked for
+    /// Anthropic's hour is one for the longer lifetime, and is priced so.
+    fn applied_to(self, mut usage: swage_core::TokenUsage) -> swage_core::TokenUsage {
+        if self.breakpoint == Some(RoutedBreakpoint::Hour) {
+            usage.cache_write_long_input_tokens = usage
+                .cache_write_long_input_tokens
+                .or(usage.cache_write_input_tokens);
+        }
         let wrote = usage
             .cache_write_input_tokens
             .is_some_and(|written| written > 0);
@@ -767,13 +777,17 @@ fn stream_usage(usage: &Usage) -> StreamChunk {
 }
 
 /// Any counts reported on an error frame precede the provider's reason.
-fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
+fn error_frame_chunks(
+    provider: &str,
+    error: &serde_json::Value,
+    usage: Option<&Usage>,
+) -> Vec<StreamChunk> {
     usage
         .map(stream_usage)
         .into_iter()
-        .chain([StreamChunk::Error {
-            message: stream_error_message(error),
-        }])
+        .chain([crate::http::stream_failure(provider, error, || {
+            stream_error_message(error)
+        })])
         .collect()
 }
 
@@ -978,18 +992,51 @@ impl OpenAiProvider {
         {
             return Err(first);
         }
+        report(CallObservation::Refused {
+            message: crate::provider::without_key(
+                &first.to_string(),
+                self.config.api_key.as_deref(),
+            ),
+            resending: true,
+        });
         let joined = crate::retry::trial_request(build);
-        match self.complete_once(&joined, report).await {
+        let trial = self.complete_once(&joined, report).await;
+        let refused = |message| {
+            report(CallObservation::Refused {
+                message,
+                resending: false,
+            });
+        };
+        match trial {
             Ok(response) if !response.choices.is_empty() => {
                 self.single_system.remember(&body.model);
                 Ok(response)
             }
             Err(
                 error @ (ProviderError::CallStopped { .. }
+                | ProviderError::Auth { .. }
                 | ProviderError::Redirect { .. }
                 | ProviderError::ClientUnavailable { .. }),
             ) => Err(error),
-            _ => Err(first),
+            Err(error) => {
+                refused(crate::provider::without_key(
+                    &error.to_string(),
+                    self.config.api_key.as_deref(),
+                ));
+                Err(first)
+            }
+            Ok(response) => {
+                refused(response.error.as_ref().map_or_else(
+                    || "no choices in response".to_owned(),
+                    |error| {
+                        crate::provider::without_key(
+                            &stream_error_message(error),
+                            self.config.api_key.as_deref(),
+                        )
+                    },
+                ));
+                Err(first)
+            }
         }
     }
 
@@ -1029,10 +1076,11 @@ impl OpenAiProvider {
             report(CallObservation::ResponseModel(model.clone()));
         }
         if let Some(usage) = &response.usage {
-            let terms = self.cache_terms(&body.model);
-            report(CallObservation::Usage(
-                terms.applied_to(usage.token_usage()),
-            ));
+            let usage = self
+                .cache_terms(&body.model)
+                .applied_to(usage.token_usage());
+            report(CallObservation::Usage(usage.clone()));
+            response.reported = Some(usage);
         }
         Ok(response)
     }
@@ -1696,7 +1744,7 @@ impl OpenAiProvider {
     ) -> Vec<StreamChunk> {
         match Self::decode_event(event, false) {
             Ok(chunk) => match &chunk.error {
-                Some(error) => error_frame_chunks(error, chunk.usage.as_ref()),
+                Some(error) => error_frame_chunks(ADAPTER, error, chunk.usage.as_ref()),
                 None => Self::reply_chunks(chunk, tool_acc, refused, reasoning, inline),
             },
             Err(chunks) => chunks,
@@ -2111,7 +2159,7 @@ impl LlmProvider for OpenAiProvider {
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(CompletionResponse {
             content,
-            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
+            usage: response.reported,
             finish_reason,
             provider_stop_reason: None,
             cost: None,
@@ -2152,7 +2200,7 @@ impl LlmProvider for OpenAiProvider {
         let (content, finish_reason) = Self::message_outcome(&choice, report);
         Ok(ToolCompletionResponse {
             content,
-            usage: response.usage.as_ref().map(|usage| usage.token_usage()),
+            usage: response.reported,
             finish_reason,
             cost: None,
             tool_calls,
@@ -2172,11 +2220,9 @@ impl LlmProvider for OpenAiProvider {
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
         let model_key = api_key.clone();
-        let without_key = move |chunk: StreamChunk| match chunk {
-            StreamChunk::Error { message } => StreamChunk::Error {
-                message: crate::provider::without_key(&message, api_key.as_deref()),
-            },
-            chunk => chunk,
+        let without_key = move |mut chunk: StreamChunk| {
+            crate::provider::mask_failure(&mut chunk, api_key.as_deref());
+            chunk
         };
 
         let provider = self.clone();
@@ -2217,7 +2263,7 @@ impl LlmProvider for OpenAiProvider {
                     let resend = body.should_try_joined(&e) && resend_here();
                     let failure = without_key(crate::http::failure_chunk(e));
                     if resend {
-                        return crate::retry::resend_stream(&provider, request, tx, Some(failure))
+                        return crate::retry::resend_stream(&provider, request, tx, failure, true)
                             .await;
                     }
                     return departure.fail(&tx, failure);
@@ -2287,7 +2333,11 @@ impl LlmProvider for OpenAiProvider {
                                 if finish.is_none() {
                                     embedded_refusal = body.embedded_refusal(error);
                                 }
-                                error_frame_chunks(error, chunk.usage.as_ref())
+                                error_frame_chunks(
+                                    origin.provider_id(),
+                                    error,
+                                    chunk.usage.as_ref(),
+                                )
                             } else if finish.is_some() {
                                 OpenAiProvider::parse_late_event_chunks(
                                     chunk,
@@ -2319,7 +2369,9 @@ impl LlmProvider for OpenAiProvider {
                             finish = Some(chunk);
                             read_on.heard();
                         }
-                        StreamChunk::Error { .. } if finish.is_some() => {
+                        StreamChunk::Error { .. } | StreamChunk::ProviderFailure(_)
+                            if finish.is_some() =>
+                        {
                             for held in reply_pieces(inline_thinking.finish()) {
                                 if let Some(held) = output.observe(held)
                                     && tx.send(held).is_err()
@@ -2340,6 +2392,7 @@ impl LlmProvider for OpenAiProvider {
                         // Text the splitter still holds is the reply's or
                         // its reasoning's, however the stream ends.
                         StreamChunk::Error { .. }
+                        | StreamChunk::ProviderFailure(_)
                         | StreamChunk::ProviderCallStopped { .. }
                         | StreamChunk::ProviderClientUnavailable { .. }
                         | StreamChunk::ProviderRedirected { .. } => {
@@ -2400,7 +2453,7 @@ impl LlmProvider for OpenAiProvider {
                 && matches!(terminal, StreamChunk::Error { .. })
                 && resend_here()
             {
-                return crate::retry::resend_stream(&provider, request, tx, Some(terminal)).await;
+                return crate::retry::resend_stream(&provider, request, tx, terminal, true).await;
             }
             if trying && matches!(terminal, StreamChunk::Done { .. }) {
                 provider.single_system.remember(&body.model);
@@ -2975,6 +3028,59 @@ mod tests {
                 .with_write_lifetime(Some(300))
                 .with_lifetime_renewed_by_reads(Some(true))
         );
+    }
+
+    /// A routed reply that comes whole reports its caches as a streamed one
+    /// does, so the two cost the same. Claude's writes are all for the hour
+    /// its breakpoint asks for.
+    #[tokio::test]
+    async fn a_routed_reply_reports_the_same_usage_whole_as_streamed() {
+        let usage = r#""usage":{"prompt_tokens":900,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":880}}"#;
+        for (model, long, lifetime) in [
+            ("anthropic/claude-sonnet-5-5", Some(880), 3600),
+            ("qwen/qwen3-max", None, 300),
+        ] {
+            let provider = |url: String| {
+                OpenAiProvider::from_config(
+                    ProviderConfig::new("key", model, url)
+                        .with_chat_prompt_cache(ChatPromptCache::RoutedBreakpoints),
+                )
+            };
+            let request = || CompletionRequest {
+                messages: vec![ChatMessage::new(Role::User, "Go")],
+                ..empty_completion_request()
+            };
+            let server = crate::test_support::serve_sse_once(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Answer.\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 data: {{\"choices\":[],{usage}}}\n\ndata: [DONE]\n\n"
+            ));
+            let streamed = provider(server.base_url())
+                .stream(request())
+                .filter_map(async |chunk| match chunk {
+                    StreamChunk::Usage(usage) => Some(usage),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .await;
+            let server = crate::test_support::serve_sse_once(format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"Answer."}},"finish_reason":"stop"}}],{usage}}}"#
+            ));
+            let whole = provider(server.base_url())
+                .complete(request())
+                .await
+                .unwrap()
+                .usage
+                .unwrap();
+            assert_eq!(streamed, std::slice::from_ref(&whole), "{model}");
+            assert_eq!(
+                whole,
+                swage_core::TokenUsage::new(900, 3)
+                    .with_cache(Some(0), Some(880), long)
+                    .with_write_lifetime(Some(lifetime))
+                    .with_lifetime_renewed_by_reads(Some(true)),
+                "{model}"
+            );
+        }
     }
 
     /// Wherever a reply opening with a reasoning tag is split into
@@ -3768,10 +3874,11 @@ mod tests {
         let original = provider.provider_request_snapshot(&request, stream);
         let error = if stream {
             let chunks: Vec<_> = caller.stream(request.clone()).collect().await;
-            let Some(StreamChunk::Error { message }) = chunks.last() else {
-                panic!("{chunks:?}")
-            };
-            message.clone()
+            match chunks.last() {
+                Some(StreamChunk::Error { message }) => message.clone(),
+                Some(StreamChunk::ProviderFailure(error)) => error.to_string(),
+                _ => panic!("{chunks:?}"),
+            }
         } else {
             caller
                 .complete(request.clone())

@@ -120,14 +120,14 @@ test("the standing counts a scripted question until the script takes the answer"
     for (;;) {
       const { payload } = await awaitEvent({ kinds: ["decision.answer"] });
       if (payload.nonce === "release" && ["ship", "hold"].includes(payload.verdict)
-          && (payload.note === undefined || typeof payload.note === "string")) break;
+          && (payload.note == null || typeof payload.note === "string")) break;
     }
     return await wait({ timerMs: 600000 });
   `);
   const standing = async () => (await request.get(`/api/workflow-runs/${runId}/standing`)).json();
   await expect.poll(standing).toEqual({ state: "parked", open_decisions: 1 });
   const ignored = await request.post(`/api/workflow-runs/${runId}/events`, {
-    data: { kind: "decision.answer", payload: { nonce: "release", verdict: "ship", note: null } },
+    data: { kind: "decision.answer", payload: { nonce: "release", verdict: "ship", note: 7 } },
   });
   expect(ignored.ok()).toBe(true);
   await expect.poll(async () => {

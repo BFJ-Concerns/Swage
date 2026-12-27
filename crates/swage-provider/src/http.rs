@@ -125,13 +125,20 @@ pub fn build_client_for(
     })
 }
 
-/// The chunk a stream ends on for `error`: the terminal kinds that no retry
-/// repeats and no failover routes round — a client this machine could not
-/// make, a call stopped by what stands around it — and otherwise an error
-/// of the stream.
+/// Keep known causes through the stream. A free-form stream error
+/// carries no status, whatever the endpoint wrote in its message.
 pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
     let message = error.to_string();
     match error {
+        ProviderError::Auth { .. }
+        | ProviderError::KeyUnavailable { .. }
+        | ProviderError::NotConnected(_)
+        | ProviderError::AfterRedirect(_) => StreamChunk::ProviderFailure(error),
+        // Streaming can retry timeouts and conflicts before any output.
+        ProviderError::HttpError {
+            status: status @ 400..=499,
+            ..
+        } if !matches!(status, 408 | 409 | 429) => StreamChunk::ProviderFailure(error),
         ProviderError::ClientUnavailable { .. } => {
             StreamChunk::ProviderClientUnavailable { message }
         }
@@ -192,6 +199,23 @@ pub async fn reply_json<R: DeserializeOwned>(
     let text =
         crate::call_wrapper::mask_address_credentials(&String::from_utf8_lossy(&body), address);
     serde_json::from_str(&text).map_err(|error| describe(error.to_string()))
+}
+
+/// Some endpoints return a protocol error in a successful HTTP reply,
+/// including for non-streamed completions and token counts.
+pub(crate) async fn completion_json<R: DeserializeOwned>(
+    response: reqwest::Response,
+    address: &str,
+    provider: &str,
+) -> Result<R, ProviderError> {
+    let reply: serde_json::Value =
+        reply_json(response, address, ProviderError::InvalidResponse).await?;
+    if identifies_key_failure(&reply["error"]) {
+        return Err(ProviderError::Auth {
+            provider: provider.to_owned(),
+        });
+    }
+    serde_json::from_value(reply).map_err(|error| ProviderError::InvalidResponse(error.to_string()))
 }
 
 pub(crate) async fn read_failure_body(
@@ -258,6 +282,27 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 pub struct SseEvent {
     pub event_type: Option<String>,
     pub data: String,
+}
+
+impl SseEvent {
+    /// Some servers omit the event line and send its type in the JSON alone.
+    pub(crate) fn with_payload_type(mut self) -> Self {
+        if self
+            .event_type
+            .as_deref()
+            .is_none_or(|kind| kind.is_empty() || kind == "message")
+        {
+            self.event_type = serde_json::from_str::<serde_json::Value>(&self.data)
+                .ok()
+                .and_then(|payload| {
+                    payload["type"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| payload["error"].is_object().then(|| "error".to_owned()))
+                });
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,7 +422,7 @@ impl HttpClient {
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
-        reply_json(response, &self.base_url, ProviderError::InvalidResponse).await
+        completion_json(response, &self.base_url, &self.provider_id).await
     }
 
     /// POST JSON body to `path` and return a stream of parsed SSE events.
@@ -621,11 +666,12 @@ async fn settle_reply(
         (StreamChunk::Done { .. }, Some(wrapped)) if wrapped.reads_reply() => {
             Some((WRAPPED_END_LIMIT, wrapped))
         }
-        (StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }, Some(wrapped))
-            if wrapped.reads_reply() =>
-        {
-            Some((FAILURE_DRAIN_LIMIT, wrapped))
-        }
+        (
+            StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
+            | StreamChunk::ProviderAnomaly { .. },
+            Some(wrapped),
+        ) if wrapped.reads_reply() => Some((FAILURE_DRAIN_LIMIT, wrapped)),
         (_, Some(wrapped)) => {
             wrapped.mark_finished();
             None
@@ -787,6 +833,76 @@ pub(crate) fn server_error_body(error: &ProviderError) -> Option<&str> {
     }
 }
 
+/// An endpoint can reject a key in an error object even after sending
+/// HTTP 200. Look only at the protocol's error identifiers. A forbidden
+/// feature or a quota failure is not a refusal of the key.
+fn identifies_key_failure(error: &serde_json::Value) -> bool {
+    let identifier = |value: &serde_json::Value| {
+        value.as_u64() == Some(401)
+            || matches!(
+                value.as_str(),
+                Some(
+                    "401"
+                        | "invalid_api_key"
+                        | "authentication_error"
+                        | "UNAUTHENTICATED"
+                        | "API_KEY_INVALID"
+                        | "API_KEY_EXPIRED"
+                        | "API_KEY_SERVICE_BLOCKED"
+                        | "API_KEY_HTTP_REFERRER_BLOCKED"
+                        | "API_KEY_IP_ADDRESS_BLOCKED"
+                        | "API_KEY_ANDROID_APP_BLOCKED"
+                        | "API_KEY_IOS_APP_BLOCKED"
+                )
+            )
+    };
+    identifier(&error["code"])
+        || identifier(&error["type"])
+        || identifier(&error["status"])
+        || error["details"]
+            .as_array()
+            .is_some_and(|details| details.iter().any(|detail| identifier(&detail["reason"])))
+}
+
+/// The failure in a stream's error event. Never repeat an authentication
+/// error's body, which may include the key itself.
+pub(crate) fn stream_failure(
+    provider: &str,
+    error: &serde_json::Value,
+    fallback: impl FnOnce() -> String,
+) -> StreamChunk {
+    if identifies_key_failure(error) {
+        StreamChunk::ProviderFailure(ProviderError::Auth {
+            provider: provider.to_owned(),
+        })
+    } else {
+        StreamChunk::Error {
+            message: fallback(),
+        }
+    }
+}
+
+/// A forbidden listing needs authorisation. A completion's 403 may
+/// instead reject a particular feature, such as reasoning summaries.
+pub fn key_refused(status: u16, body: &str, listing: bool) -> bool {
+    if status == 401 || (listing && status == 403) {
+        return true;
+    }
+    if !matches!(status, 400 | 403) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|reply| {
+        // Google's OpenAI-compatible address wraps its error in a list of one.
+        let reply = reply.get(0).unwrap_or(&reply);
+        let error = reply.get("error").unwrap_or(reply);
+        identifies_key_failure(error)
+            // Google's OpenAI-compatible address can omit ErrorInfo on 400.
+            || (status == 400 && error["status"] == "INVALID_ARGUMENT"
+                && error["message"].as_str().is_some_and(|message|
+                    message.to_ascii_lowercase().contains("api key")))
+    })
+}
+
 /// Map an HTTP error status code to the appropriate `ProviderError` variant.
 ///
 /// Server errors (500, 502, 503, 504) are classified as `Network` — transient
@@ -799,7 +915,7 @@ pub(crate) fn map_http_error(
     retry_after: Option<u64>,
 ) -> ProviderError {
     match status {
-        401 => ProviderError::Auth {
+        _ if key_refused(status, &body, false) => ProviderError::Auth {
             provider: provider_id.to_owned(),
         },
         // Rate limiting and upstream overload have different causes.

@@ -1,7 +1,9 @@
 -- Reverse the lists of ancestors once on opening the store. The normal
 -- parent columns are indexed already. These extra links survive a missing
--- intermediate parent and include the work behind each fresh firing, not
--- everyone who ever changed its schedule.
+-- intermediate parent and include the work whose request led to each fresh
+-- firing, not everyone who ever changed its schedule. The sessions that only
+-- restrict what the work may do are left out, where its record tells them
+-- apart.
 CREATE TEMP VIEW session_ancestors AS
     SELECT s.id AS source, ancestor.value AS parent, 'session' AS kind, s.id AS child
     FROM main.sessions AS s, json_each(s.metadata_json, '$.started_in.sessions') AS ancestor
@@ -12,7 +14,12 @@ CREATE TEMP VIEW firing_ancestors AS
     SELECT e.id AS source, ancestor.value AS parent,
            CASE e.entity_kind WHEN 'workflow_run' THEN 'run' ELSE e.entity_kind END AS kind,
            e.entity_id AS child
-    FROM main.audit_events AS e, json_each(e.metadata_json, '$.sessions') AS ancestor
+    FROM main.audit_events AS e, json_each(
+             e.metadata_json,
+             CASE json_type(e.metadata_json, '$.requested_by')
+                 WHEN 'array' THEN '$.requested_by' ELSE '$.sessions'
+             END
+         ) AS ancestor
     WHERE e.entity_kind IN ('session', 'workflow_run', 'turn') AND e.event_kind = 'work_behind'
       AND json_type(e.metadata_json, '$.sessions') = 'array' AND ancestor.type = 'text';
 

@@ -440,11 +440,30 @@ describe("provider failure notice", () => {
     ["the call to provider hosted was stopped before sending the request: the wrapper 'check' of plugin 'peer-check' placed around provider calls said: no evidence at /report {404}", ""],
   ])("says in the notice itself what failed: %s", (cause, kind, address = "") => {
     const streaming = makeStreamingStore();
-    Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: `Model m: provider 'hosted' at https://models.example/v1: ${kind}${cause}${address}` }) });
+    Object.defineProperty(streaming, "turnError", { get: () => ({ code: "provider_error", message: `Model m: provider 'hosted' at https://models.example/v1: ${kind}${cause}${address}`, provider_failure: { provider_id: "hosted", model: "m", cause } }) });
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z" }]), streamingStore: streaming } });
     flushSync();
     expect(document.querySelector(".turn-error p")?.textContent).toBe(`Request to provider hosted using model m failed: ${cause}`);
     expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=hosted");
+  });
+
+  it.each(["live", "recorded"])("shows the %s provider cause and route independently of the diagnostic", (when) => {
+    const provider_failure = { provider_id: "office: backup", model: "large: latest", cause: "The server refused this key." };
+    const message = "Diagnostic with a different route: provider primary overloaded: 503";
+    const store = makeConversationStore([{ role: "user", content: "Hello", timestamp: "2026-10-15T12:00:00Z",
+      ...(when === "recorded" ? { turn_state: "failed" as const, failure_message: message, provider_failure } : {}) }]);
+    Object.defineProperty(store.activeConversation!, "root_thread_id", { value: "main" });
+    const streaming = createStreamingStore({ conversationStore: store, connectionStore: { sendMessage: vi.fn() } });
+    if (when === "live") {
+      streaming.startTurn("Hello");
+      streaming.handleServerEvent({ type: "turn_started", turn_id: "t", thread_id: "main" });
+      streaming.handleServerEvent({ type: "turn_failed", turn_id: "t", code: "agent_error", message, provider_failure });
+    }
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore: streaming } });
+    flushSync();
+    expect(document.querySelector(".turn-error p")?.textContent).toBe("Request to provider office: backup using model large: latest failed: The server refused this key.");
+    expect(document.querySelector(".turn-error a")?.getAttribute("href")).toBe("/settings/providers?provider=office%3A%20backup");
+    expect(document.querySelector(".turn-error pre")?.textContent).toBe(message);
   });
 
   it("shows an unassociated failure without offering to resend an earlier message", () => {

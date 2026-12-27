@@ -64,9 +64,9 @@ const WORKER = Object.fromEntries(
 // gives, for each of the two, the model and family that answered its calls (null where
 // more than one did, or the family is not known), how many calls it made and how many
 // answered, and how many of its attacks came back (attacks_answered of attacks).
-// cross_family is true only where attacks came back from both readers, from models of
-// known families that are not the same: a reader whose attacks all failed read nothing,
-// however its merges went. Each raw finding carries the lens and
+// cross_family is true only where both readers' attacks came back through every lens, each
+// pair from models of known families that are not the same: an attack that failed read
+// nothing, however that reader's other attacks and its merges went. Each raw finding carries the lens and
 // reader (`by`) that produced it, with the family of the model that found it, so per-lens
 // performance is readable after the run. The main session reads the merged reviews,
 // applies the reconciliation beat, and relays material items to the human.
@@ -296,10 +296,11 @@ const raw = (
     }),
   )
 ).filter(Boolean);
-// The models that answered each reader's attacks: the reading the claim of a
-// second family is about.
-const attacksAnsweredBy = (reader) =>
-  raw.filter((r) => r.reader === reader).map((r) => r.answeredBy);
+// The models that answered each reader's attacks, through one lens or through
+// all of them: the reading the claim of a second family is about.
+const attacksAnsweredBy = (reader, lens) =>
+  raw.filter((r) => r.reader === reader && (lens === undefined || r.lens === lens))
+    .map((r) => r.answeredBy);
 
 // Keep lens attribution alongside reader attribution: the reconciliation beat
 // reads per-lens performance (material vs noise), which is impossible to
@@ -398,7 +399,8 @@ const readers = Object.fromEntries(
   }]),
 );
 const reviews = merged.map(({ reader, ...m }) => ({ reader, family: readers[reader].family, ...m }));
-const crossFamily = familiesDiffer(attacksAnsweredBy("first"), attacksAnsweredBy("second"));
+const crossFamily = lenses.length > 0 && lenses.every((lens) =>
+  familiesDiffer(attacksAnsweredBy("first", lens), attacksAnsweredBy("second", lens)));
 if (!crossFamily)
   log(`[staffing] this review is not one by two model families: attacks came back from ${readers.first.attacks_answered} of ${readers.first.attacks} for the first reader and ${readers.second.attacks_answered} of ${readers.second.attacks} for the second, from the families [${readers.first.families.join(", ")}] and [${readers.second.families.join(", ")}]`);
 

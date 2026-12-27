@@ -620,7 +620,7 @@ async fn run_and_settle_pass<T>(
     )
     .await?;
     let turn_id = owner.id();
-    let turn_end = crate::turn::HeldTurnEnd::default();
+    let turn_end = crate::turn::HeldTurnEnd::charging(state, turn_id);
     let pass = heap_future::build(|| {
         run_curator_pass(
             state,

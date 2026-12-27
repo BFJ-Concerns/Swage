@@ -728,6 +728,10 @@ describe("ActivityPage", () => {
           id: "unsent", message: "Report the disk.",
           undelivered: { run_id: "run-1", deliveries: [{ target, status: "failed", at: "2026-01-01T00:00:00Z" }] },
         }),
+        makeSchedule({
+          id: "unknown", message: "Report the load.",
+          undelivered: { run_id: "run-2", deliveries: [{ target, status: "uncertain", at: "2026-01-01T00:00:00Z" }] },
+        }),
       ] } }),
     );
     component = mount(ActivityPage, { target: document.body });
@@ -738,6 +742,7 @@ describe("ActivityPage", () => {
       "The script for the schedule “Move the files.” is failing.",
       "The schedule “Read the news.” does not run, because its agent has been deleted.",
       "What the schedule “Report the disk.” last sent did not arrive.",
+      "What the schedule “Report the load.” last sent may not have arrived.",
     ]) {
       expect(notices.some((notice) => notice?.includes(words))).toBe(true);
     }
@@ -760,7 +765,7 @@ describe("ActivityPage", () => {
     const section = sectionHeaded("Running");
     expect(section.textContent).toContain("Report the disk.");
     expect(section.textContent).not.toContain("Nothing is running.");
-    flushSync(() => buttonNamed("Stop the script", section)!.click());
+    flushSync(() => buttonNamed("Stop script", section)!.click());
     await settleUi();
     expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith("schedule-1");
   });

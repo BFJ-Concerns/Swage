@@ -243,10 +243,17 @@
       (name) => `The script for the schedule “${name}” is failing.`,
       "schedules have a script that is failing.",
     );
+    const uncertain = ({ undelivered }: Schedule) =>
+      undelivered?.deliveries.every(({ status }) => status === "uncertain") ?? false;
     tellOfSchedules(
-      schedules.filter((schedule) => schedule.undelivered),
+      schedules.filter((schedule) => schedule.undelivered && !uncertain(schedule)),
       (name) => `What the schedule “${name}” last sent did not arrive.`,
       "schedules last sent something that did not arrive.",
+    );
+    tellOfSchedules(
+      schedules.filter(uncertain),
+      (name) => `What the schedule “${name}” last sent may not have arrived.`,
+      "schedules last sent something that may not have arrived.",
     );
     return found;
   });
@@ -535,7 +542,7 @@
                   disabled={actionBusy(`script-${schedule.id}`)}
                   onclick={() => runAction(`script-${schedule.id}`, () => stopScheduleScript(schedule.id))}
                 >
-                  <Icon name="stop" /><span>Stop the script</span>
+                  <Icon name="stop" /><span>Stop script</span>
                 </button>
               </li>
             {/each}

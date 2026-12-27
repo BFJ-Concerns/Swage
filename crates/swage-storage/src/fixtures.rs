@@ -54,6 +54,7 @@ pub fn new_session(topic_id: Uuid) -> NewSession {
 /// that reported neither usage, nor its cache, nor a cost.
 pub fn new_model_call(model: &str, outcome: &str) -> NewModelCall {
     NewModelCall {
+        sent: true,
         turn_id: None,
         purpose: None,
         model: model.to_owned(),

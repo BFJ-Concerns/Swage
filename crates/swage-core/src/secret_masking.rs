@@ -7,6 +7,7 @@
 //! durable record masks through it, so a value reaches no record however it
 //! came in.
 
+mod open_document;
 mod recognise;
 mod shell;
 mod stream;

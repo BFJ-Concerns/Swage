@@ -463,6 +463,7 @@ async fn an_agent_lists_and_reads_the_script_its_own_skill_carries() {
         agent_id: AGENT_ID.into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     });
 
     let mut read = Vec::new();

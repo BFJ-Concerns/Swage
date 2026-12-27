@@ -167,6 +167,9 @@ pub struct AgentCaller {
     pub policy: Option<TurnCallPolicy>,
     /// The turn the call was made in, where it was made in one.
     pub turn_id: Option<Uuid>,
+    /// The reply control the call was made in, by its invocation, where it
+    /// was made in one.
+    pub reply_control: Option<Uuid>,
 }
 
 impl AgentCaller {
@@ -181,7 +184,19 @@ impl AgentCaller {
                 .downcast_ref::<crate::tool_executor::GatewayToolContext>()
                 .and_then(crate::tool_executor::GatewayToolContext::call_policy),
             turn_id: context.turn_id(),
+            reply_control: match crate::work_behind::Asker::of_tool(context) {
+                Some(crate::work_behind::Asker::ReplyControl(invocation)) => Some(invocation),
+                _ => None,
+            },
         })
+    }
+
+    /// What in the session made the call.
+    pub(crate) fn asker(&self) -> Option<crate::work_behind::Asker> {
+        use crate::work_behind::Asker;
+        self.reply_control
+            .map(Asker::ReplyControl)
+            .or(self.turn_id.map(Asker::Turn))
     }
 
     /// This agent, as the audit record of what it does names it.

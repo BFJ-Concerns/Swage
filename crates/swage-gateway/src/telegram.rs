@@ -188,7 +188,14 @@ impl TelegramClient {
             return Ok((id, token));
         }
         self.token.check(&token).await?;
-        let id = self.get_me_bot_id(&token).await?;
+        let id = self
+            .get_me_bot_id(&token)
+            .await
+            .map_err(|error| TelegramError {
+                // Whatever became of the question, no message had gone yet.
+                unanswered: false,
+                ..error
+            })?;
         *self.identity.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((fingerprint, id.clone()));
         Ok((id, token))
@@ -211,9 +218,10 @@ impl TelegramClient {
     ) -> Result<(), TelegramError> {
         let (id, token) = self.current_bot().await?;
         if id != account {
-            return Err(TelegramError(
-                "This Telegram chat belongs to another bot.".into(),
-            ));
+            return Err(TelegramError {
+                words: "This Telegram chat belongs to another bot.".into(),
+                unanswered: false,
+            });
         }
         self.send(&token, chat_id, content).await
     }
@@ -228,7 +236,7 @@ impl TelegramClient {
             self.token.check(token).await?;
             let request = SendMessageRequest {
                 chat_id,
-                text: &chunk,
+                text: chunk,
             };
             self.answered(token, "sendMessage", Some(&request)).await?;
         }
@@ -330,10 +338,13 @@ impl TelegramClient {
                 .await
                 .map_err(|error| match ConnectFailure::beneath(&error) {
                     Some(why) => self.failed(format_args!("could not be reached: {why}")),
-                    None => self.failed(format_args!(
-                        "gave no answer to {method}: {}",
-                        error.without_url()
-                    )),
+                    None => TelegramError {
+                        unanswered: true,
+                        ..self.failed(format_args!(
+                            "gave no answer to {method}: {}",
+                            error.without_url()
+                        ))
+                    },
                 })?;
         let status = response.status();
         match status.as_u16() {
@@ -363,6 +374,11 @@ impl TelegramClient {
             429 if method == "sendMessage" => Err(self.failed(format_args!(
                 "refused the message because the bot has sent too much for now (HTTP {status})"
             ))),
+            // Something between here and Telegram stopped waiting for it.
+            504 => Err(TelegramError {
+                unanswered: true,
+                ..self.failed(format_args!("gave no answer to {method} (HTTP {status})"))
+            }),
             _ => Err(self.failed(format_args!("refused {method} (HTTP {status})"))),
         }
     }
@@ -372,7 +388,10 @@ impl TelegramClient {
             |_| "the address configured for it".to_owned(),
             |url| crate::settings::endpoint_origin(&url),
         );
-        TelegramError(format!("Telegram at {at} {what}"))
+        TelegramError {
+            words: format!("Telegram at {at} {what}"),
+            unanswered: false,
+        }
     }
 
     /// What has kept the messages sent to the bot from being read, from the
@@ -393,8 +412,13 @@ impl TelegramClient {
 /// Why Telegram did not do as it was asked, in words for a person. They hold
 /// nothing of the bot's token.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct TelegramError(String);
+#[error("{words}")]
+pub struct TelegramError {
+    words: String,
+    /// Whether Telegram may have done it all the same: the request went out
+    /// and nothing said what became of it.
+    pub(crate) unanswered: bool,
+}
 
 /// A poll that gave no messages.
 struct FailedPoll {
@@ -405,13 +429,16 @@ struct FailedPoll {
 
 impl From<GatewayError> for TelegramError {
     fn from(error: GatewayError) -> Self {
-        Self(error.to_string())
+        Self {
+            words: error.to_string(),
+            unanswered: false,
+        }
     }
 }
 
 impl From<TelegramError> for GatewayError {
     fn from(error: TelegramError) -> Self {
-        Self::DeliveryFailed(error.0)
+        Self::DeliveryFailed(error.words)
     }
 }
 
@@ -752,28 +779,25 @@ async fn record_telegram_audit(
     Ok(())
 }
 
-pub fn split_telegram_message(content: &str) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut current_units = 0usize;
-
-    for character in content.chars() {
-        let units = character.len_utf16();
-        if current_units + units > TELEGRAM_MESSAGE_LIMIT_UTF16 && !current.is_empty() {
-            chunks.push(current);
-            current = String::new();
-            current_units = 0;
-        }
-        current.push(character);
-        current_units += units;
-    }
-
-    if current.is_empty() {
-        chunks.push(String::new());
-    } else {
-        chunks.push(current);
+pub fn split_telegram_message(content: &str) -> Vec<&str> {
+    let mut chunks = vec![first_part(content)];
+    let mut rest = &content[chunks[0].len()..];
+    while !rest.is_empty() {
+        let chunk = first_part(rest);
+        chunks.push(chunk);
+        rest = &rest[chunk.len()..];
     }
     chunks
+}
+
+/// As much of the start of `content` as Telegram takes in one message.
+pub(crate) fn first_part(content: &str) -> &str {
+    let mut units = 0;
+    let end = content.char_indices().find_map(|(at, character)| {
+        units += character.len_utf16();
+        (units > TELEGRAM_MESSAGE_LIMIT_UTF16).then_some(at)
+    });
+    &content[..end.unwrap_or(content.len())]
 }
 
 #[cfg(test)]

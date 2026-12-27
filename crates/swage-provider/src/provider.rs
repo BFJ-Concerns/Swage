@@ -34,9 +34,11 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderFailure(_)
         | StreamChunk::ProviderClientUnavailable { .. }
         | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
@@ -50,6 +52,21 @@ pub(crate) fn without_key(text: &str, key: Option<&str>) -> String {
     match key.filter(|key| !key.is_empty()) {
         Some(key) => text.replace(key, "REDACTED"),
         None => text.to_owned(),
+    }
+}
+
+/// Mask a key echoed in a failure without losing the HTTP status.
+pub(crate) fn mask_failure(chunk: &mut StreamChunk, key: Option<&str>) {
+    match chunk {
+        StreamChunk::Error { message }
+        | StreamChunk::ProviderFailure(
+            ProviderError::HttpError { body: message, .. }
+            | ProviderError::NotConnected(message)
+            | ProviderError::AfterRedirect(message),
+        ) => {
+            *message = without_key(message, key);
+        }
+        _ => {}
     }
 }
 
@@ -98,6 +115,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestRefused { .. }
         | StreamChunk::ProviderRequestHeld(_)
         | StreamChunk::ProviderResponseWitness(_) => true,
         // A caller that stops before the attempt commits keeps the text it
@@ -113,6 +131,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
+        | StreamChunk::ProviderFailure(_)
         | StreamChunk::ProviderClientUnavailable { .. }
         | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
@@ -365,6 +384,22 @@ impl ChatPromptCache {
 }
 
 impl ProviderConfig {
+    /// A configured environment source must supply a usable key. Never
+    /// include the value, even when the OS could not decode it.
+    pub fn environment_key(name: &str) -> Result<String, ProviderError> {
+        let unavailable = |why: &str| ProviderError::KeyUnavailable {
+            message: format!("Environment variable '{name}' {why}."),
+        };
+        let key = std::env::var(name).map_err(|error| match error {
+            std::env::VarError::NotPresent => unavailable("is not set"),
+            std::env::VarError::NotUnicode(_) => unavailable("is not valid Unicode"),
+        })?;
+        if key.trim().is_empty() {
+            return Err(unavailable("is empty"));
+        }
+        Ok(key)
+    }
+
     /// Construct a config with an API key (remote providers).
     pub fn new(
         api_key: impl Into<String>,
@@ -592,6 +627,10 @@ pub(crate) struct ReasoningOrigin {
 }
 
 impl ReasoningOrigin {
+    pub(crate) fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
     /// `item`, reasoning in `format`, kept to be sent back to its origin.
     pub(crate) fn keep(
         &self,
@@ -626,15 +665,14 @@ impl
             &swage_config::ModelEndpointConfig,
         ),
     ) -> Result<Self, Self::Error> {
-        let api_key_env = provider
-            .api_key_env
-            .as_deref()
-            .ok_or_else(|| ProviderError::Auth {
-                provider: "provider has no api_key_env fallback configured".into(),
-            })?;
-        let api_key = std::env::var(api_key_env).map_err(|_| ProviderError::Auth {
-            provider: format!("environment variable '{api_key_env}' is not set"),
-        })?;
+        let api_key_env =
+            provider
+                .api_key_env
+                .as_deref()
+                .ok_or_else(|| ProviderError::KeyUnavailable {
+                    message: "No environment variable is configured for the key.".into(),
+                })?;
+        let api_key = Self::environment_key(api_key_env)?;
 
         Ok(Self {
             api_key: Some(api_key.into()),
@@ -667,6 +705,15 @@ pub enum CallObservation {
     RequestSent {
         model: String,
         request: serde_json::Value,
+    },
+    /// The endpoint refused the request last sent. With `resending`, the
+    /// call goes on to correct it: what follows is told of the request
+    /// that replaces it, which has not left yet. Otherwise this is why the
+    /// replacement itself was refused, where the call goes on to fail for
+    /// the first refusal instead.
+    Refused {
+        message: String,
+        resending: bool,
     },
     ResponseModel(String),
     /// A snapshot of this call’s totals, possibly repeated in the reply.
@@ -849,31 +896,35 @@ pub trait LlmProvider: Send + Sync {
 /// This preserves gateway startup for recoverable configuration workflows while
 /// ensuring a broken provider/model link never falls through to a real backend.
 pub struct UnsupportedLlmProvider {
-    reason: String,
+    error: ProviderError,
     model_id: Option<String>,
 }
 
 impl UnsupportedLlmProvider {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
-            reason: reason.into(),
+            error: ProviderError::InvalidConfig {
+                message: reason.into(),
+            },
             model_id: None,
         }
     }
 
-    /// Stand in for a configured model that sends nothing: a request that
-    /// names the model is routed here and answered with the reason, rather
-    /// than by another model.
+    /// Stand in for a configured model that sends nothing.
     pub fn for_model(reason: impl Into<String>, model_id: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            model_id: Some(model_id.into()),
-        }
+        Self::unavailable(
+            ProviderError::InvalidConfig {
+                message: reason.into(),
+            },
+            model_id,
+        )
     }
 
-    fn error(&self) -> ProviderError {
-        ProviderError::InvalidConfig {
-            message: self.reason.clone(),
+    /// Preserve the local cause for calls with and without streaming.
+    pub fn unavailable(error: ProviderError, model_id: impl Into<String>) -> Self {
+        Self {
+            error,
+            model_id: Some(model_id.into()),
         }
     }
 }
@@ -892,14 +943,14 @@ impl LlmProvider for UnsupportedLlmProvider {
         &self,
         _request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        Err(self.error())
+        Err(self.error.clone())
     }
 
     async fn complete_with_tools(
         &self,
         _request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        Err(self.error())
+        Err(self.error.clone())
     }
 
     fn stream(
@@ -907,8 +958,11 @@ impl LlmProvider for UnsupportedLlmProvider {
         _request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         Box::pin(futures::stream::once(std::future::ready(
-            StreamChunk::Error {
-                message: self.reason.clone(),
+            match &self.error {
+                ProviderError::InvalidConfig { message } => StreamChunk::Error {
+                    message: message.clone(),
+                },
+                error => crate::http::failure_chunk(error.clone()),
             },
         )))
     }
@@ -1188,7 +1242,10 @@ mod tests {
 
         let result = ProviderConfig::try_from((&provider, &model));
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ProviderError::Auth { .. }));
+        assert!(matches!(
+            result.unwrap_err(),
+            ProviderError::KeyUnavailable { .. }
+        ));
     }
 
     #[test]

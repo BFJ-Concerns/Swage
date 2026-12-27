@@ -665,14 +665,18 @@ mod tests {
         std::fs::write(&path, original).unwrap();
         let (_, held) = crate::startup::hold_provider_call_placement(&root).unwrap();
         let config = sandboxed_turn_config();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let secrets = crate::secret::SecretManager::new(storage.clone());
         let state = crate::startup::gateway_state(
-            Arc::new(swage_storage::SqliteStorage::in_memory().unwrap()),
-            Arc::new(MockProvider::new(Vec::new())),
+            storage,
+            &crate::provider_keys::ProviderKeys::new(&secrets),
+            None,
             config.clone(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             root.path().to_owned(),
             held,
-        );
+        )
+        .await;
         let credentials = crate::git_credential::CredentialServer::start(
             state.storage.clone(),
             None,

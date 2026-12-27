@@ -2218,6 +2218,7 @@ async fn a_run_an_agents_control_starts_is_that_agents() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into();
     let person = RouteCaller::default();
@@ -2340,6 +2341,7 @@ async fn a_control_stops_with_the_agent_that_ran_it() {
         agent_id: "gateway".into(),
         policy: None,
         turn_id: None,
+        reply_control: None,
     }
     .into();
     let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();

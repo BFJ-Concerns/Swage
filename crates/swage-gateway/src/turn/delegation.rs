@@ -277,12 +277,14 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 let observe_end = observe_end.unwrap_or_else(|| {
                     let state = self.state.clone();
                     let session_id = session.id;
+                    let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
                             if state.child_turn_ends.claim(turn_id) {
                                 // The parent can drop this future after the claim.
                                 // The task owns the telling through its last hook.
                                 let telling = tokio::spawn(async move {
+                                    let _costs = costs;
                                     super::tell_turn_end(&state, session_id, turn_id, None, None)
                                         .await;
                                 });
@@ -458,15 +460,18 @@ impl GatewayDelegatedContextAssembler {
         if !end_hooks.is_empty() {
             crate::completion_record::turn_cost::wait_for_hooks(turn_id);
         }
-        let gateway = self.state.clone();
         let ends = Arc::clone(&self.state.child_turn_ends);
+        // The hooks finish whether or not the parent still waits for them,
+        // and the child is charged for what they do.
+        let costs = crate::completion_record::turn_cost::TurnCosts::of(turn_id);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
                 if !ends.claim(turn_id) {
                     return;
                 }
                 let telling = tokio::spawn(async move {
-                    super::observe_turn_end(&gateway, &end_hooks, session_id, turn_id, state).await;
+                    let _costs = costs;
+                    super::observe_turn_end(&end_hooks, session_id, turn_id, state).await;
                 });
                 if let Err(error) = telling.await {
                     tracing::warn!(%turn_id, %error, "child end-hook task failed");
@@ -769,8 +774,7 @@ impl GatewayDelegatedContextAssembler {
             output,
             &mut context_program,
         ))
-        .await
-        .map_err(AgentError::RequiredStepFailed)?;
+        .await?;
         let mut assembly_report = output.report;
         let opened = settled
             .record(
@@ -986,22 +990,32 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
         } = &event
         {
             let prices = self.state.active_config().runtime.pricing;
-            if !prices.models.is_empty()
-                && let Some(snapshot) = self.state.storage.get_snapshot(*turn_id).await?
-            {
-                let report: serde_json::Value = serde_json::from_str(&snapshot)
-                    .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
-                if let Some(cost) = super::projection::compute_turn_cost(
-                    *turn_id,
-                    &report,
-                    &prices,
-                    report["selection"]["model_id"].as_str(),
-                    *input_tokens,
-                    *output_tokens,
-                    *cached_input,
-                ) {
-                    self.state.storage.update_cost(*turn_id, cost).await?;
-                }
+            // Without prices of its own, the turn can still be costed by what
+            // the providers of its recorded calls charged.
+            let snapshot = if prices.models.is_empty() {
+                None
+            } else {
+                self.state.storage.get_snapshot(*turn_id).await?
+            };
+            let report: serde_json::Value = snapshot
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
+                .unwrap_or_default();
+            if let Some(cost) = super::projection::compute_turn_cost(
+                *turn_id,
+                &report,
+                &prices,
+                report["selection"]["model_id"].as_str(),
+                *input_tokens,
+                *output_tokens,
+                *cached_input,
+            ) {
+                self.state
+                    .storage
+                    .update_cost(*turn_id, swage_storage::TurnCost::whole(cost))
+                    .await?;
             }
         }
         if let AgentEvent::RecordIntegrityLost { turn_id, reason } = &event {
@@ -1201,8 +1215,8 @@ pub(crate) async fn track_delegated_session(
                         }
                     };
                     state.child_turn_ends.watch(turn_id);
-                    let _costs = crate::completion_record::turn_cost::TurnCosts::watch(turn_id);
-                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner, cause };
+                    let costs = crate::completion_record::turn_cost::TurnCosts::watch(state, turn_id);
+                    let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner, cause, costs };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(child); }
                     // From here a Stop reaches the child, which may begin.
@@ -1295,6 +1309,8 @@ struct RegisteredChild {
     session_id: Uuid,
     turn_id: Uuid,
     owner: Option<super::ownership::OwnedTurn>,
+    /// Keeps the child's cost open until its end hooks have been told.
+    costs: crate::completion_record::turn_cost::TurnCosts,
 }
 
 /// Which registered delegated children have had their `turn_end` hooks told.
@@ -1338,11 +1354,13 @@ impl Drop for RegisteredChild {
             return;
         };
         let (state, session_id, turn_id) = (self.state.clone(), self.session_id, self.turn_id);
+        let costs = self.costs.clone();
         // Drop is synchronous; the cleanup awaits storage and the registry.
         // Shutdown waits for it, so the child's ending is not lost at exit.
         let record_writes = self.state.record_writes.clone();
         std::mem::drop(record_writes.spawn(async move {
             use swage_storage::TurnState;
+            let _costs = costs;
             match state.storage.get_turn(turn_id).await {
                 Ok(Some(turn)) => {
                     // The child's agent went with its execution, so its
@@ -1777,9 +1795,13 @@ impl DelegationHandler for GatewayDelegationHandler {
             }
             None => target_resolved,
         };
-        let work = crate::work_behind::of_session(&self.state, sender_session_id)
-            .await
-            .map_err(work_unread)?;
+        let work = crate::work_behind::of_request(
+            &self.state,
+            sender_session_id,
+            Some(crate::work_behind::Asker::Turn(sender_turn_id)),
+        )
+        .await
+        .map_err(work_unread)?;
         // A child is held to the preset its sender runs under. A continued
         // one keeps its own session's within that, or whatever that says
         // where the person has switched it since. Its configuration and its
@@ -1877,9 +1899,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         target_resolved.models.default = selection.model_key.clone();
         tokio::select! {
             () = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-            () = crate::settings::model_check::prepare_selected_model(
-                &self.state, &mut target_resolved, Some(work.sessions.clone()),
-            ) => {}
+            result = crate::settings::model_check::prepare_selected_model(
+                &self.state, &mut target_resolved, Some(work.requested().to_vec()),
+            ) => result?,
         }
         let child_provider =
             crate::startup::selected_model_provider(&self.state, &target_resolved).await;

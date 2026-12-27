@@ -72,9 +72,12 @@ if (!setUpToDiffer("miner.first", "miner.second"))
 //   - readers, miners: for each of the two, the model and family that answered
 //     its calls (null where more than one did, none answered, or the family is
 //     not known), and how many of its calls answered.
-//   - reading_cross_family, mining_cross_family: whether that check came back
-//     from both of its two, from models of known families that are not the
-//     same. cross_family is true only where both are.
+//   - mining_cross_family: whether both miners read every transcript whole and
+//     found wants in it, answering for each from models of known families that
+//     are not the same. reading_cross_family: whether both readers did the same
+//     for the diff and for every line they judged. Two miners who each read a
+//     different transcript checked nothing twice. cross_family is true only
+//     where both are.
 //   - mined_wants: every want either reader extracted, with its verbatim quote.
 //   - mining_gaps: legs that failed, could not fully read their transcript, or
 //     twice returned zero wants (a zero-want leg is retried once before the gap
@@ -101,7 +104,8 @@ if (!setUpToDiffer("miner.first", "miner.second"))
 //     verdict's covered_by_siblings names register lines that already defeat
 //     the cheap reading, and a line with no
 //     verdict from a reader is degraded (one reader) or unaudited (both) —
-//     a check still owed, never a pass.
+//     a check still owed, never a pass. `family` is that of the model that gave
+//     the verdict, null where none did or its family is not known.
 // Read out_of_scope_concerns fields before trusting the verdicts beside them.
 
 const cfg = args || {};
@@ -327,18 +331,22 @@ const runMineLegs = (legs, retry) =>
       dispatching(`mine:${leg.reader}`, "re-briefed", retry
         ? "a zero-want read is presumed a mining failure, so the retry is a fresh read of the transcript rather than a continuation that would re-affirm the empty result"
         : "each transcript is read independently by both readers; a miner sharing another's context would inherit the drops the other read makes");
-      return agent(minePrompt(leg.path), {
+      // Started with a handle, as each check is, to say which model answered.
+      const mine = agentStart(minePrompt(leg.path), {
         role: `miner.${leg.reader}`,
         effort: "low",
         schema: mineSchema,
         label: `mine:${leg.reader}`,
-      }).then((r) => ({ ...leg, result: r }));
+      });
+      return mine.result.then((r) => ({ ...leg, result: r, answeredBy: mine.answeredBy }));
     }),
   );
 const mined = await runMineLegs(mineLegs, false);
 const mining_gaps = [];
 const minedWants = [];
 const zeroWantLegs = [];
+// Who read each transcript whole and found wants in it, leg by leg.
+const minedBy = [];
 mined.forEach((m, i) => {
   const leg = m || mineLegs[i];
   const r = m && m.result;
@@ -353,6 +361,7 @@ mined.forEach((m, i) => {
     zeroWantLegs.push({ path: leg.path, reader: leg.reader });
     return;
   }
+  if (r.read_complete === true) minedBy.push(m);
   for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
 });
 if (zeroWantLegs.length) {
@@ -376,6 +385,7 @@ if (zeroWantLegs.length) {
       });
       return;
     }
+    if (r.read_complete === true) minedBy.push(m);
     for (const w of r.wants) minedWants.push({ ...w, reader: leg.reader });
   });
 }
@@ -394,6 +404,8 @@ phase("diff");
 const diff_gaps = [];
 const exclusion_diff = [];
 const diff_concerns = [];
+// Who gave each reader's diff.
+const diffedBy = {};
 if (minedWants.length === 0) {
   // A diff over an empty pool can only return a clean-looking nothing; record
   // the vacuity instead of dispatching it.
@@ -406,12 +418,16 @@ if (minedWants.length === 0) {
   const diffResults = await parallel(
     READERS.map((reader) => () => {
       dispatching(`diff:${reader}`, "re-briefed", "the differ sees only the two bare lists by design: a miner continuing into the diff would carry the reasoning that rationalises a mismatch");
-      return agent(diffPrompt(minedWants, commitments), {
+      const diff = agentStart(diffPrompt(minedWants, commitments), {
         role: `reader.${reader}`,
         effort: "medium",
         schema: diffSchema,
         label: `diff:${reader}`,
-      }).then((r) => ({ reader, result: r }));
+      });
+      return diff.result.then((r) => {
+        diffedBy[reader] = diff.answeredBy;
+        return { reader, result: r };
+      });
     }),
   );
   diffResults.forEach((d, i) => {
@@ -453,22 +469,31 @@ for (const line of hollowScope) {
 const hollowResults = await parallel(
   hollowLegs.map((leg) => () => {
     dispatching(`hollow:${leg.reader}:${leg.line.id}`, "re-briefed", "each line is judged fresh by both readers against the whole register; a miner continuing into it would carry its transcript's account of what the line was meant to say");
-    return agent(hollowPrompt(leg.line, commitments), {
+    const judge = agentStart(hollowPrompt(leg.line, commitments), {
       role: `reader.${leg.reader}`,
       effort: "medium",
       schema: hollowSchema,
       label: `hollow:${leg.reader}:${leg.line.id}`,
-    }).then((r) => ({ ...leg, verdict: r }));
+    });
+    return judge.result.then((r) => ({ ...leg, verdict: r, answeredBy: judge.answeredBy }));
   }),
 );
 // What each reader and each miner ran on, from the calls that answered, for
 // whoever reads the result.
 const readers = Object.fromEntries(READERS.map((name) => [name, roleWork(`reader.${name}`)]));
 const miners = Object.fromEntries(READERS.map((name) => [name, roleWork(`miner.${name}`)]));
-const readingCrossFamily = familiesDiffer("reader.first", "reader.second");
-const miningCrossFamily = familiesDiffer("miner.first", "miner.second");
+// A second family checked a piece of work only where both of its answers came
+// back for that piece, so the claim is made transcript by transcript and line
+// by line. A reader's other work never stands in for the piece it missed.
+const miningCrossFamily = transcripts.every((path) =>
+  familiesDiffer(...READERS.map((reader) =>
+    minedBy.filter((m) => m.path === path && m.reader === reader).map((m) => m.answeredBy))));
+const readingCrossFamily = familiesDiffer(diffedBy.first, diffedBy.second)
+  && hollowScope.every((line) =>
+    familiesDiffer(...READERS.map((reader) =>
+      hollowResults.filter((h) => h && h.line === line && h.reader === reader).map((h) => h.answeredBy))));
 if (!readingCrossFamily || !miningCrossFamily)
-  log(`[staffing] this audit is not one by two model families: the ${[!miningCrossFamily && "mining", !readingCrossFamily && "reading"].filter(Boolean).join(" and the ")} did not come back from two known, different families`);
+  log(`[staffing] this audit is not one by two model families: the ${[!miningCrossFamily && "mining", !readingCrossFamily && "reading"].filter(Boolean).join(" and the ")} did not all come back twice, from two known, different families`);
 
 // One entry per line×reader; a null verdict is a check still owed, never a
 // pass — the session treats a one-reader line as degraded and a no-reader
@@ -480,7 +505,7 @@ const hollow_verdicts = hollowLegs.map((leg, i) => {
     ? {
         id: leg.line.id,
         reader: leg.reader,
-        family: readers[leg.reader].family,
+        family: r.answeredBy ? r.answeredBy.family : null,
         cheapest_implementation: v.cheapest_implementation,
         hollow: v.hollow,
         covered_by_siblings: (v.covered_by_siblings || "").trim() || null,
@@ -490,7 +515,7 @@ const hollow_verdicts = hollowLegs.map((leg, i) => {
     : {
         id: leg.line.id,
         reader: leg.reader,
-        family: readers[leg.reader].family,
+        family: null,
         cheapest_implementation: null,
         hollow: null,
         covered_by_siblings: null,

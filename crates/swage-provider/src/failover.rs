@@ -382,7 +382,7 @@ impl LlmProvider for FailoverProvider {
     ///
     /// Content and live progress chunks are forwarded as they arrive. Usage
     /// and completion are held until the attempt commits, so accounting from
-    /// a discarded provider cannot escape. An error before content causes
+    /// a discarded provider cannot escape. A transient error before content causes
     /// failover; after content starts, an error is forwarded terminally.
     /// The first provider is not started until the returned stream is polled.
     /// Dropping it cancels the active provider stream immediately.
@@ -435,7 +435,7 @@ impl LlmProvider for FailoverProvider {
                 return;
             }
 
-            let mut last_error_msg: Option<(String, bool)> = None;
+            let mut last_error = None;
 
             let may_fail_over = order.len() > 1;
             for idx in order {
@@ -470,32 +470,26 @@ impl LlmProvider for FailoverProvider {
                             let _ = tx.send(chunk);
                             return;
                         }
-                        StreamChunk::Error { message } if !output_started => {
-                            retryable_error = Some((message, false));
-                            break;
-                        }
-                        StreamChunk::ProviderAnomaly { message } if !output_started => {
-                            retryable_error = Some((message, true));
-                            break;
-                        }
-                        StreamChunk::ProviderAnomaly { message } => {
-                            cooldowns
-                                .lock()
-                                .expect("failover cooldown lock should not be poisoned")[idx] =
-                                Some(Instant::now());
-                            if tx.send(StreamChunk::ProviderAnomaly { message }).is_err() {
-                                return;
-                            }
+                        StreamChunk::ProviderFailure(ref error) if !error.is_retriable() => {
+                            let _ = tx.send(chunk);
                             return;
                         }
-                        StreamChunk::Error { message } => {
+                        StreamChunk::Error { .. }
+                        | StreamChunk::ProviderAnomaly { .. }
+                        | StreamChunk::ProviderFailure(_)
+                            if !output_started =>
+                        {
+                            retryable_error = Some(chunk);
+                            break;
+                        }
+                        StreamChunk::Error { .. }
+                        | StreamChunk::ProviderAnomaly { .. }
+                        | StreamChunk::ProviderFailure(_) => {
                             cooldowns
                                 .lock()
                                 .expect("failover cooldown lock should not be poisoned")[idx] =
                                 Some(Instant::now());
-                            if tx.send(StreamChunk::Error { message }).is_err() {
-                                return;
-                            }
+                            let _ = tx.send(chunk);
                             return;
                         }
                         chunk => {
@@ -532,7 +526,7 @@ impl LlmProvider for FailoverProvider {
                     return;
                 }
 
-                let Some((message, is_anomaly)) = retryable_error else {
+                let Some(failure) = retryable_error else {
                     for pending_chunk in pending_chunks {
                         if tx.send(pending_chunk).is_err() {
                             return;
@@ -557,16 +551,12 @@ impl LlmProvider for FailoverProvider {
                     .lock()
                     .expect("failover cooldown lock should not be poisoned")[idx] =
                     Some(Instant::now());
-                last_error_msg = Some((message, is_anomaly));
+                last_error = Some(failure);
             }
 
-            let terminal = match last_error_msg {
-                Some((message, true)) => StreamChunk::ProviderAnomaly { message },
-                Some((message, false)) => StreamChunk::Error { message },
-                None => StreamChunk::Error {
-                    message: "all failover providers failed".into(),
-                },
-            };
+            let terminal = last_error.unwrap_or_else(|| StreamChunk::Error {
+                message: "all failover providers failed".into(),
+            });
             let _receiver_closed = tx.send(terminal).is_err();
         })
     }

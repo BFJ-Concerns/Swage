@@ -450,6 +450,7 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
             // stop, a reply cut off — is named, so an empty reply says why.
             chunk @ (StreamChunk::Done { .. }
             | StreamChunk::Error { .. }
+            | StreamChunk::ProviderFailure(_)
             | StreamChunk::ProviderCallStopped { .. }
             | StreamChunk::ProviderAnomaly { .. }
             | StreamChunk::ProviderClientUnavailable { .. }
@@ -911,6 +912,7 @@ async fn a_saved_placement_waits_for_a_restart_and_is_recorded_as_its_authors() 
         policy: None,
         turn_id: None,
         agent_id: "assistant".into(),
+        reply_control: None,
     });
     let both = [sealed.clone(), attested.clone()];
     let blind = save(&state, request(&both), agent.config_change())

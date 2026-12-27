@@ -13,18 +13,17 @@ import type { AssemblyReport } from "../protocol/AssemblyReport";
 import type { TurnIsolationView } from "../protocol/TurnIsolationView";
 import * as generated from "../protocol/client";
 import { ApiError } from "./error";
+import type { TurnCostFigures } from "../model-call-words";
 
 export type TurnContextReport = AssemblyReport;
 
 /** A turn's recorded context report, and whether the turn is still running. */
-export interface TurnContextRecord {
+export interface TurnContextRecord extends TurnCostFigures {
   report: TurnContextReport;
   // The turn has not ended, so its record is still being written.
   running: boolean;
   // Whether its commands ran sandboxed; null until its tools were set up.
   isolation: TurnIsolationView | null;
-  // What the turn cost in microcents once it ended; null while running or unpriced.
-  costMicrocents?: number | null;
 }
 
 /**
@@ -38,8 +37,15 @@ export async function fetchTurnContext(
   turnId: string,
 ): Promise<TurnContextRecord | null> {
   try {
-    const { report, running, execution_isolation, cost_microcents } = await generated.getTurnContext(turnId);
-    return { report, running, isolation: execution_isolation ?? null, costMicrocents: cost_microcents ?? null };
+    const context = await generated.getTurnContext(turnId);
+    return {
+      report: context.report,
+      running: context.running,
+      isolation: context.execution_isolation ?? null,
+      costMicrocents: context.cost_microcents ?? null,
+      knownCostMicrocents: context.known_cost_microcents ?? null,
+      costPending: context.cost_pending,
+    };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return null;

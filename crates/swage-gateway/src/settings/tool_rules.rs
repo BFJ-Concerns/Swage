@@ -19,30 +19,39 @@ type Bundles = BTreeMap<String, Vec<String>>;
 /// sides may have been reused, even in a swap where no key disappears.
 /// Independent membership edits can still merge in place.
 fn affected_bundles(read: &Bundles, edited: &Bundles) -> BTreeSet<String> {
-    let mut names: BTreeSet<_> = read
-        .keys()
-        .chain(edited.keys())
-        .filter(|name| read.get(*name) != edited.get(*name))
-        .cloned()
-        .collect();
-    if read.keys().eq(edited.keys()) {
-        // With no name added or removed, a rename can only have moved
-        // tools between existing names. Check for that in both directions.
-        let removed: BTreeSet<_> = names
-            .iter()
-            .flat_map(|name| {
-                read[name]
-                    .iter()
-                    .filter(|tool| !edited[name].contains(tool))
-            })
-            .collect();
-        let moved = names.iter().any(|name| {
-            edited[name]
-                .iter()
-                .any(|tool| removed.contains(tool) && !read[name].contains(tool))
-        });
-        if !moved {
-            names.clear();
+    let mut names = BTreeSet::new();
+    // A new or missing name always needs checking. For names still
+    // present, include both ends of each possible transfer of a tool.
+    let mut losses: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for (name, members) in read {
+        let next = edited.get(name);
+        if next == Some(members) {
+            continue;
+        }
+        if next.is_none() {
+            names.insert(name.clone());
+        }
+        for tool in members {
+            if next.is_none_or(|tools| !tools.contains(tool)) {
+                losses.entry(tool).or_default().push(name);
+            }
+        }
+    }
+    for (name, members) in edited {
+        let prior = read.get(name);
+        if prior == Some(members) {
+            continue;
+        }
+        if prior.is_none() {
+            names.insert(name.clone());
+        }
+        for tool in members {
+            if prior.is_none_or(|tools| !tools.contains(tool))
+                && let Some(sources) = losses.get(tool.as_str())
+            {
+                names.insert(name.clone());
+                names.extend(sources.iter().copied().cloned());
+            }
         }
     }
     names

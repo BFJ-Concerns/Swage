@@ -30,7 +30,18 @@ fn is_question(event: &WorkflowRunEventRecord) -> bool {
     event.source_surface == "script" && event.kind == "decision.needed"
 }
 
-fn event_value(event: &WorkflowRunEventRecord, full: bool) -> Value {
+/// `answered` holds the sequences of the questions whose answer the script has
+/// taken. The event stays there to read until the script retires it, so the
+/// question itself says whether it still wants an answer.
+fn event_value(event: &WorkflowRunEventRecord, full: bool, answered: &[u64]) -> Value {
+    let mut value = event_fields(event, full);
+    if is_question(event) {
+        value["answered"] = json!(answered.contains(&event.seq));
+    }
+    value
+}
+
+fn event_fields(event: &WorkflowRunEventRecord, full: bool) -> Value {
     if !full {
         let mut summary = json!({
             "seq": event.seq,
@@ -91,6 +102,11 @@ async fn run_value(
         .list_pending_workflow_run_events(run.id)
         .await
         .map_err(|error| error.to_string())?;
+    let answered = state
+        .storage
+        .answered_workflow_questions(run.id)
+        .await
+        .map_err(|error| error.to_string())?;
     // The store returns pending events in sequence order. A sequence cursor
     // remains valid as deliveries remove events from earlier pages.
     let (events, next_before) = if let Some(seq) = request.event_seq {
@@ -103,20 +119,24 @@ async fn run_value(
                     run.id
                 )
             })?;
-        (vec![event_value(event, true)], None)
+        (vec![event_value(event, true, &answered)], None)
     } else {
         let (page, next) = recent_page(&pending, request.before_event_seq, |event| event.seq);
         (
             pending[page]
                 .iter()
                 .rev()
-                .map(|event| event_value(event, false))
+                .map(|event| event_value(event, false, &answered))
                 .collect(),
             next,
         )
     };
-    // A question must remain discoverable even after a burst of worker reports.
-    let latest_decision = pending.iter().rev().find(|event| is_question(event));
+    // A question must remain discoverable even after a burst of worker
+    // reports, until the script has its answer.
+    let latest_decision = pending
+        .iter()
+        .rev()
+        .find(|event| is_question(event) && !answered.contains(&event.seq));
     let mut entries = state
         .storage
         .list_workflow_journal(run.id)
@@ -158,8 +178,11 @@ async fn run_value(
     let worker_count = entries.len();
     let mut oldest_active_worker_id = None;
     let mut active_worker_count = 0usize;
+    // The call an interruption caught stays recorded as started until a
+    // resumed run asks for it again. Nobody is at work on it meanwhile.
+    let at_work = matches!(run.state.as_str(), "running" | "parked");
     for entry in &entries {
-        if entry.status == "started" {
+        if at_work && entry.status == "started" {
             oldest_active_worker_id.get_or_insert(entry.id);
             active_worker_count += 1;
         }
@@ -329,7 +352,7 @@ impl Tool for WorkflowRunStatusTool {
          for you. Each run shows its state and up to five summaries in `pending_events`, \
          newest first. `pending_event_count` is the total. Only small payloads from \
          the script's `decision.needed` events appear inline. Other summaries show \
-         `payload_omitted: true`. To read the script's latest pending question even \
+         `payload_omitted: true`. To read the script's latest unanswered question even \
          outside this page, pass `latest_decision_seq` as `event_seq`. Reading leaves \
          events pending. Use `run_event_post` when the script asks for an event.\n\n\
          `holds` previews up to five open holds per run. `open_hold_count` is the total. \
@@ -343,7 +366,7 @@ impl Tool for WorkflowRunStatusTool {
          and `liveness`, without instructions or output. `worker_count` and `active_worker_count` \
          cover the whole run. For older summaries, pass `next_before_worker_seq` as \
          `before_worker_seq`. For one worker's full journal entry, pass its `id` as \
-         `worker_id`. `oldest_active_worker_id` identifies the earliest outstanding worker \
+         `worker_id`. `oldest_active_worker_id` identifies the earliest worker still at work \
          even outside this page.\n\n\
          Every response includes `ended_runs`, up to 100 endings this session has yet to \
          acknowledge. Reading leaves them there. `more_ended_runs` says whether more \
@@ -848,6 +871,183 @@ mod tests {
         assert!(row["next_before_worker_seq"].is_null());
         assert_eq!(row["workers"].as_array().unwrap().len(), 1);
         assert_eq!(row["workers"][0]["result"]["output"], "private result 1");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_stops_being_suggested_once_the_script_has_taken_its_answer() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let run = run_in(&storage, topic.id, "build-verify").await;
+        let session = session_in(&storage, topic.id).await;
+        let context = context_for(
+            crate::test_support::state(storage.clone()),
+            storage.clone(),
+            session,
+        );
+        let entry = async |seq, kind: &str| {
+            let request = json!({"kinds":["decision.answer"]});
+            storage
+                .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+                    run_id: run,
+                    seq,
+                    kind: kind.into(),
+                    args_hash: swage_workflow::journal_args_hash(&request),
+                    request,
+                    effect_kind: None,
+                    idempotency_key: None,
+                    target_kind: None,
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        let settle = async |id| {
+            storage
+                .complete_workflow_journal_entry(id, Value::Null)
+                .await
+                .unwrap()
+        };
+        let event = async |journal_entry_id, surface: &str, kind: &str, payload: Value| {
+            storage
+                .create_workflow_run_event(NewWorkflowRunEvent {
+                    run_id: run,
+                    journal_entry_id,
+                    kind: kind.into(),
+                    payload,
+                    source_surface: surface.into(),
+                    source_agent_id: None,
+                    source_session_id: None,
+                    source_turn_id: None,
+                })
+                .await
+                .unwrap()
+                .seq
+        };
+        let row = async || {
+            let status = WorkflowRunStatusTool
+                .execute(json!({"run_id":run}), &context)
+                .await
+                .unwrap();
+            status["runs"][0].clone()
+        };
+
+        let asked = entry(1, "event").await;
+        let question = event(
+            asked,
+            "script",
+            "decision.needed",
+            json!({"stage":"triage","nonce":"triage-1","content":"Land it?","options":["land","park"]}),
+        )
+        .await;
+        settle(asked).await;
+        assert_eq!(row().await["latest_decision_seq"], question);
+
+        // Neither an answer still queued nor one the script passes over
+        // settles the question.
+        for (seq, payload) in [
+            (2, json!({"nonce":"triage-1","verdict":"ship"})),
+            (3, json!({"nonce":"triage-1","verdict":"land","note":7})),
+            (4, json!({"nonce":"another","verdict":"land"})),
+        ] {
+            let answer = event(Uuid::new_v4(), "agent", "decision.answer", payload).await;
+            let waiting = entry(seq, "await_event").await;
+            storage
+                .mark_workflow_run_event_delivered(run, answer, seq)
+                .await
+                .unwrap();
+            settle(waiting).await;
+            assert_eq!(row().await["latest_decision_seq"], question);
+        }
+        let answer = event(
+            Uuid::new_v4(),
+            "agent",
+            "decision.answer",
+            json!({"nonce":"triage-1","verdict":"land","note":null}),
+        )
+        .await;
+        let queued = row().await;
+        assert_eq!(queued["latest_decision_seq"], question);
+        assert_eq!(
+            storage.workflow_run_standing(run).await.unwrap(),
+            Some(("running".into(), 1))
+        );
+
+        let waiting = entry(5, "await_event").await;
+        storage
+            .mark_workflow_run_event_delivered(run, answer, 5)
+            .await
+            .unwrap();
+        settle(waiting).await;
+        let taken = row().await;
+        assert!(taken["latest_decision_seq"].is_null(), "{taken}");
+        assert_eq!(
+            storage.workflow_run_standing(run).await.unwrap(),
+            Some(("running".into(), 0))
+        );
+        // The script has yet to retire its question, which is still there
+        // to read and says it needs nothing more.
+        let events = taken["pending_events"].as_array().unwrap();
+        let listed = events.iter().find(|row| row["seq"] == question).unwrap();
+        assert_eq!(listed["answered"], true, "{taken}");
+        let read = WorkflowRunStatusTool
+            .execute(json!({"run_id":run,"event_seq":question}), &context)
+            .await
+            .unwrap();
+        assert_eq!(read["runs"][0]["pending_events"][0]["answered"], true);
+
+        let next = entry(6, "event").await;
+        let fresh = event(
+            next,
+            "script",
+            "decision.needed",
+            json!({"nonce":"triage-2","content":"And now?","options":["land","park"]}),
+        )
+        .await;
+        settle(next).await;
+        let again = row().await;
+        assert_eq!(again["latest_decision_seq"], fresh);
+        assert_eq!(again["pending_events"][0]["answered"], false);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_run_has_no_worker_at_work() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let run = run_in(&storage, topic.id, "sweep").await;
+        let session = session_in(&storage, topic.id).await;
+        let context = context_for(
+            crate::test_support::state(storage.clone()),
+            storage.clone(),
+            session,
+        );
+        let request = json!({"label":"reader"});
+        storage
+            .create_workflow_journal_intent(swage_storage::NewWorkflowJournalIntent {
+                run_id: run,
+                seq: 1,
+                kind: "agent_call".into(),
+                args_hash: swage_workflow::journal_args_hash(&request),
+                request,
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            })
+            .await
+            .unwrap();
+        for (state, active) in [("running", 1), ("parked", 1), ("interrupted", 0)] {
+            storage
+                .update_workflow_run_state(run, state, None, None, None)
+                .await
+                .unwrap();
+            let status = WorkflowRunStatusTool
+                .execute(json!({"run_id":run}), &context)
+                .await
+                .unwrap();
+            let row = &status["runs"][0];
+            assert_eq!(row["worker_count"], 1, "{state}");
+            assert_eq!(row["active_worker_count"], active, "{state}");
+            assert_eq!(row["oldest_active_worker_id"].is_null(), active == 0);
+        }
     }
 
     #[test]
