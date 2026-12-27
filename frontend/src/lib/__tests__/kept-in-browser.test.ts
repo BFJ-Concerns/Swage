@@ -23,7 +23,7 @@ async function written(): Promise<void> {
  * and as one does whose page is reloaded before it has written. `make` asks
  * for the writes; the database takes them again once they have failed.
  */
-async function withNoRoom(make: () => void | Promise<void>, allowDeletes = false): Promise<void> {
+async function withNoRoom(make: () => void | Promise<unknown>, allowDeletes = false): Promise<void> {
   const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
   const refuse = function (this: { transaction: IDBTransaction }): IDBRequest {
     this.transaction.abort();

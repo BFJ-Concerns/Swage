@@ -65,7 +65,9 @@ function makeStreamingStore(isStreaming = false): StreamingStore {
       return false;
     },
     handleServerEvent: vi.fn(),
-    startTurn: vi.fn<StreamingStore["startTurn"]>((_prompt, _model, _agent, _effort, _pictures, onSent) => onSent?.()),
+    startTurn: vi.fn<StreamingStore["startTurn"]>((_prompt, _model, _agent, _effort, _pictures, source) => {
+      if (typeof source === "function") source()();
+    }),
     cancelTurn: vi.fn(async () => {}),
     clearConnectionError: () => {},
     awaitQuestionReplay: () => {},
@@ -357,7 +359,7 @@ describe("MessageInput", () => {
     const store = {
       ...makeStreamingStore(),
       streamFor: () => ({ refusedSends: [refused], isStreaming: false }),
-      takeRefusedSend: vi.fn(),
+      takeRefusedSend: vi.fn((_session, _id, receive) => { receive()(); return true; }),
     } as unknown as StreamingStore;
     mountComponent(store, { sessionId: "session" });
     flushSync();
@@ -1277,27 +1279,32 @@ describe("MessageInput", () => {
     }
   });
 
-  it.each([
-    ["Send", true, true],
-    ["Queue", true, false],
-    ["Send", false, true],
-  ] as const)("preserves a saved picture when storage refuses %s (open session = %s, connected = %s)", async (action, open, connected) => {
+  // A saved picture too large for localStorage and a database that
+  // can still delete but refuses puts exercise both sides of a move.
+  function refusePut(this: IDBObjectStore): IDBRequest {
+    this.transaction.abort();
+    return {} as IDBRequest;
+  }
+
+  async function savedComposer(action: string, connected: boolean, creating: boolean, content: string) {
     localStorage.clear();
     vi.stubGlobal("indexedDB", new IDBFactory());
-    // Each simulated reload replaces the whole page, including its listeners.
+    // A simulated reload replaces the page and all its listeners.
     vi.stubGlobal("BroadcastChannel", undefined);
     const shelf = (await openShelf("this install"))!;
-    const source = open ? "conv-1" : UNSTARTED_SESSION;
-    const url = "data:image/png;base64," + "B".repeat(5_500_000);
     await keepDrafts(shelf);
-    appendToDraft(source, "Look at this", [{ name: "map.png", url }]);
-    expect(await shelf.get("draft-pictures:" + source)).toHaveLength(1);
-    let active = open ? "conv-1" : null;
+    const url = "data:image/png;base64," + "B".repeat(5_500_000);
+    const source = creating ? UNSTARTED_SESSION : "conv-1";
+    let active = creating ? null : "conv-1";
+    appendToDraft(source, content, [{ name: "map.png", url }]);
+    await shelf.entries();
     const sendMessage = vi.fn<NonNullable<StreamingStoreOptions["connectionStore"]>["sendMessage"]>(() => connected);
+    const append = vi.fn();
     const base = createStreamingStore({
+      page: "first-tab",
       conversationStore: {
         get activeConversation() { return active ? { id: active, messages: [] } : null; },
-        appendOptimisticUserMessage: vi.fn(), appendAssistantMessage: vi.fn(),
+        appendOptimisticUserMessage: append, appendAssistantMessage: vi.fn(),
       },
       connectionStore: { sendMessage },
       keptSends: {
@@ -1309,18 +1316,28 @@ describe("MessageInput", () => {
       activeConversationId: () => active,
       createConversation: async () => {
         active = "conv-1";
+        input.$set({ sessionId: active });
+        flushSync();
         return { status: "created", id: active };
       },
     });
     if (action === "Queue") base.handleServerEvent({ type: "turn_started", turn_id: "earlier", thread_id: "root" }, "conv-1");
-    mountComponent(store, { sessionId: active, modelOptions: ["model-a"], modelCatalogueReady: true });
-    flushSync();
-    // Exceed localStorage and abort IndexedDB puts while deletions still work.
-    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore) {
-      this.transaction.abort();
-      return {} as IDBRequest;
+    const input = createClassComponent({
+      component: MessageInput, target: document.body,
+      props: { store, sessionId: active, modelOptions: ["model-a"], modelCatalogueReady: true },
     });
+    flushSync();
+    return { input, base, source, shelf, url, sendMessage, append };
+  }
+
+  it.each([
+    ["Send", true, true],
+    ["Queue", true, false],
+    ["Send", false, true],
+  ] as const)("preserves a saved picture when storage refuses %s (open session = %s, connected = %s)", async (action, open, connected) => {
+    const { input, base, source, shelf, url, sendMessage } = await savedComposer(action, connected, !open, "Look at this");
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
     try {
       flushSync(() => button(action)!.click());
       await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
@@ -1343,8 +1360,6 @@ describe("MessageInput", () => {
       const next = { name: "second.png", url: "data:image/png;base64,AAAA" };
       writeDraftText(source, "Another message");
       addDraftPictures(source, [next]);
-      unmount(component!);
-      component = undefined;
       forgetDraftsForTest();
       const again = (await openShelf("this install"))!;
       await keepDrafts(again);
@@ -1356,6 +1371,124 @@ describe("MessageInput", () => {
       expect(held?.attachments?.[0]?.url === url).toBe(true);
       expect(await again.get(key)).not.toHaveProperty("left_out");
     } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it.each([
+    ["Send", 607, true, false],
+    ["Queue", 307, false, false],
+    ["Send", 307, true, false],
+    ["Send", 307, true, true],
+  ] as const)("keeps the original draft until %s is safe with %i characters left (connected = %s, new session = %s)", async (action, free, connected, creating) => {
+    const { input, base, source, shelf, url, sendMessage, append } = await savedComposer(action, connected, creating, "Hello");
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      // A different draft's pending picture has taken almost all the quota.
+      const owner = { owner: "this install", token: "other", op: "put" };
+      const other = "swage-kept-pending:draft-pictures:elsewhere";
+      const reference = JSON.stringify({ ...owner, value: [{ name: "other.png", id: "other", picture: "picture:elsewhere" }] });
+      localStorage.setItem(other, reference);
+      const key = "swage-kept-pending:picture:elsewhere";
+      const pending = { ...owner, value: "" };
+      const length = 5_000_000 - other.length - reference.length - key.length - JSON.stringify(pending).length - free;
+      localStorage.setItem(key, JSON.stringify({ ...pending, value: "D".repeat(length) }));
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(warned).toHaveBeenCalled());
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(append).not.toHaveBeenCalled();
+      expect(base.streamFor("conv-1").waitingSends).toHaveLength(0);
+      expect(base.isStreaming).toBe(action === "Queue");
+      expect(document.body.textContent).toContain("Message not sent");
+      expect(textarea().value).toBe("Hello");
+      const reopened = (await openShelf("this install"))!;
+      const before = await reopened.entries();
+      expect([...before.keys()].some((key) => key.startsWith("sent:"))).toBe(false);
+      expect(before.get("draft-pictures:elsewhere")).toHaveLength(1);
+      expect(await shelf.get("draft-text:" + source)).toBe("Hello");
+      expect(await shelf.get("draft-pictures:" + source)).toHaveLength(1);
+      expect(localStorage.getItem(key)?.length).toBe(length + JSON.stringify(pending).length);
+
+      // IndexedDB recovers while localStorage is still full. Only this
+      // explicit retry should dispatch, with the first picture still intact.
+      put.mockRestore();
+      flushSync(() => button(action)!.click());
+      await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledOnce());
+      expect(document.body.textContent).not.toContain("Message not sent");
+      const clientId = sendMessage.mock.calls[0][5]!;
+      if (!connected) base.messagesWritten("conv-1", [clientId]);
+      base.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
+        id: "queued", client_id: clientId, content: "Hello", thread_id: "root",
+        origin: "user", queued_at: "2026-12-26T00:00:00Z",
+      } }, "conv-1");
+      expect(await shelf.get("draft-text:" + source)).toBeUndefined();
+      expect(await shelf.get("draft-pictures:" + source)).toBeUndefined();
+      appendToDraft("conv-1", "Next", [{ name: "second.png", url: "data:image/png;base64,AAAA" }]);
+      const again = (await openShelf("this install"))!;
+      const records = await again.entries();
+      expect(records.get("draft-text:conv-1")).toBe("Next");
+      const held = records.get("sent:" + clientId) as KeptSend;
+      expect(held.state).toBe("held");
+      expect(held.content).toBe("Hello");
+      expect(held.attachments?.[0].url === url).toBe(true);
+    } finally {
+      input.$destroy();
+      put.mockRestore();
+      warned.mockRestore();
+      vi.unstubAllGlobals();
+      localStorage.clear();
+    }
+  });
+
+  it("retains the previous send until a retry or a refusal reaches its destination", async () => {
+    const { input, base: store, shelf, url, sendMessage } = await savedComposer("Send", true, false, "Hello");
+    flushSync(() => button("Send")!.click());
+    const id = sendMessage.mock.calls[0][5]!;
+    store.reconcileAfterReconnect(store.activeTurnGeneration, "conv-1", [], [], true);
+    await shelf.entries();
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const originalPut = IDBObjectStore.prototype.put;
+    const put = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(refusePut);
+    try {
+      const retry = () => store.startTurn("Hello", null, null, null, [{ kind: "image_url", url }], { replaces: id });
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      await retry();
+      expect(sendMessage).toHaveBeenCalledOnce();
+      expect(store.hasKeptSend("conv-1", id)).toBe(true);
+      // Free only the journal. A retry must reuse the original saved
+      // picture without a reload or a fresh read of the old message.
+      localStorage.clear();
+      await retry();
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      const replacement = sendMessage.mock.calls[1][5]!;
+      expect(await shelf.get("sent:" + id)).toBeUndefined();
+      const kept = await shelf.get("sent:" + replacement) as KeptSend;
+      expect(kept.attachments?.[0].url === url).toBe(true);
+      put.mockImplementation(originalPut);
+      const again = (await openShelf("this install"))!;
+      await again.entries();
+
+      localStorage.setItem("full", "D".repeat(4_999_990));
+      put.mockImplementation(refusePut);
+      store.handleServerEvent({
+        type: "message_refused", client_id: replacement, code: "request_failed", message: "Refused.",
+      }, "conv-1");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("could not save this draft"));
+      expect(textarea().value).toBe("");
+      expect(store.hasKeptSend("conv-1", replacement)).toBe(true);
+      expect((await shelf.get("sent:" + replacement) as KeptSend).attachments?.[0].url === url).toBe(true);
+      put.mockRestore();
+      flushSync(() => button("Add to draft")!.click());
+      await vi.waitFor(() => expect(textarea().value).toBe("Hello"));
+      expect(draftOf(get(drafts), "conv-1").pictures[0].url === url).toBe(true);
+      expect(await shelf.get("sent:" + replacement)).toBeUndefined();
+    } finally {
+      input.$destroy();
       put.mockRestore();
       warned.mockRestore();
       vi.unstubAllGlobals();
@@ -1443,7 +1576,11 @@ describe("MessageInput", () => {
     const takeRefusedSend = vi.fn();
     const store = {
       ...base,
-      takeRefusedSend,
+      takeRefusedSend: (session: string, id: string, receive?: () => () => void) => {
+        takeRefusedSend(session, id);
+        receive?.()();
+        return true;
+      },
       streamFor: () => ({
         threadId: null,
         isStreaming: false,
@@ -1500,9 +1637,11 @@ describe("MessageInput", () => {
     }];
     const store = {
       ...base,
-      takeRefusedSend: (conversationId: string, clientId: string) => {
+      takeRefusedSend: (conversationId: string, clientId: string, receive?: () => () => void) => {
         takeRefusedSend(conversationId, clientId);
         refused = refused.filter((item) => item.client_id !== clientId);
+        receive?.()();
+        return true;
       },
       streamFor: () => ({
         threadId: "branch-1",

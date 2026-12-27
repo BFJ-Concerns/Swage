@@ -39,6 +39,8 @@ export function keptPictures() {
 
   return {
     change(keys: string[]) {
+      const before = new Map(keys.map((key) => [key, byRecord.get(key)]));
+      const packedRefs = new Map<string, Map<string, string>>();
       const available = new Map<string, string>();
       const released = new Set<string>();
       for (const key of keys) {
@@ -69,9 +71,17 @@ export function keptPictures() {
           return { ...fields, picture };
         });
         remember(key, refs);
+        if (refs.size) packedRefs.set(key, refs);
         return Array.isArray(value) ? packed : { ...value as object, attachments: packed };
       }
-      return { pack, added, reused, released };
+      // When neither store accepted a transfer, a retry must still find
+      // the original picture. Leave later edits and reads alone.
+      function undo(): void {
+        for (const [key, refs] of before) {
+          if (byRecord.get(key) === packedRefs.get(key)) remember(key, refs ?? new Map());
+        }
+      }
+      return { pack, added, reused, released, undo };
     },
 
     unpack(key: string, value: unknown, bytes: Map<string, unknown>): unknown {

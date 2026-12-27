@@ -713,7 +713,9 @@ again from any tab, and goes from the others once you do.
 
 Where the browser has no room left to keep anything more, what it kept
 before is still shown, and what you write stays on the page until you close
-or reload it.
+or reload it. If there is too little room to save a message when you
+press **Send** or **Queue**, the message stays in the box. Free some
+space and try again. Swage does not send it automatically.
 
 A saved picture goes with the message when you send it. You can start a
 new draft with other pictures while you wait for a reply. If the browser

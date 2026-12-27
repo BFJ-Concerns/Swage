@@ -45,6 +45,7 @@
 
 import { derived, get, writable, type Readable } from "svelte/store";
 
+import { keepTogether } from "./drafts";
 import type { MessageAttachment } from "../protocol/MessageAttachment";
 
 /** A message sent while a turn runs (or waiting to be confirmed), kept in view
@@ -185,6 +186,11 @@ export interface KeptSendStorage {
   remove(clientId: string): void;
 }
 
+/** Stage the storage change and return the action that updates the live box. */
+export type PrepareDraft = () => () => void;
+/** Send relinquishes a draft. Send again replaces an unconfirmed message. */
+export type SendSource = PrepareDraft | { replaces: string };
+
 export interface KeptSendsLedger {
   /** Every message given back (refused or unconfirmed), one entry per message. */
   readonly givenBack: Readable<readonly GivenBack[]>;
@@ -207,8 +213,10 @@ export interface KeptSendsLedger {
   stillComing(send: TrackedSend, record: OnTheWay | undefined): boolean;
   /** How many changes this ledger has seen, for `takeUp`. */
   readonly changes: number;
-  /** Record a newly sent message (`waiting` or `written`). */
-  record(send: Omit<TrackedSend, "reason" | "page"> & { state: "waiting" | "written" }): boolean;
+  /** Only dispatch once the browser has the message and its source has
+   *  relinquished it. A full journal makes this wait for IndexedDB. */
+  record(send: Omit<TrackedSend, "reason" | "page" | "state">, source?: SendSource): boolean | Promise<boolean>;
+  markWaiting(conversationId: string, clientId: string): void;
   /** Transition `waiting` sends to `written` once flushed onto an admitted socket. */
   markWritten(conversationId: string, clientIds: readonly string[]): void;
   /** Transition a tracked send to `returned` with `reason`. */
@@ -244,7 +252,7 @@ export interface KeptSendsLedger {
   /** Forget sends the gateway has confirmed by `client_id`. */
   accountedFor(conversationId: string, clientIds: Iterable<string>): TrackedSend[];
   /** Forget one send that the person took back into their draft, cleared, or resent. */
-  takenByPerson(conversationId: string, clientId: string): TrackedSend | undefined;
+  takenByPerson(conversationId: string, clientId: string, receive?: PrepareDraft): boolean | Promise<boolean>;
   /**
    * Forget every send of a deleted conversation, marking it gone so late
    * events from its closing socket cannot add or resurrect sends.
@@ -329,6 +337,7 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
   const persisted = new Map<string, string>();
   // Conversations confirmed deleted: nothing further is kept for them.
   const gone = new Set<string>();
+  const transferring = new Set<string>();
   // The change at which each send was last changed or heard of, counted over
   // the whole ledger, so that an older read of the browser's storage or of a
   // conversation's record can never overwrite a newer change.
@@ -361,13 +370,34 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
   }
 
   function syncPut(send: TrackedSend): void {
-    bumpRevision(send.client_id);
+    const revision = bumpRevision(send.client_id);
     if (!storage || send.mayHaveArrived) return;
     const record = toKeptSend(send);
     const sig = shelfSignature(record);
     if (persisted.get(send.client_id) === sig) return;
-    persisted.set(send.client_id, sig);
-    storage.put(record);
+    persisted.delete(send.client_id);
+    const saved = keepTogether(() => storage.put(record));
+    if (!saved) persisted.set(send.client_id, sig);
+    else {
+      void saved.then((ok) => {
+        if (ok && revisions.get(send.client_id) === revision) persisted.set(send.client_id, sig);
+      });
+    }
+  }
+
+  // When the journal was full, the old message stays visible while the
+  // transaction runs. Do not let a second click transfer it twice.
+  function finishTransfer(
+    previous: string | undefined,
+    saved: void | Promise<boolean>,
+    commit: () => boolean,
+  ): boolean | Promise<boolean> {
+    if (!saved) return commit();
+    if (previous) transferring.add(previous);
+    return saved.then((ok) => {
+      if (previous) transferring.delete(previous);
+      return ok && commit();
+    });
   }
 
   function syncRemove(clientId: string): void {
@@ -468,15 +498,46 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       return changes;
     },
 
-    record(send) {
-      if (gone.has(send.conversation_id)) return false;
-      const tracked: TrackedSend = { ...send, ...(page ? { page } : {}) };
-      updateConversation(send.conversation_id, (current) => {
-        if (current.some((existing) => existing.client_id === send.client_id)) return current;
-        return [...current, tracked];
+    record(send, source) {
+      const { conversation_id: conversation, client_id: id } = send;
+      if (gone.has(conversation)) return false;
+      const replaces = typeof source === "object" ? source.replaces : undefined;
+      if (replaces) {
+        const previous = this.get(conversation, replaces);
+        if (previous?.state !== "unconfirmed" || previous.thread_id !== send.thread_id || transferring.has(replaces)) return false;
+      }
+      // If the page closes between saving and dispatching, recovery must
+      // check the record before offering the message again.
+      const tracked: TrackedSend = { ...send, state: "written", ...(page ? { page } : {}) };
+      const record = toKeptSend(tracked);
+      let clearDraft: (() => void) | undefined;
+      const saved = keepTogether(() => {
+        storage?.put(record);
+        if (replaces) storage?.remove(replaces);
+        if (typeof source === "function") clearDraft = source();
       });
-      syncPut(tracked);
-      return true;
+      return finishTransfer(replaces, saved, () => {
+        if (gone.has(conversation)) {
+          storage?.remove(id);
+          return false;
+        }
+        bumpRevision(id);
+        persisted.set(id, shelfSignature(record));
+        if (replaces) {
+          bumpRevision(replaces);
+          persisted.delete(replaces);
+        }
+        updateConversation(conversation, (current) => [
+          ...current.filter((item) => item.client_id !== replaces), tracked,
+        ]);
+        clearDraft?.();
+        return true;
+      });
+    },
+
+    markWaiting(conversationId, clientId) {
+      changeSends(conversationId, (send) =>
+        send.state === "written" && send.client_id === clientId ? { ...send, state: "waiting" } : send);
     },
 
     markWritten(conversationId, clientIds) {
@@ -574,16 +635,20 @@ export function createKeptSends(storage?: KeptSendStorage, page?: string): KeptS
       return removed;
     },
 
-    takenByPerson(conversationId, clientId) {
-      let removed: TrackedSend | undefined;
-      updateConversation(conversationId, (current) => {
-        const index = current.findIndex((send) => send.client_id === clientId);
-        if (index < 0) return current;
-        removed = current[index];
-        return current.filter((_, i) => i !== index);
+    takenByPerson(conversationId, clientId, receive) {
+      if (!this.get(conversationId, clientId) || transferring.has(clientId)) return false;
+      let showDraft: (() => void) | undefined;
+      const saved = keepTogether(() => {
+        showDraft = receive?.();
+        storage?.remove(clientId);
       });
-      if (removed) syncRemove(removed.client_id);
-      return removed;
+      return finishTransfer(clientId, saved, () => {
+        bumpRevision(clientId);
+        persisted.delete(clientId);
+        updateConversation(conversationId, (current) => current.filter((send) => send.client_id !== clientId));
+        showDraft?.();
+        return true;
+      });
     },
 
     conversationDeleted(conversationId, rescue) {

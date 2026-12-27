@@ -8,7 +8,6 @@
 
 import { derived, fromStore, get, writable, type Writable } from "svelte/store";
 
-import { keepTogether } from "./drafts";
 import { randomUuid } from "../random-uuid";
 import type { AnswerScope } from "../protocol/AnswerScope";
 import type { Effort } from "../protocol/Effort";
@@ -33,6 +32,8 @@ import {
   type KeptSendStorage,
   type OnTheWay,
   type RefusedSend,
+  type PrepareDraft,
+  type SendSource,
   type SendsLookedFor,
   type TrackedSend,
   type WaitingSend,
@@ -40,7 +41,7 @@ import {
 
 export {
   isKeptSend, type AdriftSend, type GivenBack, type KeptSend, type OnTheWay, type RefusedSend, type SendsLookedFor,
-  type TrackedSend, type WaitingSend,
+  type SendSource, type TrackedSend, type WaitingSend,
 };
 
 // Approval state surfaced for the ApprovalCard / MessageInput swap.
@@ -106,6 +107,7 @@ export interface ConversationStreamState {
   readonly parts: readonly MessagePart[];
   /** The text among `parts`. */
   readonly streamedContent: string;
+  readonly sendError?: string | null;
   readonly turnError: { code: string; message: string } | null;
   readonly turnStartedAt: string | null;
   /** The calls among `parts`. */
@@ -178,8 +180,7 @@ export interface StreamingStore {
     agentId?: string | null,
     effort?: Effort | null,
     attachments?: MessageAttachment[],
-    /** Relinquish the draft in the same browser write that keeps the send. */
-    onSent?: () => void,
+    source?: SendSource,
   ): void | Promise<string | null>;
   /** Resolve or create the session needed to register composer files. */
   ensureConversation?(
@@ -213,7 +214,7 @@ export interface StreamingStore {
     onTheWay?: OnTheWay,
   ): boolean;
   clearUnconfirmedSend?(clientId: string): boolean;
-  takeRefusedSend?(conversationId: string, clientId: string): void;
+  takeRefusedSend?(conversationId: string, clientId: string, receive?: PrepareDraft): boolean | Promise<boolean>;
 }
 
 const UNCONFIRMED_SEND =
@@ -415,6 +416,7 @@ export function createStreamingStore(
     stopRequestedState: { current: boolean };
     /** The running turn's output, in the order it arrived. */
     partsStore: Writable<MessagePart[]>;
+    sendError: { current: string | null };
     turnErrorStore: Writable<{ code: string; message: string } | null>;
     turnStartedAtStore: Writable<string | null>;
     providerRetryStore: Writable<ProviderRetryState | null>;
@@ -480,6 +482,7 @@ export function createStreamingStore(
     const preparingToolsStore = writable<ToolPreview[]>([]);
     const stopRequestedStore = writable(false);
     const partsStore = writable<MessagePart[]>([]);
+    const sendError = fromStore(writable<string | null>(null));
     const turnErrorStore = writable<{ code: string; message: string } | null>(null);
     const turnStartedAtStore = writable<string | null>(null);
     const providerRetryStore = writable<ProviderRetryState | null>(null);
@@ -511,6 +514,7 @@ export function createStreamingStore(
       stopRequestedStore,
       stopRequestedState: fromStore(stopRequestedStore),
       partsStore,
+      sendError,
       turnErrorStore,
       turnStartedAtStore,
       providerRetryStore,
@@ -632,6 +636,7 @@ export function createStreamingStore(
       get activeTurnGeneration() { return stream.activeTurnGeneration; },
       get parts() { return stream.partsState.current; },
       get streamedContent() { return textOf(stream.partsState.current); },
+      get sendError() { return stream.sendError.current; },
       get turnError() { return stream.turnErrorState.current; },
       // A window the gateway sends nothing live, because another holds the
       // conversation, still has the record to count from.
@@ -1580,8 +1585,8 @@ export function createStreamingStore(
       return lost.length < missing.length;
     },
 
-    takeRefusedSend(conversationId, clientId): void {
-      ledger.takenByPerson(conversationId, clientId);
+    takeRefusedSend(conversationId, clientId, receive) {
+      return ledger.takenByPerson(conversationId, clientId, receive);
     },
 
     clearUnconfirmedSend(clientId): boolean {
@@ -1590,7 +1595,7 @@ export function createStreamingStore(
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const send = ledger.get(conversationId, clientId);
       if (!send || send.state !== "unconfirmed" || send.thread_id !== threadId) return false;
-      return ledger.takenByPerson(conversationId, clientId) !== undefined;
+      return ledger.takenByPerson(conversationId, clientId) !== false;
     },
 
     messagesWritten(conversationId, clientIds): void {
@@ -1649,8 +1654,8 @@ export function createStreamingStore(
       _agentId?: string | null,
       _effort?: Effort | null,
       attachments?: MessageAttachment[],
-      onSent?: () => void,
-    ): void {
+      source?: SendSource,
+    ): void | Promise<string | null> {
       const conversationId = currentConversationId();
       const stream = streamStateFor(conversationId);
       const clientId = randomUuid();
@@ -1658,70 +1663,69 @@ export function createStreamingStore(
       const retryOf = typeof prompt === "string" ? undefined : prompt.retry_of;
       const threadId = options?.conversationStore?.activeThreadId ?? null;
       const timestamp = new Date().toISOString();
-      // Queue and Send transfer the same draft, including when the
-      // composer had to wait for a new session before dispatching.
-      const dispatch = () => {
-        if (!conversationId) return;
-        keepTogether(() => {
-          if (!ledger.record({
-            client_id: clientId,
-            conversation_id: conversationId,
-            thread_id: threadId,
-            content,
-            ...(attachments?.length ? { attachments } : {}),
-            ...(retryOf ? { retry_of: retryOf } : {}),
-            timestamp,
-            state: "waiting",
-          })) return;
-          const written = options?.connectionStore?.sendMessage(
-            conversationId, prompt, selectedModelId, attachments, threadId, clientId,
-          );
-          if (written !== false) ledger.markWritten(conversationId, [clientId]);
-          onSent?.();
-        });
-      };
-      const hasWaitingOnThread = conversationId !== null && ledger.snapshotFor(conversationId).some(
-        (send) => send.thread_id === threadId && (send.state === "waiting" || send.state === "written"),
-      );
-      if (
-        stream.isStreamingState.current ||
-        hasProcessingRequest(conversationId) ||
-        hasQueuedOnThread(conversationId, threadId) ||
-        hasWaitingOnThread
-      ) {
-        // A turn is running, or earlier messages wait ahead of this one:
-        // keep this message behind them rather than ahead of the queue.
-        dispatch();
-        return;
-      }
-      // Clear state from any previous turn.
-      stream.partsStore.set([]);
-      stream.turnErrorStore.set(null);
-      stream.providerRetryStore.set(null);
-      stream.activeTurnGeneration += 1;
-      stream.turnStartedAtStore.set(timestamp);
-      setStreamActive(conversationId, stream, true);
-
-      // Keep the original input until the stream or a recovered record
-      // accounts for it. Recovery can replace the optimistic transcript.
-      const conversation = options?.conversationStore?.activeConversation;
-      const recordedThread = threadId ?? conversation?.root_thread_id;
-      const message = {
+      const target = options?.conversationStore?.activeConversation;
+      stream.sendError.current = null;
+      const saved = conversationId ? ledger.record({
+        client_id: clientId, conversation_id: conversationId, thread_id: threadId, content, timestamp,
         ...(attachments?.length ? { attachments } : {}),
         ...(retryOf ? { retry_of: retryOf } : {}),
-        client_id: clientId,
-        content,
-        timestamp,
-      };
-      stream.threadId = threadId;
-      if (conversationId && conversation) {
-        stream.pendingRequest = {
-          message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
-        };
-      }
-      options?.conversationStore?.appendOptimisticUserMessage(message);
+      }, source) : true;
 
-      dispatch();
+      // Do not show the optimistic row, start a turn or write to the
+      // socket until the message has a single recoverable owner.
+      const dispatch = () => {
+        const waiting = conversationId !== null && ledger.snapshotFor(conversationId).some(
+          (send) => send.client_id !== clientId && send.thread_id === threadId &&
+            (send.state === "waiting" || send.state === "written"),
+        );
+        if (!stream.isStreamingState.current && !hasProcessingRequest(conversationId) &&
+          !hasQueuedOnThread(conversationId, threadId) && !waiting) {
+          // Clear state from any previous turn.
+          stream.partsStore.set([]);
+          stream.turnErrorStore.set(null);
+          stream.providerRetryStore.set(null);
+          stream.activeTurnGeneration += 1;
+          stream.turnStartedAtStore.set(timestamp);
+          setStreamActive(conversationId, stream, true);
+
+          // Keep the original input until the stream or a recovered record
+          // accounts for it. Recovery can replace the optimistic transcript.
+          const recordedThread = threadId ?? target?.root_thread_id;
+          const message = {
+            ...(attachments?.length ? { attachments } : {}),
+            ...(retryOf ? { retry_of: retryOf } : {}),
+            client_id: clientId,
+            content,
+            timestamp,
+          };
+          stream.threadId = threadId;
+          if (conversationId && target) {
+            stream.pendingRequest = {
+              message: { ...message, ...(recordedThread ? { thread_id: recordedThread } : {}) },
+            };
+          }
+          if (conversationId === currentConversationId() && threadId === (options?.conversationStore?.activeThreadId ?? null)) {
+            options?.conversationStore?.appendOptimisticUserMessage(message);
+          }
+        }
+        if (!conversationId) return;
+        const written = options?.connectionStore?.sendMessage(
+          conversationId, prompt, selectedModelId, attachments, threadId, clientId,
+        );
+        if (written === false) ledger.markWaiting(conversationId, clientId);
+      };
+      if (typeof saved === "boolean") {
+        if (saved) dispatch();
+        return;
+      }
+      return saved.then((ok) => {
+        if (!ok) {
+          stream.sendError.current = "Message not sent. Your browser could not save it. Free some space and try again.";
+          return null;
+        }
+        dispatch();
+        return conversationId;
+      });
     },
 
     async cancelTurn(): Promise<void> {
@@ -1872,7 +1876,7 @@ export function withConversationAutoCreate(
     },
     reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing, onTheWay) =>
       base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing, onTheWay) ?? false,
-    takeRefusedSend: (conversationId, clientId) => base.takeRefusedSend?.(conversationId, clientId),
+    takeRefusedSend: (conversationId, clientId, receive) => base.takeRefusedSend?.(conversationId, clientId, receive) ?? false,
     clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(
@@ -1881,13 +1885,12 @@ export function withConversationAutoCreate(
       agentId?: string | null,
       effort?: Effort | null,
       attachments?: MessageAttachment[],
-      onSent?: () => void,
+      source?: SendSource,
     ): void | Promise<string | null> {
       // With no conversation in scope, resolves with the session created for
       // the message, or null when none could be.
       if (options.activeConversationId() !== null) {
-        base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, onSent);
-        return;
+        return base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, source);
       }
       if (get(isCreatingStore)) return Promise.resolve(null);
 
@@ -1895,7 +1898,7 @@ export function withConversationAutoCreate(
         const creation = await createConversation(selectedModelId, agentId, effort);
         if (creation.status === "created") {
           if (options.activeConversationId() !== creation.id) return null;
-          base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, onSent);
+          await base.startTurn(prompt, selectedModelId, undefined, undefined, attachments, source);
           return creation.id;
         }
         if (creation.status === "superseded" || options.activeConversationId() !== null) return null;

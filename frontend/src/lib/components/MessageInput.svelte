@@ -11,14 +11,14 @@
   import { archiveMaterial, createMaterial, listAttachedMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
   import type { TurnPrompt } from "../types";
-  import type { RefusedSend, StreamingStore } from "../stores/streaming";
+  import type { RefusedSend, SendSource, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import type { EffortChoices } from "../protocol/EffortChoices";
   import { changeSessionEffort, readSessionEffort, sessionEfforts } from "../stores/session-effort";
   import { fromStore, get } from "svelte/store";
   import {
-    addDraftPictures, appendToDraft, clearDraftRetry, draftOf, drafts, keepTogether, moveDraft,
+    addDraftPictures, draftOf, drafts, moveDraft, prepareAppendToDraft, prepareSentDraft,
     removeDraftPictures, UNSTARTED_SESSION, writeDraftText,
     type DraftPicture,
   } from "../stores/drafts";
@@ -118,9 +118,12 @@
   // is written stays the unstarted session's, whichever session comes into
   // view meanwhile.
   let creatingSession = $state(false);
+  // If the session opened but its first send could not be saved, a
+  // retry must still relinquish the original, unstarted draft.
+  let firstDraftSession = $state<string | null>(null);
   // What is written here is held as its conversation's draft, outside the
   // composer, so that it is still there when the composer comes back.
-  const draftKey = $derived(!sessionId || creatingSession ? UNSTARTED_SESSION : sessionId);
+  const draftKey = $derived(!sessionId || creatingSession || sessionId === firstDraftSession ? UNSTARTED_SESSION : sessionId);
   const heldDrafts = fromStore(drafts);
   const draft = $derived(draftOf(heldDrafts.current, draftKey));
   const content = $derived(draft.text);
@@ -166,28 +169,34 @@
   let refusal = $state<{ sessionId: string; threadId: string | null; reason: string; text: string } | null>(null);
   const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
 
+  let restoring = $state(false);
+  let restoreFailed = $state<string | null>(null);
+
   function restoreSend(send: RefusedSend): void {
     const session = sessionId;
-    if (!session) return;
-    refusal = { sessionId: session, threadId, reason: send.reason, text: send.content };
+    if (!session || restoring) return;
+    const notice = { sessionId: session, threadId, reason: send.reason, text: send.content };
     const pictures = (send.attachments ?? []).map(({ url }, index) => ({
       name: `Attachment ${images.length + index + 1}`, url,
     }));
-    // The message goes from the browser only as the draft is kept there.
-    keepTogether(() => {
-      appendToDraft(
-        draftKey,
-        send.content,
-        pictures,
-        send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
-      );
-      store?.takeRefusedSend?.(session, send.client_id);
-    });
+    const saved = store?.takeRefusedSend?.(session, send.client_id, () => prepareAppendToDraft(
+      draftKey, send.content, pictures,
+      send.retry_of ? { turnId: send.retry_of, threadId: send.thread_id } : undefined,
+    ));
+    const finish = (ok: boolean) => {
+      if (ok) refusal = notice;
+      restoreFailed = ok ? null : send.client_id;
+      restoring = false;
+    };
+    if (saved instanceof Promise) {
+      restoring = true;
+      void saved.then(finish);
+    } else finish(Boolean(saved));
   }
 
   $effect(() => {
     const send = refusedHere[0];
-    if (send && !sending && !content && !images.length) restoreSend(send);
+    if (send && send.client_id !== restoreFailed && !restoring && !sending && !content && !images.length) restoreSend(send);
   });
   let fileInput: HTMLInputElement | undefined = $state();
   let folderInput: HTMLInputElement | undefined = $state();
@@ -212,6 +221,7 @@
 
   $effect(() => {
     if (attachmentScope === sessionId) return;
+    if (attachmentScope === untrack(() => firstDraftSession)) firstDraftSession = null;
     const fromNoSession = !attachmentScope && !!sessionId;
     attachmentScope = sessionId;
     if (fromNoSession && sessionId === awaitedSession) {
@@ -241,6 +251,11 @@
   // session's id, or null when none was created.
   function settleCreation(created: string | null): void {
     creatingSession = false;
+    if (created && store?.streamFor?.(created).sendError) {
+      firstDraftSession = created;
+      provisionalSession = null;
+      return;
+    }
     if (provisionalSession !== null) {
       const kept = provisionalSession === created;
       provisionalSession = null;
@@ -700,17 +715,17 @@
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
     const target = sessionId;
-    return (text: TurnPrompt, attachments?: MessageAttachment[], onSent?: () => void) => {
+    return (text: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) => {
       // A send prepared ahead of its use, as a branch's is while the branch
       // opens, is refused if a change of the session's effort has begun
       // since, and has not yet landed.
       if (target && get(sessionEfforts).get(target)?.changing) throw new Error(EFFORT_CHANGING);
-      return store?.startTurn(text, model, agent, effort, attachments?.length ? attachments : undefined, onSent);
+      return store?.startTurn(text, model, agent, effort, attachments?.length ? attachments : undefined, source);
     };
   }
 
-  export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[]) {
-    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments);
+  export function sendRequest(text: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) {
+    if (!modelUnavailable && !effortChanging) return prepareSendRequest()(text, attachments, source);
   }
 
   function send() {
@@ -728,23 +743,28 @@
     const sentImages = images.map((image) => image.id);
     // What went is no longer a draft. Anything written since stays.
     const retryOf = draft.retry && draft.retry.threadId === threadId ? draft.retry.turnId : undefined;
-    const clearSentDraft = () => {
-      removeDraftPictures(sentFrom, sentImages);
-      if (draftOf(get(drafts), sentFrom).text === typed) writeDraftText(sentFrom, "");
-      clearDraftRetry(sentFrom);
-      refusal = null;
-      textarea?.focus();
+    const releaseDraft = () => {
+      const clear = prepareSentDraft(sentFrom, typed, sentImages);
+      return () => {
+        clear();
+        if (firstDraftSession && firstDraftSession === sessionId) {
+          moveDraft(UNSTARTED_SESSION, firstDraftSession);
+          firstDraftSession = null;
+        }
+        refusal = null;
+        textarea?.focus();
+      };
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
     const prompt: TurnPrompt = retryOf ? { content: text, retry_of: retryOf } : text;
     if (!sessionId) creatingSession = true;
-    const result = prepareSendRequest()(prompt, attachments, clearSentDraft);
+    const result = prepareSendRequest()(prompt, attachments, releaseDraft);
     stirField(0.6);
     if (result) {
       sending = true;
       void result.then(async (sentTo) => {
         await tick();
-        settleCreation(sentTo);
+        if (creatingSession) settleCreation(sentTo);
       }).finally(() => { sending = false; });
     } else {
       creatingSession = false;
@@ -909,6 +929,7 @@
       </div>
     {/if}
     {#if effortError}<p class="feedback bad" role="alert">Could not change effort: {effortError}</p>{/if}
+    {#if stream?.sendError}<p class="feedback bad" role="alert">{stream.sendError}</p>{/if}
     {#if stopError}
       <p class="feedback bad" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
@@ -926,7 +947,10 @@
         <p>{refused.content || "Message with attachments"}</p>
         <div class="refused-actions">
           {#if refused.content}<CopyMessage {actions} text={refused.content} />{/if}
-          <button type="button" class="text-btn" disabled={sending} onclick={() => restoreSend(refused)}>Add to draft</button>
+          {#if restoreFailed === refused.client_id}
+            <p role="alert">Your browser could not save this draft. Free some space and try adding it again.</p>
+          {/if}
+          <button type="button" class="text-btn" disabled={sending || restoring} onclick={() => restoreSend(refused)}>Add to draft</button>
         </div>
       </div>
     {/each}

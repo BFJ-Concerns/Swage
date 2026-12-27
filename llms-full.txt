@@ -2804,8 +2804,10 @@ browser has no room left, can still be read. Opening the store tries each
 pending change again in a transaction of its own; one that fails stays
 pending. Each entry carries a token, and only the change that wrote it
 clears it, so one tab never clears what another has just written.
-`Shelf.together` commits several changes as one, which is how a message
-moves between a draft and the kept sends. Redeeming a pairing code in the
+`Shelf.together` commits several changes as one. When the journal cannot
+hold the whole transfer, Send, Queue, Send again and restoration of a
+refused message wait for IndexedDB. If that write fails too, the original
+stays in place and nothing is dispatched. Redeeming a pairing code in the
 page deletes the store and journal. Absent `kept_for`, or where the browser
 refuses storage, the page keeps the same things in memory until it is
 closed.

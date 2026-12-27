@@ -60,9 +60,10 @@ export interface Shelf {
   /**
    * Make every change `changes` asks for before it returns as one: all of
    * them are kept, or none is. What moves from one record to another is
-   * then never in neither, nor in both.
+   * then never in neither, nor in both. If the changes cannot be staged
+   * immediately, the promise says whether IndexedDB committed them.
    */
-  together?(changes: () => void): void;
+  together?(changes: () => void): void | Promise<boolean>;
   /** Hear of a record another tab of this browser changed. */
   onChangedElsewhere(listener: (key: string) => void): void;
 }
@@ -228,7 +229,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
 
     /** Set `ops` down as pending. Returns, for each key, the tokens of the
      *  changes that are settled once `ops` are written. */
-    function setDown(ops: readonly ShelfOp[]): Map<string, string[]> {
+    function setDown(ops: readonly ShelfOp[]) {
       const settles = new Map<string, string[]>();
       const before = new Map<string, PendingChange | null>();
       for (const { key } of ops) {
@@ -250,7 +251,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
       // Roll back only this tab's changes if the records do not fit.
       const puts = ops.filter((op) => op.type === "put");
       const removals = ops.filter((op) => op.type === "remove");
-      if (!puts.every(set) || !removals.every(set)) {
+      const staged = puts.every(set) && removals.every(set);
+      if (!staged) {
         for (const [key, change] of before) {
           if (ownPending(key)?.token !== change?.token) clearPending(key, settles.get(key) ?? []);
         }
@@ -258,7 +260,7 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           if (change?.owner === keptFor && !ownPending(key)) setPending(key, change);
         }
       }
-      return settles;
+      return { settles, staged };
     }
 
     // A move can be pending in one tab while another is still writing
@@ -298,29 +300,35 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
     // over it. Every write verifies ownership inside its own transaction so a
     // tab left open on an earlier install can never write into another
     // install's storage.
-    const write = (asked: readonly ShelfOp[]): void => {
+    const write = (asked: readonly ShelfOp[]): void | Promise<boolean> => {
       // The last thing asked of a record is what becomes of it.
-      if (!owned || !asked.length) return;
+      if (!asked.length) return;
+      if (!owned) return Promise.resolve(false);
       const final = new Map(asked.map((op) => [op.key, op]));
-      const { pack, added, reused, released } = pictures.change([...final.keys()]);
+      const { pack, added, reused, released, undo } = pictures.change([...final.keys()]);
       const ops = [...final.values()].map((op) =>
         op.type === "put" ? { ...op, value: pack(op.key, op.value) } : op);
       // Stage ownership first. An unsaved picture can exceed localStorage
       // on its own. A saved picture never needs to fit there again.
-      const settles = setDown(ops);
+      const { settles, staged } = setDown(ops);
       for (const [key, value] of added) {
         const image = { type: "put" as const, key, value };
-        settles.set(key, setDown([image]).get(key)!);
+        if (staged) settles.set(key, setDown([image]).settles.get(key)!);
         ops.push(image);
       }
       for (const ref of reused.keys()) {
         const pending = ownPending(ref);
         if (pending) settles.set(ref, [pending.token]);
       }
-      const failed = (error: unknown): void => {
+      const failed = (error: unknown): false => {
         console.warn("Could not keep what was written in this browser:", error);
-        for (const key of final.keys()) if (ownPending(key)) channel?.postMessage({ keptFor, key });
-        if (released.size) void releasePictures();
+        if (!staged) {
+          undo();
+        } else {
+          for (const key of final.keys()) if (ownPending(key)) channel?.postMessage({ keptFor, key });
+          if (released.size) void releasePictures();
+        }
+        return false;
       };
       try {
         const transaction = database.transaction(STORE, "readwrite");
@@ -346,14 +354,17 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
             else store.delete(op.key);
           }
         };
-        done(transaction).then(() => {
+        const committed = done(transaction).then(() => {
           for (const [key, tokens] of settles) clearPending(key, tokens);
-          if (!applied) return;
+          if (!applied) return false;
           for (const key of final.keys()) channel?.postMessage({ keptFor, key });
           if (released.size) void releasePictures();
+          return true;
         }, failed);
+        if (!staged) return committed;
       } catch (error) {
         failed(error);
+        if (!staged) return Promise.resolve(false);
       }
     };
 
@@ -464,8 +475,8 @@ export async function openShelf(keptFor: string): Promise<Shelf | null> {
           changes();
         } finally {
           gathered = null;
-          write(asked);
         }
+        return write(asked);
       },
       onChangedElsewhere(listener) {
         channel?.addEventListener("message", (event: MessageEvent) => {

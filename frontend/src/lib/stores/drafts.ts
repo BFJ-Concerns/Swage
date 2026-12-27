@@ -89,9 +89,9 @@ function sameRetry(a: DraftRetry | undefined, b: DraftRetry | undefined): boolea
  * neither, as where the page is reloaded with a draft's picture not yet
  * written and the message it came from already removed.
  */
-export function keepTogether(change: () => void): void {
-  if (shelf?.together) shelf.together(change);
-  else change();
+export function keepTogether(change: () => void): void | Promise<boolean> {
+  if (shelf?.together) return shelf.together(change);
+  change();
 }
 
 /** Put a draft's text, pictures and retry link under their own keys, or
@@ -112,6 +112,11 @@ function keepParts(on: Shelf | null, conversation: string, draft: Draft, parts =
 function change(conversation: string, next: Draft): void {
   const before = draftOf(get(all), conversation);
   const cleaned: Draft = hasNothing(next) ? NOTHING : next;
+  showDraft(conversation, cleaned);
+  keepTogether(() => keepChanges(conversation, before, cleaned));
+}
+
+function showDraft(conversation: string, cleaned: Draft): void {
   touchedLocally.add(conversation);
   bumpRevision(conversation);
   all.update((held) => {
@@ -120,11 +125,37 @@ function change(conversation: string, next: Draft): void {
     else updated.set(conversation, cleaned);
     return updated;
   });
-  keepTogether(() => keepParts(shelf, conversation, cleaned, {
+}
+
+function keepChanges(conversation: string, before: Draft, cleaned: Draft): void {
+  keepParts(shelf, conversation, cleaned, {
     text: cleaned.text !== before.text,
     pictures: cleaned.pictures !== before.pictures,
     retry: !sameRetry(cleaned.retry, before.retry),
-  }));
+  });
+}
+
+/** Transfer the stored draft with the send. Change the live box once
+ *  the transfer is safe, preserving edits made while the browser wrote. */
+function prepareChange(conversation: string, edit: (draft: Draft) => Draft): () => void {
+  const before = draftOf(get(all), conversation);
+  const next = edit(before);
+  keepChanges(conversation, before, next);
+  return () => {
+    const current = draftOf(get(all), conversation);
+    if (current === before) showDraft(conversation, next);
+    else change(conversation, edit(current));
+  };
+}
+
+export function prepareSentDraft(conversation: string, text: string, ids: readonly string[]): () => void {
+  return prepareChange(conversation, (draft) => {
+    const next = {
+      text: draft.text === text ? "" : draft.text,
+      pictures: ids.length ? draft.pictures.filter((picture) => !ids.includes(picture.id)) : draft.pictures,
+    };
+    return hasNothing(next) ? NOTHING : next;
+  });
 }
 
 export function writeDraftText(conversation: string, text: string): void {
@@ -160,17 +191,27 @@ export function appendToDraft(
   retry?: DraftRetry,
 ): void {
   if (!text && pictures.length === 0) return;
-  const standing = draftOf(get(all), conversation);
-  const wasEmpty = hasNothing(standing);
-  const nextText = [standing.text, text].filter(Boolean).join("\n\n");
-  const nextPictures = pictures.length
-    ? [...standing.pictures, ...pictures.map((picture) => ({ id: randomUuid(), ...picture }))]
-    : standing.pictures;
-  const nextRetry = wasEmpty ? retry : standing.retry;
-  change(conversation, {
-    text: nextText,
-    pictures: nextPictures,
-    ...(nextRetry ? { retry: nextRetry } : {}),
+  keepTogether(() => {
+    const append = prepareAppendToDraft(conversation, text, pictures, retry);
+    append();
+  });
+}
+
+export function prepareAppendToDraft(
+  conversation: string,
+  text: string,
+  pictures: readonly { name: string; url: string }[],
+  retry?: DraftRetry,
+): () => void {
+  return prepareChange(conversation, (standing) => {
+    const nextRetry = hasNothing(standing) ? retry : standing.retry;
+    return {
+      text: [standing.text, text].filter(Boolean).join("\n\n"),
+      pictures: pictures.length
+        ? [...standing.pictures, ...pictures.map((picture) => ({ id: randomUuid(), ...picture }))]
+        : standing.pictures,
+      ...(nextRetry ? { retry: nextRetry } : {}),
+    };
   });
 }
 
