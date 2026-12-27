@@ -846,7 +846,7 @@ as cancelled, and any other is replayed from its journal. A composed child
 whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
-To cancel a run, use **Cancel the run** on its row under *Running* on the
+To cancel a run, use **Cancel run** on its row under *Running* on the
 **Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. What
 the request returns depends on the run:
 

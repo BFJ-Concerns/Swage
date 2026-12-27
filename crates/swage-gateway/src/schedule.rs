@@ -3429,7 +3429,10 @@ fn build_gate_prompt(schedule: &Schedule, gate: &GateConfig, digest: &GateStateD
 
 /// Parse the gate model's reply, failing open: an unparseable verdict runs
 /// the task (the gate is an economy measure, not a gatekeeper of last
-/// resort) and preserves the raw reply as the recorded reasoning.
+/// resort) and preserves the raw reply as the recorded reasoning. That
+/// reasoning is shown to the person beside the run, so it says in their
+/// words that no decision was read: the verdict alone reads as a check
+/// that weighed the run and let it go ahead.
 fn parse_gate_reply(gate_model: &str, content: &str) -> GateDecision {
     let json_slice = content
         .find('{')
@@ -3449,7 +3452,9 @@ fn parse_gate_reply(gate_model: &str, content: &str) -> GateDecision {
         GateDecision {
             model: gate_model.to_string(),
             verdict: GateVerdict::Run,
-            reasoning: format!("gate reply was not parseable, running anyway: {content}"),
+            reasoning: format!(
+                "The check's reply could not be read, so the run went ahead: {content}"
+            ),
         }
     }
 }
@@ -3818,7 +3823,10 @@ mod tests {
     fn unparseable_gate_reply_fails_open_to_run() {
         let decision = parse_gate_reply("small", "I cannot decide.");
         assert_eq!(decision.verdict, GateVerdict::Run);
-        assert!(decision.reasoning.contains("not parseable"));
+        assert_eq!(
+            decision.reasoning,
+            "The check's reply could not be read, so the run went ahead: I cannot decide."
+        );
     }
 
     #[test]

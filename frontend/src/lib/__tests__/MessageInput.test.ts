@@ -208,6 +208,27 @@ describe("MessageInput", () => {
     expect(store.startTurn).not.toHaveBeenCalled();
   });
 
+  it("reads the skills again as the person types on after a failed reading", async () => {
+    vi.mocked(listSkills).mockRejectedValueOnce(new Error("Failed to fetch")).mockResolvedValue([{
+      name: "notes", description: "Notes", level: "topic", tools: [], always_active: false, shipped: false, switched_on: true,
+    }]);
+    const readings = () => vi.mocked(listSkills).mock.calls.length;
+    const before = readings();
+    mountComponent();
+    setTextareaValue("/");
+    await vi.waitFor(() => expect(document.querySelector(".suggestions .notice")?.textContent?.trim())
+      .toBe("Could not load skills. Keep typing to try again, or send as text."));
+    expect(readings() - before).toBe(1);
+    // What the notice asks for keeps the list open and reads it again.
+    setTextareaValue("/n");
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(1));
+    expect(readings() - before).toBe(2);
+    // A list that was read is not read again for each letter.
+    setTextareaValue("/no");
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(1));
+    expect(readings() - before).toBe(2);
+  });
+
   it("keeps a partial inline name in the draft while suggestions load", () => {
     vi.mocked(listSkills).mockReturnValueOnce(new Promise(() => {}));
     const store = mountComponent();

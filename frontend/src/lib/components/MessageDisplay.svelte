@@ -9,7 +9,7 @@
   import { marked, Tokenizer } from "marked";
   import DOMPurify from "dompurify";
   import {
-    addressedThread, conversationPath, conversationThreadPath, messageAnchor, parseRoute, type Route,
+    addressedThread, conversationThreadPath, messageAnchor, parseRoute, type Route,
   } from "../router";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
 
@@ -30,7 +30,6 @@
   import xml from "highlight.js/lib/languages/xml";
   import yaml from "highlight.js/lib/languages/yaml";
 
-  const childSessionAddress = /^(?:swage:\/\/session|\/sessions)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
   // ---- Markdown configuration -----------------------------------------------
   // Module-level setup: runs once when this module is first imported.
   // highlight.js provides syntax colouring for fenced code blocks.
@@ -91,10 +90,11 @@
 
 <script lang="ts">
   import { setContext, tick } from "svelte";
-  import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
   import type { SendSource, StreamingStore } from "../stores/streaming";
+  import { keepsBetweenVisits } from "../kept-in-browser";
+  import { followPageLinks, sessionLinkPath } from "../session-links";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -204,13 +204,7 @@
       return;
     }
     attribute.attrValue = replyHref(attribute.attrValue, url);
-    // Fragments keep browser scrolling, including on child-session paths.
-    if (url.href.includes("#")) return;
-    const childAddress = url.protocol === "swage:"
-      ? attribute.attrValue.split("?")[0]
-      : url.origin === window.location.origin ? url.pathname : "";
-    const childId = childSessionAddress.exec(childAddress)?.[1];
-    if (childId) attribute.attrValue = conversationPath(childId) + url.search;
+    attribute.attrValue = sessionLinkPath(attribute.attrValue, url) ?? attribute.attrValue;
   });
 
   // A surface is named by its title as it now stands; anything else by the
@@ -228,30 +222,7 @@
   }
 
   function messageLinks(node: HTMLElement) {
-    return {
-      destroy: on(node, "click", (event) => {
-        if (!onNavigate || event.defaultPrevented || event.button !== 0 ||
-            event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-        const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-        if (!(link instanceof HTMLAnchorElement) || !node.contains(link) ||
-            link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-        const url = new URL(link.href);
-        // Fragments keep browser scrolling, including on child-session paths.
-        if (url.href.includes("#")) return;
-        if (url.origin !== window.location.origin) return;
-        // Unknown paths are gateway resources.
-        try {
-          if (parseRoute(url.pathname).path !== url.pathname) return;
-        } catch {
-          // Malformed encoded addresses are not app routes.
-          return;
-        }
-        const path = url.pathname + url.search;
-        if (window.location.hash && path === window.location.pathname + window.location.search) return;
-        event.preventDefault();
-        onNavigate(path);
-      }),
-    };
+    return followPageLinks(node, () => onNavigate);
   }
 
   // ---- Auto-scroll ----------------------------------------------------------
@@ -449,8 +420,11 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const NOT_SENT_YET =
-    "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot.";
+  // A message that has not gone is kept by the browser, where the browser
+  // keeps anything: where it does not, the page alone holds it.
+  const notSentYet = $derived($keepsBetweenVisits
+    ? "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot."
+    : "Not sent yet. It will send when connected, or be given back here for you to send again if it cannot. This browser is storing nothing for Swage, so the message is lost if this page is closed or reloaded before then.");
   // The messages sent here that have not gone yet: each waits for the
   // conversation's connection, and no reply is being prepared for it.
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
@@ -853,7 +827,7 @@
               {@render attachedImages(message.attachments)}
             </div>
             {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
-              <p class="waiting-note" role="status">{NOT_SENT_YET} Click Stop to cancel sending it.</p>
+              <p class="waiting-note" role="status">{notSentYet} Click Stop to cancel sending it.</p>
             {/if}
           {/if}
         {:else}
@@ -1089,7 +1063,7 @@
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
-            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+            <p class="waiting-note" role="status">{notSentYet}</p>
           {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>

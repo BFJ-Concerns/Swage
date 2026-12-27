@@ -422,6 +422,23 @@ describe("SchedulesPage", () => {
     expect(item.querySelector(".run-outcome script")).toBeNull();
   });
 
+  it("opens a session an agent's reply links to, as the conversation does", async () => {
+    const child = "0f9e6b9a-3c58-4f7e-9d7a-5a8c1c2f4b10";
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [{ ...RUN, output_text: `Handed to [the reviewer](swage://session/${child}).` }],
+    });
+    const onNavigate = vi.fn();
+    render({ onNavigate });
+    await flushUi();
+    const item = scheduleItem("Review the queue.");
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const link = item.querySelector<HTMLAnchorElement>(".run-outcome.reply a")!;
+    expect(link.getAttribute("href")).toBe(`/conversations/${child}`);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith(`/conversations/${child}`);
+  });
+
   it("shows empty successful runs as a visible non-outcome", async () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({ runs: [EMPTY_RUN] });
     render();
@@ -1293,8 +1310,8 @@ describe("SchedulesPage", () => {
     vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
       runs: [
         {
-          ...RUN, id: "run-script", session_id: null, output_text: "**2** files",
-          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "**2** files", errors: "" },
+          ...RUN, id: "run-script", session_id: null, output_text: "# Report\n**2** files",
+          script: { script, started_at: RUN.created_at, ended_at: RUN.created_at, result: "done", exit_code: 0, output: "# Report\n**2** files\n", errors: "" },
         },
         { ...RUN, id: "run-agent", output_text: "**Three** items <img src=x onerror=alert(1)>" },
       ],
@@ -1307,7 +1324,9 @@ describe("SchedulesPage", () => {
     const [agentRun, scriptRun] = item.querySelectorAll("ol li.run");
     expect(agentRun.querySelector("strong")?.textContent).toBe("Three");
     expect(agentRun.querySelector("[onerror]")).toBeNull();
-    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("**2** files");
+    // A line that opens with "# " is the script's own, never a heading.
+    expect(scriptRun.querySelector(".run-outcome")?.textContent).toBe("# Report\n**2** files");
+    expect(scriptRun.querySelector("h1, h2, strong")).toBeNull();
   });
 
   it("does not say a run woke the agent where the check turned it down", async () => {
@@ -1330,8 +1349,34 @@ describe("SchedulesPage", () => {
     buttonIn(item, "Show runs")!.click();
     await flushUi();
     const [wokeRun, skippedRun] = item.querySelectorAll("ol li.run");
-    expect(wokeRun.textContent).toContain("found work to do");
-    expect(skippedRun.textContent).not.toContain("found work to do");
+    // The script wrote nothing, so the page says only what it did not say.
+    expect(wokeRun.textContent).toContain("The script ran first and did not say there was nothing to do, so the agent was woken.");
+    expect(wokeRun.textContent).not.toContain("found work");
+    expect(skippedRun.textContent).not.toContain("the agent was woken");
+  });
+
+  it("says of a check that let a run go ahead only that it did not skip it", async () => {
+    vi.mocked(operatorApi.fetchScheduleRuns).mockResolvedValue({
+      runs: [
+        // As the gateway records a reply it could not read (`parse_gate_reply`).
+        {
+          ...RUN, id: "run-unread",
+          gate: { model: "cheap", verdict: "run", reasoning: "The check's reply could not be read, so the run went ahead: I cannot decide." },
+        },
+        { ...RUN, id: "run-decided", gate: { model: "cheap", verdict: "run", reasoning: "Two new files are in the inbox." } },
+      ],
+    });
+    render();
+    await flushUi();
+    const item = scheduleItem(SCHEDULE.message);
+    buttonIn(item, "Show runs")!.click();
+    await flushUi();
+    const [decided, unread] = item.querySelectorAll("ol li.run");
+    expect(unread.textContent).toContain(
+      "The check did not skip this run. The check's reply could not be read, so the run went ahead: I cannot decide.",
+    );
+    expect(decided.textContent).toContain("The check did not skip this run. Two new files are in the inbox.");
+    expect(item.textContent).not.toContain("passed");
   });
 
   it("leaves one-shot seconds and the gate alone when editing the instruction", async () => {

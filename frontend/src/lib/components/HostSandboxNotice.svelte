@@ -9,7 +9,8 @@
   not set otherwise: a turn whose sandbox is on asks before it runs
   unsandboxed, and an approval lets the conversation's later turns do so
   without asking — or runs them so without asking where the configuration
-  permits that — and what running without isolation still confines.
+  permits that — and what running without isolation still confines, with
+  the local sockets it leaves open, since this is where a yes is asked for.
 
   Where the machine's kernel cannot keep some turn's commands from acting as
   the person, it says what they can reach and what closes it, in the
@@ -164,8 +165,11 @@
       {/if}
       For turns using that fallback, Landlock still restricts shell and Python
       writes to the turn's writable folders and blocks them from this gateway
-      and your session's local sockets, as far as this machine's kernel supports
-      it; a kernel without Landlock enforces neither.
+      and from most of your local sockets, as far as this machine's kernel
+      supports it; a kernel without Landlock enforces neither. The sockets left
+      open to them are your SSH agent's, those in the folders the turn was
+      given, the system's lookups of names, and any you have listed under
+      Settings → Security.
     </p>
     {#if limits}<p>{limits.finding} {limits.way_out}</p>{/if}
     <div class="actions">

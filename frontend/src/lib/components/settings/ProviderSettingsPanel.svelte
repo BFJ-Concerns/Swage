@@ -155,8 +155,10 @@
   // read.
   let providerCalls = $state<ProviderCallPlacement | null>(null);
   // The adapters and what stands around every provider call come from one
-  // reading of the installed plugins; where it fails, both are unknown and
-  // the panel says so with a way to read again.
+  // reading of the installed plugins; where it fails, the adapters are
+  // unknown and what stands around the calls is as it was last read, or
+  // unknown where it never was, and the panel says so with a way to read
+  // again.
   let pluginRequest = 0;
   async function loadPluginListing(): Promise<void> {
     const request = ++pluginRequest;
@@ -623,7 +625,9 @@
     {/each}
     <ProviderCreation kinds={offeredKinds} {adapters} hasProviders={providerIds.length > 0} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
     {#if adapterListing === "failed"}
-      <p class="setting-note" role="status">Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable. <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
+      <!-- The listing says what the page can show, never what is running:
+           a plugin that wraps provider calls goes on wrapping them. -->
+      <p class="setting-note" role="status">Could not load installed plugins, so this page cannot offer plugin adapters. {providerCalls ? "The plugins shown below as wrapping provider calls are as this page last read them, and may have changed since." : "Nor can it tell which plugins provider calls pass through: any that were wrapping them still are."} <button type="button" class="text-btn" onclick={() => void loadPluginListing()}>Reload</button></p>
     {/if}
   </section>
 

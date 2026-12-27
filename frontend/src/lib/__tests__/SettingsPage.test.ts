@@ -1615,9 +1615,12 @@ describe("SettingsPage", () => {
     // shown beside it, and nothing beside one that reads nothing.
     const reads = [...placement.querySelectorAll<HTMLElement>("li li")].map((read) => read.textContent?.trim());
     expect(reads).toEqual([
-      "/v1/attestation/report — for every call",
-      "/v1/attestation/keys — kept for 5 minutes",
+      "/v1/attestation/report — before every call",
+      "/v1/attestation/keys — read once, then reused by later calls for up to 5 minutes",
     ]);
+    // Only the first is read before each call, so the heading does not say that of both.
+    expect(placement.textContent).toContain("Reads from the provider's address (without your key):");
+    expect(placement.textContent).not.toContain("before each call");
     expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
     expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
@@ -1778,18 +1781,34 @@ describe("SettingsPage", () => {
         file: "/home/person/.swage/provider-calls.toml",
         wrappers: [{ plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null }],
       }));
-    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')).toBeNull();
     const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
-    expect(note?.textContent).toContain("Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable.");
-    // Where the listing fails, what stands around provider calls is unknown,
-    // and the page says so rather than show nothing there.
-    expect(note?.textContent).toContain("provider call wrappers");
+    // Where the listing fails, what stands around provider calls is unknown
+    // to the page and no less in force, and the page says both.
+    expect(note?.textContent).toContain(
+      "Could not load installed plugins, so this page cannot offer plugin adapters. Nor can it tell which plugins provider calls pass through: any that were wrapping them still are.",
+    );
+    expect(note?.textContent).not.toContain("unavailable");
     buttonNamed("Reload").click();
     await flushUi();
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(2);
+
+    // A later reading that fails leaves the earlier one on the page, said to be that.
+    vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("Failed to fetch"));
+    revision.update((count) => count + 1);
+    await flushUi();
+    const later = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
+    expect(later?.textContent).toContain(
+      "The plugins shown below as wrapping provider calls are as this page last read them, and may have changed since.",
+    );
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {
