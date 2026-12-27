@@ -4279,10 +4279,10 @@ The same settings apply independently to `web_actions.download_transcript`. An
 action without a configured location keeps its built-in behaviour. With a
 location but no pin, the session can draw the built-in or an enabled
 candidate. A conversation keeps the choice it has made, whatever you later do
-to the location or the pin. If the plugin it chose is no longer enabled, or a
-pin names one that is not, the action is unavailable there; the built-in does
-not take its place, nor does it when a module fails. Reopen the conversation
-to load its choices again.
+to the location or the pin. If the plugin it chose is no longer enabled, a pin
+names one that is not, or the record of the choice cannot be read, the action
+is unavailable there; the built-in does not take its place, nor does it when a
+module fails. Reopen the conversation to load its choices again.
 
 The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
 and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
