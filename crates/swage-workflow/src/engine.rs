@@ -2946,6 +2946,24 @@ mod tests {
         }
     }
 
+    /// An optional field written as null says nothing, as leaving it out does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shipped_pipelines_take_an_answer_whose_optional_fields_are_null() {
+        for source in DECISION_PIPELINES {
+            let (output, _) = run_pipeline_decisions(
+                source,
+                vec![
+                    json!({"nonce": "triage1-2", "verdict": "land", "note": null, "dispositions": [{"finding": 0, "disposition": "fix", "note": null}]}),
+                    json!({"nonce": "triage2-3", "verdict": "park", "note": null, "dispositions": null}),
+                ],
+                true,
+            )
+            .await;
+            assert_eq!(output["outcome"], "parked", "{output}");
+            assert!(output["fixReport"].is_string(), "the repair ran: {output}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn shipped_pipelines_repair_and_reverify_before_reconsidering_land() {
         for source in DECISION_PIPELINES {

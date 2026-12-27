@@ -874,7 +874,11 @@ selected action with its zero-based finding index and any note. It displays
 the dispositions from the answer beside the original findings. The page
 counts the question answered once a subsequent `await_event` entry records
 a `decision.answer` with that nonce, an offered verdict and, if present,
-a string note. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
+a string note. An optional field given as null is one left out, here and in
+the shipped pipelines. `ANSWERED_QUESTION` in the store's `workflow.rs` holds
+the same rule for the standing endpoint and `workflow_run_status`, whose
+`latest_decision_seq` names only an unanswered question. The question's event
+stays readable until the script retires it, with `answered` beside it. A refused triage decision raises a fresh nonce. The card a conversation draws for a run
 (`WorkflowRunStanding.svelte`) reads the standing endpoint. It counts
 open holds and unanswered script decisions without loading worker bodies.
 A run started by `workflow_run` records its starting turn. The thread's

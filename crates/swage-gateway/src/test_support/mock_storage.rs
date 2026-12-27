@@ -330,6 +330,9 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<swage_storage::model::Message, StorageError> {
         unimplemented!()
     }
+    async fn answered_workflow_questions(&self, _: Uuid) -> Result<Vec<u64>, StorageError> {
+        Ok(Vec::new())
+    }
     async fn workflow_run_standing(&self, _: Uuid) -> Result<Option<(String, u32)>, StorageError> {
         Ok(None)
     }
