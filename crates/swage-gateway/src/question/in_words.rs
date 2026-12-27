@@ -232,10 +232,12 @@ impl Said {
         if question.subject == QuestionSubject::Unrestricted {
             return None;
         }
+        // Allowing it would tell the agent that the person had done what it
+        // asked of them, which saying so does not do.
+        if self.allows && matches!(question.subject, QuestionSubject::SignIn { .. }) {
+            return Some(Err(TO_BE_DONE_THERE.into()));
+        }
         let scope = if self.allows {
-            if !question.subject.allowed_by_word() {
-                return None;
-            }
             let offers = |scope: &AnswerScope| question.offered.contains(scope);
             match self.scope {
                 None => *question.offered.first()?,
@@ -267,6 +269,12 @@ fn not_offered(said: AnswerScope, question: &ApprovalRequest) -> String {
         chats::ways_to_allow(question)
     )
 }
+
+/// What a person is told where they say yes to a question that asks them to
+/// do something themselves.
+const TO_BE_DONE_THERE: &str = "This one is for you to do yourself, so nothing has changed yet. \
+     Choose “Open the page” beside the question, in the conversation in Swage or on Activity, \
+     or say “not now”.";
 
 /// How an answer given in words was taken.
 pub(crate) struct Answered {

@@ -222,6 +222,34 @@ async fn a_yes_the_first_question_does_not_take_answers_no_other() {
     assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
 }
 
+/// Asked to use a page themselves, the person has not done it by saying yes:
+/// they are told where the page opens, and no other question takes the yes.
+/// They can turn it down from anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yes_does_not_say_that_the_person_has_used_a_page() {
+    let gateway = started().await;
+    let subject = QuestionSubject::SignIn {
+        site: "https://example.org".into(),
+        session_id: gateway.session_id,
+    };
+    let sign_in = left_about(&gateway, subject, None).await;
+    let behind = left(&gateway, "example.net", None).await;
+    for yes in ["yes", "allow it"] {
+        let said = sent(&gateway, None, yes).await;
+        for question in [sign_in, behind] {
+            assert_eq!(state_of(&gateway, question).await, ApprovalState::Pending);
+        }
+        let told = (said.iter())
+            .find(|event| event["type"] == "message_refused")
+            .unwrap_or_else(|| panic!("{said:?}"))
+            .to_string();
+        assert!(told.contains("Open the page"), "{told}");
+    }
+    sent(&gateway, None, "not now").await;
+    assert_eq!(state_of(&gateway, sign_in).await, ApprovalState::Rejected);
+    assert_eq!(state_of(&gateway, behind).await, ApprovalState::Pending);
+}
+
 /// A question that ran out as the answer to it was on its way was the one
 /// meant, so the answer goes to no other.
 #[tokio::test(flavor = "multi_thread")]
