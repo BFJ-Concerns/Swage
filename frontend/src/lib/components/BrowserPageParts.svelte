@@ -14,7 +14,7 @@
     parts: BrowserPagePart[];
     /** Whether some of the page is in the picture alone. */
     missing: boolean;
-    onInput: (...inputs: BrowserPageInput[]) => Promise<boolean>;
+    onInput: (...inputs: BrowserPageInput[]) => Promise<BrowserPageInput[]>;
   }
 
   let { parts, missing, onInput }: Props = $props();

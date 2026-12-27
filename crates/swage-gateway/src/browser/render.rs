@@ -505,7 +505,7 @@ fn short_json(value: &serde_json::Value) -> String {
     }
 }
 
-fn escape_text(text: &str) -> String {
+pub(super) fn escape_text(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
