@@ -1048,6 +1048,19 @@ pub(crate) enum DeliveryOutcome {
     NotSent(&'static str),
 }
 
+/// Whether `account` is a Telegram bot that has a chat linked here or has had
+/// its messages read here.
+async fn names_a_known_bot(state: &AppState, account: &str) -> Result<bool, GatewayError> {
+    let cursor = state.storage.get_channel_cursor("telegram", account);
+    if cursor.await?.is_some() {
+        return Ok(true);
+    }
+    let links = state.storage.list_channel_links().await?;
+    Ok(links
+        .iter()
+        .any(|link| link.integration == "telegram" && link.account == account))
+}
+
 pub(crate) async fn deliver_to_target(
     state: &AppState,
     session_id: Option<Uuid>,
@@ -1108,13 +1121,20 @@ pub(crate) async fn deliver_to_target(
                     "Telegram is not set up on this gateway, which has no bot token".into(),
                 )
             })?;
-            telegram
-                .send_message_for_bot(account, conversation, content)
-                .await
-                .map_err(|error| DeliveryFailure {
-                    unanswered: error.unanswered,
-                    error: error.into(),
-                })?;
+            // A schedule or a home address written by hand can name the bot
+            // any way its writer liked. Only a chat of a bot Swage has met is
+            // known to be out of another's reach.
+            let sent = if names_a_known_bot(state, account).await? {
+                telegram
+                    .send_message_for_bot(account, conversation, content)
+                    .await
+            } else {
+                telegram.send_message(conversation, content).await
+            };
+            sent.map_err(|error| DeliveryFailure {
+                unanswered: error.unanswered,
+                error: error.into(),
+            })?;
             Ok(DeliveryOutcome::Sent)
         }
         DeliveryTarget::Webhook { url } => {
