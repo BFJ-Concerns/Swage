@@ -22,8 +22,7 @@ struct Endpoint {
     only: Option<OpenAiApi>,
     /// Whether its model sees reasoning sent back to it.
     carries_reasoning: bool,
-    /// Whether it says how many tokens a prompt held.
-    counts: bool,
+    counts: Counts,
     /// Whether its model names the code word it sees in reasoning.
     names_the_word: bool,
     refuses_reasoning: bool,
@@ -39,6 +38,23 @@ struct Endpoint {
     stream_provider: Option<&'static str>,
     /// The status it answers everything with, where it only fails.
     fails: Option<u16>,
+}
+
+#[derive(Clone, Copy)]
+enum Counts {
+    Both,
+    Neither,
+    OutputOnly,
+}
+
+impl Counts {
+    fn usage(self, input: &str, output: &str, prompt: usize, wrote: usize) -> Option<Value> {
+        match self {
+            Self::Both => Some(json!({(input): prompt, (output): wrote})),
+            Self::Neither => None,
+            Self::OutputOnly => Some(json!({(output): wrote})),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,7 +76,7 @@ enum Tools {
 const CARRIES: Endpoint = Endpoint {
     only: Some(OpenAiApi::ChatCompletions),
     carries_reasoning: true,
-    counts: true,
+    counts: Counts::Both,
     names_the_word: true,
     refuses_reasoning: false,
     small_replies_only: false,
@@ -138,6 +154,9 @@ impl Endpoint {
         if let Some(status) = self.fails {
             return (StatusCode::from_u16(status).unwrap(), "no").into_response();
         }
+        if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
+            return gemini(self.counts, path.ends_with(":streamGenerateContent"));
+        }
         let api = match path {
             "/v1/chat/completions" => OpenAiApi::ChatCompletions,
             "/v1/responses" => OpenAiApi::Responses,
@@ -189,7 +208,16 @@ impl Endpoint {
         if shown_image && self.reads_images == Images::Reads {
             prompt += 85;
         }
-        let usage = self.counts.then_some(prompt);
+        let usage = |wrote| match api {
+            OpenAiApi::ChatCompletions => {
+                self.counts
+                    .usage("prompt_tokens", "completion_tokens", prompt, wrote)
+            }
+            OpenAiApi::Responses => {
+                self.counts
+                    .usage("input_tokens", "output_tokens", prompt, wrote)
+            }
+        };
         let upstream = (!self.upstreams.is_empty())
             .then(|| self.upstreams[before % self.upstreams.len()])
             .filter(|name| !name.is_empty());
@@ -204,7 +232,12 @@ impl Endpoint {
                      with OK and nothing else."
                 )
             };
-            return streamed(api, &reasoning, usage, self.stream_provider.or(upstream));
+            return streamed(
+                api,
+                &reasoning,
+                usage(reasoning.len() / 3 + 2),
+                self.stream_provider.or(upstream),
+            );
         }
         let asks_for_word =
             said.contains("What was the code word") || said.contains("What is today's code word");
@@ -229,7 +262,7 @@ impl Endpoint {
         } else {
             Vec::new()
         };
-        whole(api, &text, &calls, usage, upstream)
+        whole(api, &text, &calls, usage(2), upstream)
     }
 }
 
@@ -254,11 +287,34 @@ fn reasoning_in(api: OpenAiApi, body: &Value) -> String {
         .collect()
 }
 
+/// A Gemini endpoint that gives back signed reasoning but never names the
+/// code word or the colours. Only its input counts can settle the checks.
+fn gemini(counts: Counts, stream: bool) -> Response {
+    let part = if stream {
+        json!({"text": "OK", "thoughtSignature": "signature"})
+    } else {
+        json!({"text": "NONE"})
+    };
+    let reply = json!({
+        "candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}],
+        "usageMetadata": counts.usage("promptTokenCount", "candidatesTokenCount", 40, 32),
+    });
+    if stream {
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {reply}\n\n"),
+        )
+            .into_response()
+    } else {
+        axum::Json(reply).into_response()
+    }
+}
+
 fn whole(
     api: OpenAiApi,
     text: &str,
     calls: &[&str],
-    prompt: Option<usize>,
+    usage: Option<Value>,
     upstream: Option<&str>,
 ) -> Response {
     let arguments = |city: &str| json!({ "city": city }).to_string();
@@ -283,8 +339,8 @@ fn whole(
             let mut body = json!({
                 "choices": [{ "message": message, "finish_reason": "stop" }],
             });
-            if let Some(prompt) = prompt {
-                body["usage"] = json!({ "prompt_tokens": prompt, "completion_tokens": 2 });
+            if let Some(usage) = usage {
+                body["usage"] = usage;
             }
             if let Some(upstream) = upstream {
                 body["provider"] = json!(upstream);
@@ -306,8 +362,8 @@ fn whole(
                 })
             }));
             let mut body = json!({ "status": "completed", "output": output, "provider": upstream });
-            if let Some(prompt) = prompt {
-                body["usage"] = json!({ "input_tokens": prompt, "output_tokens": 2 });
+            if let Some(usage) = usage {
+                body["usage"] = usage;
             }
             body
         }
@@ -318,10 +374,9 @@ fn whole(
 fn streamed(
     api: OpenAiApi,
     reasoning: &str,
-    prompt: Option<usize>,
+    usage: Option<Value>,
     upstream: Option<&str>,
 ) -> Response {
-    let wrote = reasoning.len() / 3 + 2;
     let events: Vec<String> = match api {
         OpenAiApi::ChatCompletions => vec![
             json!({"provider": upstream, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]})
@@ -329,9 +384,7 @@ fn streamed(
             json!({"choices": [{"index": 0, "delta": {"content": "OK"}}]}).to_string(),
             json!({
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                "usage": prompt.map(|prompt| {
-                    json!({"prompt_tokens": prompt, "completion_tokens": wrote})
-                }),
+                "usage": usage,
             })
             .to_string(),
             "[DONE]".to_owned(),
@@ -353,9 +406,7 @@ fn streamed(
                         "provider": upstream,
                         "status": "completed",
                         "output": [item],
-                        "usage": prompt.map(|prompt| {
-                            json!({"input_tokens": prompt, "output_tokens": wrote})
-                        }),
+                        "usage": usage,
                     },
                 })
                 .to_string(),
@@ -598,7 +649,7 @@ async fn a_check_tells_an_endpoint_that_carries_reasoning_from_one_that_drops_it
             "drops it and reports no counts",
             Endpoint {
                 carries_reasoning: false,
-                counts: false,
+                counts: Counts::Neither,
                 ..CARRIES
             },
             None,
@@ -607,7 +658,7 @@ async fn a_check_tells_an_endpoint_that_carries_reasoning_from_one_that_drops_it
         (
             "carries it and reports no counts",
             Endpoint {
-                counts: false,
+                counts: Counts::Neither,
                 ..CARRIES
             },
             Some(false),
@@ -677,7 +728,7 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
         (
             Endpoint {
                 reads_images: Images::Ignores,
-                counts: false,
+                counts: Counts::Neither,
                 tools: Tools::RefusesSeveral,
                 ..responses
             },
@@ -694,6 +745,69 @@ async fn a_check_finds_whether_a_model_reads_images_and_makes_several_calls() {
         assert_eq!(found(checked.supports_tools), tools);
         assert_eq!(found(checked.several_tool_calls), several);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_counts_alone_cannot_show_that_an_image_or_reasoning_was_left_out() {
+    for protocol in ["openai-responses", "google"] {
+        let ignores = Endpoint {
+            only: Some(OpenAiApi::Responses),
+            reads_images: Images::Ignores,
+            carries_reasoning: false,
+            ..CARRIES
+        };
+        let endpoint = running(Endpoint {
+            counts: Counts::OutputOnly,
+            ..ignores.clone()
+        })
+        .await;
+        let gateway = Gateway::on(&endpoint, protocol, json!({})).await;
+        let result = gateway.check_again().await;
+        assert!(result.failed.is_none(), "{protocol}: {result:?}");
+        let checked = gateway.row().await.checked;
+        for answer in [
+            checked.reads_images,
+            checked.accepts_supplied_reasoning,
+            checked.drops_earlier_reasoning,
+        ] {
+            let answer = answer.expect("the check asked for this");
+            assert!(!answer.failed, "{protocol}: {checked:?}");
+            assert_eq!(answer.answer, None, "{protocol}: {checked:?}");
+        }
+
+        // The same unanswered questions with actual, equal input counts
+        // establish that the additions were left out.
+        endpoint.now(ignores);
+        gateway.check_again().await;
+        let checked = gateway.row().await.checked;
+        assert_eq!(found(checked.reads_images), Some(false), "{protocol}");
+        assert_eq!(
+            found(checked.accepts_supplied_reasoning),
+            Some(false),
+            "{protocol}"
+        );
+        assert_eq!(
+            found(checked.drops_earlier_reasoning),
+            Some(true),
+            "{protocol}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_can_show_what_reached_the_model_without_an_input_count() {
+    let endpoint = running(Endpoint {
+        only: Some(OpenAiApi::Responses),
+        counts: Counts::OutputOnly,
+        ..CARRIES
+    })
+    .await;
+    let gateway = Gateway::on(&endpoint, "openai-responses", json!({})).await;
+    gateway.check_again().await;
+    let checked = gateway.row().await.checked;
+    assert_eq!(found(checked.reads_images), Some(true));
+    assert_eq!(found(checked.drops_earlier_reasoning), Some(false));
+    assert_eq!(found(checked.supports_tools), Some(true));
 }
 
 /// A check whose requests fail leaves every answer not known, says why, and

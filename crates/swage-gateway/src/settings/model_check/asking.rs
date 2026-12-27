@@ -230,7 +230,8 @@ fn shortened(words: &str) -> String {
 #[derive(Debug, Default)]
 struct Reply {
     text: String,
-    /// The prompt's tokens, where the provider reported them.
+    /// The input count from the usage report. A partial report may leave
+    /// this at zero even though the question contained text.
     prompt_tokens: Option<u32>,
     tool_calls: usize,
     /// The upstream provider a relay said answered.
@@ -760,13 +761,10 @@ impl<'a> Examination<'a> {
         let Some(with) = with else {
             return Reached::Refused;
         };
-        match (with.prompt_tokens, without.prompt_tokens) {
-            (Some(with), Some(without)) => match grown(with, without) {
-                Some(true) => Reached::Yes,
-                Some(false) => Reached::No,
-                None => Reached::CannotTell,
-            },
-            _ => Reached::CannotTell,
+        match grown(with.prompt_tokens, without.prompt_tokens) {
+            Some(true) => Reached::Yes,
+            Some(false) => Reached::No,
+            None => Reached::CannotTell,
         }
     }
 
@@ -815,11 +813,10 @@ impl<'a> Examination<'a> {
             // The words alone are answered, so it is the image it refuses.
             return Finding::Found(false);
         };
-        match (shown.prompt_tokens, unshown.prompt_tokens) {
-            (Some(with), Some(without)) if grown(with, without) == Some(false) => {
-                Finding::Found(false)
-            }
-            _ => Finding::CannotTell,
+        if grown(shown.prompt_tokens, unshown.prompt_tokens) == Some(false) {
+            Finding::Found(false)
+        } else {
+            Finding::CannotTell
         }
     }
 
@@ -890,9 +887,15 @@ enum Reached {
     Failed,
 }
 
-/// Whether a prompt of `with` tokens holds something one of `without` does
-/// not; `None` where the difference is too small to say.
-fn grown(with: u32, without: u32) -> Option<bool> {
+/// Whether the addition reached the model, where both counts can tell us.
+fn grown(with: Option<u32>, without: Option<u32>) -> Option<bool> {
+    let (with, without) = (with?, without?);
+    // Every comparison sends a written question on both sides. Zero cannot
+    // count that prompt. Responses and Gemini also use it as a placeholder
+    // when the provider gives only the output count.
+    if with == 0 || without == 0 {
+        return None;
+    }
     match with.saturating_sub(without) {
         0..=LEFT_OUT_AT_MOST => Some(false),
         REACHED_AT_LEAST.. => Some(true),
@@ -946,10 +949,19 @@ mod tests {
 
     #[test]
     fn a_count_between_the_two_bounds_tells_nothing() {
-        assert_eq!(grown(103, 100), Some(false));
-        assert_eq!(grown(106, 100), None);
-        assert_eq!(grown(110, 100), Some(true));
-        assert_eq!(grown(90, 100), Some(false));
+        assert_eq!(grown(Some(103), Some(100)), Some(false));
+        assert_eq!(grown(Some(106), Some(100)), None);
+        assert_eq!(grown(Some(110), Some(100)), Some(true));
+        assert_eq!(grown(Some(90), Some(100)), Some(false));
+    }
+
+    #[test]
+    fn neither_side_can_stand_in_for_a_missing_prompt_count() {
+        for missing in [None, Some(0)] {
+            assert_eq!(grown(missing, Some(40)), None);
+            assert_eq!(grown(Some(40), missing), None);
+            assert_eq!(grown(missing, missing), None);
+        }
     }
 
     #[test]
