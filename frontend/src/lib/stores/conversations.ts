@@ -209,7 +209,7 @@ export function createConversationStore(
   /** Resolves once no conversation is being opened: each first read is in view or was given up. */
   whenOpened(): Promise<void>;
 } {
-  const drainedQueueIds = new Map<string, Set<string>>();
+  const drainedQueueIds = new Map<string, Map<string, number>>();
 
   // Back the custom API with real Svelte stores so async updates re-render
   // mounted components instead of leaving them stuck on initial state.
@@ -314,7 +314,7 @@ export function createConversationStore(
     threadSelection += 1;
     // Stop may have put a message back after the root was read. Always
     // pair a transcript with the queue from its own snapshot.
-    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued }
+    const selected = branch ? { ...detail, messages: branch.messages, queued: branch.queued, processing: branch.state === "processing" }
       : branch === null ? { ...detail, messages: [] } : detail;
     activeConversationStore.set(selected);
     activeThreadIdStore.set(branchId);
@@ -475,7 +475,7 @@ export function createConversationStore(
       if (!isCurrent()) return;
       const branch = branchId === null ? undefined : thread ?? await api.getThread(branchId);
       threadProcessing = branch?.state === "processing";
-      record = branch ? { ...root, messages: branch.messages, queued: branch.queued } : root;
+      record = branch ? { ...root, messages: branch.messages, queued: branch.queued, processing: threadProcessing } : root;
     } catch (error) {
       if (!reportFailure) throw error;
       const key = conversationViewKey(id, branchId);
@@ -503,7 +503,13 @@ export function createConversationStore(
     let queued = current.queued;
     if (!knownConversation && read > (installedQueueReads.get(id) ?? 0)) {
       const drained = drainedQueueIds.get(id);
-      const held = (record.queued ?? []).filter((input) => !drained?.has(input.id));
+      // A drain only invalidates reads already under way. A later read
+      // can show the same input restored by Stop while we were away.
+      const held = (record.queued ?? []).filter((input) => {
+        if ((drained?.get(input.id) ?? -1) >= read) return false;
+        drained?.delete(input.id);
+        return true;
+      });
       const ids = new Set(held.map((input) => input.id));
       queued = sortQueued([
         ...held,
@@ -533,8 +539,8 @@ export function createConversationStore(
   }
 
   function rememberDrained(conversationId: string, ids: string[]): void {
-    const seen = drainedQueueIds.get(conversationId) ?? new Set<string>();
-    for (const id of ids) seen.add(id);
+    const seen = drainedQueueIds.get(conversationId) ?? new Map<string, number>();
+    for (const id of ids) seen.set(id, nextRecordRead);
     drainedQueueIds.set(conversationId, seen);
   }
 

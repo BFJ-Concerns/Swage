@@ -2886,9 +2886,10 @@ closed.
   `request_recorded` frame names its `client_id`, sent as soon as storage
   holds the message and its attachments on an admitted turn, once a turn
   followed continuously from the live queue drain replies to it, or once
-  the record shows it on a turn that has ended. After a reconnect, an
-  answer can cover just the other inputs in the batch, so the page checks
-  each held message by client id. A turn that ends in any way
+  the record shows it on a turn that has ended. A branch copy carries
+  the client id without the turn and cannot confirm delivery. After a
+  reconnect, an answer can cover just the other inputs in the batch, so
+  the page checks each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
@@ -2899,16 +2900,19 @@ closed.
   its attachments because a plugin may still refuse it: `message_refused`
   gives it back, and so does an idle record that lacks it where nobody was
   connected to be told. `retry_of` is preserved across refusals and
-  resends. `page` names the open page that sent it. Another page takes it up
-  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  resends. `page` names the open page responsible for a socket write.
+  Every page checks queued and refused messages against the record.
+  A write still on its way passes to another page once the sender is
+  gone, which `frontend/src/lib/open-pages.ts` tells by
   the browser's locks, or by asking over a `BroadcastChannel` where the page
   is served over plain HTTP and has none. Silence may mean the page is
   frozen. Both waiting and written messages from a silent page are checked
   against the record and shown as uncertain if absent. A message is not
-  called missing while the record names it in `arriving`, or its `view` is
-  still the page that sent it. In either case, or when a running turn
-  prevents a decision about a missing message, the record is read again
-  after two seconds, as it is if the read fails. Notices are tracked per
+  called missing while the record names it in `arriving`, or while a
+  frame may still be on its way from the page named by `view`. In either
+  case, or when a running turn prevents a decision about a missing
+  message, the record is read again after two seconds, as it is if the
+  read fails. Notices are tracked per
   message and thread. On load, startup verifies kept sends per conversation
   in the background so one slow read never blocks the page. Each is looked
   for by `client_id` in its thread's record before it can be offered back.
