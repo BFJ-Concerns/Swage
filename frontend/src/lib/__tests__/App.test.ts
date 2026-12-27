@@ -27,7 +27,7 @@ import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
-import { openShelf, type Shelf } from "../kept-in-browser";
+import { keepsBetweenVisits, openShelf, type Shelf } from "../kept-in-browser";
 import { openPage } from "../open-pages";
 import { accessStatus } from "../protocol/client";
 import { lockManager } from "./fixtures/locks";
@@ -143,7 +143,10 @@ vi.mock("../api/websocket", () => ({
 
 // What the browser kept from an earlier visit to the page: nothing, save
 // in the journeys that say what it held.
-vi.mock("../kept-in-browser", () => ({ openShelf: vi.fn(async () => null) }));
+vi.mock("../kept-in-browser", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../kept-in-browser")>(),
+  openShelf: vi.fn(async () => null),
+}));
 
 vi.mock("../api/topics", () => ({
   listTopics: vi.fn(async () => [topic]),
@@ -1345,10 +1348,15 @@ describe("ambient channel control path", () => {
     async function mountWith(records: Record<string, unknown>) {
       const shelf = shelfHolding(records);
       vi.mocked(accessStatus).mockResolvedValue({ gated: false, mode: "token", admitted: true, kept_for: "this install" });
-      vi.mocked(openShelf).mockResolvedValue(shelf);
+      // As the storage that stands in for the browser's says on opening.
+      vi.mocked(openShelf).mockImplementation(async () => {
+        keepsBetweenVisits.set(true);
+        return shelf;
+      });
       onTestFinished(() => {
         vi.mocked(accessStatus).mockResolvedValue({ gated: false, mode: "token", admitted: true });
         vi.mocked(openShelf).mockResolvedValue(null);
+        keepsBetweenVisits.set(false);
       });
       await mountAppOnConversation();
       expect(openShelf).toHaveBeenCalledWith("this install");

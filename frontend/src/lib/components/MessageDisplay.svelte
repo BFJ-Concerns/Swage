@@ -95,6 +95,7 @@
 
   import type { ConversationStore } from "../stores/conversations";
   import type { SendSource, StreamingStore } from "../stores/streaming";
+  import { keepsBetweenVisits } from "../kept-in-browser";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -449,8 +450,11 @@
   const awaitingApproval = $derived(
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
-  const NOT_SENT_YET =
-    "Not sent yet. It will send when connected, or stay saved for you to send again if it cannot.";
+  // A message that has not gone is kept by the browser, where the browser
+  // keeps anything: where it does not, the page alone holds it.
+  const notSentYet = $derived($keepsBetweenVisits
+    ? "Not sent yet. It will send when connected, or stay saved in this browser for you to send again if it cannot."
+    : "Not sent yet. It will send when connected, or be given back here for you to send again if it cannot. This browser is storing nothing for Swage, so the message is lost if this page is closed or reloaded before then.");
   // The messages sent here that have not gone yet: each waits for the
   // conversation's connection, and no reply is being prepared for it.
   const notYetSent = $derived(stream?.awaitingConnection ?? new Set<string>());
@@ -853,7 +857,7 @@
               {@render attachedImages(message.attachments)}
             </div>
             {#if message.id === undefined && message.client_id !== undefined && notYetSent.has(message.client_id)}
-              <p class="waiting-note" role="status">{NOT_SENT_YET} Click Stop to cancel sending it.</p>
+              <p class="waiting-note" role="status">{notSentYet} Click Stop to cancel sending it.</p>
             {/if}
           {/if}
         {:else}
@@ -1089,7 +1093,7 @@
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}
           {#if notYetSent.has(send.client_id)}
-            <p class="waiting-note" role="status">{NOT_SENT_YET}</p>
+            <p class="waiting-note" role="status">{notSentYet}</p>
           {/if}
           {#if send.unconfirmed}
             <p class="waiting-note" role="status">{send.unconfirmed}</p>

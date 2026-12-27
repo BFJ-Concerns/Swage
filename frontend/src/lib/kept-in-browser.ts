@@ -30,6 +30,8 @@
 // Only what is handed to `put` is kept. A field that takes a secret hands
 // nothing here.
 
+import { writable } from "svelte/store";
+
 import { canHoldPictures, keptPictures, pictureKeys, PICTURE } from "./kept-pictures";
 import { randomUuid } from "./random-uuid";
 
@@ -178,6 +180,19 @@ export async function forgetWhatIsKept(): Promise<void> {
  * Storage that is full is still opened, and what it holds is still read.
  */
 export async function openShelf(keptFor: string): Promise<Shelf | null> {
+  const shelf = await open(keptFor);
+  keepsBetweenVisits.set(shelf !== null);
+  return shelf;
+}
+
+/**
+ * Whether this browser is keeping what the person writes and sends: false
+ * until its storage has been opened, and where it offers none. The page
+ * reads it wherever it would say that something stays saved.
+ */
+export const keepsBetweenVisits = writable(false);
+
+async function open(keptFor: string): Promise<Shelf | null> {
   if (typeof indexedDB === "undefined") return null;
   try {
     const opening = indexedDB.open(DATABASE, 1);

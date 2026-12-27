@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { keepDrafts } from "../stores/drafts";
 import { createStreamingStore, type KeptSend } from "../stores/streaming";
-import { forgetWhatIsKept, openShelf } from "../kept-in-browser";
+import { forgetWhatIsKept, keepsBetweenVisits, openShelf } from "../kept-in-browser";
 
 const PENDING = "swage-kept-pending:";
 
@@ -102,9 +103,12 @@ describe("what the browser keeps for a person", () => {
     expect(await (await openShelf("this install"))!.entries()).toEqual(new Map());
   });
 
-  it("keeps nothing, and says so to its caller, where the browser offers no storage", async () => {
+  it("keeps nothing, and says so to its caller and the page, where the browser offers no storage", async () => {
+    expect(await openShelf("this install")).not.toBeNull();
+    expect(get(keepsBetweenVisits)).toBe(true);
     vi.stubGlobal("indexedDB", undefined);
     expect(await openShelf("this install")).toBeNull();
+    expect(get(keepsBetweenVisits)).toBe(false);
     await expect(forgetWhatIsKept()).resolves.toBeUndefined();
   });
 

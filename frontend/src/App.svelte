@@ -25,7 +25,7 @@
   import Icon from "./lib/components/Icon.svelte";
   import { getConversation, getThread, stopConversationTurn } from "./lib/api/conversations";
   import { accessStatus } from "./lib/protocol/client";
-  import { openShelf, type Shelf } from "./lib/kept-in-browser";
+  import { keepsBetweenVisits, openShelf, type Shelf } from "./lib/kept-in-browser";
   import { openPage, type OpenPage } from "./lib/open-pages";
   import { randomUuid } from "./lib/random-uuid";
   import {
@@ -226,6 +226,11 @@
   // What this browser keeps for the person between visits to the page:
   // opened at startup, and null until then and where it keeps nothing.
   let shelf: Shelf | null = null;
+  // Where a message that was not sent waits to be sent again: saved, where
+  // the browser keeps anything, and otherwise held by this page alone.
+  const heldThere = $derived($keepsBetweenVisits
+    ? "It is saved there so you can send it again."
+    : "It is held there for you to send again, until this page is closed or reloaded.");
   let openPages: OpenPage | null = null;
   onDestroy(() => openPages?.close());
   const KEPT_SEND = "sent:";
@@ -1302,8 +1307,8 @@
         <span>{place.mayHaveArrived
           ? "A message from another tab may have arrived. Check the conversation before sending it again."
           : sameConversation
-          ? "A message you sent on another branch was not sent. It is saved there so you can send it again."
-          : "A message you sent in another session was not sent. It is saved there so you can send it again."}</span>
+          ? `A message you sent on another branch was not sent. ${heldThere}`
+          : `A message you sent in another session was not sent. ${heldThere}`}</span>
         <button class="text-btn" onclick={() => navigate(
           conversationThreadPath(place.conversationId, place.threadId),
         )}>{sameConversation ? "Open branch" : "Open session"}</button>
