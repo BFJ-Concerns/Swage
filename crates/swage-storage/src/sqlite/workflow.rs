@@ -588,6 +588,13 @@ impl WorkflowStore for SqliteStorage {
         // reply ends. Suppress a duplicate only for the matching terminal
         // result recorded on that turn. A stopped or interrupted reply may
         // never have conveyed it. The message itself is the durable receipt.
+        //
+        // A run that cannot be resumed has ended too, and keeps the state it
+        // was interrupted in. A launch that returned that state said nothing
+        // of its never resuming.
+        const NOT_RESUMABLE: &str = "(r.state = 'interrupted' AND
+            json_extract(r.terminal_account_json,'$.ending.ending') IS 'interrupted_without_resume')";
+        let ended = format!("(r.state IN ('completed','failed','cancelled') OR {NOT_RESUMABLE})");
         let filter = match (thread_id, run_id) {
             (Some(id), _) => ("t.thread_id = ?1", Some(id.to_string())),
             (_, Some(id)) => ("r.id = ?1", Some(id.to_string())),
@@ -595,13 +602,13 @@ impl WorkflowStore for SqliteStorage {
         };
         self.with_conn(move |conn| {
             let mut query = conn.prepare(&format!(
-                "SELECT t.thread_id, r.id, r.state, CASE WHEN r.state NOT IN ('completed','failed','cancelled') THEN t.id END
+                "SELECT t.thread_id, r.id, r.state, CASE WHEN NOT {ended} THEN t.id END, {NOT_RESUMABLE}
                  FROM workflow_runs r JOIN turns t ON t.id = r.dispatching_turn_id
                  JOIN threads h ON h.id = t.thread_id AND h.session_id = r.dispatching_session_id
                  WHERE {} AND (
                    t.state = 'cancelled' OR
-                   (r.state IN ('completed','failed','cancelled') AND t.completed_at IS NOT NULL AND
-                    (t.state = 'interrupted' OR NOT EXISTS (
+                   ({ended} AND t.completed_at IS NOT NULL AND
+                    (t.state = 'interrupted' OR {NOT_RESUMABLE} OR NOT EXISTS (
                       SELECT 1 FROM tool_calls c
                       WHERE c.turn_id = t.id AND coalesce(c.admitted_tool, c.tool) = 'workflow_run'
                         AND CASE WHEN json_valid(c.result) THEN
@@ -609,11 +616,12 @@ impl WorkflowStore for SqliteStorage {
                         END))))
                  AND NOT EXISTS (
                    SELECT 1 FROM messages m WHERE m.workflow_run_id = r.id AND m.thread_id = t.thread_id
-                   AND (m.turn_id IS NULL) = (r.state IN ('completed','failed','cancelled')))
+                   AND (m.turn_id IS NULL) = {ended})
                  ORDER BY coalesce(r.completed_at, r.created_at)",filter.0))?;
             query.query_map(rusqlite::params_from_iter(filter.1), |row| Ok(crate::model::WorkflowNotice {
                 thread_id: uuid(row.get(0)?)?, run_id: uuid(row.get(1)?)?, state: row.get(2)?,
                 stopped_turn: row.get::<_,Option<String>>(3)?.map(uuid).transpose()?,
+                not_resumable: row.get(4)?,
             }))?.collect()
         }).await
     }

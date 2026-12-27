@@ -829,7 +829,7 @@ replaying its journal. A run whose engine cannot be prepared returns to
 
 Only a run that cannot be resumed at all (its source is gone or no longer
 matches) gets an `interrupted_without_resume` account; a pass that fails
-on a write tries again on the next.
+on a read or a write tries again on the next.
 
 ### Timer replay on wake
 
@@ -882,8 +882,13 @@ detached result delivery reports a run left going on cancellation.
 A run that ends after the tool returned a progress update gets an ending
 notice even if the starting turn was still in progress. A matching terminal
 result recorded on that turn suppresses the duplicate unless the turn was
-cancelled or interrupted. Each notice carries `workflow_run_id` and serves
-as its own delivery receipt.
+cancelled or interrupted. A run given an `interrupted_without_resume` account
+has ended for this purpose, though its stored state stays `interrupted`. Each
+notice carries `workflow_run_id` and serves as its own delivery receipt. A
+notice that arrives while a turn holds the thread waits for it, and is
+delivered as the turn is handed on (`deliver_as_turn_lets_go`) whether or not
+the turn ever opened. One that could not be written is tried again by the
+wake loop.
 
 ### Awaiting events
 

@@ -3407,6 +3407,9 @@ pub struct WorkflowNotice {
     pub thread_id: Uuid,
     pub run_id: Uuid,
     pub state: String,
+    /// The run was interrupted and accounted for as one that cannot resume.
+    /// It has ended, though its stored state still reads `interrupted`.
+    pub not_resumable: bool,
     /// A notice of continuing work belongs to the cancelled turn. A later
     /// ending stands on its own.
     pub stopped_turn: Option<Uuid>,
