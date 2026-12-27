@@ -6,7 +6,9 @@
 use std::cell::Cell;
 use std::fmt;
 
-use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    Deserialize, DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 
 use super::{equivalent, same_text};
@@ -140,11 +142,17 @@ impl<'de> Visitor<'de> for Expected<'_> {
                 return self.check(false, false);
             }
             if self.unsettled.get() {
-                items.next_element_seed(NothingMore)?;
+                items.next_element_seed(NothingMore {
+                    closed: self.closed,
+                })?;
                 return self.settle();
             }
         }
-        items.next_element_seed(NothingMore).map(|_| ())
+        items
+            .next_element_seed(NothingMore {
+                closed: self.closed,
+            })
+            .map(|_| ())
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<(), A::Error> {
@@ -171,13 +179,20 @@ impl<'de> Visitor<'de> for Expected<'_> {
     }
 }
 
-/// Refuses a value as soon as it begins.
-struct NothingMore;
+/// Refuses a value as soon as it begins. An added quote can itself begin one,
+/// so with it the value is only read: the reading without it has refused any
+/// that the text began.
+struct NothingMore {
+    closed: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for NothingMore {
     type Value = ();
 
-    fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        if self.closed {
+            return IgnoredAny::deserialize(deserializer).map(|_| ());
+        }
         Err(D::Error::custom("not the registered document"))
     }
 }
@@ -187,4 +202,70 @@ impl<'de> DeserializeSeed<'de> for NothingMore {
 fn could_begin(text: &str, registered: &str) -> bool {
     let plain = text.split(['%', '+', '\\']).next().unwrap_or_default();
     registered.starts_with(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `value` with the space JSON allows between everything.
+    fn spaced(value: &Value) -> String {
+        let join = |items: Vec<String>| items.join(" , ");
+        match value {
+            Value::Array(items) => format!("[ {} ]", join(items.iter().map(spaced).collect())),
+            Value::Object(members) => {
+                let member = |(name, value): (&String, &Value)| {
+                    format!("{} : {}", Value::from(name.as_str()), spaced(value))
+                };
+                format!("{{ {} }}", join(members.iter().map(member).collect()))
+            }
+            _ => value.to_string(),
+        }
+    }
+
+    #[test]
+    fn every_beginning_of_a_registered_document_is_held() {
+        let leaves = [
+            r#""credential""#,
+            r#""""#,
+            r#""a\"\\é\n""#,
+            "-12.5",
+            "70",
+            "true",
+            "null",
+            "[]",
+            "{}",
+            "[[]]",
+            "[{}]",
+            r#"{"":[]}"#,
+            r#"{"k":{}}"#,
+        ];
+        for first in leaves {
+            for second in leaves {
+                for document in [
+                    format!("[{first},{second}]"),
+                    format!("[[{first}],{second},[]]"),
+                    format!(r#"{{"a":{first},"b":[{second}]}}"#),
+                    format!(r#"[{{"a":{first}}},{second}]"#),
+                ] {
+                    let document: Value = serde_json::from_str(&document).unwrap();
+                    let registered = std::slice::from_ref(&document);
+                    for text in [
+                        document.to_string(),
+                        spaced(&document),
+                        serde_json::to_string_pretty(&document).unwrap(),
+                    ] {
+                        for (end, _) in text.char_indices().skip(1) {
+                            let begun = &text[..end];
+                            assert_eq!(
+                                unfinished_registered_document(begun, registered),
+                                0,
+                                "{begun} begins {document}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

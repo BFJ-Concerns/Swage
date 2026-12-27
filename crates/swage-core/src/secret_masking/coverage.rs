@@ -700,3 +700,17 @@ fn a_stored_document_is_hidden_however_it_is_spaced_ordered_and_split() {
         }
     }
 }
+
+#[test]
+fn a_stored_list_is_hidden_when_it_holds_an_empty_one() {
+    let values = [r#"["credential",[],{}]"#.to_owned()];
+    for document in [
+        r#"["credential",[],{}]"#,
+        r#"[ "credential", [ ], { } ]"#,
+        "[\n  \"credential\",\n  [],\n  {}\n]",
+    ] {
+        check_delivery(&format!("Here: {document} done"), &values, |_, shown| {
+            shown.contains(REDACTED_SECRET) && !shown.contains("credential")
+        });
+    }
+}
