@@ -480,17 +480,13 @@ impl SeenOutput {
 /// LLM provider for the OpenAI Responses API.
 #[derive(Clone)]
 pub struct ResponsesProvider {
-    no_summary: crate::openai::Refusals,
     config: ProviderConfig,
 }
 
 impl ResponsesProvider {
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            no_summary: Default::default(),
-        }
+        Self { config }
     }
 
     /// Build default headers — includes Authorization if an API key is present.
@@ -735,7 +731,8 @@ impl ResponsesProvider {
             Some(level) => level != "none",
             None => is_openai_reasoning_model(model) || self.config.asks_for_reasoning(false),
         };
-        let summary = (reasons && !self.no_summary.contains(model)).then_some("auto");
+        let summary =
+            (reasons && !self.config.corrections.no_summary.contains(model)).then_some("auto");
         (effort.is_some() || summary.is_some()).then_some(ResponsesReasoning { effort, summary })
     }
 
@@ -1125,7 +1122,7 @@ impl ResponsesProvider {
     ) -> Result<ResponsesResponse, ProviderError> {
         match self.complete_once(&body, report).await {
             Err(error) if body.summary_refused(&error) => {
-                self.no_summary.remember(&body.model);
+                self.config.corrections.no_summary.remember(&body.model);
                 let effort = body.reasoning.and_then(|r| r.effort);
                 body.reasoning = self.reasoning(&body.model, effort);
                 self.complete_once(&body, report).await
@@ -1310,7 +1307,7 @@ impl LlmProvider for ResponsesProvider {
                 Ok(s) => s,
                 Err(error) => {
                     if body.summary_refused(&error) {
-                        provider.no_summary.remember(&body.model);
+                        provider.config.corrections.no_summary.remember(&body.model);
                         if let Some(correction) = correction {
                             correction(crate::retry::Correction::Learned);
                         } else {
@@ -2116,7 +2113,7 @@ mod tests {
             status: 403,
             body: r#"{"error":{"message":"Verify your organisation to generate reasoning summaries."}}"#.into()
         }));
-        provider.no_summary.remember("gpt-5");
+        provider.config.corrections.no_summary.remember("gpt-5");
         assert!(provider.build_request(&request, true).reasoning.is_none());
     }
 

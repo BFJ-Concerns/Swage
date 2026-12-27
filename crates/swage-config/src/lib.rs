@@ -10,6 +10,7 @@ pub mod instructions;
 mod masked_string;
 pub mod merge;
 pub mod model;
+pub mod model_connection;
 pub mod model_listing;
 mod preset_file;
 pub mod prompt_rule;
@@ -49,7 +50,8 @@ pub use agent_set_endpoints::{
     AGENT_SET_ENDPOINTS_FILE, AgentSetEndpoints, EndpointChosenBy, SEARCH_ADDRESS_SETTING,
     provider_address_setting,
 };
-pub use model_listing::{ListingEndpoint, ModelListings, listing_key};
+pub use model_connection::{KeyMark, ModelConnection, ModelServer, ProviderAccount};
+pub use model_listing::{CheckApi, ListingEndpoint, ModelListings, listing_key};
 pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlacement};
 
 // Error types

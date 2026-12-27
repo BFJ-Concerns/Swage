@@ -19,7 +19,7 @@
 //! its old value.
 //!
 //! What each running provider was built with is recorded with the gateway
-//! ([`KeysBuilt`]): a fingerprint of the key it was given, or that its key
+//! ([`KeysBuilt`]): the mark of the key it was given, or that its key
 //! could not be read. A governed secret rotated, revoked or restored through
 //! its own routes reaches the running providers through
 //! [`rebuild_for_secret`], which finishes however its request ends. Each
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha384};
+use swage_config::{KeyMark, ModelConnection};
 use swage_core::{
     CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
     ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
@@ -45,6 +45,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::model_connection::key_mark;
 use crate::secret::SecretManager;
 use crate::state::AppState;
 
@@ -75,24 +76,19 @@ impl KeySource {
 /// What reading a source gave: its key, none, or why it could not be read.
 type KeyRead = Result<Option<String>, ProviderError>;
 
-/// What a provider was built with for its key: a SHA-384 fingerprint of the
-/// key it sends (`None` for an endpoint configured with no key), or that its
-/// key could not be read, so it sends nothing. The fingerprint decides
-/// whether a provider's key has changed and so is SHA-384; the key itself is
-/// never kept.
+/// What a provider was built with for its key: the mark of the key it sends
+/// (`None` for an endpoint configured with no key), or that its key could not
+/// be read, so it sends nothing. The key itself is never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BuiltKey {
-    Sent(Option<[u8; 48]>),
+    Sent(Option<KeyMark>),
     Unread,
 }
 
 impl BuiltKey {
     fn of(read: &KeyRead) -> Self {
         match read {
-            Ok(key) => Self::Sent(
-                key.as_deref()
-                    .map(|key| Sha384::digest(key.as_bytes()).into()),
-            ),
+            Ok(key) => Self::Sent(key.as_deref().map(key_mark)),
             Err(_) => Self::Unread,
         }
     }
@@ -208,6 +204,27 @@ impl ProviderKeys {
         let source = KeySource::of(provider);
         let mut read = self.read.lock().await;
         self.read_locked(&mut read, source, provider).await
+    }
+
+    /// The connection to `model` on `provider`'s endpoint, for work that
+    /// makes its requests with these keys: the key marked is the one
+    /// [`key`](Self::key) goes on giving that work. To learn which connection
+    /// the next request would use, ask keys made anew.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for a check of a model, which reads its own key")
+    )]
+    pub(crate) async fn connection(
+        &self,
+        provider: &swage_config::ProviderEndpointConfig,
+        model: &swage_config::ModelEndpointConfig,
+    ) -> Result<ModelConnection, ProviderError> {
+        let key = self.key(provider).await?;
+        Ok(ModelConnection::of(
+            provider,
+            model,
+            key.as_deref().map(key_mark),
+        ))
     }
 
     async fn read_locked(

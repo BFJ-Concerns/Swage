@@ -841,27 +841,6 @@ struct StreamingFunction {
 // OpenAiProvider
 // ---------------------------------------------------------------------------
 
-/// Models that have refused the adapter's usual request at this endpoint.
-/// A template belongs to the model, even on a server that loads several.
-#[derive(Clone, Default)]
-pub(crate) struct Refusals(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
-
-impl Refusals {
-    pub(crate) fn contains(&self, model: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(model)
-    }
-
-    pub(crate) fn remember(&self, model: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_owned());
-    }
-}
-
 impl ChatCompletionsRequest {
     fn has_late_system(&self) -> bool {
         self.messages.iter().skip(1).any(|m| m.role == "system")
@@ -935,7 +914,6 @@ impl ChatCompletionsRequest {
 /// `/chat/completions` API with optional tool calling.
 #[derive(Clone)]
 pub struct OpenAiProvider {
-    single_system: Refusals,
     config: ProviderConfig,
 }
 
@@ -985,7 +963,7 @@ impl OpenAiProvider {
         let joined = crate::retry::trial_request(build);
         match self.complete_once(&joined, report).await {
             Ok(response) if !response.choices.is_empty() => {
-                self.single_system.remember(&body.model);
+                self.config.corrections.single_system.remember(&body.model);
                 Ok(response)
             }
             Err(
@@ -1044,10 +1022,7 @@ impl OpenAiProvider {
 
     /// Create a provider from a resolved configuration.
     pub fn from_config(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            single_system: Refusals::default(),
-        }
+        Self { config }
     }
 
     /// Build default headers — includes Authorization if an API key is present.
@@ -1087,7 +1062,8 @@ impl OpenAiProvider {
         // the cached prefix on servers that already accept it in place.
         Self::convert_messages(
             &messages,
-            crate::retry::trying_correction() || self.single_system.contains(model),
+            crate::retry::trying_correction()
+                || self.config.corrections.single_system.contains(model),
             &|kept| {
                 self.config
                     .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
@@ -2413,7 +2389,11 @@ impl LlmProvider for OpenAiProvider {
                 return crate::retry::resend_stream(&provider, request, tx, Some(terminal)).await;
             }
             if trying && matches!(terminal, StreamChunk::Done { .. }) {
-                provider.single_system.remember(&body.model);
+                provider
+                    .config
+                    .corrections
+                    .single_system
+                    .remember(&body.model);
             }
             let _ = tx.send(terminal);
         })

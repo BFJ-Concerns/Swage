@@ -31,7 +31,7 @@ impl Default for ServerConfig {
 }
 
 /// LLM provider protocol variant.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     /// OpenAI, or an endpoint compatible with it. As a provider's

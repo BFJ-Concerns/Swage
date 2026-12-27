@@ -48,6 +48,7 @@ pub mod retry;
 // Model resolution
 pub mod registry;
 
+mod corrections;
 mod inline_thinking;
 mod tool_schema;
 mod transcript;
@@ -61,6 +62,7 @@ pub use call_wrapper::{
     EndCause, HeldConnection, LeavingRequest, OutgoingCall, PeerTrust, Published, Reached,
     ReplyReader, RewriteTarget,
 };
+pub use corrections::Corrections;
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{
     CallObservation, CallReport, ChatPromptCache, LlmProvider, ProviderConfig,
