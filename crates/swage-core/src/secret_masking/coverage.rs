@@ -1,18 +1,24 @@
 use super::*;
 
 fn check_splits(input: &str, values: &[String], expected: &str) {
-    for cut in input
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain([input.len()])
-    {
-        let (left, right) = input.split_at(cut);
-        for mut stream in [StreamMasking::records(), StreamMasking::default()] {
-            let mut output = stream.push(left, values);
-            output += &stream.push(right, values);
-            output += &stream.finish(values);
-            assert_eq!(output, expected, "split at {cut} in {input}");
-        }
+    check_streams(input, values, |shown| shown == expected);
+}
+
+/// The safety property shared by all record fixtures, independently of
+/// whether a preview preserves exactly the same JSON layout as a file.
+pub(super) fn check_boundaries(input: &str, values: &[String]) {
+    check_streams(input, values, |_| true);
+}
+
+#[test]
+fn encoded_endings_that_start_another_match() {
+    for (value, input) in [
+        ("Fpass/", "Fpass%5C%2F done"),
+        ("blue/sky+", "blue%5C/sky%2b done"),
+        ("9 blue café", r#"result="9\\ blue\\ caf\u00e9""#),
+        ("9 blue café", r#"{"output":"9\\ blue\\ caf\u00e9"}"#),
+    ] {
+        check_boundaries(input, &[value.into()]);
     }
 }
 
@@ -47,11 +53,13 @@ fn a_document_with_encoded_fields_is_still_a_document_secret() {
     let input = r#"{"name":"two%20words"}"#;
     let values = [value.to_owned()];
     let mut record = serde_json::json!({"nested":{"name":"two%20words"},"visible":7});
+    check_boundaries(&record.to_string(), &values);
     assert!(mask_json_strings(&mut record, &values));
     assert_eq!(
         record,
         serde_json::json!({"nested":REDACTED_SECRET,"visible":7})
     );
+    check_boundaries(input, &values);
     let mut text = input.to_owned();
     assert!(mask_record_text(&mut text, &values));
     assert_eq!(text, serde_json::json!(REDACTED_SECRET).to_string());
@@ -99,18 +107,13 @@ fn the_same_record_is_safe_one_character_at_a_time() {
         ("password", r#"note={"k":"%255Cu0070assword"}"#),
     ] {
         let values = [value.to_owned()];
-        let mut stream = StreamMasking::records();
-        let mut shown = String::new();
-        for ch in input.chars() {
-            shown.push_str(&stream.push(&ch.to_string(), &values));
-        }
-        shown.push_str(&stream.finish(&values));
-        assert!(shown.contains(REDACTED_SECRET), "{input}: {shown}");
+        check_streams(input, &values, |shown| shown.contains(REDACTED_SECRET));
     }
 }
 
 #[test]
 fn repeated_documents_keep_each_public_gap() {
+    check_boundaries("result [1,2] result [1,2] ", &["[1,2]".into()]);
     let mut input = "result [1,2] ".repeat(20_000);
     assert!(mask_record_text(&mut input, &["[1,2]".into()]));
     assert_eq!(input, "result [REDACTED_SECRET] ".repeat(20_000));
@@ -119,6 +122,7 @@ fn repeated_documents_keep_each_public_gap() {
 #[test]
 fn a_prefix_before_a_document_does_not_hide_its_structure() {
     let values = ["sample".into(), "73918264".into()];
+    check_boundaries("s[73918264]", &values);
     for parts in [["s", "[7391", "8264]"], ["s", "", "[73918264]"]] {
         let mut stream = StreamMasking::records();
         let mut output = String::new();
@@ -134,6 +138,7 @@ fn a_prefix_before_a_document_does_not_hide_its_structure() {
 fn encoded_fields_also_match_on_the_answer_path() {
     let values = [r#"{"name":"two words"}"#.to_owned()];
     let mut answer = serde_json::json!({"nested":{"na%6De":"two+words"},"visible":7});
+    check_boundaries(&answer.to_string(), &values);
     assert!(mask_answer(&mut answer, &values, &HashSet::new()));
     assert_eq!(
         answer,
@@ -145,6 +150,7 @@ fn encoded_fields_also_match_on_the_answer_path() {
 fn a_url_pass_can_activate_a_json_escape_in_a_structured_field() {
     for secret in [r#"{"name":"pass/word"}"#, "pass/word"] {
         let mut record = serde_json::json!({"nested":{"name":"pass%5C/word"},"public":7});
+        check_boundaries(&record.to_string(), &[secret.into()]);
         assert!(mask_json_strings(&mut record, &[secret.to_owned()]));
         assert_eq!(record["public"], 7);
         assert!(!record.to_string().contains("pass"));
@@ -154,6 +160,7 @@ fn a_url_pass_can_activate_a_json_escape_in_a_structured_field() {
 #[test]
 fn a_decoded_key_cannot_count_for_two_distinct_fields() {
     let mut record = serde_json::json!({"a b":1,"a+b":1});
+    check_boundaries(&record.to_string(), &[r#"{"a b":1,"other":2}"#.into()]);
     assert!(!mask_json_strings(
         &mut record,
         &[r#"{"a b":1,"other":2}"#.to_owned()]
@@ -194,6 +201,7 @@ fn shell_output_is_masked_in_prose_json_and_across_pieces() {
 fn a_pause_does_not_release_a_prefix_of_a_quoted_value() {
     let values = ["Autumn's pears".into()];
     let mut stream = StreamMasking::records();
+    check_boundaries(r"check 'Autumn'\''s pears' now", &values);
     assert_eq!(stream.push(r"check 'Autumn'\", &values), "check '");
     assert_eq!(stream.pause(&values), "");
     assert_eq!(
@@ -255,6 +263,11 @@ fn check_streams(input: &str, values: &[String], safe: impl Fn(&str) -> bool) {
                 shown += &stream.push(piece, values);
             }
             shown += &stream.finish(values);
+            let mut checked = shown.clone();
+            assert!(
+                !mask_record_text(&mut checked, values),
+                "joined stream still needs masking: {pieces:?} gave {shown:?} then {checked:?}"
+            );
             assert!(safe(&shown), "pieces {pieces:?} gave {shown}");
         }
     }
@@ -336,6 +349,7 @@ fn unicode_escapes_preserve_nearby_prose_and_lookalikes() {
     let expected = r#"log "start" {"first":"[REDACTED_SECRET]", "second":"[REDACTED_SECRET]","third":"caf\u00e9\\ vert"} end"#;
     // A complete object sent on its own can be serialised afresh.
     // Compare the public field by value in both stream modes.
+    check_boundaries(&text, &values);
     for cut in 0..=text.len() {
         for mut stream in [StreamMasking::default(), StreamMasking::records()] {
             let mut shown = stream.push(&text[..cut], &values);
@@ -475,4 +489,17 @@ fn git_shell_quoting_keeps_only_the_outer_quotes() {
     let public = r"'blue'\!'peaches'";
     assert!(!mask_record_text(&mut public.to_owned(), &values));
     check_streams(public, &values, |shown| shown == public);
+}
+
+#[test]
+fn a_stream_uses_the_current_registration_even_with_a_pending_prefix() {
+    for mut stream in [StreamMasking::default(), StreamMasking::records()] {
+        assert_eq!(stream.push("public blue", &["blue sky".into()]), "public ");
+        assert_eq!(
+            stream.push(" sea.", &["blue sea".into()]),
+            "[REDACTED_SECRET]."
+        );
+        assert_eq!(stream.push("blue sea.", &[]), "blue sea.");
+        assert_eq!(stream.push("blue sea.", &["blue sky".into()]), "blue sea.");
+    }
 }

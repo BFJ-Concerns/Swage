@@ -326,7 +326,7 @@ pub fn mask_record_text_with_reason(text: &mut String, values: &[String]) -> Rec
 
 /// Reuse the same spellings and parsed documents across an entire answer.
 struct Matcher<'a> {
-    values: &'a [String],
+    values: Cow<'a, [String]>,
     search: std::cell::OnceCell<Option<aho_corasick::AhoCorasick>>,
     scanned: std::cell::Cell<usize>,
     forms: Vec<Cow<'a, str>>,
@@ -336,7 +336,7 @@ struct Matcher<'a> {
 impl<'a> Matcher<'a> {
     fn new(values: &'a [String]) -> Self {
         Self {
-            values,
+            values: Cow::Borrowed(values),
             search: Default::default(),
             scanned: Default::default(),
             forms: literal_forms(values),
@@ -1175,6 +1175,7 @@ impl Matcher<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::coverage::check_boundaries;
     use super::*;
 
     #[test]
@@ -1189,6 +1190,7 @@ mod tests {
         let set = RegisteredSecretValues::default();
         set.replace(vec!["abcd".into(), "xxabcdxx".into(), String::new()]);
         let mut text = "see xxabcdxx and abcd".to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         assert_eq!(text, "see [REDACTED_SECRET] and [REDACTED_SECRET]");
     }
@@ -1198,6 +1200,7 @@ mod tests {
         let set = RegisteredSecretValues::default();
         set.replace(vec!["a".into(), "éüß".into(), "1234".into()]);
         let mut text = "a PIN of 1234 for éüß".to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         assert_eq!(text, "a PIN of [REDACTED_SECRET] for éüß");
     }
@@ -1327,6 +1330,7 @@ mod tests {
         let secret = "line\"one\nline two";
         set.replace(vec![secret.into()]);
         let mut text = serde_json::json!({ "output": format!("key {secret} end") }).to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["output"], "key [REDACTED_SECRET] end");
@@ -1364,6 +1368,7 @@ mod tests {
         for (value, record, expected) in cases {
             set.replace(vec![value.into()]);
             let mut text = record.to_string();
+            check_boundaries(&text, &set.current());
             assert!(set.mask(&mut text), "{record} holds {value}");
             let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed, expected, "{record}");
@@ -1378,6 +1383,7 @@ mod tests {
         let set = RegisteredSecretValues::default();
         set.replace(vec!["73918264".into()]);
         let mut text = r#"{"description":"{\"pin\":73918264}"}"#.to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         assert!(!text.contains("73918264"));
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1391,15 +1397,18 @@ mod tests {
         set.replace(vec![value.into()]);
 
         let mut text = value.to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         assert_eq!(text, format!("\"{REDACTED_SECRET}\""));
 
         let mut text = r#"{"meta": {"token": "verifier-json-84c2"}, "n": 1}"#.to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, serde_json::json!({"meta": REDACTED_SECRET, "n": 1}));
 
         let mut text = format!("key {value} end");
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         assert_eq!(text, "key [REDACTED_SECRET] end");
     }
@@ -1435,6 +1444,7 @@ mod tests {
         ] {
             let values = &[value.to_owned()];
             let mut text = input.to_owned();
+            check_boundaries(&text, values);
             assert_eq!(
                 mask_record_text_with_reason(&mut text, values),
                 RecordMask::Secret
@@ -1463,6 +1473,7 @@ mod tests {
             ),
         ] {
             let mut text = text.to_owned();
+            check_boundaries(&text, &[secret.into()]);
             assert!(mask_record_text(&mut text, &[secret.to_owned()]));
             assert_eq!(text, REDACTED_SECRET);
         }
@@ -1482,6 +1493,7 @@ mod tests {
             ),
         ] {
             let mut text = input.to_owned();
+            check_boundaries(&text, &values);
             assert_eq!(
                 mask_record_text_with_reason(&mut text, &values),
                 RecordMask::Secret
@@ -1501,6 +1513,7 @@ mod tests {
             "label": format!("literal-canary alongside {encoded}"),
             "other": "https://example.test/?q=a+b",
         });
+        check_boundaries(&record.to_string(), &values);
         assert!(mask_json_strings(&mut record, &values));
         assert_eq!(record["label"], REDACTED_SECRET);
         assert_eq!(record["other"], "https://example.test/?q=a+b");
@@ -1520,12 +1533,14 @@ mod tests {
         ] {
             let values = [secret.to_owned()];
             let mut text = input.to_owned();
+            check_boundaries(&text, &values);
             assert_eq!(
                 mask_record_text_with_reason(&mut text, &values),
                 RecordMask::Secret
             );
             assert_eq!(text, REDACTED_SECRET, "{input}");
             let mut record = serde_json::json!({"output": input, "elapsed": 3});
+            check_boundaries(&record.to_string(), &values);
             assert!(mask_json_strings(&mut record, &values));
             assert_eq!(
                 record,
@@ -1537,6 +1552,7 @@ mod tests {
     #[test]
     fn unrelated_decoding_inside_a_json_string_keeps_plain_redaction_local() {
         let mut text = r#"note={"k":"password %25 and \n"} then done"#.to_owned();
+        check_boundaries(&text, &["password".into()]);
         assert!(mask_record_text(&mut text, &["password".into()]));
         assert_eq!(
             text,
@@ -1547,6 +1563,7 @@ mod tests {
     #[test]
     fn excessive_encoding_is_withheld_without_claiming_a_secret_matched() {
         let mut text = format!("unrelated%{}20", "25".repeat(12));
+        check_boundaries(&text, &["fixture-secret".into()]);
         assert_eq!(
             mask_record_text_with_reason(&mut text, &["fixture-secret".to_owned()]),
             RecordMask::DecodeLimit
@@ -1558,8 +1575,10 @@ mod tests {
     fn a_value_split_across_stream_pieces_is_masked_whole() {
         let values = vec!["verifier-canary-7F29".to_string()];
         let mut stream = StreamMasking::default();
-        let mut passed = stream.push("key: verifier-canary-", &values);
-        passed.push_str(&stream.push("7F29 done, verif", &values));
+        let pieces = ["key: verifier-canary-", "7F29 done, verif"];
+        check_boundaries(&pieces.concat(), &values);
+        let mut passed = stream.push(pieces[0], &values);
+        passed.push_str(&stream.push(pieces[1], &values));
         passed.push_str(&stream.finish(&values));
         assert_eq!(passed, "key: [REDACTED_SECRET] done, verif");
     }
@@ -1572,6 +1591,7 @@ mod tests {
         let set = RegisteredSecretValues::default();
         set.replace(vec!["vault-7Q2".into()]);
         let mut text = r#"{"output":"{\"secret_id\":\"vault-7Q2\",\"note\":\"ok\"}","session_id":"vault-7Q2","id":{"token":"vault-7Q2"},"slug":"x-vault-7Q2"}"#.to_string();
+        check_boundaries(&text, &set.current());
         assert!(set.mask(&mut text));
         let mut parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         let output: serde_json::Value =
@@ -1612,6 +1632,7 @@ mod tests {
             ]
         );
         let keys = HashSet::from(["a-7391".to_string(), "topic-7391".to_string()]);
+        check_boundaries(&answer.to_string(), &values);
         assert!(mask_answer(&mut answer, &values, &keys));
         assert_eq!(
             answer,
@@ -1629,6 +1650,7 @@ mod tests {
     fn an_escaped_value_split_across_stream_pieces_is_masked_whole() {
         let values = vec![r#"verifier-"quoted"-credential"#.to_string()];
         let mut stream = StreamMasking::default();
+        check_boundaries(r#"{"key":"verifier-\"quoted\"-credential"}"#, &values);
         let mut passed = stream.push(r#"{"key":"verifier-\"quoted"#, &values);
         passed.push_str(&stream.push(r#"\"-credential"}"#, &values));
         passed.push_str(&stream.finish(&values));
@@ -1639,6 +1661,7 @@ mod tests {
     fn json_keys_are_masked_as_well_as_values() {
         let values = vec!["hunter2".to_string()];
         let mut value = serde_json::json!({ "hunter2": ["a hunter2 b"] });
+        check_boundaries(&value.to_string(), &values);
         assert!(mask_json_strings(&mut value, &values));
         assert_eq!(
             value,
@@ -1650,6 +1673,7 @@ mod tests {
     fn decoded_escaped_quote_inside_outer_json_string_still_masks_activated_escape() {
         let values = vec!["password".to_string()];
         let mut text = r#""abc\%22\u0070assword""#.to_string();
+        check_boundaries(&text, &values);
         assert_eq!(
             mask_record_text_with_reason(&mut text, &values),
             RecordMask::Secret
@@ -1675,6 +1699,10 @@ mod tests {
         let mut text = format!("[tool_result tool_use_id=c1 content={escaped}]");
         let secrets = vec!["sk-live-never-present-token-9999".to_string()];
 
+        check_boundaries(
+            r#"[tool_result tool_use_id=c1 content="{\"note\":\"testing\",\"k\":\"a+b %20 val\",\"k\":\"some text val\"}"]"#,
+            &secrets,
+        );
         let started = std::time::Instant::now();
         assert!(!mask_record_text(&mut text, &secrets));
         assert!(
@@ -1690,6 +1718,7 @@ mod tests {
         let secret_arr = "[1,2,3]".to_string();
         let values = vec![secret_obj.clone(), secret_arr];
 
+        check_boundaries(r#"prefix [{"a":{"b":1}},{"a":{"b":1}}]"#, &values);
         let mut large_clean = String::from("prefix ");
         large_clean.push('[');
         for i in 0..500 {
@@ -1708,18 +1737,22 @@ mod tests {
         );
 
         let mut nested = r#"outer {"wrap": {"token": "nested-secret"}, "ok": true}"#.to_string();
+        check_boundaries(&nested, &values);
         assert!(mask_record_text(&mut nested, &values));
         assert_eq!(nested, r#"outer {"wrap": [REDACTED_SECRET], "ok": true}"#);
 
         let mut in_string = r#"outer {"s": "val [1, 2, 3] end"}"#.to_string();
+        check_boundaries(&in_string, &values);
         assert!(mask_record_text(&mut in_string, &values));
         assert_eq!(in_string, r#"outer {"s": "val [REDACTED_SECRET] end"}"#);
 
         let mut in_key = r#"prefix {"[1, 2, 3]":true}"#.to_string();
+        check_boundaries(&in_key, &values);
         assert!(mask_record_text(&mut in_key, &values));
         assert_eq!(in_key, r#"prefix {"[REDACTED_SECRET]":true}"#);
 
         let mut in_nested_key = r#"prefix {"outer": {"[1, 2, 3]": true}}"#.to_string();
+        check_boundaries(&in_nested_key, &values);
         assert!(mask_record_text(&mut in_nested_key, &values));
         assert_eq!(
             in_nested_key,
@@ -1727,11 +1760,13 @@ mod tests {
         );
 
         let mut dup_key_arr = r#"prefix {"x":[1, 2, 3],"x":false}"#.to_string();
+        check_boundaries(&dup_key_arr, &values);
         assert!(mask_record_text(&mut dup_key_arr, &values));
         assert_eq!(dup_key_arr, r#"prefix {"x":[REDACTED_SECRET],"x":false}"#);
 
         let mut dup_key_obj =
             r#"prefix {"outer":{"x":{"token": "nested-secret"},"x":false}}"#.to_string();
+        check_boundaries(&dup_key_obj, &values);
         assert!(mask_record_text(&mut dup_key_obj, &values));
         assert_eq!(
             dup_key_obj,
@@ -1739,6 +1774,7 @@ mod tests {
         );
 
         let mut dup_key_str = r#"prefix {"x":"val [1, 2, 3]","x":false}"#.to_string();
+        check_boundaries(&dup_key_str, &values);
         assert!(mask_record_text(&mut dup_key_str, &values));
         assert_eq!(
             dup_key_str,
@@ -1746,6 +1782,7 @@ mod tests {
         );
 
         let mut dup_key_nested_key = r#"prefix {"x":{"[1, 2, 3]":true},"x":false}"#.to_string();
+        check_boundaries(&dup_key_nested_key, &values);
         assert!(mask_record_text(&mut dup_key_nested_key, &values));
         assert_eq!(
             dup_key_nested_key,

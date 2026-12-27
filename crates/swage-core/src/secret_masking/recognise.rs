@@ -108,7 +108,7 @@ pub(super) fn unfinished_literal(text: &str, forms: &[Cow<'_, str>]) -> usize {
 /// and invalid escapes cannot change which characters it accepts.
 pub(super) struct JsonLayer {
     pub text: String,
-    pub incomplete: bool,
+    pub incomplete: Option<usize>,
     // Decoded end offset and cumulative bytes removed, one per escape.
     ends: Vec<(usize, usize)>,
 }
@@ -119,7 +119,7 @@ impl JsonLayer {
         let mut text = String::with_capacity(input.len());
         let mut ends = Vec::new();
         let mut copied = 0;
-        let mut incomplete = false;
+        let mut incomplete = None;
         loop {
             let rest = &input[start..];
             let mut candidate = [b'"'; 14];
@@ -129,8 +129,11 @@ impl JsonLayer {
                     // Ask serde about the open token, without a closing
                     // delimiter that could be mistaken for part of it.
                     candidate[1..=rest.len()].copy_from_slice(rest.as_bytes());
-                    incomplete = serde_json::from_slice::<char>(&candidate[..=rest.len()])
-                        .is_err_and(|error| error.is_eof());
+                    if serde_json::from_slice::<char>(&candidate[..=rest.len()])
+                        .is_err_and(|error| error.is_eof())
+                    {
+                        incomplete.get_or_insert(start);
+                    }
                     break;
                 }
                 candidate[1..=width].copy_from_slice(&rest.as_bytes()[..width]);
@@ -151,7 +154,7 @@ impl JsonLayer {
             };
             start = next + index;
         }
-        if ends.is_empty() && !incomplete {
+        if ends.is_empty() && incomplete.is_none() {
             return None;
         }
         text.push_str(&input[copied..]);
@@ -167,10 +170,11 @@ impl JsonLayer {
     }
 
     pub fn source(&self, span: Range<usize>) -> Range<usize> {
-        let original = |at| {
-            let prior = self.ends.partition_point(|&(end, _)| end <= at);
-            at + self.ends[..prior].last().map_or(0, |&(_, extra)| extra)
-        };
-        original(span.start)..original(span.end)
+        self.offset(span.start)..self.offset(span.end)
+    }
+
+    pub fn offset(&self, at: usize) -> usize {
+        let prior = self.ends.partition_point(|&(end, _)| end <= at);
+        at + self.ends[..prior].last().map_or(0, |&(_, extra)| extra)
     }
 }
