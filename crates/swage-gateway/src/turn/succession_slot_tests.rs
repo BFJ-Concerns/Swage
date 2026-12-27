@@ -239,6 +239,7 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
     .await;
     assert_eq!(summariser.describe(), "plugin base");
     assert_eq!(fallback, None);
+    assert_eq!(summariser.served_as(), "plugin base", "nothing on trial");
     let draws = draws_for(session.id).await;
     assert_eq!(draws.len(), 1, "off is a recorded decision");
     assert_eq!(draws[0].metadata["variant"], "base");
@@ -280,10 +281,12 @@ async fn an_installed_variant_of_a_slot_shadows_the_named_filler_through_the_dra
     )
     .await;
     assert_eq!(summariser.describe(), "plugin base");
+    // The person is told of the location, never of the choice drawn there.
+    assert_eq!(summariser.served_as(), "the plugin serving slot.succession");
     assert!(
-        fallback
-            .as_deref()
-            .is_some_and(|reason| reason.contains("recorded choice 'alt'")),
+        fallback.as_deref().is_some_and(|reason| {
+            reason.contains("recorded choice at slot.succession") && !reason.contains("'alt'")
+        }),
         "{fallback:?}"
     );
 

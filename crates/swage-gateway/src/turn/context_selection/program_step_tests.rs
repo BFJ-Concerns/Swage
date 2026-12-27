@@ -29,7 +29,7 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
         storage.clone() as Arc<dyn TopicStore>,
         Arc::new(MultiRoundMockProvider::new(vec![
             provider_witness_chunks();
-            4
+            5
         ])),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
@@ -71,7 +71,10 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
         "name = \"alternate-context\"\nversion = \"1\"\ndescription = \"Composes context.\"\nscript = \"plugin.js\"\ngrants = [\"context\"]\nvariant_of = [\"slot.context_program\"]\n[[provides.slots]]\nname = \"context_program\"\n").unwrap();
     std::fs::write(
         alternate.join("plugin.js"),
-        include_str!("../../../../../shipped/plugins/context-program/plugin.js"),
+        r#"swage.provide.slot("context_program", ({ elements }) => ({ messages: [
+            ...elements.flatMap((element) => element.rendered_messages),
+            { role: "user", content: "written by the alternate" },
+        ] }));"#,
     )
     .unwrap();
     state.plugins.install(&alternate, &[], None).await.unwrap();
@@ -84,18 +87,26 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
     std::fs::create_dir_all(&agent).unwrap();
     for (mode, served, reason) in [
         ("shipped", "plugin context-program", None),
-        ("variant", "plugin alternate-context", None),
+        // On trial, either one drawn is shown by the location alone.
+        ("named", "the plugin serving slot.context_program", None),
+        ("variant", "the plugin serving slot.context_program", None),
         ("disabled", "builtin", Some("context-program")),
         ("throws", "builtin", Some("composition broke")),
     ] {
+        let on_trial = matches!(mode, "named" | "variant");
         state
             .plugins
-            .set_enablement("alternate-context", Some(topic.id), mode == "variant", None)
+            .set_enablement("alternate-context", Some(topic.id), on_trial, None)
             .await
             .unwrap();
-        if mode == "variant" {
+        let drawn = if mode == "variant" {
+            "alternate-context"
+        } else {
+            "context-program"
+        };
+        if on_trial {
             std::fs::write(agent.join("config.toml"),
-                "[experimentation.locations.\"slot.context_program\"]\nforced_variant = \"alternate-context\"\n").unwrap();
+                format!("[experimentation.locations.\"slot.context_program\"]\nforced_variant = \"{drawn}\"\n")).unwrap();
         } else {
             std::fs::write(agent.join("config.toml"), "").unwrap();
         }
@@ -182,6 +193,21 @@ async fn shipped_context_program_serves_turns_and_topic_variants_with_recorded_f
             .await
             .unwrap();
         assert_eq!(draws.len(), 1, "the slot draw is recorded for {mode}");
+        assert_eq!(draws[0].metadata["variant"], drawn, "{mode}");
+        if on_trial {
+            let written = report["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|element| element["full_text"] == "written by the alternate");
+            assert_eq!(written.is_some(), mode == "variant", "{mode}: {report}");
+            // The graph's own filler is what was chosen, not what was drawn.
+            let mut shown = report.clone();
+            shown["turn_graph"]["context_program"]["filler"] = serde_json::Value::Null;
+            for name in ["alternate-context", "plugin context-program"] {
+                assert!(!shown.to_string().contains(name), "{mode}: {shown}");
+            }
+        }
     }
 }
 

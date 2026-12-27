@@ -558,8 +558,8 @@ has the last message of an ended turn that has no reply. It opens
 The endpoint reads a JSON snapshot from the `context_snapshots` table
 (`turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE`,
 `report_json TEXT NOT NULL`, `created_at TEXT NOT NULL`) and returns
-`TurnContextResponse`: `turn_id`, `report`, `running`, `execution_isolation`
-and the turn's cost. `cost_microcents` is absent until the cost is settled or
+`TurnContextResponse`: `turn_id`, `report`, `running`, `changes` (left out when
+empty), `execution_isolation` and the turn's cost. `cost_microcents` is absent until the cost is settled or
 where a call's cost is unknown, `known_cost_microcents` is the least the turn
 cost, and `cost_pending` is true while more calls may still come. A 404 means
 no snapshot exists for that turn. The handler reads turn state before the
@@ -571,18 +571,43 @@ The inspector panel displays:
 
 | Section | Shown when | Content |
 |---|---|---|
-| Summary | Always | Assembly name, request total tokens, element count, duration |
+| Summary | Always | Assembly name, or `turn_graph.context_program.served` where a plugin composed the context, request total tokens, element count, duration |
 | Effective request | A model, effort, attempt or budget is recorded, or the turn has ended | The turn's cost once it has ended; selected model and provider, serving attempt and endpoint, `provider_visible.effort` (requested, sent control, note), `budget`, `budget_remaining` |
 | Provider requests | Full requests are recorded | Each round's request, destination and divergences |
 | Provider attempts | `provider_attempts` is non-empty | Each attempt's error, endpoint and request |
 | Tool settings | Always | Sandbox status (`TurnIsolationView`, or not yet recorded); where recorded, the tools the model was sent (`sent`), the tools the agent's definition names that the turn did not give it (`without_effect`, see [Tools a definition names without effect](agents-and-permissions.md#tools-a-definition-names-without-effect)), permissions and workspace root |
 | Elements | Always | Table: element name, source (with optional preview and `full_text`), token count; then the tools' definitions, with each tool's count from `tool_definitions` |
+| Changed by plugins | `changes` is non-empty | Each `TurnChange`: who made it (`by`), the part `changed`, its step, round or tool, and the differing parts `before` and `after` |
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
-| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
+| Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, added steps (`steps`) with `placed_by`, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
 | Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
+
+`changes` is read from the audit trail each time (`turn::changes`): completed
+`turn_graph_step` events at added steps, `inbound_message_rewritten` (one for
+each hook that changed a message: `turn_id`, `location`, and the text `from`
+and `to`), `tool_call_rewritten`,
+`provider_call_rewritten` (its `change`) and `provider_call_reply_rewritten`,
+found by `metadata.turn_id` (`AuditEventFilter::turn_id`). One wrapper's
+rewrites of one streamed reply are one change. `by` is a `plugin`, a
+`workflow`, or a `location` where variants can stand in for one another. Lists
+are shown without the items both sides begin and end with, and a string is cut
+at 16,000 characters. A field only one side has is a change whatever it holds.
+A streamed reply passed on byte for byte is none, and one a wrapper is still
+holding while the turn runs is left out until more of it is known. A hook's refusal of a call is not a change: see
+`tool_call_refused`.
+
+A context a plugin composes reports the messages it wrote itself as an element
+named `plugin <name>`.
+
+Where a draw at `slot.<function>` can go more than one way (`SlotDraw::stands_at`),
+`served`, that element and every fallback or failure reason in the report give
+the location (`the plugin serving slot.context_program`), whichever plugin was
+drawn. The `variant_selected` event names the plugin, as does a step event's
+`implementation`, beside the `location` the step was drawn at. A hook with a
+`function` is recorded as the revision attaches it, and shown by its location.
 
 A `succession-degradation` compaction record's diagnosis details — the walls
 answered, each model call (stage, model, usage, report), the synthesis text,
@@ -2603,8 +2628,8 @@ ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 - `context` adds context assembly reports and available usage fields on
   `turn_complete`.
 - `tools` adds `skills_loaded` (the turn ID and the names of skills in its
-  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`
-  and `tool_end`.
+  opening context), `tool_preparing`, `tool_preparation_ended`, `tool_start`,
+  `tool_progress` and `tool_end`.
 - `tool_arguments` adds partial argument text for tools being prepared.
 - `retry` adds provider retry progress.
 
@@ -2660,8 +2685,8 @@ turn's frames open with `turn_started` or `queue_drained` and close with
 or a runtime failure; a request-level `error`, such as `request_failed`,
 leaves any running turn carrying on). The `token`, `reasoning`,
 `context_compaction`, `tool_preparing`, `tool_arguments`,
-`tool_preparation_ended`, `tool_start` and `tool_end` frames belong to the
-turn opened last. A `context_compaction` frame's `active` flag marks
+`tool_preparation_ended`, `tool_start`, `tool_progress` and `tool_end` frames
+belong to the turn opened last. A `context_compaction` frame's `active` flag marks
 preparation of a shorter history. Draw the `content` of each `reasoning` frame
 as a separate passage from the `token` reply text, joining adjacent fragments
 of the same kind.
@@ -2683,7 +2708,9 @@ closes, with `{"type":"unsubscribe","channels":["tool_arguments"]}`, which is
 not acknowledged. The text may be incomplete or truncated. Clear all previews
 on `tool_preparation_ended` or when the turn ends. A provider can abandon a
 call before execution. Only `tool_start` means the call is running and
-supplies its complete arguments. A matching `tool_end` settles it.
+supplies its complete arguments. A `tool_progress` frame gives a running
+call's latest `message` on what it has done so far, in place of any before it.
+A matching `tool_end` settles the call.
 
 A message is sent as `{"type":"send_message","content":"…"}`, with optional
 `client_id`, `retry_of`, `attachments`, `thread_id` and `selected_model_id`.
@@ -3197,8 +3224,8 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   turn's `ModelChoices`, and `call_hook_for` wraps the hooks and dispatch
   steps in `ModelChoiceGuard`, which masks a call that ends on another tool
   than `ModelChoices::chosen` gives. Through `audit_call_hook_recorder`, a
-  rewrite is `tool_call_rewritten` (`call_id`, `from` and `to`, each `{name,
-  arguments}` masked) and a veto is `tool_call_refused` (`call_id`,
+  rewrite is `tool_call_rewritten` (`call_id`, `turn_id`, `location`, `from`
+  and `to`, each `{name, arguments}` masked) and a veto is `tool_call_refused` (`call_id`,
   `location`, `name`, `reason`), both under the hook's plugin; the model is
   told the reason alone. `PluginRuntime::invoke_hook` answers a
   `HookInvocation` whose `handler_ran` is set as the isolate enters the
@@ -4064,9 +4091,12 @@ the text form of `StepMessage` and `swage.complete` messages;
 and `messages` are typed as `StepMessage` and read one at a time through
 `swage_core::step_message_value`.
 
-Always present: `swage.log(message)`, `swage.model()` and the registration
-functions. `swage.log` outside an invocation throws `HostUnavailableError`, so
-one at the script's top level fails the load. Every declared item needs its
+Always present: `swage.log(message)`, `swage.progress(message)`,
+`swage.model()` and the registration functions. `swage.log` outside an
+invocation throws `HostUnavailableError`, so one at the script's top level
+fails the load. `progress` says what the tool call being served has done so far
+(`PluginHost::progress`, `CallProgress::report`); outside a tool's handler it
+throws `HostCapabilityError`. See [Call progress](#call-progress). Every declared item needs its
 handler, or loading fails naming it:
 
 | Manifest `[[provides.*]]` | Script registration |
@@ -4142,6 +4172,17 @@ are `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
 `web_actions.<name>`, `slot.<slot>`, `hooks.<point>.<function>` and
 `provider_wrappers.<name>`. A session chooses independently at each location.
 
+### Call progress
+
+Any tool reports through `ToolContext::call_progress()`; the latest report
+stands. While the call runs, `CallProgress::each_report` hands each to
+`race_tool_dispatch` (`swage-agent`) or `NestedToolRuntime`, at most one each
+500 ms (`REPORT_INTERVAL`), which mask and scan it and send a `tool_progress`
+frame. A replayed turn sends the latest for each running call. A call cut
+short is settled with it (`cut_short_result`). A plugin's message is trimmed,
+masked and scanned whole, and then cut at 300 characters
+(`MAX_PROGRESS_CHARS`); an empty one is ignored. Reports are not stored otherwise.
+
 ### Plugin process messages
 
 The process connects to the Unix socket in `SWAGE_PLUGIN_SOCKET`. Each side
@@ -4156,7 +4197,7 @@ send `ready`.
 | `ready` | `tools`: string array; first message. A declared tool missing from it fails the start |
 | `result` | `id` of the invoke, `value`: any JSON; an object may carry `images` ([Images in tool results](#images-in-tool-results)) |
 | `failure` | `id` of the invoke, `name`, `message` |
-| `call` | `id` of its own, `invocation` (the invoke's `id`), `name`, `payload` |
+| `call` | `id` of its own, `invocation` (the invoke's `id`), `name`, `payload`. `callTool` takes `{name, arguments}`; `log` and `progress` take a string |
 
 | Gateway sends | Fields |
 |---|---|
@@ -4441,7 +4482,7 @@ bytes, in base64 and across reply parts too.
 | `provider_evidence_read` | One read: source, path, peer address and key digest, status, size, SHA-384 of the body. A kept answer handed on is not recorded again. Filed under no session where `max_age_seconds` is above zero |
 | `provider_call_admitted` | A request let go unchanged |
 | `provider_call_rewrite_proposed` | A request rewrite as it was answered |
-| `provider_call_rewritten` | A rewrite that was accepted: `body` as passed on (null where it was not replaced) and the `headers` set |
+| `provider_call_rewritten` | A rewrite that was accepted: `body` as passed on (null where it was not replaced) and the `headers` set, and `change`, the parts that differ `before` and `after` |
 | `provider_call_leaving` | For a turn's attempt, the masked request ready to be sent: `call_id`, `body`, `body_bytes` and `headers`, filed under the `provider_attempt` by its id. Neither the bytes on the wire nor a sign that they were sent |
 | `provider_call_reply_rewritten` | `parts`, each `part` and `passed`, with `handed` for a `body` part, committed before the adapter reads the changed bytes. One event for each part of the reply as it arrives |
 | `provider_call_reply_rewrite_proposed` | The same, for a reply rewrite that never reached the adapter |

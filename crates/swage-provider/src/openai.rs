@@ -35,12 +35,6 @@ const ADAPTER: &str = "openai";
 
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 
-/// How the Chat Completions envelope differs from the native GPT harness.
-const OPENAI_REQUEST_DIVERGENCES: &[(&str, &str)] = &[(
-    "unresolved_product_defect",
-    "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools",
-)];
-
 // ---------------------------------------------------------------------------
 // OpenAI wire types
 // ---------------------------------------------------------------------------
@@ -954,7 +948,6 @@ impl OpenAiProvider {
         serde_json::json!({
             "provider": "openai",
             "protocol": "chat_completions",
-            "divergences": OPENAI_REQUEST_DIVERGENCES,
             "stream": stream,
             "body": body,
         })
@@ -4535,13 +4528,7 @@ mod tests {
             destination.map(|d| d.url).as_deref(),
             Some("http://localhost/chat/completions")
         );
-        assert_eq!(
-            snapshot["divergences"],
-            serde_json::json!([[
-                "unresolved_product_defect",
-                "native GPT uses /v1/responses with client_metadata, include, input, parallel_tool_calls, prompt_cache_key, reasoning, store, and text; Swage uses Chat Completions with messages, stream_options, and tools"
-            ]])
-        );
+        assert!(snapshot.get("divergences").is_none());
         assert_eq!(snapshot["stream"], true);
         assert_eq!(snapshot["body"]["messages"][0]["role"], "user");
         assert_eq!(snapshot["body"]["tools"][0]["function"]["name"], "ping");

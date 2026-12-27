@@ -532,9 +532,13 @@ gateway writes the assembly report as a JSON snapshot while the turn runs.
 The inspector shows the saved report and refreshes it while the turn is
 running.
 
-The panel opens with a summary line — the assembly's name, the request's
+The panel opens with a summary line — the assembly's name, or the plugin
+that composed the context in its place, the request's
 total tokens and how long assembly took — and a table of elements, each with
-its source, an estimated token count and, where recorded, its full text. The
+its source, an estimated token count and, where recorded, its full text.
+Messages a composing plugin wrote itself are a row under the plugin's name.
+Where a trial can put another plugin in its place, the panel gives the location
+both serve, `slot.context_program`, and never says which was drawn. The
 last row is what the tools' definitions add to each request; open it for each
 tool's own size.
 **Tool settings** is always shown: whether the turn's commands ran
@@ -545,6 +549,13 @@ it are listed there too, each with why (see [Tools a definition names but does
 not get](agents-and-permissions.md#tools-a-definition-names-but-does-not-get)).
 Around them, these sections appear when there is something to show:
 
+- **Changed by plugins** — each change a plugin or saved workflow made to an
+  incoming message, the context, a request, a reply, a tool call or its result,
+  in the order they were made, with who made it and the parts that differ
+  before and after.
+  Where variants can stand in for one another, the location is named in place
+  of the plugin, and the audit trail says which served. A string longer than
+  16,000 characters is cut here and kept whole in the audit trail.
 - **Opening** — whether the turn sent what an earlier turn did ahead of the
   conversation, or why it was sent afresh, and what the turn told the model
   had changed: see [What a conversation opens
@@ -557,7 +568,8 @@ Around them, these sections appear when there is something to show:
   and how it differed from what was asked.
 - **Provider attempts** — each attempt, with its error, endpoint and request.
 - **Turn graph** — the revision, the context programme and succession
-  implementations and fallbacks, and hooks that were available or skipped at setup.
+  implementations and fallbacks, each added step with what fills it and the
+  plugin that placed it, and hooks that were available or skipped at setup.
 - **Compaction** — each compacted element, the strategy used, the token
   count before and after, how long the pass took where it was recorded, and
   each model call compaction made: its stage, model, token usage, how long
@@ -3461,6 +3473,22 @@ its `media_type` (see [Images in tool results](#images-in-tool-results)). What
 a script can ask of the gateway while it runs, such as a model completion, is
 under [Host calls](#host-calls).
 
+A tool that runs for a while can say how far it has got:
+
+```js
+swage.progress("Read 20 of 40 pages");
+```
+
+The conversation shows the message against the running call, and each message
+takes the place of the last. Report as often as suits the tool: messages
+closer together than half a second are shown as the latest of them, and one
+longer than 300 characters is cut, after any stored secret in it is masked. The
+model is not told of them, unless the
+call is stopped before it returns: the call's record, and the model, are then
+told the last thing it said. Progress needs no grant, and only a tool's
+handler can report it. A process plugin reports it by sending a `call` named
+`progress`, with the message as its payload.
+
 Install a package by its path on the gateway host under **Settings →
 Plugins**, through `POST /api/plugins`, or by asking an agent in a conversation
 to install it (see [Installing from a
@@ -4612,8 +4640,9 @@ still runs.
 A hook's handler receives the event and answers with what to do: `{ action:
 "continue" }` (or nothing), `{ action: "veto", reason }`, or `{ action:
 "rewrite", event }`, where `event` has the shape the handler received. At
-`message_inbound` that is `{ content }`, the message's text; at `tool_call` it
-is `{ name, arguments }`, the call with every registered secret value masked,
+`message_inbound` that is `{ content }`, the message's text, and a rewrite is
+recorded as an `inbound_message_rewritten` audit event under the plugin, with
+the text before and after; at `tool_call` it is `{ name, arguments }`, the call with every registered secret value masked,
 and each part of a rewritten event left as it was handed over goes on to the
 tool as the model wrote it. At `turn_start` it is `{ sessionId, turnId }`, and
 at `turn_end` `{ sessionId, turnId, state }`, with the state `completed`,
@@ -4684,7 +4713,14 @@ The hooks and branches in a revision follow these rules:
 **Settings → Turn graph** shows the active revision and revision history, and
 above them the steps and hooks installed plugins place themselves, with what
 became of each. **Use this revision** puts an earlier revision back into
-service. The API offers these operations:
+service. **Who does each step** at the top hands a step to an installed plugin
+that provides it, or back to Swage: assembling the context, summarising earlier
+messages, or tidying memories. The change is saved as a new revision and serves
+from the next turn. A choice that does not validate changes nothing, and the
+page says why. A plugin that is switched off or not running is listed as such
+and cannot be chosen, and one that is on or off in some topics says in how many:
+where it is off, Swage does the step itself, or for memories leaves them
+untidied. The API offers these operations:
 
 | Request | Operation |
 |---|---|
@@ -4879,6 +4915,7 @@ grant the manifest does not name is not defined.
 | Function | Needs |
 |---|---|
 | `swage.log(message)`, while a call is being served | Nothing. At the top of the script it fails the load |
+| `swage.progress(message)`, in a tool's handler | Nothing |
 | `swage.model()` | Nothing |
 | `swage.callTool(name, arguments)` | The `tools` grant |
 | `swage.complete(request)` | The `model` grant |
