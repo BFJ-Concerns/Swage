@@ -190,6 +190,7 @@
   let choicesCurrent = $state(false);
   let choicesReading = 0;
   function readChoices(): void {
+    if (destroyed) return;
     choicesCurrent = false;
     const reading = ++choicesReading;
     void fetchSettingsChoices().then((offered) => {
@@ -391,6 +392,26 @@
     if ((draft.light_model ?? "") === (baseline.light_model ?? "")) draft.light_model = live.light_model ?? "";
   }
 
+  // A section can contain several independent edits inside the same
+  // table, for example changes to two different tool bundles.
+  function adoptFields(edited: object, original: object, current: object): object {
+    const next = { ...current } as Record<string, unknown>;
+    const fields = original as Record<string, unknown>;
+    for (const key of Object.keys(original)) {
+      if (!Object.hasOwn(edited, key)) delete next[key];
+    }
+    const table = (value: unknown): value is object =>
+      value !== null && typeof value === "object" && !Array.isArray(value);
+    for (const [key, value] of Object.entries(edited)) {
+      const before = fields[key];
+      if (requestKey(value) === requestKey(before)) continue;
+      const live = next[key];
+      next[key] = key !== "metadata" && table(value) && table(before) && table(live)
+        ? adoptFields(value, before, live) : value;
+    }
+    return next;
+  }
+
   function adoptRows<Row extends object>(
     draft: Record<string, Row>,
     baseline: Record<string, Row>,
@@ -406,12 +427,8 @@
         rows[id] = edited;
         continue;
       }
-      const fields = Object.entries(edited).filter(([key, value]) =>
-        requestKey(value) !== requestKey(original[key as keyof Row]));
-      const removed = Object.keys(original).filter(key => !(key in edited));
-      if (fields.length === 0 && removed.length === 0) continue;
-      rows[id] = { ...(rows[id] ?? original), ...Object.fromEntries(fields) };
-      for (const key of removed) Reflect.deleteProperty(rows[id], key);
+      if (requestKey(edited) === requestKey(original)) continue;
+      rows[id] = adoptFields(edited, original, rows[id] ?? original) as Row;
     }
     return rows;
   }
@@ -787,7 +804,7 @@
       {@render choicesNotice()}
       <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
-      <SecuritySettingsPanel onSaved={securitySaved} {onNavigate} />
+      <SecuritySettingsPanel {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}
       <AgentDefinitionsPanel topicId={scopeTopicId} />
     {:else if tab === "commands"}
@@ -797,7 +814,7 @@
     {:else if tab === "memory"}
       <MemoryPanel {topics} {generalName} page={memoryPage} />
     {:else if tab === "plugins"}
-      <PluginsPanel topicId={scopeTopicId} models={saved?.models} />
+      <PluginsPanel topicId={scopeTopicId} models={saved?.models} {choices} {choicesProblem} {readChoices} />
     {:else if tab === "turn-graph"}
       <TurnGraphPanel />
     {:else if tab === "channels"}
