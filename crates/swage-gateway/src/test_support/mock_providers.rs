@@ -457,7 +457,8 @@ pub(crate) async fn spawn_answering_capture_endpoint(
 }
 
 /// Serves `{route}` on a fresh local port, recording each request body and
-/// answering with a non-retriable rejection so the turn settles at once.
+/// answering that the model is missing so neither a retry nor a change to
+/// the message layout can make the request succeed.
 pub(crate) async fn spawn_rejecting_capture_endpoint(
     route: &'static str,
 ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
@@ -471,7 +472,7 @@ pub(crate) async fn spawn_rejecting_capture_endpoint(
             let captured = Arc::clone(&captured);
             async move {
                 captured.lock().unwrap().push(body);
-                (StatusCode::BAD_REQUEST, "endpoint rejected the model")
+                (StatusCode::NOT_FOUND, "model not found")
             }
         }),
     );
