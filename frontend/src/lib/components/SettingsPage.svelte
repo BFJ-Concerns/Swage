@@ -13,6 +13,7 @@
   import { restartAndWait } from "../gateway-restart";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
+  import { acceptBundleRenames, withdrawMovedRules } from "../bundle-renames";
   import { runtimeFieldRefusals, runtimeSections, runtimeSettingsForSave } from "../runtime-settings";
   import { modelsWithRefusedNames } from "../model-names";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
@@ -520,21 +521,6 @@
     return rows;
   }
 
-  // The list merger sees a moved rule as an independent addition.
-  // Drop its draft copy when the saved rule it came from is withdrawn.
-  function withdrawMovedRules(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): void {
-    for (const [name, history] of bundleNames) {
-      const source = history.findLast(key => Object.hasOwn(read.tools.bundles, key));
-      if (!source || source === name) continue;
-      for (const list of ["allow", "deny"] as const) {
-        const before = read.tools[list];
-        if (before.includes(source) && !before.includes(name) && !live.tools[list].includes(source)) {
-          draft.tools[list] = draft.tools[list].filter(entry => entry !== name);
-        }
-      }
-    }
-  }
-
   let deferredBundles = $state<SettingsResponse["tools"]["bundles"] | null>(null);
 
   // A removal (including the old name in a rename) takes the whole
@@ -635,7 +621,7 @@
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
         draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
-        withdrawMovedRules(draft, baseline, live);
+        withdrawMovedRules(bundleNames, draft.tools, baseline.tools, live.tools);
         adoptRuntime(draft, runtimeSections(baseline), live);
         draft.sandbox = live.sandbox;
         draft.restart_required = live.restart_required;
@@ -669,6 +655,8 @@
     // person types, and a record sharing that object would change with it:
     // what was typed while the save was out would then look like what was
     // sent, and the answer would be put over it.
+    const previous = saved;
+    const sentNames = new Map(bundleNames);
     const sentCopy = $state.snapshot(settings) as SettingsResponse;
     const sentProviders = sentCopy.providers;
     // A withheld edit is still pending when this save comes back.
@@ -715,6 +703,8 @@
       keepTypedText(() => {
         draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
+        acceptBundleRenames(bundleNames, sentNames, previous.tools, sentCopy.tools, draft.tools);
+        withdrawMovedRules(bundleNames, draft.tools, sentCopy.tools, answer.tools);
         adoptRuntime(draft, sentRuntime, answer);
         draft.restart_required = answer.restart_required;
         draft.listed_model_counts = answer.listed_model_counts;
@@ -724,9 +714,6 @@
       stored.providers = providersForSave(answer, answer);
       adoptCatalogue(stored, request, answer);
       Object.assign(stored, runtimeSettingsForSave(answer, answer, {}));
-      for (const name of bundleNames.keys()) {
-        if (Object.hasOwn(answer.tools.bundles, name)) bundleNames.delete(name);
-      }
       saved = answer;
       savedRequest = requestKey(stored);
       await onSettingsSaved?.();

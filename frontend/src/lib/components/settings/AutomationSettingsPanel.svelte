@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import { renamedRules } from "../../bundle-renames";
   import RuntimeSettingsFields from "./RuntimeSettingsFields.svelte";
   import AgentSetAddressNote from "./AgentSetAddressNote.svelte";
   import ToolBundles from "./ToolBundles.svelte";
@@ -66,9 +67,6 @@
     ...ruleChoices,
   ]);
 
-  function renamedRules(rules: string[], from: string, to: string, keep: boolean): string[] {
-    return [...new Set(rules.flatMap((entry) => entry !== from ? [entry] : keep ? [from, to] : [to]))];
-  }
   function savedName(name: string): string | undefined {
     const saved = savedTools?.bundles ?? {};
     if (Object.hasOwn(saved, name)) return name;
