@@ -485,13 +485,18 @@ pub(super) struct ClaudeCode {
 #[async_trait]
 impl Worker for ClaudeCode {
     async fn run(&self, task: &Task<'_>) -> Result<(), Failure> {
-        account::ensure_allowed(Program::ClaudeCode, task, self.on_own_setup).await?;
+        let on_plan = account::ensure_allowed(Program::ClaudeCode, task, self.on_own_setup).await?;
         let link = ToolLink::for_task(task).await?;
-        run(task, &link, self.on_own_setup).await
+        run(task, &link, self.on_own_setup, on_plan).await
     }
 }
 
-async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(), Failure> {
+async fn run(
+    task: &Task<'_>,
+    link: &ToolLink,
+    on_own_setup: bool,
+    on_plan: bool,
+) -> Result<(), Failure> {
     let unwritten = |error: std::io::Error| unwritten(&error);
     let setup = OwnSetup::if_allowed(task.launcher, on_own_setup).await?;
     let files = task.launcher.folder().map_err(unwritten)?;
@@ -537,14 +542,14 @@ async fn run(task: &Task<'_>, link: &ToolLink, on_own_setup: bool) -> Result<(),
             .await
             .map_err(|_| Failure::closed(&running))?;
         running.close_input();
-        listen(task, &mut running, on_own_setup).await
+        listen(task, &mut running, on_plan).await
     }
     .await;
     running.finish().await;
     done
 }
 
-async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> Result<(), Failure> {
+async fn listen(task: &Task<'_>, running: &mut Running, on_plan: bool) -> Result<(), Failure> {
     let mut said = Said::default();
     while let Some(message) = running
         .next()
@@ -572,10 +577,10 @@ async fn listen(task: &Task<'_>, running: &mut Running, on_own_setup: bool) -> R
             }
             "stream_event" => said.piece(task, &message["event"]),
             "assistant" if message["error"].is_string() => {
-                // On the person's own setup it is their gateway or key that
-                // was refused, which signing in would not mend: the result
-                // that follows says what was answered.
-                if message["error"] == "authentication_failed" && !on_own_setup {
+                // Off the person's plan it is their gateway or key that was
+                // refused, which signing in would not mend: the result that
+                // follows says what was answered.
+                if message["error"] == "authentication_failed" && on_plan {
                     return Err(Failure::SignedOut);
                 }
             }

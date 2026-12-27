@@ -1145,6 +1145,38 @@ async fn what_swage_could_not_make_ready_is_not_blamed_on_a_missing_program() {
     assert_eq!(ran.attempt().outcome, ProviderAttemptOutcome::NotSent);
 }
 
+/// A person who lets Claude Code work on its own setup may still be on their
+/// plan. Where that sign-in runs out they are told to sign in again.
+#[tokio::test]
+async fn a_plan_whose_sign_in_ran_out_says_what_to_run_on_the_person_s_own_setup_too() {
+    let mut session = Session::new(Program::ClaudeCode).await;
+    session.on_own_setup = true;
+    let ran = session
+        .run(
+            vec![user("Hello?")],
+            "Hello?",
+            [part(|mut stage: Stage| async move {
+                stage.everything_heard().await;
+                stage.say(claude_opens("none")).await;
+                stage
+                    .say(json!({
+                        "type": "assistant", "error": "authentication_failed",
+                        "message": { "content": [{ "type": "text", "text": "401" }] },
+                    }))
+                    .await;
+                stage
+                    .say(json!({
+                        "type": "result", "subtype": "success", "is_error": true,
+                        "result": "401 OAuth token has expired",
+                    }))
+                    .await;
+            })],
+        )
+        .await;
+    let error = ran.result.unwrap_err().to_string();
+    assert!(error.contains("`claude auth login`"), "{error}");
+}
+
 /// A program signed in with a key or a cloud account works as well as on the
 /// person's plan, and bills them for it, so it is not started on the turn.
 #[tokio::test]

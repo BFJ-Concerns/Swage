@@ -121,12 +121,13 @@ async fn state_from(
 /// whatever it is set up with, a key or a cloud account included, and says
 /// nothing of it while it works, so only its word that it is on the plan
 /// lets the turn go on, or the person's that it may work on whatever that is
-/// (`on_own_setup`), which the turn's record then names.
+/// (`on_own_setup`), which the turn's record then names. Gives whether it is
+/// on the plan.
 pub(super) async fn ensure_allowed(
     program: Program,
     task: &Task<'_>,
     on_own_setup: bool,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let asked = sign_in(
         task.launcher,
         program,
@@ -137,10 +138,10 @@ pub(super) async fn ensure_allowed(
     match tokio::time::timeout(ANSWER_LIMIT, asked).await {
         Ok(Ok(SignIn::NotOnPlan { how })) if on_own_setup => {
             task.hear(Heard::WorksOn(how));
-            Ok(())
+            Ok(false)
         }
         Ok(Ok(SignIn::NotOnPlan { how })) => Err(Failure::NotOnPlan(how)),
-        Ok(Ok(SignIn::OnPlan { .. })) => Ok(()),
+        Ok(Ok(SignIn::OnPlan { .. })) => Ok(true),
         Ok(Ok(SignIn::None)) => Err(Failure::SignedOut),
         Ok(Err(failure)) => Err(failure),
         Err(_) => Err(Failure::Failed(
