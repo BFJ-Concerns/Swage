@@ -446,8 +446,9 @@ are still kept.
 ### A schedule whose agent is gone
 
 `refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
-run begins and again after its gate. Where no agent has that id, the run fails
-before a session opens, with an `error_message` that names the agent and what to
+run begins and again after its gate. Where no agent has that id, or the
+schedule ran as a topic's own agent that was deleted while a global one has the
+same id (`requires_topic_agent`), the run fails before a session opens, with an `error_message` that names the agent and what to
 do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
 Creating a schedule for an agent that does not exist answers `validation_error`.
 `Schedule.agent_missing` says so on a list, including for a finished one-off
