@@ -710,8 +710,8 @@ pub enum CallObservation {
     /// The endpoint refused the request last sent. With `resending`, the
     /// call goes on to correct it: what follows is told of the request
     /// that replaces it, which has not left yet. Otherwise this is why the
-    /// replacement itself was refused, where the call goes on to fail for
-    /// the first refusal instead.
+    /// replacement itself failed, refused or never sent, where the call goes
+    /// on to fail for the first refusal instead.
     Refused {
         message: String,
         resending: bool,

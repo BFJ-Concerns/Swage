@@ -96,17 +96,16 @@ pub(super) fn recorded(
     url: &str,
     wrapper: Option<Arc<dyn CallWrapper>>,
 ) -> (RecordingProvider, Arc<SqliteStorage>) {
+    recording(Arc::new(OpenAiProvider::from_config(
+        ProviderConfig::new("", "fixture-model", url).with_call_wrapper(wrapper),
+    )))
+}
+
+pub(super) fn recording(provider: Arc<dyn LlmProvider>) -> (RecordingProvider, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let backend = Arc::clone(&storage) as Arc<dyn Storage>;
-    let provider = OpenAiProvider::from_config(
-        ProviderConfig::new("", "fixture-model", url).with_call_wrapper(wrapper),
-    );
     (
-        RecordingProvider::new(
-            Arc::new(provider),
-            Arc::clone(&backend),
-            SecretManager::new(backend),
-        ),
+        RecordingProvider::new(provider, Arc::clone(&backend), SecretManager::new(backend)),
         storage,
     )
 }

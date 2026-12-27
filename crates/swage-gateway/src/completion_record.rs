@@ -533,8 +533,11 @@ impl CompletionAccount {
             CallObservation::Usage(usage) => self.usage.report_totals(usage),
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
-        // Each is told of a request that has gone out, or of its answer.
-        self.departure.mark();
+        // A refusal is also how a call tells why the request correcting it
+        // failed, which can be that it could not be sent.
+        if !matches!(observation, CallObservation::Refused { .. }) {
+            self.departure.mark();
+        }
     }
 
     fn take_response(&mut self, response: &CompletionResponse) {

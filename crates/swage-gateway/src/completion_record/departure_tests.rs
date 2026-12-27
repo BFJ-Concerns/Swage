@@ -2,17 +2,24 @@
 //! server it was for received, wherever the call was cut short.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::{Value, json};
 use swage_core::{CompletionRequest, StreamChunk, ToolCompletionRequest};
-use swage_provider::{Admitted, CallStopped, CallWrapper, LlmProvider, OutgoingCall};
+use swage_provider::anthropic::AnthropicProvider;
+use swage_provider::google::GoogleProvider;
+use swage_provider::openai::OpenAiProvider;
+use swage_provider::responses::ResponsesProvider;
+use swage_provider::{
+    Admitted, CallStopped, CallWrapper, LlmProvider, OutgoingCall, ProviderConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::RecordingProvider;
-use super::corrected_request_tests::{REFUSAL, completions, recorded, request};
+use super::corrected_request_tests::{REFUSAL, completions, recorded, recording, request};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asked {
@@ -56,40 +63,29 @@ async fn ask_until(provider: &RecordingProvider, asked: Asked, until: impl Futur
 }
 
 /// A server that tells of each connection made to it and of each request it
-/// has received in full, and leaves both unanswered. A request with a system
-/// message after its first is refused where `refusing`.
+/// has received in full, and leaves both unanswered. The first request is
+/// refused where `refusing`.
 async fn silent_server(refusing: bool) -> (String, UnboundedReceiver<()>, UnboundedReceiver<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (connected, connections) = unbounded_channel();
     let (received, requests) = unbounded_channel();
+    let refuses = Arc::new(AtomicBool::new(refusing));
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = connected.send(());
-            let received = received.clone();
+            let (received, refuses) = (received.clone(), Arc::clone(&refuses));
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 while let Ok(read @ 1..) = socket.read_buf(&mut bytes).await {
                     let _ = read;
-                    let Some(body) = whole_body(&bytes) else {
+                    if whole_body(&bytes).is_none() {
                         continue;
-                    };
-                    let late_system = body["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .skip(1)
-                        .any(|message| message["role"] == "system");
+                    }
                     let _ = received.send(());
-                    if refusing && late_system {
-                        let refusal = json!({"error": {"message": REFUSAL}}).to_string();
-                        let reply = format!(
-                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
-                             content-length: {}\r\nconnection: close\r\n\r\n{refusal}",
-                            refusal.len()
-                        );
-                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    if refuses.swap(false, Ordering::SeqCst) {
+                        refuse(&mut socket).await;
                         return;
                     }
                 }
@@ -97,6 +93,17 @@ async fn silent_server(refusing: bool) -> (String, UnboundedReceiver<()>, Unboun
         }
     });
     (address.to_string(), connections, requests)
+}
+
+/// Refuse a request for what either protocol that corrects one can leave out.
+async fn refuse(socket: &mut tokio::net::TcpStream) {
+    let refusal = json!({"error": {"message": REFUSAL, "param": "reasoning.summary"}}).to_string();
+    let reply = format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{refusal}",
+        refusal.len()
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
 }
 
 /// The JSON body of an HTTP request, once all of it has arrived.
@@ -119,19 +126,106 @@ fn says_sent(records: &[Value]) -> Vec<bool> {
         .collect()
 }
 
+/// Every protocol a request is sent in, with a model that reasons, which the
+/// Responses protocol asks for a summary its endpoint can refuse.
+#[derive(Clone, Copy, Debug)]
+enum Protocol {
+    Chat,
+    Responses,
+    Anthropic,
+    Google,
+}
+
+fn speaking(
+    protocol: Protocol,
+    address: &str,
+    wrapper: Option<Arc<dyn CallWrapper>>,
+) -> Arc<dyn LlmProvider> {
+    let config = ProviderConfig::new("key", "gpt-5", format!("http://{address}/v1"))
+        .with_call_wrapper(wrapper);
+    match protocol {
+        Protocol::Chat => Arc::new(OpenAiProvider::from_config(config)),
+        Protocol::Responses => Arc::new(ResponsesProvider::from_config(config)),
+        Protocol::Anthropic => Arc::new(AnthropicProvider::from_config(config)),
+        Protocol::Google => Arc::new(GoogleProvider::from_config(config)),
+    }
+}
+
+/// Follows a request no further than letting it go, which has it sent on a
+/// connection opened for it alone.
+#[derive(Debug)]
+struct LetsEveryRequestGo;
+
+#[async_trait::async_trait]
+impl CallWrapper for LetsEveryRequestGo {
+    async fn before_send(&self, _: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Ok(Admitted::default())
+    }
+}
+
+fn with_and_without_a_wrapper() -> [Option<Arc<dyn CallWrapper>>; 2] {
+    [None, Some(Arc::new(LetsEveryRequestGo))]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_to_a_server_that_refuses_the_connection_is_not_sent() {
-    for asked in EVERY_WAY {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = closed.local_addr().unwrap();
-        drop(closed);
-        let (provider, storage) = recorded(&format!("http://{address}/v1"), None);
-        ask(&provider, asked).await;
-        assert_eq!(
-            says_sent(&completions(&storage).await),
-            [false],
-            "{asked:?}"
-        );
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Responses,
+        Protocol::Anthropic,
+        Protocol::Google,
+    ] {
+        for wrapper in with_and_without_a_wrapper() {
+            for asked in EVERY_WAY {
+                let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = closed.local_addr().unwrap().to_string();
+                drop(closed);
+                let (provider, storage) = recording(speaking(protocol, &address, wrapper.clone()));
+                ask(&provider, asked).await;
+                assert_eq!(
+                    says_sent(&completions(&storage).await),
+                    [false],
+                    "{protocol:?}, {asked:?}, {wrapper:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A server that refuses the one request it takes, by when it accepts no
+/// further connection.
+async fn refuses_one_request_and_goes() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut bytes = Vec::new();
+        while whole_body(&bytes).is_none() {
+            assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        refuse(&mut socket).await;
+    });
+    address.to_string()
+}
+
+/// The correction of a refused request never reaches a server that has gone
+/// by then, whatever its failure is reported as.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_whose_connection_is_refused_is_not_sent() {
+    for protocol in [Protocol::Chat, Protocol::Responses] {
+        for wrapper in with_and_without_a_wrapper() {
+            for asked in EVERY_WAY {
+                let address = refuses_one_request_and_goes().await;
+                let (provider, storage) = recording(speaking(protocol, &address, wrapper.clone()));
+                ask(&provider, asked).await;
+                assert_eq!(
+                    says_sent(&completions(&storage).await),
+                    [true, false],
+                    "{protocol:?}, {asked:?}, {wrapper:?}"
+                );
+            }
+        }
     }
 }
 
@@ -196,6 +290,44 @@ async fn a_call_stopped_while_a_wrapper_holds_its_request_is_not_sent() {
             "{asked:?}"
         );
         assert!(requests.try_recv().is_err(), "{asked:?}");
+    }
+}
+
+/// Lets the first request go and holds the one that corrects it.
+#[derive(Debug, Default)]
+struct HoldsTheCorrection {
+    let_go: AtomicBool,
+    holding: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl CallWrapper for HoldsTheCorrection {
+    async fn before_send(&self, _: OutgoingCall) -> Result<Admitted, CallStopped> {
+        if !self.let_go.swap(true, Ordering::SeqCst) {
+            return Ok(Admitted::default());
+        }
+        self.holding.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_stopped_while_a_wrapper_holds_it_is_not_sent() {
+    for protocol in [Protocol::Chat, Protocol::Responses] {
+        for asked in EVERY_WAY {
+            let (address, _connections, mut requests) = silent_server(true).await;
+            let holds = Arc::new(HoldsTheCorrection::default());
+            let wrapper = Arc::clone(&holds) as Arc<dyn CallWrapper>;
+            let (provider, storage) = recording(speaking(protocol, &address, Some(wrapper)));
+            ask_until(&provider, asked, holds.holding.notified()).await;
+            assert_eq!(
+                says_sent(&completions(&storage).await),
+                [true, false],
+                "{protocol:?}, {asked:?}"
+            );
+            assert!(requests.try_recv().is_ok());
+            assert!(requests.try_recv().is_err(), "{protocol:?}, {asked:?}");
+        }
     }
 }
 
