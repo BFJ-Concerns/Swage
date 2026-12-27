@@ -654,7 +654,12 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+    async fn update_reported_tokens(
+        &self,
+        id: Uuid,
+        input: Option<i64>,
+        output: Option<i64>,
+    ) -> Result<(), StorageError> {
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET input_tokens = ?1, output_tokens = ?2 WHERE id = ?3",

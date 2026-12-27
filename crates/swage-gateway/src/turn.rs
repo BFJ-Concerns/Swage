@@ -240,6 +240,7 @@ pub(super) async fn process_turn_with_composition_and_focus(
     let announce_request_with_reply = unrecorded_input.is_some();
     let turn_end_held = input.held_turn_end.is_some();
     let mut turn_end_hooks = TurnEnd::Unresolved;
+    let mut admission = None;
     let result = Box::pin(coordinate_turn(
         state,
         session_id,
@@ -264,8 +265,10 @@ pub(super) async fn process_turn_with_composition_and_focus(
         &mut prepared_turn_id,
         &mut unrecorded_input,
         &mut turn_end_hooks,
+        &mut admission,
     ))
     .await;
+    let stopped_by = admission.take().and_then(|work| work.stopped_by());
     if let Some(turn_id) = prepared_turn_id {
         if let Err(error) = &result {
             turn_release::settle_failed_turn(
@@ -273,6 +276,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
                 session_id,
                 turn_id,
                 error,
+                unrecorded_input.as_ref(),
+            )
+            .await;
+        }
+        if stopped_by == Some(crate::session_authority::AuthorityChange::Permissions) {
+            turn_release::record_permission_stop(
+                state,
+                session_id,
+                turn_id,
                 unrecorded_input.as_ref(),
             )
             .await;
@@ -324,10 +336,16 @@ type TurnEndHooks = Vec<(
 /// one caller tells: the memory curator's pass, which holds the turn's end
 /// until it has recorded the pass.
 #[derive(Clone, Default)]
-pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<TurnEndHooks>>>);
+pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<PendingHooks>>>);
+
+struct PendingHooks {
+    slots: TurnEndHooks,
+    // The pass can hold these hooks beyond the coordinator's lifetime.
+    _costs: crate::completion_record::turn_cost::TurnCosts,
+}
 
 impl HeldTurnEnd {
-    fn keep(&self, hooks: TurnEndHooks) {
+    fn keep(&self, hooks: PendingHooks) {
         *self
             .0
             .lock()
@@ -355,7 +373,7 @@ impl HeldTurnEnd {
         match kept {
             Some(hooks) => {
                 if let Some(final_state) = recorded_ending(state, turn_id).await {
-                    observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+                    observe_turn_end(state, &hooks.slots, session_id, turn_id, final_state).await;
                 }
             }
             None => {
@@ -393,7 +411,7 @@ enum TurnEnd {
     /// The turn has not resolved its hooks.
     Unresolved,
     /// Resolved, and waiting to be told of the turn's end.
-    Pending(TurnEndHooks),
+    Pending(PendingHooks),
     /// Told of the turn's end.
     Told,
 }
@@ -414,7 +432,8 @@ impl EarlyTurnEnd {
                     None => recorded_ending(state, self.turn_id).await,
                 };
                 if let Some(final_state) = final_state {
-                    observe_turn_end(&hooks, session_id, self.turn_id, final_state).await;
+                    observe_turn_end(state, &hooks.slots, session_id, self.turn_id, final_state)
+                        .await;
                 }
             }
             TurnEnd::Unresolved => {
@@ -492,7 +511,7 @@ async fn resolve_and_tell_turn_end(
     .await
     {
         Ok(Some((hooks, final_state))) => {
-            observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+            observe_turn_end(state, &hooks, session_id, turn_id, final_state).await;
         }
         Ok(None) => {}
         Err(error) => {
@@ -564,7 +583,7 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = offered_completion_provider(state, &mut config, &session).await;
+    let provider = offered_completion_provider(state, &mut config, &session, turn_id).await;
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -590,6 +609,7 @@ pub(crate) async fn offered_completion_provider(
     state: &AppState,
     config: &mut swage_config::ResolvedConfig,
     session: &swage_storage::Session,
+    turn_id: Uuid,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     if let Err(error) = ensure_any_model_offered(
         &config.models,
@@ -615,12 +635,13 @@ pub(crate) async fn offered_completion_provider(
             &config.models.default,
         ))
     } else {
-        crate::startup::conversation_completion_provider(state, config).await
+        crate::startup::turn_provider(state, config, session.id, turn_id).await
     }
 }
 
 /// Tell the hooks at `turn_end` that `turn_id` ended in `final_state`.
 async fn observe_turn_end(
+    state: &AppState,
     hooks: &TurnEndHooks,
     session_id: Uuid,
     turn_id: Uuid,
@@ -636,6 +657,7 @@ async fn observe_turn_end(
         }),
     ))
     .await;
+    crate::completion_record::turn_cost::hooks_finished(state, turn_id).await;
 }
 
 /// The graph a turn in `topic_id` serves under: the active revision with
@@ -701,6 +723,7 @@ async fn coordinate_turn(
     prepared_turn_slot: &mut Option<Uuid>,
     unrecorded_input: &mut Option<TurnInput>,
     pending_turn_end: &mut TurnEnd,
+    admission_slot: &mut Option<Arc<crate::session_authority::Admission>>,
 ) -> Result<(), GatewayError> {
     let existing_turn_id = match &authority {
         Some(authority) => authority.turn_id(),
@@ -781,6 +804,9 @@ async fn coordinate_turn(
         .session_authority
         .admit(session_id, cancel_token.clone())
         .await;
+    // Early exits settle outside this function. Carry the cause of a stop
+    // there too, without having the switch look up a possibly different turn.
+    *admission_slot = Some(Arc::clone(&admission));
 
     // Step 1: Resolve the topic and target thread for this session.
     let mut session = state
@@ -971,7 +997,7 @@ async fn coordinate_turn(
             // A change to the session's authority, a switch to Read-only for
             // one, stops the work admitted to it. A turn it stopped while
             // admission ran ends stopped, whatever admission met after.
-            if admission.is_stopped_by_transition()
+            if admission.stopped_by().is_some()
                 && let Some(turn_id) = existing_turn_id
             {
                 state
@@ -1050,6 +1076,7 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
+    let costs = crate::completion_record::turn_cost::TurnCosts::watch(prepared_turn_id);
     // A Stop withdraws the turn's provider calls before it cancels the turn.
     let provider_withdrawal = held.as_ref().map_or_else(
         || cancel_token.clone(),
@@ -1066,7 +1093,7 @@ async fn coordinate_turn(
                 state,
                 &config,
                 &model_key,
-                Some(session_id),
+                Some(std::iter::once(session_id).chain(behind.sessions.iter().copied()).collect()),
             )
         }) => found,
     };
@@ -1278,9 +1305,13 @@ async fn coordinate_turn(
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let hook_provider =
-        heap_future::build(|| crate::startup::conversation_completion_provider(state, &config))
-            .await;
+    let hook_provider = heap_future::build(|| {
+        crate::model_calls::checking_for(
+            std::iter::once(session_id).chain(behind.sessions.iter().copied()),
+            crate::startup::conversation_completion_provider(state, &config),
+        )
+    })
+    .await;
     let plugin_stop = crate::plugin::invocation::TurnStop {
         execution: cancel_token.clone(),
         withdrawal: provider_withdrawal.clone(),
@@ -1320,6 +1351,13 @@ async fn coordinate_turn(
     // ends: an inbound veto included. A turn whose pass holds its end
     // leaves them to the pass.
     let turn_end_hooks = note(Box::pin(hooks_at(HookPoint::TurnEnd)).await);
+    if !turn_end_hooks.is_empty() {
+        crate::completion_record::turn_cost::wait_for_hooks(prepared_turn_id);
+    }
+    let turn_end_hooks = PendingHooks {
+        slots: turn_end_hooks,
+        _costs: costs,
+    };
     match &held_turn_end {
         Some(held) => held.keep(turn_end_hooks),
         None => *pending_turn_end = TurnEnd::Pending(turn_end_hooks),
@@ -2514,6 +2552,11 @@ async fn coordinate_turn(
             return Err(GatewayError::RuntimeError(reason));
         }
     };
+    if final_state == TurnState::Cancelled
+        && admission.stopped_by() == Some(crate::session_authority::AuthorityChange::Permissions)
+    {
+        turn_release::record_permission_stop(state, session_id, final_turn_id, None).await;
+    }
     heap_future::build(|| {
         finish_ended_turn(
             state,
@@ -2594,7 +2637,7 @@ async fn finish_ended_turn(
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     if let TurnEnd::Pending(hooks) = std::mem::replace(turn_end_hooks, TurnEnd::Told) {
-        observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+        observe_turn_end(state, &hooks.slots, session_id, turn_id, final_state).await;
     }
 }
 
@@ -2642,7 +2685,7 @@ pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 /// decided and keeps the reason. A question the write misses is
 /// settled by the turn's cancellation as stopped before it was answered;
 /// the Stop goes ahead either way.
-async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
+pub(crate) async fn record_questions_stopped(state: &AppState, turn_id: Uuid, reason: &str) {
     if let Err(error) = state
         .storage
         .record_turn_questions_stopped(turn_id, reason)

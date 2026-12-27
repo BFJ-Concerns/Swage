@@ -738,10 +738,12 @@ describe("ActivityPage", () => {
 
     expect(record!.getAttribute("aria-pressed")).toBe("true");
     expect(buttonNamed("Now")?.getAttribute("aria-pressed")).toBe("false");
-    expect(operatorApi.fetchOperatorHistory).toHaveBeenCalledOnce();
+    expect(operatorApi.fetchOperatorHistory).not.toHaveBeenCalled();
     expect(document.querySelector('[aria-label="Record"]')).not.toBeNull();
     expect(document.querySelector("section[aria-labelledby]")).toBeNull();
     flushSync(() => buttonNamed("Setting changes")!.click());
+    await settleUi();
+    expect(operatorApi.fetchOperatorHistory).toHaveBeenCalledOnce();
     expect(document.body.textContent).toContain("No setting has been changed.");
   });
 

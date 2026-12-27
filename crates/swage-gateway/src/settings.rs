@@ -735,18 +735,18 @@ fn unserved_new_default_efforts(
                 .every_row()
                 .any(|(earlier, model)| earlier == key && model.default_effort == Some(level));
             let protocol = &resolved.providers.entries.get(&row.provider_id)?.protocol;
-            (!unchanged && row.served_effort(protocol) == swage_core::EffortCapability::None).then(
-                || swage_config::ConfigProblem {
-                    file_path: path.to_path_buf(),
-                    field_path: Some(format!("models.entries.{key}.default_effort")),
-                    kind: swage_config::ConfigProblemKind::SemanticError {
-                        message: format!(
-                            "model '{key}' is served no effort control, so no request to it \
+            (!unchanged
+                && swage_core::served_effort_level(level, &row.served_effort(protocol)).is_none())
+            .then(|| swage_config::ConfigProblem {
+                file_path: path.to_path_buf(),
+                field_path: Some(format!("models.entries.{key}.default_effort")),
+                kind: swage_config::ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "no request to model '{key}' \
                              would carry a default effort of {level}; remove the setting"
-                        ),
-                    },
+                    ),
                 },
-            )
+            })
         })
         .collect()
 }
@@ -1827,8 +1827,19 @@ pub(super) async fn change_catalogue_on_publish(
                     .any(|(other, named)| shared(other, named))
                 || scope_files::may_share_provider_key(&state.config_root, id)
         };
-        let Some(write) =
-            provider_credential_write(state, provider_id, provider, needs_own_key).await?
+        let replacing_agent_key = caller.made_by_an_agent()
+            && prior_settings
+                .providers
+                .get(provider_id)
+                .is_some_and(|prior| prior.api_key_secret_ref == provider.api_key_secret_ref);
+        let Some(write) = provider_credential_write(
+            state,
+            provider_id,
+            provider,
+            needs_own_key,
+            replacing_agent_key,
+        )
+        .await?
         else {
             continue;
         };
@@ -2796,11 +2807,9 @@ fn refuse_a_name_two_models_would_share(
     keys.sort_unstable();
     for key in &keys {
         let held = prior.get(*key).map_or(&[][..], |model| &model.aliases);
-        for name in next[*key]
-            .aliases
-            .iter()
-            .filter(|name| !held.contains(name))
-        {
+        for name in next[*key].aliases.iter().filter(|name| {
+            !held.contains(name) || (next.contains_key(*name) && !prior.contains_key(*name))
+        }) {
             if name.trim().is_empty() {
                 return Err(ApiError::validation(format!(
                     "models.{key}.aliases: a model's name cannot be empty. Leave it out and the \
@@ -2960,7 +2969,7 @@ fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String,
 
 /// What a provider's pasted key asks to store: a rotation of the managed
 /// credential it names, or a new managed credential. Only rotate a key
-/// used solely by this provider at the same endpoint. A new endpoint or a
+/// owned and used solely by this provider at the same endpoint. A new endpoint or a
 /// shared credential needs a separate key so an earlier address cannot
 /// receive the replacement. A key pasted over a credential read
 /// from elsewhere is refused, naming where it is read from.
@@ -2969,6 +2978,7 @@ async fn provider_credential_write(
     provider_id: &str,
     provider: &SaveProviderSettings,
     needs_own_key: impl FnOnce(uuid::Uuid) -> bool,
+    replacing_agent_key: bool,
 ) -> Result<Option<CredentialWrite>, ApiError> {
     let Some(value) = provider
         .api_key
@@ -2990,7 +3000,14 @@ async fn provider_credential_write(
                 "This credential is read from its {source}. Update it there instead of pasting a replacement key."
             )));
         }
-        if !needs_own_key(id) {
+        // An agent-created key the person assigned to this provider has
+        // no provider tag. Keep its identity and rotation audit when the
+        // agent replaces it, but never rotate a different provider's key.
+        let own = match existing.metadata["provider_id"].as_str() {
+            Some(owner) => owner == provider_id,
+            None => replacing_agent_key && existing.owner_kind == crate::secret::AGENT_OWNER,
+        };
+        if own && !needs_own_key(id) {
             crate::secret::validate_resolved_material(&existing.material_kind, value)?;
             return Ok(Some(CredentialWrite::Rotate {
                 id,
@@ -3243,12 +3260,11 @@ mod tests {
         assert_eq!(
             settings.model_effort_choices["gpt"].levels,
             [
-                Effort::Off,
-                Effort::Minimal,
                 Effort::Low,
                 Effort::Medium,
                 Effort::High,
                 Effort::Xhigh,
+                Effort::Max,
             ]
         );
         assert_eq!(
@@ -4291,6 +4307,13 @@ mod tests {
             stored(&key_named(&apart, "local")).await.metadata["provider_id"],
             "local"
         );
+
+        // Even as the sole user of a borrowed key, a provider cannot rotate it.
+        let mut borrowed = saving(None, Some(&shared), None);
+        borrowed.providers.get_mut("other").unwrap().api_key = Some("another-key".into());
+        let saved = save_settings(&state, borrowed).await.unwrap();
+        assert_ne!(key_named(&saved, "other"), shared);
+        assert_eq!(stored(&shared).await.updated_at, shared_replaced);
     }
 
     /// A name given to a model is refused where another model has it, as
@@ -4323,6 +4346,17 @@ mod tests {
                 names.iter().map(|name| (*name).to_owned()).collect();
             request
         };
+        let mut shadow = request.clone();
+        let mut extra = shadow.models["kept"].clone();
+        extra.model_id = "new-wire".into();
+        shadow.models.insert("Workhorse".into(), extra);
+        assert!(
+            save_settings(&state, shadow)
+                .await
+                .unwrap_err()
+                .message()
+                .contains("key of another model")
+        );
         let shared = save_settings(&state, naming(&["Workhorse"]))
             .await
             .unwrap_err();
@@ -5731,6 +5765,7 @@ mod tests {
                     reads_images: None,
                     effort_parameters: None,
                     supports_tools: None,
+                    several_tool_calls: None,
                     short_replies: None,
                     effort_change_costs_cache: None,
                 },
@@ -5799,6 +5834,7 @@ mod tests {
                         reads_images: None,
                         effort_parameters: None,
                         supports_tools: None,
+                        several_tool_calls: None,
                         short_replies: None,
                         effort_change_costs_cache: None,
                     },
@@ -6814,6 +6850,7 @@ mod tests {
                 reads_images: None,
                 effort_parameters: None,
                 supports_tools: None,
+                several_tool_calls: None,
                 short_replies: None,
                 effort_change_costs_cache: None,
             },

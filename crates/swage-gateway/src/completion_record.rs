@@ -20,9 +20,10 @@
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
 //! by the agent during execution (`swage_provider::attribution`). A call
-//! outside a session is recorded under the session whose work set it going,
-//! where whoever made it names one, and otherwise without a session. Each
-//! record says what its call was for, as whoever asked for it named it
+//! outside a session is filed under its first causing session, if any.
+//! Each other cause points directly to that completion, even when the
+//! call leads to no further work. Each record says what its call was for,
+//! as whoever asked for it named it
 //! (`swage_provider::attribution::made_for`), and says nothing of it where
 //! nobody did. Beside each event, in the same write, goes what a list of
 //! model calls shows of its call (`swage_storage::NewModelCall`), so that
@@ -43,6 +44,8 @@
 //! around the model call or the context program, or the program itself —
 //! the adapter left it out, and the event says which messages carried it
 //! and why the model serving the request does not take it.
+
+pub(crate) mod turn_cost;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -132,6 +135,7 @@ impl RecordingProvider {
         mut account: CompletionAccount,
         messages: &[ChatMessage],
     ) -> PendingCompletion {
+        account.charge = turn_cost::started(&account);
         account.provider_id = self.configured_provider_id().map(str::to_owned);
         account.left_out_reasoning = self.refused_reasoning.as_ref().and_then(|refused| {
             let messages: Vec<usize> = messages
@@ -161,6 +165,7 @@ struct CompletionRecorder {
 /// What one completion was asked for and what it returned, gathered as it
 /// runs.
 struct CompletionAccount {
+    charge: Option<turn_cost::Call>,
     attribution: Option<CompletionAttribution>,
     /// What the call is for, where whoever asked for it said.
     made_for: Option<MadeFor>,
@@ -177,11 +182,13 @@ struct CompletionAccount {
     finish_reason: Option<FinishReason>,
     /// The provider's own words on why it stopped, when it gave any.
     provider_stop_reason: Option<String>,
-    input_tokens: Option<u32>,
-    output_tokens: Option<u32>,
+    usage: swage_provider::CallUsage,
     cost: Option<f64>,
     error: Option<String>,
     interrupted: bool,
+    /// The caller's withdrawal token, captured when the call began so a
+    /// `CallStopped` caused by withdrawal records as `interrupted`.
+    withdrawn: Option<tokio_util::sync::CancellationToken>,
     /// The provider's own account of the response: its raw stop reason,
     /// usage and the size of each kind of content block.
     provider_witness: Option<swage_core::ProviderResponseWitness>,
@@ -199,9 +206,6 @@ struct CompletionAccount {
     sent_at: DateTime<Utc>,
     /// The opening of the body sent, to judge its prompt cache by.
     opening: Option<RequestOpening>,
-    /// The usage reported, summed; its cache counts are what the record of
-    /// the call's prompt cache reads.
-    cache_usage: TokenUsage,
 }
 
 impl CompletionAccount {
@@ -213,6 +217,7 @@ impl CompletionAccount {
     ) -> Self {
         let model = model.unwrap_or_else(|| provider.model_id()).to_owned();
         Self {
+            charge: None,
             attribution: current_attribution(),
             made_for: current_purpose(),
             requested_model: model.clone(),
@@ -226,11 +231,11 @@ impl CompletionAccount {
             tool_calls: Vec::new(),
             finish_reason: None,
             provider_stop_reason: None,
-            input_tokens: None,
-            output_tokens: None,
+            usage: swage_provider::CallUsage::default(),
             cost: None,
             error: None,
             interrupted: false,
+            withdrawn: swage_provider::withdrawal::current(),
             provider_witness: None,
             sent_request: None,
             departure: None,
@@ -238,46 +243,32 @@ impl CompletionAccount {
             provider_id: None,
             sent_at: Utc::now(),
             opening: None,
-            cache_usage: TokenUsage::default(),
         }
+    }
+
+    fn is_withdrawn(&self) -> bool {
+        self.withdrawn
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+
+    fn sent_model(request: &Value) -> Option<&str> {
+        request["body"]["model"]
+            .as_str()
+            .or_else(|| request["model_id"].as_str())
+            .filter(|model| !model.is_empty())
     }
 
     /// Judge the call against the cache it could expect, whether or not its
     /// provider reported its usage; `None` for a call that failed having
     /// reported nothing, which no provider can be said to have read.
     fn judge_prompt_cache(&mut self) -> Option<PromptCacheAccount> {
-        let (input_tokens, output_tokens) = self.reported_tokens();
-        if self.error.is_some() && input_tokens.is_none() && output_tokens.is_none() {
+        let usage = self.usage.totals();
+        if (self.error.is_some() || self.interrupted) && usage.is_none() {
             return None;
         }
-        let mut usage = self.cache_usage.clone();
-        if let Some(witnessed) = self
-            .provider_witness
-            .as_ref()
-            .and_then(|witness| witness.usage.as_ref())
-        {
-            let larger = |mine: Option<u32>, theirs: Option<u32>| mine.max(theirs);
-            usage.cache_read_input_tokens = larger(
-                usage.cache_read_input_tokens,
-                witnessed.cache_read_input_tokens,
-            );
-            usage.cache_write_input_tokens = larger(
-                usage.cache_write_input_tokens,
-                witnessed.cache_write_input_tokens,
-            );
-            usage.cache_write_long_input_tokens = larger(
-                usage.cache_write_long_input_tokens,
-                witnessed.cache_write_long_input_tokens,
-            );
-            usage.cache_write_lifetime_seconds = larger(
-                usage.cache_write_lifetime_seconds,
-                witnessed.cache_write_lifetime_seconds,
-            );
-            usage.cache_lifetime_renewed_by_reads = usage
-                .cache_lifetime_renewed_by_reads
-                .or(witnessed.cache_lifetime_renewed_by_reads);
-        }
-        usage.input_tokens = input_tokens.unwrap_or(0);
+        let usage = usage.unwrap_or_default();
+        let input_tokens = usage.input_tokens;
         let provider_id = self.provider_id.clone().unwrap_or_default();
         let judgement = crate::prompt_cache::LEDGER.judge(CallToJudge {
             scope: self.attribution.map(|attribution| CacheScope {
@@ -298,27 +289,27 @@ impl CompletionAccount {
         })
     }
 
-    /// The session the call is recorded under: the one it was made in, or
-    /// for a call made outside any, the one whose work set it going.
-    fn session_id(&self) -> Option<Uuid> {
-        self.attribution
-            .map(|attribution| attribution.session_id)
-            .or_else(|| self.made_for.and_then(|made_for| made_for.caused_by))
+    /// A turn belongs to its own session alone. Outside a turn the first
+    /// cause owns the record and any others point to that same completion.
+    fn sessions(&self) -> &[Uuid] {
+        if let Some(attribution) = &self.attribution {
+            // A control retains the host as its cache and audit owner,
+            // while the invoking sessions share just this completion.
+            if attribution.turn_id.is_none()
+                && let Some(purpose) = &self.made_for
+                && purpose.causing_sessions().first() == Some(&attribution.session_id)
+            {
+                return purpose.causing_sessions();
+            }
+            return std::slice::from_ref(&attribution.session_id);
+        }
+        self.made_for
+            .as_ref()
+            .map_or(&[], MadeFor::causing_sessions)
     }
 
-    /// The input and output tokens reported, the provider's own totals
-    /// supplementing partial usage chunks whatever order they came in.
-    fn reported_tokens(&self) -> (Option<u32>, Option<u32>) {
-        let (mut input_tokens, mut output_tokens) = (self.input_tokens, self.output_tokens);
-        if let Some(usage) = self
-            .provider_witness
-            .as_ref()
-            .and_then(|w| w.usage.as_ref())
-        {
-            input_tokens = input_tokens.max(Some(usage.input_tokens));
-            output_tokens = output_tokens.max(Some(usage.output_tokens));
-        }
-        (input_tokens, output_tokens)
+    fn session_id(&self) -> Option<Uuid> {
+        self.sessions().first().copied()
     }
 
     /// The record of the supplied reasoning this request left out, beside
@@ -370,11 +361,7 @@ impl CompletionAccount {
             // Followed above, and counted only if the stream is cut short.
             StreamChunk::HeldReplyText { .. } | StreamChunk::ToolPreparing { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
-            StreamChunk::Usage(usage) => {
-                *self.input_tokens.get_or_insert(0) += usage.input_tokens;
-                *self.output_tokens.get_or_insert(0) += usage.output_tokens;
-                self.cache_usage.add(usage);
-            }
+            StreamChunk::Usage(usage) => self.usage.add_increment(usage),
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
@@ -382,7 +369,11 @@ impl CompletionAccount {
                 if !sent {
                     self.sent_request = None;
                 }
-                self.error = Some(message.clone());
+                if self.is_withdrawn() {
+                    self.interrupted = true;
+                } else {
+                    self.error = Some(message.clone());
+                }
             }
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
@@ -402,9 +393,18 @@ impl CompletionAccount {
                 "arguments": arguments,
             })),
             StreamChunk::ProviderResponseWitness(witness) => {
+                if let Some(model) = witness.model.as_deref().filter(|model| !model.is_empty()) {
+                    self.model = model.to_owned();
+                }
+                if let Some(usage) = &witness.usage {
+                    self.usage.report_totals(usage);
+                }
                 self.provider_witness = Some(witness.clone());
             }
             StreamChunk::ProviderRequestSent { request, .. } => {
+                if let Some(model) = Self::sent_model(request) {
+                    self.model = model.to_owned();
+                }
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
@@ -425,16 +425,14 @@ impl CompletionAccount {
     fn observe_call(&mut self, observation: &CallObservation) {
         match observation {
             CallObservation::RequestSent { model, request } => {
-                self.model.clone_from(model);
+                self.model = Self::sent_model(request)
+                    .unwrap_or(model.as_str())
+                    .to_owned();
                 self.opening = RequestOpening::of(&request["body"]);
                 self.sent_request = Some(request.clone());
             }
             CallObservation::ResponseModel(model) => self.model.clone_from(model),
-            CallObservation::Usage(usage) => {
-                self.input_tokens = Some(usage.input_tokens);
-                self.output_tokens = Some(usage.output_tokens);
-                self.cache_usage = usage.clone();
-            }
+            CallObservation::Usage(usage) => self.usage.report_totals(usage),
             CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
     }
@@ -446,8 +444,9 @@ impl CompletionAccount {
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
         self.provider_stop_reason = response.provider_stop_reason.clone();
-        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
-        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
+        if let Some(usage) = &response.usage {
+            self.usage.report_totals(usage);
+        }
         self.cost = response.cost;
     }
 
@@ -457,8 +456,9 @@ impl CompletionAccount {
         }
         self.content = response.content.clone();
         self.finish_reason = Some(response.finish_reason.clone());
-        self.input_tokens = response.usage_reported.then_some(response.input_tokens);
-        self.output_tokens = response.usage_reported.then_some(response.output_tokens);
+        if let Some(usage) = &response.usage {
+            self.usage.report_totals(usage);
+        }
         self.cost = response.cost;
         self.tool_calls = response
             .tool_calls
@@ -476,18 +476,30 @@ impl CompletionAccount {
     /// The completion's event, recorded as `id`, and what a list of model
     /// calls shows of the call, kept beside it.
     fn event(
-        self,
+        mut self,
         id: Uuid,
         secret_values: Option<&[String]>,
         duration_ms: u64,
         prompt_cache: Option<&PromptCacheAccount>,
     ) -> (NewAuditEvent, NewModelCall) {
         let outcome = self.outcome();
-        let (input_tokens, output_tokens) = self.reported_tokens();
+        let TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..
+        } = self.usage.totals().unwrap_or_default();
+        // A wrapper or provider may have supplied the name, including
+        // on a failed call. All copies must use the same safe value.
+        if let Some(values) = secret_values {
+            swage_core::secret_masking::mask_record_text(&mut self.model, values);
+        } else {
+            self.model = swage_core::secret_masking::REDACTED_SECRET.into();
+        }
         let call = NewModelCall {
             turn_id: self.attribution.and_then(|attribution| attribution.turn_id),
             purpose: self
                 .made_for
+                .as_ref()
                 .map(|made_for| made_for.purpose.as_str().to_owned()),
             model: self.model.clone(),
             outcome: outcome.to_owned(),
@@ -532,7 +544,7 @@ impl CompletionAccount {
                 true
             }
         };
-        let purpose = self.made_for.map(|made_for| made_for.purpose);
+        let purpose = self.made_for.as_ref().map(|made_for| made_for.purpose);
         let mut metadata = json!({
             "model": self.model,
             "purpose": purpose.map(swage_protocol::hosting::ModelCallPurpose::as_str),
@@ -634,9 +646,17 @@ impl CompletionRecorder {
             })
             .ok();
         let id = Uuid::new_v4();
-        // The completion and what its request left out are one account: both
-        // are written, or neither is.
-        let left_out = account.left_out_event(id);
+        let beside = account
+            .left_out_event(id)
+            .into_iter()
+            .chain(
+                account
+                    .sessions()
+                    .iter()
+                    .skip(1)
+                    .map(|&session| NewAuditEvent::model_call_cause(id, session)),
+            )
+            .collect();
         let observation = prompt_cache
             .as_ref()
             .map(|prompt_cache| prompt_cache.observation(id, &account));
@@ -648,7 +668,7 @@ impl CompletionRecorder {
         );
         if let Err(error) = self
             .storage
-            .record_model_call(completion, call, left_out.into_iter().collect())
+            .record_model_call(completion, call, beside)
             .await
         {
             tracing::warn!(%error, "failed to record a completion in the audit record");
@@ -681,10 +701,7 @@ impl CompletionRecorder {
                     &handle,
                 );
             }
-            Err(_) => tracing::warn!(
-                model = %account.model,
-                "completion dropped outside a runtime was not recorded"
-            ),
+            Err(_) => tracing::warn!("completion dropped outside a runtime was not recorded"),
         }
     }
 }
@@ -728,6 +745,7 @@ impl PendingCompletion {
 
     fn finish(&mut self) {
         if let Some(account) = self.account.take() {
+            turn_cost::ended(&account);
             self.recorder.record_detached(account);
         }
     }
@@ -765,7 +783,7 @@ impl Stream for RecordingStream {
             Poll::Ready(Some(chunk)) => {
                 if let Some(account) = this.pending.account() {
                     account.take_chunk(chunk);
-                    if account.error.is_some() {
+                    if account.error.is_some() || account.interrupted {
                         this.pending.finish();
                     }
                 }
@@ -861,7 +879,12 @@ impl LlmProvider for RecordingProvider {
                     if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
                         account.sent_request = None;
                     }
-                    account.error = Some(error.to_string());
+                    if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
+                    {
+                        account.interrupted = true;
+                    } else {
+                        account.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -913,7 +936,12 @@ impl LlmProvider for RecordingProvider {
                     if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
                         account.sent_request = None;
                     }
-                    account.error = Some(error.to_string());
+                    if matches!(error, ProviderError::CallStopped { .. }) && account.is_withdrawn()
+                    {
+                        account.interrupted = true;
+                    } else {
+                        account.error = Some(error.to_string());
+                    }
                 }
             }
         }
@@ -936,6 +964,9 @@ impl LlmProvider for RecordingProvider {
         // its adapter builds is the one sent: the call's record keeps it, and
         // a conversation's call is judged by it.
         let built = self.inner.provider_request_snapshot(&request, true);
+        if let Some(model) = CompletionAccount::sent_model(&built) {
+            account.model = model.to_owned();
+        }
         if account.attribution.is_some() {
             account.opening = RequestOpening::of(&built["body"]);
         }
@@ -986,9 +1017,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(CompletionResponse {
                 content: self.content.clone(),
-                input_tokens: 40,
-                output_tokens: 8,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(40, 8)),
                 finish_reason: FinishReason::Length,
                 provider_stop_reason: None,
                 cost: None,
@@ -1028,9 +1057,7 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             Ok(ToolCompletionResponse {
                 content: self.content.clone(),
-                input_tokens: 40,
-                output_tokens: 8,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(40, 8)),
                 finish_reason: FinishReason::Length,
                 cost: None,
                 tool_calls: Vec::new(),
@@ -1221,6 +1248,67 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_cost_includes_non_reply_calls_before_their_audit_writes_finish() {
+        use swage_provider::attribution::{ModelCallPurpose, made_for};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let provider = recording(&storage);
+        let session_id = stored_session(&storage).await;
+        let turn = Uuid::new_v4();
+        let _watch = turn_cost::TurnCosts::watch(turn);
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "fixture-model".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        COMPLETION_ATTRIBUTION
+            .scope(
+                CompletionAttribution {
+                    session_id,
+                    turn_id: Some(turn),
+                },
+                async {
+                    for purpose in [
+                        ModelCallPurpose::ConversationSummary,
+                        ModelCallPurpose::StallDiagnosis,
+                        ModelCallPurpose::DelegationBrief,
+                        ModelCallPurpose::Plugin,
+                    ] {
+                        made_for(MadeFor::purpose(purpose), provider.complete(request(None)))
+                            .await
+                            .unwrap();
+                    }
+                    let mut stream = made_for(MadeFor::purpose(ModelCallPurpose::Reply), async {
+                        provider.stream(request(None))
+                    })
+                    .await;
+                    assert_eq!(turn_cost::total(turn, &prices, None, || Some(12)), None);
+                    while stream.next().await.is_some() {}
+                },
+            )
+            .await;
+        // Four 40 + 8 calls. The streamed reply is counted once, whether
+        // its price came from attempts or from the completion itself.
+        assert_eq!(
+            turn_cost::total(turn, &prices, Some(16), || None),
+            Some(208)
+        );
+        assert_eq!(turn_cost::total(turn, &prices, None, || None), Some(208));
+        assert_eq!(
+            turn_cost::total(Uuid::new_v4(), &prices, Some(16), || None),
+            Some(16)
+        );
+        assert_eq!(
+            turn_cost::total(turn, &Default::default(), Some(16), || None),
+            None
+        );
+        completions(&storage, 5).await;
+    }
+
     /// A streamed call names the purpose set around the code that asked
     /// for the stream, though the stream is read after that code returned.
     #[tokio::test(flavor = "multi_thread")]
@@ -1238,6 +1326,101 @@ mod tests {
 
         let events = completions(&storage, 1).await;
         assert_eq!(events[0].metadata["purpose"], "reply");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_check_is_listed_for_both_sessions_without_a_following_turn() {
+        use swage_provider::attribution::{ModelCallPurpose, made_for};
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let runner = stored_session(&storage).await;
+        let creator = storage
+            .create_session(swage_storage::fixtures::new_session(
+                storage.general_scope().await.unwrap().id,
+            ))
+            .await
+            .unwrap()
+            .id;
+        let check =
+            MadeFor::outside_a_session(ModelCallPurpose::ScheduleCheck, [runner, creator, runner]);
+        made_for(check, recording(&storage).complete(request(None)))
+            .await
+            .unwrap();
+        let events = completions(&storage, 1).await;
+        for sessions in [vec![runner], vec![creator], vec![creator, runner]] {
+            let listed = storage
+                .list_model_calls(swage_storage::ModelCallFilter {
+                    sessions: Some(sessions),
+                    before: None,
+                    limit: 10,
+                })
+                .await
+                .unwrap();
+            assert_eq!(listed.totals.calls, 1);
+            assert_eq!(listed.totals.input_tokens, Some(40));
+            assert_eq!(listed.calls[0].id, events[0].id);
+        }
+    }
+
+    #[test]
+    fn a_late_partial_cache_report_withdraws_input_from_the_call_and_its_price() {
+        let mut prices = swage_config::PricingConfig::default();
+        prices.models.insert(
+            "served".into(),
+            swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            },
+        );
+        for (read, write) in [(Some(3), None), (None, Some(3))] {
+            let mut account =
+                CompletionAccount::new(&CutOffProvider::default(), Some("served"), None, true);
+            let start = TokenUsage::reported(Some(10), None);
+            account.take_chunk(&StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    usage: Some(start.clone()),
+                    ..Default::default()
+                },
+            ));
+            account.take_chunk(&StreamChunk::Usage(start));
+            let mut partial = TokenUsage::reported(None, Some(5)).with_cache(read, write, None);
+            partial.retract(swage_core::TokenCount::Input);
+            account.take_chunk(&StreamChunk::Usage(partial));
+            // No closing witness if the person stops the stream here.
+            account.interrupted = true;
+            let cache = account.judge_prompt_cache().unwrap();
+            let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, Some(&cache));
+            assert!(event.metadata["input_tokens"].is_null());
+            assert_eq!(call.input_tokens, None);
+            assert_eq!(call.output_tokens, Some(5));
+            assert_eq!(call.cache_read_tokens, read.map(u64::from));
+            assert_eq!(call.cache_write_tokens, write.map(u64::from));
+            assert_eq!(
+                crate::model_calls::price(&prices, &call.model, &cache.usage, call.cost_usd),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_count_is_not_a_free_call_or_a_missing_report() {
+        for usage in [
+            TokenUsage::reported(None, Some(0)),
+            TokenUsage::reported(Some(7), None),
+        ] {
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+            account.take_chunk(&StreamChunk::Usage(usage.clone()));
+            account.take_chunk(&StreamChunk::ProviderResponseWitness(
+                swage_core::ProviderResponseWitness {
+                    usage: Some(usage.clone()),
+                    ..Default::default()
+                },
+            ));
+            let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+            assert_eq!(call.input_tokens, usage.input_tokens.map(u64::from));
+            assert_eq!(call.output_tokens, usage.output_tokens.map(u64::from));
+            assert!(event.metadata.get("usage_unavailable_reason").is_none());
+        }
     }
 
     /// A call made outside any session, for work a session set going, is
@@ -1992,12 +2175,23 @@ mod tests {
             let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
             account.take_chunk(&StreamChunk::ProviderResponseWitness(
                 swage_core::ProviderResponseWitness {
+                    model: Some(format!("served-{secret}")),
                     stop_reason: Some(format!("Blocked because of {secret}")),
                     ..Default::default()
                 },
             ));
-            let (event, _) = account.event(Uuid::new_v4(), secrets, 0, None);
+            let (event, call) = account.event(Uuid::new_v4(), secrets, 0, None);
             assert!(!event.metadata.to_string().contains(&secret));
+            assert!(!event.summary.contains(&secret));
+            assert_eq!(
+                call.model,
+                if secrets.is_some() {
+                    "served-[REDACTED_SECRET]"
+                } else {
+                    "[REDACTED_SECRET]"
+                }
+            );
+            assert_eq!(event.metadata["model"], call.model);
             if secrets.is_some() {
                 assert_eq!(
                     event.metadata["provider_witness"]["stop_reason"],
@@ -2062,5 +2256,70 @@ mod tests {
             };
             assert_eq!(kinds, expected, "refused: {refused}");
         }
+    }
+
+    #[test]
+    fn a_withdrawn_call_is_recorded_as_interrupted_not_failed() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut account = swage_provider::withdrawal::withdrawn_with(&token, || {
+            CompletionAccount::new(&CutOffProvider::default(), None, None, true)
+        });
+        token.cancel();
+        account.take_chunk(&StreamChunk::ProviderCallStopped {
+            message: "the call was withdrawn".into(),
+            sent: false,
+        });
+        let (event, call) = account.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.outcome, "interrupted");
+        assert_eq!(event.metadata["outcome"], "interrupted");
+        assert!(event.metadata["error"].is_null());
+
+        // A wrapper stop when the caller did not withdraw still records as failed.
+        let mut stopped = CompletionAccount::new(&CutOffProvider::default(), None, None, true);
+        stopped.take_chunk(&StreamChunk::ProviderCallStopped {
+            message: "blocked by wrapper".into(),
+            sent: false,
+        });
+        let (event, call) = stopped.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.outcome, "failed");
+        assert_eq!(event.metadata["error"], "blocked by wrapper");
+    }
+
+    #[test]
+    fn a_call_records_the_model_sent_by_a_wrapper_or_named_in_the_response() {
+        // Streaming: wrapper rewrites request body model, then response witness names served model.
+        let mut streamed = CompletionAccount::new(
+            &CutOffProvider::default(),
+            Some("requested-model"),
+            None,
+            true,
+        );
+        streamed.take_chunk(&StreamChunk::ProviderRequestSent {
+            request: json!({ "body": { "model": "wrapper-model" } }),
+            destination: None,
+        });
+        assert_eq!(streamed.model, "wrapper-model");
+        streamed.take_chunk(&StreamChunk::ProviderResponseWitness(
+            swage_core::ProviderResponseWitness {
+                model: Some("served-model".into()),
+                ..Default::default()
+            },
+        ));
+        let (_, call) = streamed.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.model, "served-model");
+
+        // Non-streaming: wrapper rewrites body model while adapter still reports its original model.
+        let mut non_streamed = CompletionAccount::new(
+            &CutOffProvider::default(),
+            Some("requested-model"),
+            None,
+            false,
+        );
+        non_streamed.observe_call(&CallObservation::RequestSent {
+            model: "requested-model".into(),
+            request: json!({ "body": { "model": "wrapper-model" } }),
+        });
+        let (_, call) = non_streamed.event(Uuid::new_v4(), Some(&[]), 0, None);
+        assert_eq!(call.model, "wrapper-model");
     }
 }

@@ -72,7 +72,7 @@ function answersOf(given: Partial<ModelAnswers>): ModelAnswers {
   const byDefault: ModelAnswer = { answer: true, source: "protocol_default", why: "The default for its provider's protocol." };
   return {
     accepts_supplied_reasoning: byDefault, drops_earlier_reasoning: byDefault,
-    reads_images: byDefault, supports_tools: byDefault, ...given,
+    reads_images: byDefault, supports_tools: byDefault, effort_change_costs_cache: byDefault, ...given,
   };
 }
 
@@ -366,7 +366,7 @@ describe("SettingsPage", () => {
       await vi.advanceTimersByTimeAsync(700);
       expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
       const notice = document.querySelector(".notice");
-      expect.soft(notice?.textContent?.trim()).toBe("Saved automatically. Changes apply to new turns.");
+      expect.soft(notice?.textContent?.trim()).toBe("Saved. Changes apply to new turns.");
       expect.soft(notice?.getAttribute("role")).toBe("status");
       expect.soft(notice?.querySelector("button")).toBeNull();
       await vi.advanceTimersByTimeAsync(5000);
@@ -554,12 +554,12 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(document.body.textContent).toContain("An agent set this address");
+    expect(document.body.textContent).toContain("Set by an agent.");
 
     buttonNamed("Trust this address").click();
     await flushUi();
     expect(settingsApi.trustServiceAddress).toHaveBeenCalledWith({ providers: { proxy: { base_url: "https://Proxy.Example/v1" } } });
-    expect(document.body.textContent).not.toContain("An agent set this address");
+    expect(document.body.textContent).not.toContain("Set by an agent.");
   });
 
   it("promises the start-up and hourly listing read only to a provider that gets it", async () => {
@@ -573,7 +573,7 @@ describe("SettingsPage", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label^="Provider Homelab proxy"]')!.click());
     await flushUi();
     const titles = [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .filter((button) => button.textContent?.trim() === "Read listing")
+      .filter((button) => button.textContent?.trim() === "Refresh models")
       .map((button) => [button.closest("[data-provider-id]")?.getAttribute("data-provider-id"), button.title]);
     expect(Object.fromEntries(titles)).toEqual({
       codex: "Ask the provider for its list of models now. For this provider Swage asks only when you do.",
@@ -584,7 +584,7 @@ describe("SettingsPage", () => {
   it("offers the model's reported effort levels and saves the selected level", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
-    settings.model_effort_choices[model] = { levels: ["low", "high", "xhigh"] };
+    settings.model_effort_choices[model] = { levels: ["low", "high", "xhigh"], served_default: "xhigh" };
     settings.models[model].default_effort = "max";
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -592,8 +592,9 @@ describe("SettingsPage", () => {
     await openProvider();
     const select = modelSetting(model, "Default effort");
     expect(Array.from(select.options).filter(option => !option.disabled).map(option => option.textContent))
-      .toEqual(["No effort", "Low", "High", "Extra high"]);
+      .toEqual(["Model default", "Low", "High", "Extra high"]);
     expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
+    expect(select.parentElement?.textContent).toContain("Swage sends Extra high instead.");
     choose(select, "xhigh");
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
@@ -640,6 +641,77 @@ describe("SettingsPage", () => {
     expect(modelSetting("proxy:MixedCase-Model", "Prompt cache after an effort change")).toBeNull();
   });
 
+  it("explains Google's zero budget and keeps permission to turn reasoning off separate", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "google";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    choose(modelSetting(key, "Reasoning control"), "budget");
+    await flushUi();
+    const [minimum, maximum] = document.querySelectorAll<HTMLInputElement>('.effort-control input[type="number"]');
+    type(minimum, "0");
+    type(maximum, "24576");
+    await flushUi();
+    expect(document.body.textContent).toContain("Swage uses only positive budgets for reasoning levels.");
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.effort).toEqual({
+      control: "budget", min_tokens: 0, max_tokens: 24576, can_disable: false,
+    });
+  });
+
+  it("offers only Off and the model default when the listing names no On mode", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "anthropic";
+    settings.models[key].found = answersOf({
+      effort: { answer: { control: "off_only" }, source: "listing", why: "Listed" },
+    });
+    settings.model_effort_choices[key] = { levels: ["off"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    expect(document.querySelector(".model-facts")!.textContent).toContain("Can switch off only (From listing)");
+    const select = modelSetting(key, "Default effort");
+    expect([...select.options].map(option => option.textContent)).toEqual(["Model default", "Off"]);
+    choose(select, "off");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key].default_effort).toBe("off");
+  });
+
+  it("can override a named control with Off only and clears a conflicting default", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    settings.providers.proxy.protocol = "anthropic";
+    settings.models[key].default_effort = "high";
+    settings.model_effort_choices[key] = { levels: ["high"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    openModelSettings(key);
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    const control = modelSetting(key, "Reasoning control");
+    expect([...control.options].map(option => option.value)).not.toContain("switch");
+    choose(control, "off_only");
+    await flushUi();
+    expect(document.body.textContent).toContain("Applying this clears the saved default effort.");
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.effort).toEqual({ control: "off_only" });
+    expect(saved.default_effort).toBeFalsy();
+  });
+
   it("offers a reasoning switch as off and on, and keeps a level saved for on", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
@@ -649,7 +721,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = () => modelSetting(model, "Default effort");
-    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["Model default", "Off", "On"]);
     choose(select(), "medium");
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model].default_effort).toBe("medium");
@@ -665,7 +737,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = modelSetting(model, "Default effort");
-    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["Model default", "Off", "On"]);
     expect(select.value).toBe("high");
     expect(select.selectedOptions[0].textContent).toBe("On");
   });
@@ -680,7 +752,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = () => modelSetting(model, "Default effort");
-    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["From listing (On)", "Off", "On"]);
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["Model default (On from listing)", "Off", "On"]);
     unmount(component);
     document.body.innerHTML = "";
     settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium", listed_default: "off" };
@@ -688,7 +760,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(select().options[0].textContent).toBe("From listing (Off)");
+    expect(select().options[0].textContent).toBe("Model default (Off from listing)");
   });
 
   it("shows no listed default where the listing's switch gives way to named levels", async () => {
@@ -703,7 +775,7 @@ describe("SettingsPage", () => {
     await flushUi();
     await openProvider();
     const select = modelSetting(model, "Default effort");
-    expect(select.options[0].textContent).toBe("No effort");
+    expect(select.options[0].textContent).toBe("Model default");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
@@ -724,6 +796,41 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
+  it("shows sourced facts before opening settings and saves capability overrides without a default", async () => {
+    const settings = configuredProvider("stored");
+    const key = "proxy:MixedCase-Model";
+    const model = settings.models[key];
+    settings.providers.proxy.protocol = "anthropic";
+    model.answers = model.found = answersOf({
+      reads_images: { answer: false, source: "listing", why: "Text only" },
+      several_tool_calls: { answer: false, source: "not_known", why: "Inconclusive" },
+      effort: { answer: { control: "levels", levels: ["high"], can_disable: false }, source: "listing", why: "Listed" },
+    });
+    settings.model_effort_choices[key] = { levels: ["high"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const facts = document.querySelector(".model-facts")!;
+    expect(facts.textContent).toContain("Images No (From listing)");
+    expect(facts.textContent).toContain("Multiple calls per reply Unknown");
+    expect(facts.textContent).toContain("High · Cannot switch off (From listing)");
+    expect(document.querySelector(".model-settings")).toBeNull();
+    const effort = modelSetting(key, "Default effort");
+    expect([...effort.options].map(option => option.textContent)).toEqual(["Model default", "High"]);
+    choose(modelSetting(key, "Multiple tool calls per reply"), "true");
+    buttonNamed("Change supported effort").click();
+    await flushUi();
+    document.querySelector<HTMLInputElement>('fieldset input[value="low"]')!.click();
+    await flushUi();
+    buttonNamed("Apply effort control").click();
+    await waitForSaveCall();
+    const saved = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[key];
+    expect(saved.capabilities?.several_tool_calls).toBe(true);
+    expect(saved.capabilities?.effort).toEqual({ control: "levels", levels: ["low", "high"], can_disable: false });
+    expect(saved.default_effort).toBeFalsy();
   });
 
   it("states an answer the gateway found for a model with where it came from", async () => {
@@ -765,7 +872,7 @@ describe("SettingsPage", () => {
     openModelSettings("proxy:MixedCase-Model");
     await flushUi();
     expect(document.body.textContent).toContain("Uses OpenAI's Responses API. Swage asked the model, and this API answered.");
-    expect(document.body.textContent).toContain("Makes several tool calls in one reply when it is let.");
+    expect(document.body.textContent).toContain("Multiple calls per reply Yes (Found by a check)");
 
     const again = () => document.querySelector<HTMLButtonElement>('button[aria-label="Check proxy:MixedCase-Model again"]')!;
     let answer!: (checked: ModelCheckResponse) => void;
@@ -963,6 +1070,23 @@ describe("SettingsPage", () => {
     return settings;
   }
 
+  it("offers one search result in a single save while keeping required models outside the search", async () => {
+    const settings = providerListing(35);
+    settings.context.diagnosis_reader_model = "proxy/listed-34";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    type(document.querySelector<HTMLInputElement>('input[type="search"]')!, "listed-01");
+    await flushUi();
+    buttonLabelled("Offer only proxy/listed-01 from Homelab proxy and keep required models").click();
+    await waitForSaveCall();
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0];
+    expect(Object.keys(sent.models).filter(key => sent.models[key].offered !== false).sort())
+      .toEqual(["proxy/listed-01", "proxy/listed-34"]);
+  });
+
   it("keeps diagnosis models offered by key and alias, even outside the drawn rows", async () => {
     const settings = providerListing(35);
     settings.context.diagnosis_reader_model = "proxy/listed-00";
@@ -1076,6 +1200,42 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).toContain("is already here as 'proxy/listed-model', switched off");
   });
 
+  it("keeps pending key refusals and searches with the provider that asked", async () => {
+    const { ApiError } = await import("../api/error");
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const pending = Promise.withResolvers<never>();
+    vi.mocked(settingsApi.discoverModels).mockReturnValueOnce(pending.promise);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("proxy");
+    const input = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    type(input, "mixed");
+    await openProvider("second");
+    pending.reject(new ApiError(502, "provider_refused_key", "Key refused"));
+    await flushUi();
+    expect(providerHead("proxy").textContent).toContain("Key refused");
+    expect(providerHead("second").textContent).not.toContain("Key refused");
+    input.focus();
+    await flushUi();
+    expect(input.value).toBe("mixed");
+    expect(settingsApi.discoverModels).toHaveBeenCalledTimes(2);
+  });
+
+  it("removing a provider leaves closed providers alone", async () => {
+    const settings = configuredProvider("stored");
+    settings.providers.second = { ...settings.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider("second");
+    flushSync(() => buttonNamed("Remove this provider…").click());
+    buttonLabelled("Remove provider Second").click();
+    await flushUi();
+    expect(vi.mocked(settingsApi.discoverModels).mock.calls.map(([id]) => id)).toEqual(["second"]);
+  });
+
   it("filters a provider's models by a search without asking the gateway", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy/listed-model"] = {
@@ -1161,7 +1321,7 @@ describe("SettingsPage", () => {
     flushSync(() => buttonNamed("Add model").click());
     await vi.waitFor(() => {
       const select = modelSetting("proxy:added-model", "Default effort") as HTMLSelectElement | null;
-      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["No effort", "Low", "Extra high"]);
+      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["Model default", "Low", "Extra high"]);
     });
     const asked = vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0];
     expect(asked.protocol).toBe("openai");
@@ -1258,6 +1418,23 @@ describe("SettingsPage", () => {
     expect([...saved.options].map((option) => option.textContent)).toContain("Homelab proxy API key — stored on this machine");
   });
 
+  it("distinguishes saved keys with the same display name", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("none"));
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({
+      secrets: ["first", "second"].map(id => ({
+        id, name: "Proxy API key", reference: `secret:${id}`, material_kind: "provider_key", owner_kind: "provider",
+        backend_kind: "managed", scope_kind: "global", metadata: { provider_id: id }, status: "active",
+        created_at: "2026-01-01", updated_at: "2026-01-01",
+      })), problems: [], managed_backend: { status: "ready", detail: "", key_source: null },
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    for (const id of ["first", "second"]) {
+      expect(document.querySelector(`option[value="secret:${id}"]`)?.textContent).toContain(id);
+    }
+  });
+
   it("keeps a plugin provider's adapter through a save and model discovery", async () => {
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
@@ -1272,7 +1449,7 @@ describe("SettingsPage", () => {
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(sent.protocol).toBe("plugin");
     expect(sent.adapter).toBe("catalogue-provider/catalogue");
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
     expect(settingsApi.discoverModels).toHaveBeenCalledWith("proxy", undefined, expect.objectContaining({
       protocol: "plugin",
@@ -1294,7 +1471,7 @@ describe("SettingsPage", () => {
     expect([...adapter.options].map((option) => option.value)).toEqual(["", "catalogue-provider/catalogue", "ledger-provider/ledger", "providers.archive"]);
     type(document.querySelector<HTMLInputElement>("#compatible-base-url")!, "http://127.0.0.1:9000/v1");
     buttonContaining("Add this provider").click(); await flushUi();
-    expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose the adapter that translates this endpoint's requests.");
+    expect(document.querySelector("#compatible-base-url-error")?.textContent).toBe("Choose an adapter for this endpoint.");
     choose(adapter, "providers.archive");
     type(document.querySelector<HTMLInputElement>("#compatible-name")!, "Archive endpoint");
     await flushUi();
@@ -1311,7 +1488,7 @@ describe("SettingsPage", () => {
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     });
-    buttonNamed("Read listing").click(); await flushUi();
+    buttonNamed("Refresh models").click(); await flushUi();
     expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("archive-endpoint", undefined, expect.objectContaining({
       protocol: "plugin",
       adapter: "providers.archive",
@@ -1364,7 +1541,7 @@ describe("SettingsPage", () => {
     }));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const placement = document.querySelector<HTMLElement>('[aria-label="Provider call wrappers"]')!;
     expect([...placement.querySelectorAll("li .name")].map((name) => name.textContent)).toEqual([
       "attested · attested-calls · revision 2",
       "sealed · sealed-calls · revision 3",
@@ -1380,7 +1557,7 @@ describe("SettingsPage", () => {
     expect(placement.querySelector('[aria-label="What attested reads from each provider"]')).not.toBeNull();
     expect(placement.querySelector('[aria-label="What sealed reads from each provider"]')).toBeNull();
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
-    expect(placement.textContent).toContain("Conversations that run in a maker's installed program, such as Codex, pass through none.");
+    expect(placement.textContent).toContain("Installed programs (such as Codex) bypass wrappers.");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(1);
   });
 
@@ -1391,8 +1568,8 @@ describe("SettingsPage", () => {
     }));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    const placement = document.querySelector('[aria-label="Around every provider call"]');
-    expect(placement?.textContent).toContain("No provider call wrappers placed");
+    const placement = document.querySelector('[aria-label="Provider call wrappers"]');
+    expect(placement?.textContent).toContain("None active");
     expect(placement?.textContent).toContain("/home/person/.swage/provider-calls.toml");
     expect(placement?.textContent).toContain("No installed plugin offers a wrapper.");
   });
@@ -1413,7 +1590,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), can_restart: true });
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const placement = document.querySelector<HTMLElement>('[aria-label="Provider call wrappers"]')!;
     const saved = () => [...placement.querySelectorAll('[aria-label="Saved provider call wrappers"] .name')].map((name) => name.textContent);
     expect(saved()).toEqual(["attested · attested-calls · revision 2"]);
     expect(placement.textContent).toContain("Cannot be used now: the plugin is serving revision 3.");
@@ -1428,10 +1605,10 @@ describe("SettingsPage", () => {
     document.querySelector<HTMLButtonElement>('[aria-label="Move sealed · sealed-calls up"]')!.click();
     await flushUi();
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3", "attested · attested-calls · revision 3"]);
-    buttonNamed("Save the list").click();
+    buttonNamed("Save").click();
     await flushUi();
     expect(settingsApi.saveProviderWrappers).toHaveBeenCalledWith([sealed, newer], [attested]);
-    expect(placement.textContent).toContain("It takes effect when Swage restarts");
+    expect(placement.textContent).toContain("Restart Swage to apply it");
 
     // The page waits for the new run, through the requests that fail while
     // no gateway answers, and then reads what is in force again.
@@ -1450,7 +1627,7 @@ describe("SettingsPage", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("Swage restarted."), { timeout: 10_000 });
     await flushUi();
     expect(settingsApi.restartGateway).toHaveBeenCalledTimes(1);
-    expect(document.querySelector('[aria-label="Around every provider call"] .name')?.textContent).toBe("sealed · sealed-calls · revision 3");
+    expect(document.querySelector('[aria-label="Provider call wrappers"] .name')?.textContent).toBe("sealed · sealed-calls · revision 3");
     expect(document.body.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
@@ -1468,7 +1645,7 @@ describe("SettingsPage", () => {
       target: document.body, props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
     });
     await flushUi();
-    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    const placement = document.querySelector<HTMLElement>('[aria-label="Provider call wrappers"]')!;
     const saved = () => [...placement.querySelectorAll('[aria-label="Saved provider call wrappers"] .name')].map((name) => name.textContent);
     const choices = placement.querySelector<HTMLSelectElement>('[aria-label="Wrapper to add"]')!;
     choose(choices, [...choices.options].find((option) => option.textContent?.startsWith("sealed"))!.value);
@@ -1480,10 +1657,10 @@ describe("SettingsPage", () => {
     read([attested], true);
     revision.update((count) => count + 1);
     await flushUi();
-    expect(placement.textContent).toContain("It takes effect when Swage restarts");
+    expect(placement.textContent).toContain("Restart Swage to apply it");
     expect(saved()).toEqual(["sealed · sealed-calls · revision 3"]);
     vi.mocked(settingsApi.saveProviderWrappers).mockRejectedValueOnce(new Error("Nothing was saved: the saved list has changed."));
-    buttonNamed("Save the list").click();
+    buttonNamed("Save").click();
     await flushUi();
     expect(settingsApi.saveProviderWrappers).toHaveBeenLastCalledWith([sealed], []);
     expect(placement.textContent).toContain("Nothing was saved: the saved list has changed.");
@@ -1495,7 +1672,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue({ ...emptySettings(), revision: { gateway_run: "second-run", number: 0 } });
     revision.update((count) => count + 1);
     await flushUi();
-    expect(placement.textContent).not.toContain("No provider call wrappers placed");
+    expect(placement.textContent).not.toContain("None active");
     expect(placement.textContent).not.toContain("It takes effect when Swage restarts");
   });
 
@@ -1507,15 +1684,15 @@ describe("SettingsPage", () => {
       }));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    expect(document.querySelector('[aria-label="Around every provider call"]')).toBeNull();
-    const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("The installed plugins could not be listed"));
-    expect(note?.textContent).toContain("The installed plugins could not be listed, so plugin adapters are not offered.");
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')).toBeNull();
+    const note = [...document.querySelectorAll('[role="status"]')].find((status) => status.textContent?.includes("Could not load installed plugins"));
+    expect(note?.textContent).toContain("Could not load installed plugins, so plugin adapters and provider call wrappers are unavailable.");
     // Where the listing fails, what stands around provider calls is unknown,
     // and the page says so rather than show nothing there.
-    expect(note?.textContent).toContain("provider calls");
-    buttonNamed("Try again").click();
+    expect(note?.textContent).toContain("provider call wrappers");
+    buttonNamed("Reload").click();
     await flushUi();
-    expect(document.querySelector('[aria-label="Around every provider call"]')?.textContent).toContain("attested · attested-calls");
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("attested · attested-calls");
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(2);
   });
 
@@ -1717,8 +1894,8 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
 
-    expect(document.body.textContent).toContain("The installed plugins could not be listed");
-    buttonNamed("Try again").click();
+    expect(document.body.textContent).toContain("Could not load installed plugins");
+    buttonNamed("Reload").click();
     await flushUi();
     buttonContaining("Add provider").click();
     await flushUi();
@@ -1738,7 +1915,7 @@ describe("SettingsPage", () => {
     const destination = "https://new-endpoint.example/v1";
     type(baseUrl, destination);
     await waitForSaveCall();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();
 
@@ -1815,12 +1992,12 @@ describe("SettingsPage", () => {
     const adapter = () => document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!;
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue-provider/catalogue");
     expect(document.body.textContent).not.toContain("not installed");
-    expect(document.body.textContent).toContain("The installed plugins could not be listed");
+    expect(document.body.textContent).toContain("Could not load installed plugins");
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
-    buttonNamed("Try again").click();
+    buttonNamed("Reload").click();
     await flushUi();
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue — catalogue-provider");
-    expect(document.body.textContent).not.toContain("The installed plugins could not be listed");
+    expect(document.body.textContent).not.toContain("Could not load installed plugins");
   });
 
   it("replaces the provider's own stored key with a pasted one", async () => {
@@ -1903,7 +2080,7 @@ describe("SettingsPage", () => {
       // Until the saved keys can be read, nothing says whether a pasted key
       // would replace this provider's own or be stored beside one kept elsewhere.
       expect(input.disabled).toBe(true);
-      expect(document.body.textContent).toContain("The saved keys could not be read, so a key in use cannot be replaced until they can.");
+      expect(document.body.textContent).toContain("Could not load saved keys, so keys in use cannot be replaced until they load.");
       flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Use no key for Homelab proxy"]')!.click());
       await flushUi();
       expect(input.disabled).toBe(false);
@@ -1946,10 +2123,10 @@ describe("SettingsPage", () => {
     await openProvider();
     const input = document.querySelector<HTMLInputElement>('input[type="password"]')!;
     expect(input.disabled).toBe(true);
-    expect(document.body.textContent).toContain("The saved keys could not be read");
-    buttonNamed("Try again").click();
+    expect(document.body.textContent).toContain("Could not load saved keys");
+    buttonNamed("Reload").click();
     await flushUi();
-    expect(document.body.textContent).not.toContain("The saved keys could not be read");
+    expect(document.body.textContent).not.toContain("Could not load saved keys");
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')!.disabled).toBe(false);
   });
 
@@ -2062,7 +2239,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
-    expect(document.querySelector(".listing-note")?.textContent).toBe("The provider's list of models could not be read: model discovery at https://proxy.example failed: the address did not answer");
+    expect(document.querySelector(".listing-note")?.textContent).toBe("Could not load models from this provider: model discovery at https://proxy.example failed: the address did not answer");
   });
 
   function nameField(key: string): HTMLInputElement {
@@ -2071,15 +2248,17 @@ describe("SettingsPage", () => {
 
   it("gives a model a name from its row, shows it in place of the key, and saves it as the first name the model answers to", async () => {
     const settings = configuredProvider("stored");
-    settings.models["proxy:MixedCase-Model"].aliases = ["mixed"];
+    settings.models["proxy:MixedCase-Model"].aliases = ["workhorse"];
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     await openProvider();
+    type(document.querySelector<HTMLInputElement>('input[type="search"]')!, "workhorse");
+    flushSync();
     openModelSettings("proxy:MixedCase-Model");
 
     // A name already in the configuration is shown, and can be changed.
-    expect(nameField("proxy:MixedCase-Model").value).toBe("mixed");
+    expect(nameField("proxy:MixedCase-Model").value).toBe("workhorse");
     type(nameField("proxy:MixedCase-Model"), "Homelab fast one ");
     flushSync();
     // The field keeps what is being typed; the model takes it without the space.
@@ -2090,7 +2269,7 @@ describe("SettingsPage", () => {
     const choice = document.querySelector<HTMLSelectElement>("#default-model")!;
     const option = [...choice.options].find((candidate) => candidate.value === "proxy:MixedCase-Model")!;
     expect(option.textContent).toBe("Homelab fast one");
-    expect(option.title).toBe("MixedCase-Model · Homelab proxy");
+    expect(option.title).toBe("proxy:MixedCase-Model · Homelab proxy");
 
     await waitForSaveCall();
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"].aliases).toEqual(["Homelab fast one"]);
@@ -2259,8 +2438,8 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const titles = [...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title);
-    expect(titles).toContain("MixedCase-Model · Homelab proxy (proxy)");
-    expect(titles).toContain("MixedCase-Model · Homelab proxy (second)");
+    expect(titles).toContain("proxy:MixedCase-Model · Homelab proxy (proxy)");
+    expect(titles).toContain("second:MixedCase-Model · Homelab proxy (second)");
   });
 
   it("shows readable default labels and disables selecting the current model again", async () => {
@@ -2271,7 +2450,7 @@ describe("SettingsPage", () => {
     expect(choice.labels[0]?.textContent).toBe("Default model");
     expect(choice.value).toBe("proxy:MixedCase-Model");
     expect(choice.selectedOptions[0].textContent).toBe("MixedCase-Model");
-    expect(choice.selectedOptions[0].title).toBe("MixedCase-Model · Homelab proxy");
+    expect(choice.selectedOptions[0].title).toBe("proxy:MixedCase-Model · Homelab proxy");
     // The default model's own row says it is the default and offers no
     // second pick of it.
     const row = offerSwitch("proxy:MixedCase-Model")!.closest("li")!;
@@ -2284,7 +2463,7 @@ describe("SettingsPage", () => {
     settings.default_model_automatic = true;
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
-    expect(document.querySelector(".automatic-default")?.textContent).toBe("Swage picked this from the models on offer, and picks again if it stops being offered. Choose a model to make the choice yours.");
+    expect(document.querySelector(".automatic-default")?.textContent).toBe("Chosen automatically from available models, and replaced if it stops being offered. Select a model to keep your own choice.");
 
     choose(document.querySelector<HTMLSelectElement>("#default-model")!, settings.default_model);
     await waitForSaveCall();
@@ -2301,7 +2480,7 @@ describe("SettingsPage", () => {
     const light = document.querySelector<HTMLSelectElement>("#light-model")!;
     expect(light.labels[0]?.textContent).toBe("Light work model");
     expect(light.value).toBe("");
-    expect(light.selectedOptions[0].textContent).toBe("None: use the conversation's model");
+    expect(light.selectedOptions[0].textContent).toBe("None (use the session's model)");
 
     choose(light, settings.default_model);
     await waitForSaveCall();
@@ -2336,7 +2515,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     expect([...document.querySelectorAll("section[data-provider-id] h2")].map((node) => node.textContent)).toEqual(["Alpha", "Zulu"]);
     expect([...document.querySelectorAll<HTMLOptGroupElement>("#default-model optgroup")].map((group) => group.label)).toEqual(["Alpha", "Zulu"]);
-    expect([...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title)).toEqual(["A · Alpha", "Z · Zulu"]);
+    expect([...document.querySelectorAll<HTMLOptionElement>("#default-model option")].map((option) => option.title)).toEqual(["a · Alpha", "z · Zulu"]);
   });
 
   it("explains the empty state and each protocol choice", async () => {
@@ -2485,7 +2664,7 @@ describe("SettingsPage", () => {
     policy.value = "refuse";
     policy.dispatchEvent(new Event("change", { bubbles: true }));
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({
@@ -2670,7 +2849,7 @@ describe("SettingsPage", () => {
     ] }] });
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });
     await flushUi();
-    expect(document.body.textContent).toContain("There are no bundles.");
+    expect(document.body.textContent).toContain("No bundles yet.");
     addBundle("reading");
     // Found by what it does, by someone who does not know its name.
     pick("Add to Tools in reading", "web address");
@@ -3018,7 +3197,7 @@ describe("SettingsPage", () => {
     await flushUi();
     buttonContaining("Add this provider").click();
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
@@ -3045,7 +3224,7 @@ describe("SettingsPage", () => {
     await flushUi();
     buttonContaining("Use the Anthropic Messages API.").click();
     await flushUi();
-    buttonNamed("Read listing").click();
+    buttonNamed("Refresh models").click();
     await flushUi();
 
     expect(settingsApi.discoverModels).not.toHaveBeenCalled();
@@ -3085,7 +3264,7 @@ describe("SettingsPage", () => {
 
     const added = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.codex;
     expect(added).toMatchObject({ protocol: "codex", command: "codex", base_url: null });
-    expect(document.body.textContent).toContain("This provider uses a ChatGPT sign-in in place of a key.");
+    expect(document.body.textContent).toContain("Uses a ChatGPT sign-in instead of an API key.");
     expect(document.querySelector('input[aria-label^="API key"]')).toBeNull();
   });
 
@@ -3256,6 +3435,8 @@ describe("SettingsPage", () => {
     await flushUi();
 
     expect(workflowApi.listRecoveryExports).toHaveBeenCalled();
+    expect(document.body.textContent).toContain("lost when Swage restarts");
+    expect(document.body.textContent).toContain("stored secret values in plain text");
     expect(document.body.textContent).toContain("sessions: 3");
     expect(document.body.textContent).toContain("2.0 KiB");
 
@@ -3410,7 +3591,7 @@ describe("SettingsPage", () => {
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Delegation depth must be a whole number of at least 1.");
-    expect(document.body.textContent).not.toContain("Saved automatically");
+    expect(document.body.textContent).not.toContain("Saved. Changes apply to new turns.");
   });
 
   it("switches the memory curator off from Automation", async () => {
@@ -3452,7 +3633,7 @@ describe("SettingsPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 850));
     await flushUi();
     expect(settingsApi.saveSettings).not.toHaveBeenCalled();
-    expect(fieldError(metadata)?.textContent).toContain("Metadata must be JSON");
+    expect(fieldError(metadata)?.textContent).toContain("Metadata must be valid JSON");
     expect(saveState()).toBe("Changes not saved yet");
     metadata.value = '{"tier": "fast"}';
     metadata.dispatchEvent(new Event("input", { bubbles: true }));
@@ -3912,8 +4093,8 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.fetchSettingsChoices).mockRejectedValue(new Error("The gateway is restarting."));
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
     await flushUi();
-    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("could not be read"));
-    expect(notice()?.textContent).toContain("list nothing. A name can still be typed. The gateway is restarting.");
+    const notice = () => [...document.querySelectorAll(".notice.warning")].find((note) => note.textContent?.includes("Could not load available options"));
+    expect(notice()?.textContent).toContain("option lists show nothing. You can still type a name. The gateway is restarting.");
 
     type(finder("Judge model"), "local/typed");
     await waitForSaveCall();
@@ -4063,7 +4244,7 @@ describe("SettingsPage", () => {
     expect(delay.getAttribute("aria-invalid")).toBe("true");
     expect(fieldError(delay)?.textContent)
       .toContain("Archive delay must be a whole number of days from 1 to 3650.");
-    expect(document.body.textContent).not.toContain("Saved automatically");
+    expect(document.body.textContent).not.toContain("Saved. Changes apply to new turns.");
     expect(persisted.sessions.archive_after_days).toBe(7);
 
     await unmount(component);
@@ -4099,14 +4280,14 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].sessions)
       .toEqual({ archive_after_days: 14, max_delegation_depth: 4 });
     expect(fieldError(delay)).toBeNull();
-    expect(document.body.textContent).toContain("Archive delay saved as 14 days.");
+    expect(document.body.textContent).toContain("Saved. Archive delay set to 14 days.");
 
     type(delay, "1");
     await vi.advanceTimersByTimeAsync(700);
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
     expect(vi.mocked(settingsApi.saveSettings).mock.calls[1][0].sessions)
       .toEqual({ archive_after_days: 1, max_delegation_depth: 4 });
-    expect(document.body.textContent).toContain("Archive delay saved as 1 day.");
+    expect(document.body.textContent).toContain("Saved. Archive delay set to 1 day.");
   });
 
   it("saves voice edits after leaving an invalid archive draft", async () => {
@@ -4162,7 +4343,7 @@ describe("SettingsPage", () => {
     });
     await flushUi();
 
-    expect(document.body.textContent).toContain("OpenAI protocol");
+    expect(document.body.textContent).toContain("OpenAI-compatible provider");
     expect(document.body.textContent).not.toContain("Non-functional");
     const transcription = document.querySelector<HTMLInputElement>(
       'input[aria-label="Transcription model"]',
@@ -4188,7 +4369,7 @@ describe("SettingsPage", () => {
       .mockResolvedValueOnce();
     component = mount(SettingsPage, { target: document.body, props: { tab: "voice", topicId: null } });
     await flushUi();
-    const check = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Check speech model");
+    const check = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Test speech model");
     expect(check, "Voice settings must offer a speech check").toBeDefined();
     const speechDraft = document.querySelector<HTMLInputElement>('input[aria-label="Speech model"]')!;
     type(speechDraft, "bad-model");
@@ -4209,7 +4390,7 @@ describe("SettingsPage", () => {
     check!.click();
     await flushUi();
     expect(workflowApi.checkSpeechModel).toHaveBeenCalledTimes(2);
-    expect(check!.parentElement?.querySelector('[role="status"]')?.textContent).toBe("The speech model bad-model answered.");
+    expect(check!.parentElement?.querySelector('[role="status"]')?.textContent).toBe("Speech model bad-model responded.");
     expect(document.querySelector('[role="alert"]')).toBeNull();
     const speech = document.querySelector<HTMLInputElement>('input[aria-label="Speech model"]')!;
     type(speech, "other-model");
@@ -4222,7 +4403,7 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("settings could not be saved"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "voice", topicId: null } });
     await flushUi();
-    const check = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Check speech model");
+    const check = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Test speech model");
     expect(check, "Voice settings must offer a speech check").toBeDefined();
     check!.click();
     await flushUi();

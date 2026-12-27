@@ -474,11 +474,16 @@ impl ModelEndpointConfig {
             return None;
         }
         let declared = self.capabilities.effort.clone()?;
-        Some(protocol.served_effort_capability(
-            &self.model_id,
-            Some(declared),
-            self.capabilities.effort_parameters.as_ref(),
-        ))
+        // Validate the owner's declaration independently of the provider's
+        // current budget floor. An existing default stays readable if that
+        // floor leaves no usable level. New defaults are checked on save.
+        Some(
+            if protocol.carries_effort(&declared, self.capabilities.effort_parameters.as_ref()) {
+                declared
+            } else {
+                swage_core::EffortCapability::None
+            },
+        )
     }
 
     /// The effort control a request on `protocol` carries for the model,
@@ -803,7 +808,11 @@ impl Protocol {
                 Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
                 EffortCapability::Levels { .. },
             ) => true,
-            (Self::Google, EffortCapability::Budget { .. }) => true,
+            (
+                Self::Anthropic | Self::OpenAi | Self::OpenAiResponses | Self::OpenRouter,
+                EffortCapability::OffOnly,
+            ) => true,
+            (Self::Google, EffortCapability::Budget { .. } | EffortCapability::OffOnly) => true,
             (
                 Self::Codex | Self::Antigravity | Self::ClaudeSubscription,
                 EffortCapability::Levels { can_disable, .. },
@@ -1004,6 +1013,54 @@ impl ModelEndpointConfig {
         )
     }
 
+    /// The control a request carries and the source that decided it. A
+    /// listing that only mentions reasoning yields to documented levels.
+    pub fn effort_answer(
+        &self,
+        protocol: &Protocol,
+    ) -> Option<ModelAnswer<swage_core::EffortCapability>> {
+        let route = self.served_over(protocol);
+        let documented = route.documented_effort_capability(&self.model_id);
+        let (source, why) = if self.capabilities.effort.is_some() {
+            (CapabilitySource::Model, "You set the effort control.")
+        } else if self.listed.effort.is_some()
+            && !(documented.is_some() && self.listing_says_only_that_it_reasons())
+        {
+            (
+                CapabilitySource::Listing,
+                "The provider lists the effort control.",
+            )
+        } else {
+            documented?;
+            (
+                CapabilitySource::ProtocolDefault,
+                "The provider documents the effort control for this model.",
+            )
+        };
+        let answer = self.served_effort(protocol);
+        Some(ModelAnswer {
+            answer,
+            source,
+            why: why.into(),
+        })
+    }
+
+    /// Capability only. It does not change how many calls a turn permits.
+    pub fn several_tool_calls(&self) -> Option<ModelAnswer> {
+        let own = self.capabilities.several_tool_calls;
+        let listed = self.listed.several_tool_calls;
+        let checked = self.checked.several_tool_calls;
+        (own.is_some() || listed.is_some() || checked.is_some()).then(|| {
+            settled(
+                own,
+                listed,
+                checked,
+                (false, "Swage requests one call at a time"),
+            )
+            .into()
+        })
+    }
+
     /// What the model does when `protocol` serves it, each answer as it
     /// stands with its source: what the Settings page states on the
     /// model's row.
@@ -1014,15 +1071,9 @@ impl ModelEndpointConfig {
             drops_earlier_reasoning: self.drops_earlier_reasoning(protocol).into(),
             reads_images: self.reads_images(protocol),
             supports_tools: self.supports_tools(protocol),
-            several_tool_calls: self.checked.several_tool_calls.map(|checked| {
-                settled(
-                    None,
-                    None,
-                    Some(checked),
-                    (false, "a turn asks for one tool call at a time"),
-                )
-                .into()
-            }),
+            several_tool_calls: self.several_tool_calls(),
+            effort: self.effort_answer(protocol),
+            effort_change_costs_cache: self.effort_change_costs_cache(protocol).into(),
         }
     }
 
@@ -2470,7 +2521,7 @@ mod tests {
             },
             ..ModelEndpointConfig::default()
         };
-        let documented = crate::effort_control::openai_effort_capability();
+        let documented = crate::effort_control::openai_model_effort_capability("gpt-5").unwrap();
         for protocol in [
             Protocol::OpenAi,
             Protocol::OpenRouter,
@@ -3093,6 +3144,51 @@ mod tests {
             },
         );
         assert_eq!(cfg.compute_cost("m", 0, 0), Some(0));
+    }
+
+    #[test]
+    fn reported_cost_requires_only_cache_counts_that_can_change_the_bill() {
+        use swage_protocol::provider::TokenUsage;
+
+        let mut config = PricingConfig::default();
+        config.models.insert(
+            "m".into(),
+            ModelPricing {
+                input_price_per_mtok: 10_000_000,
+                cache_read_price_per_mtok: Some(1_000_000),
+                cache_write_price_per_mtok: Some(12_000_000),
+                cache_write_long_price_per_mtok: Some(20_000_000),
+                ..Default::default()
+            },
+        );
+        let price = |input, read, written, long| {
+            config.reported_cost(
+                "m",
+                &TokenUsage::new(input, 0).with_cache(read, written, long),
+            )
+        };
+        assert_eq!(price(1_000_000, None, None, None), None);
+        assert_eq!(price(1_000_000, None, Some(0), None), None);
+        assert_eq!(price(1_000_000, Some(0), None, None), None);
+        assert_eq!(price(1_000_000, Some(0), Some(0), None), Some(10_000_000));
+        assert_eq!(price(100, Some(10), Some(50), None), None);
+        assert_eq!(price(100, Some(10), Some(50), Some(0)), Some(1010));
+        assert_eq!(price(100, Some(10), Some(50), Some(20)), Some(1170));
+        assert_eq!(price(100, Some(100), None, None), Some(100));
+        assert_eq!(price(100, None, None, Some(100)), Some(2000));
+        assert_eq!(price(0, None, None, None), Some(0));
+        assert_eq!(price(100, Some(100), Some(1), None), None);
+        let model = config.models.get_mut("m").unwrap();
+        model.cache_read_price_per_mtok = None;
+        model.cache_write_price_per_mtok = None;
+        let usage = TokenUsage::new(100, 0);
+        assert_eq!(config.reported_cost("m", &usage), None);
+        config
+            .models
+            .get_mut("m")
+            .unwrap()
+            .cache_write_long_price_per_mtok = None;
+        assert_eq!(config.reported_cost("m", &usage), Some(1000));
     }
 
     #[test]

@@ -22,8 +22,7 @@ use super::{
     GatewayDispatcherRequest, GatewayError, ResolvedToolRoot, Uuid,
     build_agent_config_for_topic_workspace, build_gateway_dispatcher_for_unattended_execution,
     load_active_skills_for_agent, load_agent_config, mpsc, reauthorise_worker_placement_for_turn,
-    resolve_swage_root, resolve_turn_admission_config, session_tool_output_directory,
-    shutdown_sandbox_guard,
+    resolve_swage_root, resolve_turn_admission_config, shutdown_sandbox_guard,
 };
 use crate::tool_executor::GatewayToolContext;
 use crate::work_behind::Behind;
@@ -113,32 +112,37 @@ pub(crate) async fn run_unattended_command(
 
     // Nothing listens: the command's record is its caller's to keep.
     let (ws_tx, _) = mpsc::unbounded_channel();
-    let build = build_gateway_dispatcher_for_unattended_execution(
-        state,
-        GatewayDispatcherRequest {
-            admission: admission.clone(),
-            tool_surface: None,
-            browser: None,
-            config: &config,
-            agent_config: &agent_config,
-            session_metadata: session
-                .as_ref()
-                .and_then(|session| session.metadata.as_ref()),
-            topic_id: Some(topic.id),
-            active_workspace_attachment_id: session
-                .as_ref()
-                .and_then(|session| session.active_workspace_attachment_id),
-            ws_tx: ws_tx.clone(),
-            session_id,
-            turn_id: None,
-            call_hook: None,
-            conversation_position: None,
-        },
-        command.called,
-        BuildAuditOwner {
-            session_id,
-            subject: command.asked_for_by,
-        },
+    let build = crate::model_calls::checking_for(
+        session_id
+            .into_iter()
+            .chain(command.behind.sessions.iter().copied()),
+        build_gateway_dispatcher_for_unattended_execution(
+            state,
+            GatewayDispatcherRequest {
+                admission: admission.clone(),
+                tool_surface: None,
+                browser: None,
+                config: &config,
+                agent_config: &agent_config,
+                session_metadata: session
+                    .as_ref()
+                    .and_then(|session| session.metadata.as_ref()),
+                topic_id: Some(topic.id),
+                active_workspace_attachment_id: session
+                    .as_ref()
+                    .and_then(|session| session.active_workspace_attachment_id),
+                ws_tx: ws_tx.clone(),
+                session_id,
+                turn_id: None,
+                call_hook: None,
+                conversation_position: None,
+            },
+            command.called,
+            BuildAuditOwner {
+                session_id,
+                subject: command.asked_for_by,
+            },
+        ),
     )
     .await?;
 
@@ -248,7 +252,7 @@ async fn resolve(
                 state,
                 session.agent_id.clone(),
                 &config,
-                None,
+                session.metadata.as_ref(),
                 &topic,
                 session.id,
                 session.active_workspace_attachment_id,
@@ -257,12 +261,6 @@ async fn resolve(
             if let Some(path) = worker_placement_path(session.metadata.as_ref()) {
                 agent_config = in_placement(agent_config, path);
             }
-            agent_config.tool_output_directory = Some(session_tool_output_directory(
-                &state.config_root,
-                &topic.location(),
-                session.id,
-                session.metadata.as_ref(),
-            ));
             Ok(Resolved {
                 topic,
                 folder: session.id,

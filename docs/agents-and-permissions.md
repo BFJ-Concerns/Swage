@@ -668,7 +668,9 @@ Switch a session from the **Permissions** menu in the conversation's session
 bar. A switch to unrestricted waits on a question, shown by the same card as
 every other question and to every client the conversation is open in, until
 you answer it; "don't ask again" is remembered like any other answer. Each
-switch, and each refusal, is recorded in the audit trail. After a switch, a
+switch, and each refusal, is recorded in the audit trail. A switch to
+read-only, or away from unrestricted, stops the turn the conversation is
+running, and the conversation says that the change stopped it. After a switch, a
 browser page the session left open is held to the new preset: a site it
 opened under the old one is decided again, unless the browser's allowed
 sites or a remembered answer cover it. A process a plugin kept for the
@@ -1593,10 +1595,11 @@ refused.
 
 Installed plugins add their own locations, named by what they share:
 `slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`hooks.<point>.<function>` and `provider_wrappers.<name>` (see
+`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>` (see
 [plugins](interfaces-and-tooling.md#plugins)). Their variants are the names of
 the plugins that share the function and, for a slot, the filler the turn graph
-names. The same `enabled` and
+names. A web action also has the built-in choice `built_in`, which serves
+when the location is absent. The same `enabled` and
 `forced_variant` keys control them.
 
 The request judge is configured at install scope. Set

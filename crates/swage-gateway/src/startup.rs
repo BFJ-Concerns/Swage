@@ -1941,6 +1941,26 @@ async fn selected_model_provider_now(
     .await
 }
 
+/// Resolve a provider once the turn exists. An automatic check made by
+/// resolution needs the turn's session and the work that started the turn.
+pub(crate) async fn turn_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    session_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    use swage_provider::attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution};
+    COMPLETION_ATTRIBUTION
+        .scope(
+            CompletionAttribution {
+                session_id,
+                turn_id: Some(turn_id),
+            },
+            conversation_completion_provider(state, config),
+        )
+        .await
+}
+
 /// The completion provider for a conversation. An installed program runs
 /// whole turns and has no completion adapter, so no other endpoint may
 /// receive its history for a summary.

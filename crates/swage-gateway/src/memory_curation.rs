@@ -1193,7 +1193,7 @@ impl CuratorSteps {
             heap_future::build(|| curator_session_config(state, curator_session_id, model_from))
                 .await?;
         let provider = heap_future::build(|| {
-            crate::turn::offered_completion_provider(state, &mut config, &session)
+            crate::turn::offered_completion_provider(state, &mut config, &session, turn_id)
         })
         .await;
         let context = crate::plugin::slot::slot_context(

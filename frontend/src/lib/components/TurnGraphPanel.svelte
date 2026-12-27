@@ -55,7 +55,7 @@
       diffs = changes;
     } catch (err: unknown) {
       if (generation !== loadGeneration) return;
-      error = err instanceof Error ? err.message : "Failed to load the turn graph.";
+      error = err instanceof Error ? err.message : "Could not load the turn graph.";
     } finally {
       if (generation === loadGeneration) loading = false;
     }
@@ -72,7 +72,7 @@
       await activateTurnGraphRevision(revision);
       await load();
     } catch (err: unknown) {
-      error = err instanceof Error ? err.message : "Failed to activate the revision.";
+      error = err instanceof Error ? err.message : "Could not activate this revision.";
     } finally {
       activating = null;
     }
@@ -81,7 +81,7 @@
   function fillerLabel(filler: StepFiller): string {
     switch (filler.kind) {
       case "builtin":
-        return "the kernel's own";
+        return "built in";
       case "plugin":
         return `plugin ${filler.name}`;
       case "workflow":
@@ -119,9 +119,9 @@
       case "placed":
         return "Placed";
       case "taken_by_revision":
-        return "The revision places it itself";
+        return "Already placed by this revision";
       case "declined":
-        return "Declined by the revision";
+        return "Declined by this revision";
       case "refused":
         return `Refused: ${placement.outcome.reason}`;
     }
@@ -130,7 +130,7 @@
   function activationLabel(revision: TurnGraphRevision): string {
     switch (revision.activation) {
       case "active":
-        return "Serving";
+        return "Active";
       case "failed":
         return `Failed: ${revision.failure ?? "did not validate"}`;
       case "superseded":
@@ -149,9 +149,9 @@
     <section class="settings-group" aria-label="Placed by plugins">
       <div class="settings-group-head"><h2>Placed by plugins</h2></div>
       {#if placements.length === 0}
-        <p class="settings-group-lead">No installed plugin places a step or hook of its own.</p>
+        <p class="settings-group-lead">No plugin adds a step or hook.</p>
       {:else}
-        <p class="settings-group-lead">A step or hook that is placed serves beside revision {active}, in a turn wherever its plugin is enabled. Each other one says why it does not.</p>
+        <p class="settings-group-lead">Placed steps and hooks run alongside revision {active} whenever their plugin is enabled.</p>
         <ul class="plain">
           {#each placements as placement, index (index)}
             <li>
@@ -177,7 +177,7 @@
             {#if revision.revision > 0 && diffs[revision.revision]}
               <span class="catalogue-about">{changeSummary(diffs[revision.revision])}</span>
             {:else if revision.revision === 0}
-              <span class="catalogue-about">The graph the gateway ships with.</span>
+              <span class="catalogue-about">Default turn graph.</span>
             {/if}
           </button>
         {/each}
@@ -196,7 +196,7 @@
                 disabled={activating !== null}
                 onclick={() => void activate(selectedRevision.revision)}
               >
-                {activating === selectedRevision.revision ? "Activating…" : "Make it serve"}
+                {activating === selectedRevision.revision ? "Activating…" : "Use this revision"}
               </button>
             {/if}
           </header>
@@ -239,7 +239,7 @@
                 {:else}
                   <ul class="plain">
                     {#each selectedRevision.graph.branches ?? [] as branch, index (index)}
-                      <li><code>{branch.id}</code> from {branch.from}: {branch.steps.map((step) => `${step.slot} by ${fillerLabel(step.filler)}`).join(", ")} — a shadow, recorded and never served</li>
+                      <li><code>{branch.id}</code> from {branch.from}: {branch.steps.map((step) => `${step.slot} by ${fillerLabel(step.filler)}`).join(", ")} — recorded only, not returned</li>
                     {/each}
                   </ul>
                 {/if}

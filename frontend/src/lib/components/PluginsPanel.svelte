@@ -78,7 +78,7 @@
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        error = err instanceof Error ? err.message : "Failed to load plugins.";
+        error = err instanceof Error ? err.message : "Could not load plugins.";
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -127,7 +127,7 @@
       refreshError = null;
     } catch {
       if (generation !== loadGeneration) return;
-      refreshError = "The plugin list could not be read again after the change, so other plugins may show out-of-date outcomes. Reopen Plugins to read it again.";
+      refreshError = "Could not refresh the plugin list after this change; other plugins may show stale status. Reopen Plugins to refresh.";
       if (updated) replace(updated);
     } finally {
       if (generation === loadGeneration) loading = false;
@@ -145,7 +145,7 @@
       selectedName = installed.name;
       sourcePath = "";
     } catch (err: unknown) {
-      error = err instanceof Error ? err.message : "Failed to install the plugin.";
+      error = err instanceof Error ? err.message : "Could not install the plugin.";
       // A refused enablement can follow an install that stands.
       await reload();
     } finally {
@@ -164,7 +164,7 @@
     try {
       await reload(await setPluginEnablement(plugin.name, scope, enabled));
     } catch (err: unknown) {
-      error = err instanceof Error ? err.message : "Failed to change the plugin's enablement.";
+      error = err instanceof Error ? err.message : "Could not update plugin enablement.";
       input.checked = !enabled;
     } finally {
       changing = null;
@@ -178,13 +178,13 @@
     try {
       replace(await setPluginSecretBinding(plugin.name, binding));
     } catch (err: unknown) {
-      bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Failed to change the secret grant." };
+      bindingError = { plugin: plugin.name, message: err instanceof Error ? err.message : "Could not update the secret grant." };
       if (err instanceof ApiError && err.status === 409) {
         try {
           show(await listPlugins());
           refreshError = null;
         } catch {
-          bindingError = { plugin: plugin.name, message: "The revision changed and could not be reloaded. Reopen Plugins to try again." };
+          bindingError = { plugin: plugin.name, message: "The plugin revision changed and could not be reloaded. Reopen Plugins to try again." };
         }
       }
     } finally {
@@ -202,7 +202,7 @@
   function topicAnswer(plugin: PluginSummary, topic: string): string {
     if (plugin.enabled_topics.includes(topic)) return "enabled by this topic";
     if (plugin.disabled_topics.includes(topic)) return "disabled by this topic";
-    return plugin.enabled_for_install ? "enabled by the install" : "not enabled";
+    return plugin.enabled_for_install ? "enabled by this installation" : "not enabled";
   }
 
   function placementLabel(placement: PluginPlacement): string {
@@ -220,7 +220,7 @@
       case "placed":
         return "Placed";
       case "taken_by_revision":
-        return "The turn graph places it itself";
+        return "Already placed by the turn graph";
       case "declined":
         return "Declined by the turn graph";
       case "refused":
@@ -231,17 +231,17 @@
   /** How the plugin runs, and for a process plugin which sessions have one. */
   // The one thing that tells a shipped part from an installed plugin.
   function provenanceLabel(plugin: PluginSummary): string {
-    return plugin.provenance === "shipped" ? "Shipped with the gateway" : "Installed";
+    return plugin.provenance === "shipped" ? "Shipped with Swage" : "Installed";
   }
 
   function runsAs(plugin: PluginSummary): string {
     if (plugin.profile === "process") {
       const count = plugin.sessions.length;
       return count === 0
-        ? "A process per session, started on the session's first call; none serving now"
-        : `A process per session; serving ${count} ${count === 1 ? "session" : "sessions"}`;
+        ? "Process per session (started on first call; none running)"
+        : `Process per session (${count} active ${count === 1 ? "session" : "sessions"})`;
     }
-    return "A script in its own isolate";
+    return "Isolated script";
   }
 
   function revisionLabel(plugin: PluginSummary): string {
@@ -290,7 +290,7 @@
   {#if loading}
     <p class="catalogue-state" role="status">Loading plugins…</p>
   {:else if plugins.length === 0}
-    <p class="catalogue-state">No plugins are installed.</p>
+    <p class="catalogue-state">No plugins installed.</p>
   {:else}
     <div class="catalogue">
       <div class="catalogue-list" role="list" aria-label="Installed plugins">
@@ -326,7 +326,7 @@
                 disabled={installing || changing !== null}
                 onchange={(event) => void setEnabled(selected, null, event.currentTarget as HTMLInputElement)}
               />
-              <span>Enable for the install</span>
+              <span>Enable for this installation</span>
             </label>
             {#if topicId}
               <label class="check">
@@ -339,13 +339,13 @@
                 <span>Enabled in this topic <em class="catalogue-meta">({topicAnswer(selected, topicId)})</em></span>
               </label>
             {:else}
-              <p class="catalogue-meta">A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.</p>
+              <p class="catalogue-meta">To override this per topic, select a topic under “Showing” above.</p>
             {/if}
           </div>
 
           {/if}
           {#if choicesProblem && choosesFromCatalogue(selected)}
-            <p class="notice warning" role="status"><span>What this installation offers could not be read, so the settings chosen from it list {choices ? "what they last held" : "nothing"}. {choicesProblem}</span><button type="button" class="btn small" onclick={readChoices}>Try again</button></p>
+            <p class="notice warning" role="status"><span>Could not load available options, so option lists show {choices ? "their last loaded values" : "nothing"}. {choicesProblem}</span><button type="button" class="btn small" onclick={readChoices}>Reload</button></p>
           {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
@@ -411,7 +411,7 @@
                       <li><code>{wrapper}</code></li>
                     {/each}
                   </ul>
-                  <span class="catalogue-meta">Stands around provider calls only where provider-calls.toml in the data root places it.</span>
+                  <span class="catalogue-meta">Active only when listed under Provider call wrappers on the Providers page.</span>
                 </dd>
               </div>
             {/if}
@@ -475,7 +475,7 @@
                     <li>
                       revision {revision.revision} · v{revision.version} · {revision.installed_at}
                       {#if revision.active}<span class="tag">Active</span>{/if}
-                      <span class="catalogue-meta">{revision.provenance === "shipped" ? "shipped with the gateway" : `from ${revision.installed_from}`}</span>
+                      <span class="catalogue-meta">{revision.provenance === "shipped" ? "shipped with Swage" : `from ${revision.installed_from}`}</span>
                     </li>
                   {/each}
                 </ul>
@@ -496,7 +496,7 @@
     }}
   >
     <div class="settings-group-head"><h2>Install a plugin</h2></div>
-    <p class="settings-group-lead">A plugin is a package directory on the machine the gateway runs on, holding a <code>plugin.toml</code>. Installing the same package again installs a new revision of it.</p>
+    <p class="settings-group-lead">Path to a plugin directory containing <code>plugin.toml</code> on the gateway machine. Installing an existing plugin adds a new revision.</p>
     <div class="setting">
       <label class="setting-text" for="plugin-source">Package directory</label>
       <div class="setting-control">
@@ -507,9 +507,9 @@
       <label class="setting-text" for="plugin-enable">Enable turn functions for</label>
       <div class="setting-control">
         <select id="plugin-enable" class="input" bind:value={enableIn}>
-          <option value="install">The whole install</option>
+          <option value="install">This installation</option>
           {#if topicId}<option value="topic">This topic</option>{/if}
-          <option value="unchanged">Leave it as it is</option>
+          <option value="unchanged">Do not change</option>
         </select>
       </div>
     </div>

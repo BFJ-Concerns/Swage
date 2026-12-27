@@ -3,9 +3,10 @@
 
   interface Props {
     topicId: string | null;
+    generalName?: string;
   }
 
-  let { topicId }: Props = $props();
+  let { topicId, generalName = "General" }: Props = $props();
 </script>
 
-<ResolvedSkillsPanel {topicId} presentation="commands" />
+<ResolvedSkillsPanel {topicId} {generalName} presentation="commands" />

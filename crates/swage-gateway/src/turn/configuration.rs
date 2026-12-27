@@ -303,7 +303,7 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     state: &AppState,
     agent_id: String,
     config: &swage_config::ResolvedConfig,
-    output_schema_override: Option<serde_json::Value>,
+    session_metadata: Option<&serde_json::Value>,
     topic: &swage_storage::model::Topic,
     session_id: Uuid,
     active_workspace_attachment_id: Option<Uuid>,
@@ -311,29 +311,21 @@ pub(crate) async fn build_agent_config_for_topic_workspace(
     let workspace_policy =
         load_trusted_workspace_policy(&state.storage, topic.id, active_workspace_attachment_id)
             .await;
-    let (tool_root, mut allowed_paths) = resolve_agent_tool_root_from_policy(
+    let scratch = session_tool_output_directory(
         &state.config_root,
-        &workspace_policy,
         &topic.location(),
         session_id,
+        session_metadata,
     );
+    let (tool_root, mut allowed_paths) = workspace_with_scratch(&workspace_policy, scratch.clone());
     // Work in the topic with no session of its own yet takes what the person
     // allowed for the topic's sessions and for every session.
     let answers = crate::question::SessionAnswers::load(state, None, Some(topic.id)).await;
     append_remembered_write_locations(&mut allowed_paths, &answers, None);
-    let mut agent_config = build_agent_config_with_workspace(
-        agent_id,
-        config,
-        output_schema_override,
-        &tool_root,
-        allowed_paths,
-    );
+    let mut agent_config =
+        build_agent_config_with_workspace(agent_id, config, None, &tool_root, allowed_paths);
     agent_config.remembered_answers = answers.subjects();
-    agent_config.tool_output_directory = Some(managed_scratch_workspace(
-        &state.config_root,
-        &topic.location(),
-        session_id,
-    ));
+    agent_config.tool_output_directory = Some(scratch);
     (agent_config, tool_root)
 }
 
@@ -437,13 +429,23 @@ pub(super) fn resolve_agent_tool_root_from_policy(
     scope: &ScopeLocation,
     session_id: Uuid,
 ) -> (ResolvedToolRoot, Vec<PathBuf>) {
+    workspace_with_scratch(
+        policy,
+        managed_scratch_workspace(config_root, scope, session_id),
+    )
+}
+
+fn workspace_with_scratch(
+    policy: &TrustedWorkspacePolicy,
+    scratch: PathBuf,
+) -> (ResolvedToolRoot, Vec<PathBuf>) {
     let tool_root = match &policy.active_workspace {
         Some(grant) => ResolvedToolRoot {
             path: grant.path.clone(),
             source: ToolRootSource::AttachedWorkspace,
         },
         None => ResolvedToolRoot {
-            path: managed_scratch_workspace(config_root, scope, session_id),
+            path: scratch,
             source: ToolRootSource::ManagedScratch,
         },
     };

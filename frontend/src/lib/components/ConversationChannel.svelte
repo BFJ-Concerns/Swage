@@ -12,6 +12,9 @@
   import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
+  import { webActionStatus } from "../web-actions";
+  import { webActionsFor } from "../web-actions/scope.svelte";
+  import TranscriptDownload from "./TranscriptDownload.svelte";
   import MessageInput from "./MessageInput.svelte";
   import PermissionPresetControl from "./PermissionPresetControl.svelte";
   import type { DisplayPreferences } from "../display-preferences";
@@ -103,6 +106,9 @@
 
   const scope = $derived(currentTopic ?? general);
   const activeConversation = $derived(conversationStore.activeConversation);
+  const selectedActions = webActionsFor(() => activeConversation);
+  const actions = $derived(selectedActions());
+  const downloadStatus = $derived(webActionStatus(actions, "download_transcript"));
   const sessionAgentLabel = $derived(activeConversation?.agent_display_name);
   const activeStream = $derived(
     streamingStore.streamFor?.(activeConversation?.id ?? null),
@@ -153,6 +159,7 @@
   }
 
   // ---- The session's menu ----------------------------------------------------
+  let downloading = $state(false);
   let menuOpen = $state(false);
   let confirmingDelete = $state(false);
   let deleteError = $state<string | null>(null);
@@ -200,6 +207,9 @@
   $effect(() => {
     // Another session in view never inherits an open menu.
     void activeConversation?.id;
+    void activeConversation?.topic_id;
+    void activeThreadId;
+    downloading = false;
     closeMenu();
     deleteError = null;
   });
@@ -422,6 +432,12 @@
                     onclick={openModelCalls}
                   ><Icon name="activity" /><span>Model calls</span></button>
                 {/if}
+                <button type="button" class="menu-item" disabled={downloadStatus !== "ready"}
+                  title={downloadStatus === "pending" ? "Loading transcript options…" : undefined}
+                  onclick={() => { closeMenu(); downloading = true; }}><Icon name="download" /><span>Download transcript…</span></button>
+                {#if downloadStatus === "unavailable"}
+                  <p class="menu-error">Transcript downloads are unavailable for this session.</p>
+                {/if}
                 <button type="button" class="menu-item danger" onclick={askToDelete}><Icon name="trash" /><span>Delete session…</span></button>
               {/if}
             </div>
@@ -430,6 +446,23 @@
       </div>
     {/if}
   </header>
+
+  {#if actions.status === "failed"}
+    <p class="thread-notice" role="alert">Copy and download are unavailable. Reopen this session to try again.</p>
+  {/if}
+
+  {#if downloading && activeConversation && downloadStatus === "ready"}
+    <TranscriptDownload
+      {actions}
+      sessionId={activeConversation.id}
+      threadId={activeThreadId}
+      branch={activeBranch ? "Branch " + (activeBranchIndex + 1) : "Main thread"}
+      onClose={() => {
+        downloading = false;
+        menuRoot?.querySelector("button")?.focus();
+      }}
+    />
+  {/if}
 
   {#if namingTopic && !activeConversation}
     <form class="new-topic" onsubmit={createTopic}>
@@ -481,6 +514,7 @@
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
   <div class="transcript" style:--question-height={waitingQuestion ? `${questionHeight}px` : undefined}>
   <MessageDisplay
+    {actions}
     store={conversationStore}
     {streamingStore}
     {displayPreferences}
@@ -515,7 +549,7 @@
       </p>
     {/if}
     {#if composerShown}
-      <MessageInput bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
+      <MessageInput {actions} bind:this={composer} closed={activeBranchAbandoned ? ABANDONED : null} topicId={activeConversation ? activeConversation.topic_id ?? null : currentTopic?.id ?? null} skillAgentId={composerAgent?.id ?? agentId} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} effortChoices={composerEffortChoices} sessionEffort={activeConversation?.effort ?? null} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>
@@ -674,6 +708,12 @@
     padding: 0 var(--space-2) var(--space-2);
     color: var(--error);
     font-size: var(--font-label-md);
+  }
+
+  .new-topic,
+  .thread-bar,
+  .thread-notice {
+    background: var(--ground);
   }
 
   .new-topic,
