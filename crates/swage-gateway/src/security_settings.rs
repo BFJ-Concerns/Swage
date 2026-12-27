@@ -1690,7 +1690,9 @@ mod tests {
                 permission_preset: None,
                 sandbox_enabled: Some(false),
                 sandbox_network: None,
-                require_approval: Some(vec![]),
+                require_approval: Some(
+                    serde_json::from_value(serde_json::json!(["shell"])).unwrap(),
+                ),
                 access_gate: Some(AccessGateMode::Warn),
                 ..Default::default()
             }),
@@ -1707,7 +1709,10 @@ mod tests {
         assert!(reset.overrides.sandbox_enabled.is_none());
         assert!(reset.effective.sandbox_enabled);
         assert_eq!(reset.overrides.access_gate, Some(AccessGateMode::Warn));
-        assert!(reset.overrides.require_approval.unwrap().is_empty());
+        assert_eq!(
+            reset.overrides.require_approval.unwrap()[0].tool_name(),
+            "shell"
+        );
         let reset = save_security_settings(
             &state,
             SettingsScope::Install,
@@ -2362,6 +2367,7 @@ mod tests {
             serde_json::json!({"sandbox_enabled": false}),
             serde_json::json!({"sandbox_enabled": false}),
             serde_json::json!({}),
+            // Token access is already running. Saving it changes nothing.
             serde_json::json!({"access_gate": "token"}),
             serde_json::json!({"sandbox_enabled": null}),
         ] {
@@ -2387,7 +2393,6 @@ mod tests {
             summaries,
             [
                 "security settings saved for the install: sandbox relaxed",
-                "security settings saved for the install: no check relaxed or restored",
                 "security settings saved for the install: sandbox restored",
             ]
         );
