@@ -47,18 +47,40 @@ and writes `sandbox_enabled`, `sandbox_network`, `local_sockets`,
 `permission_preset` (the preset new sessions in the scope start under) and,
 for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
-override, `null` clears it so the scope beneath decides, and a supplied
-list replaces the stored one. A `local_sockets` or `egress_hosts` entry that
-could never name a socket or a host is refused. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the registered and
-serving plugin tool names the approval picker offers; a save checks only
-that no entry is blank, and an entry may also name a bundle, which applies
-to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
-the settings in force plus two read-only ones: `questions_skipped`, true when
-`dangerously_skip_permissions` is set for the scope or the gateway, and
-`environment_passthrough`), the
-scope's own `overrides`, and `relaxed`: each check below the shipped default
-with the scope that relaxed it. An allowed local socket is one
+override and `null` clears it so the scope beneath decides. A `local_sockets`
+or `egress_hosts` entry that could never name a socket or a host is refused.
+
+For list edits, `GET` the same scope first. In the `PUT` body, copy each
+list you change (`local_sockets`, `egress_hosts`, `require_approval`) into
+`list_baseline` under its own name, exactly as it appears in `overrides`
+(even `[]`) or, where that field is absent, in `effective`. Send the edited
+array at the top level, preserving unchanged approval fields including
+`timeout` and `timeout_policy`, or send `null` there to reset the override.
+Swage applies the differences separately to the running installation and
+its file, which can hold changes waiting for a restart. A conflict (409)
+stops the whole save. Read again and rebuild the edit and baseline from
+the fresh response. Where that would undo another edit, ask which to keep
+before saving.
+
+HTTP clients can deliberately replace a whole list by supplying it without
+a baseline. The [`security_settings` tool](agents-and-permissions.md#editing-security-lists)
+requires a baseline for every list edit and reset.
+
+Both routes return a `SecuritySettingsResponse` with the following fields.
+
+- `scope` identifies the installation or topic.
+- `available_tools` lists tool and bundle names for approval rules. A bundle
+  rule applies to its member tools. A save refuses a blank name but accepts
+  names outside the list.
+- `effective` (`EffectiveSecurityChecks`) gives the settings in force,
+  including two read-only fields. `questions_skipped` is true when
+  `dangerously_skip_permissions` is set for the scope or the gateway.
+  `environment_passthrough` lists the gateway variables passed to commands.
+- `overrides` holds the scope's own saved settings.
+- `relaxed` names each check below its shipped default and the scope that
+  relaxed it.
+
+An allowed local socket is one
 (`local_sockets`, where the sandbox is on), and so is a variable of the
 gateway's environment passed to commands (`command_environment`); a save's
 summary tells a change to either by what joined and left the list. A save that changes the scope's overrides writes one
@@ -215,7 +237,7 @@ change what is offered.
 `settings/ToolBundles.svelte` renames a bundle in `tools.allow` as well. It
 neither renames nor removes a bundle that an entry of
 `tools.require_approval` names: Security saves that list by its own route, so
-the entry would keep the old name, which `expand_require_approval_entries`
+the entry would keep the old name, which `expanded_permissions`
 (`turn/workspace.rs`) no longer finds among the bundles, and the bundle's
 tools would run without their gate. A bundle's new name is taken when its
 field is left, and counts as unsaved until then.
@@ -388,7 +410,7 @@ left) and the returned content, reasoning and tool calls, masked of
 registered secret values. Its session and turn come from
 `swage_provider::attribution::COMPLETION_ATTRIBUTION`, which
 `Agent::process_turn_streaming` sets around each turn. An off-turn plugin
-completion can carry a session ID with no turn ID. **What it returned**
+completion can carry a session ID with no turn ID. **Output**
 shows tool results and completion content or tool calls, when present.
 A completion error appears in a separate **Error** paragraph.
 
@@ -446,8 +468,9 @@ are still kept.
 ### A schedule whose agent is gone
 
 `refuse_missing_agent` (`schedule.rs`) looks for the agent a run would use as the
-run begins and again after its gate. Where no agent has that id, the run fails
-before a session opens, with an `error_message` that names the agent and what to
+run begins and again after its gate. Where no agent has that id, or the
+schedule ran as a topic's own agent that was deleted while a global one has the
+same id (`requires_topic_agent`), the run fails before a session opens, with an `error_message` that names the agent and what to
 do, and the delivery targets are told once (`ScheduleTrouble::AgentMissing`).
 Creating a schedule for an agent that does not exist answers `validation_error`.
 `Schedule.agent_missing` says so on a list, including for a finished one-off
@@ -535,7 +558,7 @@ The inspector panel displays:
 | Opening | `opening` is recorded | Whether an earlier turn first sent the opening (`first_sent_by`), or why this turn sent it afresh (`opened_for`), and the parts it told the model had changed (`told`): see [What a conversation opens with](agents-and-permissions.md#what-a-conversation-opens-with) |
 | Turn graph | The report carries the turn graph | Revision, context programme and succession fillers and fallbacks, hooks available or skipped at setup, and branches |
 | Compaction | `compaction_applied` is non-empty | Element name, requested vs actual strategy, tokens before/after, messages removed, how long the pass took, each call's stage, model, usage, duration, stop or failure reason, request and reply |
-| Declared omissions | `declared_omissions` is non-empty | Element and reason |
+| Omitted from context | `declared_omissions` is non-empty | Element and reason |
 | Fallbacks | `errors` is non-empty | Error message and which fallback assembly was used |
 | Warnings | `warnings` is non-empty | Each warning string |
 
@@ -679,9 +702,10 @@ closed.
   `request_recorded` frame names its `client_id`, sent as soon as storage
   holds the message and its attachments on an admitted turn, once a turn
   followed continuously from the live queue drain replies to it, or once
-  the record shows it on a turn that has ended. After a reconnect, an
-  answer can cover just the other inputs in the batch, so the page checks
-  each held message by client id. A turn that ends in any way
+  the record shows it on a turn that has ended. A branch copy carries
+  the client id without the turn and cannot confirm delivery. After a
+  reconnect, an answer can cover just the other inputs in the batch, so
+  the page checks each held message by client id. A turn that ends in any way
   (`cancelled`, `turn_failed`, `turn_interrupted`, `error`, `shutdown`) with
   neither leaves the send kept, and its thread's record decides whether it
   is given back. Another turn replaying drops no kept send either.
@@ -692,16 +716,19 @@ closed.
   its attachments because a plugin may still refuse it: `message_refused`
   gives it back, and so does an idle record that lacks it where nobody was
   connected to be told. `retry_of` is preserved across refusals and
-  resends. `page` names the open page that sent it. Another page takes it up
-  only once that one is gone, which `frontend/src/lib/open-pages.ts` tells by
+  resends. `page` names the open page responsible for a socket write.
+  Every page checks queued and refused messages against the record.
+  A write still on its way passes to another page once the sender is
+  gone, which `frontend/src/lib/open-pages.ts` tells by
   the browser's locks, or by asking over a `BroadcastChannel` where the page
   is served over plain HTTP and has none. Silence may mean the page is
   frozen. Both waiting and written messages from a silent page are checked
   against the record and shown as uncertain if absent. A message is not
-  called missing while the record names it in `arriving`, or its `view` is
-  still the page that sent it. In either case, or when a running turn
-  prevents a decision about a missing message, the record is read again
-  after two seconds, as it is if the read fails. Notices are tracked per
+  called missing while the record names it in `arriving`, or while a
+  frame may still be on its way from the page named by `view`. In either
+  case, or when a running turn prevents a decision about a missing
+  message, the record is read again after two seconds, as it is if the
+  read fails. Notices are tracked per
   message and thread. On load, startup verifies kept sends per conversation
   in the background so one slow read never blocks the page. Each is looked
   for by `client_id` in its thread's record before it can be offered back.
@@ -892,10 +919,11 @@ key, else the first offered key in sort order. A save that names another
 **When a listing is read.** At start and hourly for every provider but those
 that run an installed program (Codex, Antigravity, Claude subscription), when
 a saved provider's section is opened in Settings (a closed one is not
-asked), on **Read listing**, and
+asked), on **Refresh models**, and
 by `settings`' `discover_provider_models`
-(`POST /api/settings/providers/{id}/models/refresh`; 502 `provider_error` where
-the provider cannot be read, and 502 `provider_refused_key` where its
+(`POST /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
+where the configured key could not be read locally, 502 `provider_error`
+where the provider cannot be read, and 502 `provider_refused_key` where its
 endpoint answered 401 or 403, answered 400 with Google's `API_KEY_INVALID`
 reason or an `INVALID_ARGUMENT` whose message names the API key, or its
 adapter reported an authentication failure; an `openrouter` provider with a
@@ -1034,7 +1062,8 @@ the shared one. **Use another saved
 key** sets `api_key_secret_ref`; **Use no key** clears it. A listing refused
 with `provider_refused_key` is said at the key field (**Key refused**) while
 the provider has a key, and beside the models as a key not yet entered
-while it has none.
+while it has none. A local failure to read the configured key
+(`provider_key_unavailable`) appears at the key field as **Key unavailable**.
 A Codex, Antigravity or Claude subscription provider takes no key and no
 address: the installed program holds the sign-in.
 
@@ -1067,7 +1096,7 @@ respectively). The **OpenAI** kind defaults to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
 without being added (key `<provider>/<model>`), less any the listing says
-cannot answer chat; **Read listing** reads it
+cannot answer chat; **Refresh models** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row opens with a switch (`role="switch"`,
 no visible label, accessible name `Offer <key>`) that withholds the model
@@ -1910,8 +1939,27 @@ answers it by refetching the catalogue, so the library page
 new entry without a reload. From a session the page adds an entry through
 the ordinary create route and navigates to the new surface; from the front
 door, removal is available and adding a surface requires an open session.
+An addition is kept in the drafts by session and entry
+(`drafts.addition`), so an entry stays busy through a visit elsewhere, and
+one that settles after the person has left the page is said beside its
+entry in place of a navigation. `createSurface` on the store always gives
+back the surface it made, and turns the list on show to that session's if
+another's was. A `404` from the create route means the session is gone,
+and goes to `onSessionGone`.
 **Edit** on an entry changes its name, description and tags through the
-`PUT` route, sending only the fields the person altered.
+`PUT` route, sending only the fields the person altered. The route takes
+the tags as one whole list, so the form keeps the person's change as the
+tags taken off and the tags added (`EntryEdit.removed`, `added`) and
+applies it at the save to the tags the entry has by the later of the
+catalogue's reading and the form's own last save (`updated_at`): a tag
+somebody else added meanwhile is in that list and stays, and one added
+after the page's last reading is not, so the whole-list write drops it. A
+save gives the catalogue the entry as it was saved
+(`refreshLibrary(known)`), so a change begun before the next read starts
+from those tags. Tags are entered one at a time and kept whole
+(`TagsField.svelte`), since a tag may hold a comma, and are shown in the
+gateway's canonical form, trimmed and lower-cased (`tagAsKept` in
+`tag-lists.ts`).
 
 The store keeps the open surface, the session's list of surfaces and the
 catalogue as last read, with `keptRead` (`frontend/src/lib/stores/kept-read.ts`).
@@ -1932,8 +1980,15 @@ session, the change to a library entry by entry (`drafts.entries`), and by
 surface the new name, the library form, and the module edits, notes and
 rewordings, each by its module or note. `SurfacesPane` and `SurfaceLibrary`
 hold no form of their own, so a draft goes only when the person saves or
-drops it. A form closes after a save only if it still holds what was sent,
-and a refused save leaves its reason in the draft, shown beside the text.
+drops it. A save's answer reaches only the draft it was sent from:
+`send` on a kind of draft marks the one held as saving and gives back the
+function that settles the save, which does nothing where that draft was
+dropped or another begun in its place. Every save goes through it, so a
+new kind of draft has no other way to take an answer. A form closes after
+a save only if it still holds what was sent, and a refused save leaves its
+reason in the draft, shown beside the text. A module edit that goes on
+after its save takes its revision from the write's own answer
+(`WriteSurfaceModuleResponse`), not from a later read of the surface.
 Drafts last for the life of the page.
 
 ### Annotations
@@ -1970,6 +2025,11 @@ and returns to it from the address when the page holds no open
 conversation, as after a reload. With a conversation open the library acts
 on that one, and an address that names another session or none is replaced
 in place with one that names it, so a reload acts on the same session.
+With none open the router asks whether the named session exists
+(`applyLocation`), and where it does not, or is deleted later
+(`conversationDeleted`), the address becomes `/library` with the
+not-found notice. **Sessions** in the rail leaves the library by the same
+path as **Back to session**.
 
 ### Work-surface reconnect
 
@@ -2409,6 +2469,7 @@ masking returns an empty 500 if it cannot read the body.
 | `internal_error` | 500 | Unexpected gateway failure |
 | `runtime_error` | 500 | Automated execution did not produce its required result |
 | `provider_error` | 502 | Upstream model provider failed |
+| `provider_key_unavailable` | 422 | Swage could not read the configured key on this machine. No request went to the provider |
 | `provider_refused_key` | 502 | Upstream model provider refused the key it was sent, or wanted one and was sent none (a model listing answered 401 or 403, or 400 naming the key as not valid; OpenRouter's `/key` answered 401 or 403) |
 | `sign_in_failed` | 502 | Provider refused or could not complete sign-in |
 | `delivery_failed` | 502 | Gateway could not deliver output to its destination |
@@ -2867,7 +2928,11 @@ one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required
-step failed. `step_failure_notices` carries reasons
+step failed. For a key or connection failure or a call stopped by a
+wrapper, the live `turn_failed` event and that message also carry
+`provider_failure`. Its `cause`, `model` and optional `provider_id` give
+the heading and link to provider settings independently of the full
+diagnostic. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
@@ -3757,8 +3822,9 @@ and the note says the install will be refused. The tool raises no
 let the install read a package the question never showed.
 `Tool::approval_note` reads the package there (or the installed plugin,
 without composing the turn graph) and puts its name, version, profile, grants,
-tools, hooks, placements, secrets and target scope beneath an install or
-enable question. A removal's note names the plugin and what is cleared, a
+tools, hooks, placements, browser controls offered and their settings in the
+requested scope, secrets and target scope beneath an install or enable question.
+A removal's note names the plugin and what is cleared, a
 grant's the plugin and the secret; a revocation has none.
 `ToolDispatcher::approval_prompt` builds that question for the agent loop and
 the nested tool runtime alike, through the execution strategy, so a gateway

@@ -4,6 +4,7 @@ import { channelName } from "./channel-names";
 import type { Register } from "./components/StatusBadge.svelte";
 import { messagePreview } from "./message-preview";
 import type { DeliveryTarget } from "./protocol/DeliveryTarget";
+import type { GateDecision } from "./protocol/GateDecision";
 import type { RunDelivery } from "./protocol/RunDelivery";
 import type { Schedule } from "./protocol/Schedule";
 import type { ScheduleRun } from "./protocol/ScheduleRun";
@@ -154,6 +155,22 @@ const SCRIPT_RESULT_WORDS: Record<ScriptResult, string> = {
 /** When a script last ran and what came of it: "11 Dec 2026, 14:00, found nothing to do". */
 export function scriptRunWords(run: ScriptRun): string {
   return `${momentWords(run.started_at)}, ${run.result ? SCRIPT_RESULT_WORDS[run.result] : "still running"}`;
+}
+
+/**
+ * Said of a run whose script ended well and whose agent then started. A
+ * script wakes the agent by not saying there is nothing to do, whatever it
+ * wrote, so nothing here says that it found anything.
+ */
+export const SCRIPT_WOKE_AGENT = "The script ran first and did not say there was nothing to do, so the agent was woken.";
+
+/**
+ * What the check came to on a run it did not skip. A run also goes ahead
+ * where the check's reply could not be read, and the gateway's reasoning
+ * then says so, so this never says the check passed.
+ */
+export function checkWords(gate: GateDecision): string {
+  return `The check did not skip this run. ${gate.reasoning.trim()}`;
 }
 
 /** What a script wrote, errors and all; empty when it wrote nothing. */

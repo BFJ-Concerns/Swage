@@ -25,7 +25,7 @@ mod when;
 use swage_config::CheckedCapabilities;
 
 pub use when::{ModelChecks, check_model};
-pub(crate) use when::{before_use, queue_newly_chosen};
+pub(crate) use when::{PendingChecks, before_use, queue_newly_chosen};
 
 use super::{SettingsEdit, SettingsEntity, change_catalogue};
 use crate::config_change::ConfigChangeCaller;
@@ -39,10 +39,11 @@ pub(crate) async fn prepare_selected_model(
     state: &AppState,
     config: &mut swage_config::ResolvedConfig,
     sessions: Option<Vec<uuid::Uuid>>,
-) {
-    if let Some(found) = before_use(state, config, &config.models.default, sessions).await {
-        *config = found;
+) -> Result<(), swage_core::ProviderError> {
+    if let Some(found) = before_use(state, config, &config.models.default, sessions).await? {
+        *config = *found;
     }
+    Ok(())
 }
 
 /// What one check found of one model.

@@ -493,3 +493,23 @@ pub(crate) async fn spawn_rejecting_capture_endpoint(
     });
     (format!("http://{addr}/v1"), bodies)
 }
+
+/// The origins of an endpoint and the address it redirects requests to.
+/// Hold the latter port open without listening so it refuses connections.
+pub(crate) async fn spawn_redirect_to_closed_port() -> (String, String) {
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let next = format!("http://{}", refusing.local_addr().unwrap());
+    let location = format!("{next}/private?token=hidden");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .fallback(move || async move { axum::response::Redirect::temporary(&location) });
+    tokio::spawn(async move {
+        let _reserved = refusing;
+        axum::serve(listener, app).await.unwrap();
+    });
+    (origin, next)
+}

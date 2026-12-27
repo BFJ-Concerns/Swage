@@ -3,19 +3,41 @@
   run's page, a reply quoted in a list. Parsed, then sanitised, since the
   text is work product and may quote anything.
 
-  A conversation draws its own replies, with their links and their passages
-  still being written; this is for the places that show such text once.
+  A conversation draws its own replies, with their passages still being
+  written; this is for the places that show such text once. A link the
+  agent wrote to another session opens that session here as it does in a
+  conversation (`session-links.ts`), within the page where `onNavigate` is
+  given.
 -->
-<script lang="ts">
-  import { marked } from "marked";
+<script lang="ts" module>
   import DOMPurify from "dompurify";
 
-  let { text }: { text: string } = $props();
+  import { followPageLinks, sessionLinkPath } from "../session-links";
 
-  const rendered = $derived(DOMPurify.sanitize(marked.parse(text) as string));
+  // A sanitiser of this component's own, so its hook is on no other's.
+  const sanitiser = DOMPurify();
+  sanitiser.addHook("uponSanitizeAttribute", (node, attribute) => {
+    if (node.nodeName !== "A" || attribute.attrName !== "href" ||
+        node.getAttribute("href") !== attribute.attrValue) return;
+    let url: URL;
+    try {
+      url = new URL(attribute.attrValue, window.location.href);
+    } catch {
+      return;
+    }
+    attribute.attrValue = sessionLinkPath(attribute.attrValue, url) ?? attribute.attrValue;
+  });
 </script>
 
-<div class="rendered-markdown prose-tables">
+<script lang="ts">
+  import { marked } from "marked";
+
+  let { text, onNavigate }: { text: string; onNavigate?: (path: string) => void } = $props();
+
+  const rendered = $derived(sanitiser.sanitize(marked.parse(text) as string));
+</script>
+
+<div class="rendered-markdown prose-tables" use:followPageLinks={() => onNavigate}>
   <!-- The rendered text is sanitised above. -->
   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
   {@html rendered}

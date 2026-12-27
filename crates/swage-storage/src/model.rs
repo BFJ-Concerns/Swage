@@ -1695,6 +1695,9 @@ pub struct Turn {
     /// The explanation the person was shown when the turn ended without a
     /// reply; `None` for a turn that never failed with one.
     pub failure_message: Option<String>,
+    /// A provider failure to show alongside its complete diagnostic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_failure: Option<swage_protocol::client::conversation::ProviderFailure>,
     /// How the turn was started and who continues it after a restart.
     pub attribution: TurnAttribution,
     /// A graceful shutdown interrupted this turn while it was delegating.
@@ -2137,6 +2140,10 @@ pub enum TurnEnding {
     Cancelled,
     Interrupted(String),
     ShutDown(String),
+    ProviderFailed {
+        reason: String,
+        failure: swage_protocol::client::conversation::ProviderFailure,
+    },
     Failed(String),
 }
 
@@ -2147,7 +2154,7 @@ impl TurnEnding {
             Self::Completed => TurnState::Completed,
             Self::Cancelled => TurnState::Cancelled,
             Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
-            Self::Failed(_) => TurnState::Failed,
+            Self::Failed(_) | Self::ProviderFailed { .. } => TurnState::Failed,
         }
     }
 
@@ -2155,9 +2162,10 @@ impl TurnEnding {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Completed | Self::Cancelled => None,
-            Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
-                Some(reason)
-            }
+            Self::Interrupted(reason)
+            | Self::ShutDown(reason)
+            | Self::Failed(reason)
+            | Self::ProviderFailed { reason, .. } => Some(reason),
         }
     }
 }
@@ -3448,6 +3456,9 @@ pub struct WorkflowNotice {
     pub thread_id: Uuid,
     pub run_id: Uuid,
     pub state: String,
+    /// The run was interrupted and accounted for as one that cannot resume.
+    /// It has ended, though its stored state still reads `interrupted`.
+    pub not_resumable: bool,
     /// A notice of continuing work belongs to the cancelled turn. A later
     /// ending stands on its own.
     pub stopped_turn: Option<Uuid>,
@@ -4306,6 +4317,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4367,6 +4379,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4402,6 +4415,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4440,6 +4454,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),
@@ -4476,6 +4491,7 @@ mod tests {
             delegated_output_tokens: None,
             execution_isolation: None,
             failure_message: None,
+            provider_failure: None,
             step_failure_notices: Vec::new(),
             branch_source_turn_id: None,
             attribution: TurnAttribution::default(),

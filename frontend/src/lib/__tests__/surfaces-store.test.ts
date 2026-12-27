@@ -493,7 +493,7 @@ describe("surfaces store", () => {
       source: "# Mine",
       expected_revision: 0,
     });
-    expect(refused?.source).toBe("# Someone else's");
+    expect(refused).toEqual({ outcome: "stale", current: newer });
     expect(store.activeSurface?.modules[0].source).toBe(
       "# Someone else's",
       // the refused save still refetches: the surface shows what the saver was refused over
@@ -501,7 +501,8 @@ describe("surfaces store", () => {
 
     const landed = await store.writeModule(SURFACE_ID, MODULE_ID, "# Mine", 1);
     expect(requestBody(fetchMock.mock.calls[5]).expected_revision).toBe(1);
-    expect(landed).toBeNull();
+    // The write's own answer says which revision it made.
+    expect(landed).toMatchObject({ outcome: "written", module: { source: "# Mine", revision: 2 } });
     expect(store.activeSurface?.modules[0].source).toBe("# Mine");
   });
 
@@ -615,7 +616,7 @@ describe("surfaces store", () => {
     await store.loadSurfaces(SESSION_ID);
     rows = { surfaces: [...listBody.surfaces, created] };
     pending.resolve(jsonResponse(created));
-    expect((await adding)?.id).toBe("new");
+    expect((await adding).id).toBe("new");
     expect(store.surfaces.map(row => row.id)).toEqual([SURFACE_ID, "new"]);
     expect(store.activeSurface?.id).toBe(SURFACE_ID);
   });
@@ -653,7 +654,7 @@ describe("surfaces store", () => {
 
     const created = await store.createSurface(SESSION_ID, "Monday standup", ENTRY_ID);
     expect(store.activeSurface).toBeNull();
-    await store.openSurface(created!);
+    await store.openSurface(created);
     const createCall = fetchMock.mock.calls[2];
     expect(createCall[0]).toBe(`/api/sessions/${SESSION_ID}/surfaces`);
     expect(requestBody(createCall)).toEqual({
@@ -696,11 +697,52 @@ describe("surfaces store", () => {
     onTestFinished(() => store.stopListening());
     const created = await store.createSurface(SESSION_ID, "Standup", ENTRY_ID);
 
-    expect(created?.id).toBe(SURFACE_ID);
+    expect(created.id).toBe(SURFACE_ID);
     expect(store.activeSurface).toBeNull();
-    await store.openSurface(created!);
+    await store.openSurface(created);
     expect(store.activeSurface?.id).toBe(SURFACE_ID);
     expect(store.surfaces.map((surface) => surface.id)).toEqual([SURFACE_ID]);
+  });
+
+  it("gives back a surface made for a session whose list was not the one on show, and lists it there", async () => {
+    // The library reached again through the browser's history with no
+    // session open: its address names one session, and the list last read
+    // was another's.
+    const made = { ...surfaceBody("## Yesterday"), id: "made", session_id: OTHER_SESSION_ID, title: "Standup" };
+    const listed = { surfaces: [...otherListBody.surfaces, { id: "made", title: "Standup", updated_at: made.updated_at }] };
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return jsonResponse(made);
+      if (url === `/api/sessions/${OTHER_SESSION_ID}/surfaces`) return jsonResponse(listed);
+      return jsonResponse(listBody);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+
+    const created = await store.createSurface(OTHER_SESSION_ID, "Standup", ENTRY_ID);
+
+    // The page is told what was made: told nothing, it offers the entry
+    // again and the person makes a second copy.
+    expect(created.id).toBe("made");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(store.surfaces.map((row) => row.id)).toEqual(listed.surfaces.map((row) => row.id));
+  });
+
+  it("gives back a surface whose session is no longer the one on show, and keeps it out of the other's list", async () => {
+    const pending = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return pending.promise;
+      if (url === `/api/sessions/${OTHER_SESSION_ID}/surfaces`) return jsonResponse(otherListBody);
+      return jsonResponse(listBody);
+    }));
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID, { titlesOnly: true });
+    const adding = store.createSurface(SESSION_ID, "New");
+    await store.loadSurfaces(OTHER_SESSION_ID, { titlesOnly: true });
+    pending.resolve(jsonResponse({ ...surfaceBody(""), id: "new", title: "New" }));
+
+    expect((await adding).id).toBe("new");
+    expect(store.surfaces.map((row) => row.id)).toEqual(otherListBody.surfaces.map((row) => row.id));
   });
 
   it("keeps a created surface listed when an older read of the list settles after the refresh that failed", async () => {
@@ -828,6 +870,27 @@ describe("surfaces store", () => {
     expect(store.surfaces[0].title).toBe("Planning");
     // The catalogue read before stays on show.
     expect(store.library.map((entry) => entry.name)).toEqual(["Standup"]);
+  });
+
+  it("shows a library entry as it was just changed, and keeps it so when the catalogue cannot be read again", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(libraryBody))
+      .mockImplementation(async () => new Response(
+        JSON.stringify({ code: "validation_error", message: "Refused" }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      ));
+    vi.stubGlobal("fetch", fetchMock);
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.refreshLibrary();
+    expect(store.library.map((entry) => entry.tags)).toEqual([libraryBody.entries[0].tags]);
+
+    const reading = store.refreshLibrary((entries) => entries.map((entry) => ({ ...entry, tags: ["daily"] })));
+    // At once, before the read answers.
+    expect(store.library.map((entry) => entry.tags)).toEqual([["daily"]]);
+    await reading;
+
+    expect(store.libraryRead).toBe("failed");
+    expect(store.library.map((entry) => entry.tags)).toEqual([["daily"]]);
   });
 
   it("says the catalogue could not be read when its first read fails", async () => {

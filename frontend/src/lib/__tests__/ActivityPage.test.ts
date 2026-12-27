@@ -765,7 +765,7 @@ describe("ActivityPage", () => {
     const section = sectionHeaded("Running");
     expect(section.textContent).toContain("Report the disk.");
     expect(section.textContent).not.toContain("Nothing is running.");
-    flushSync(() => buttonNamed("Stop the script", section)!.click());
+    flushSync(() => buttonNamed("Stop script", section)!.click());
     await settleUi();
     expect(operatorApi.stopScheduleScript).toHaveBeenCalledExactlyOnceWith("schedule-1");
   });

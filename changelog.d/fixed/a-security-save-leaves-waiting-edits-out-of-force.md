@@ -1,3 +1,4 @@
-- Saving one setting under **Settings → Security** puts that setting into
-  force and no other. An edit to another security setting that was waiting
-  in `config.toml` for a restart used to come into force with it.
+- **Settings → Security** keeps the choices you save through a restart.
+  Adding or removing a socket, host or approval rule leaves other changes
+  you made in `config.toml` waiting for restart. If someone changed the
+  same approval rule while you edited it, Settings tells you to check it.

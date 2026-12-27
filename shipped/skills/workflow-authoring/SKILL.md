@@ -47,7 +47,7 @@ the script's `decision.needed` events appear inline. Other summaries show
 
 - To read one complete event, pass its integer `seq` as `event_seq`.
   `pending_events` then contains only that event. For the script's latest
-  pending question, `latest_decision_seq` gives you its `seq` even if the
+  unanswered question, `latest_decision_seq` gives you its `seq` even if the
   question is outside this page. A script asking for an event needs the
   kind and payload it specifies (*Events* below).
 - For older summaries, pass the page's `next_before_event_seq` integer as
@@ -63,7 +63,7 @@ journal sequence order, without instructions or output. `worker_count` and
 `active_worker_count` cover the whole run.
 
 - For one worker's full journal entry, pass its `workers[].id` as `worker_id`.
-  To inspect the earliest outstanding worker even outside this page, use
+  To inspect the earliest worker still at work even outside this page, use
   `oldest_active_worker_id` as `worker_id`. In either case, `workers` contains
   only that entry, including the request and any result.
 - For older workers, pass the page's `next_before_worker_seq` integer as

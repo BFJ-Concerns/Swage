@@ -11,11 +11,12 @@
 //! The turn-state writes and the agent-call attempt are constitutive records
 //! (record_durability.rs): each propagates its storage error.
 
-use super::ownership::{DrainPermission, OwnedTurn};
+use super::ownership::{DrainPermission, OwnedTurn, TurnFailure};
 use super::{
     AppState, EarlyTurnEnd, GatewayError, SandboxGuard, ServerEvent, TurnState, Uuid,
     WorkflowAttemptResolution, shutdown_sandbox_guard,
 };
+use swage_protocol::client::conversation::ProviderFailure;
 
 /// Identify a slow step while the session is still held. A delay is
 /// diagnostic only: abandoning a record or letting the next turn overtake
@@ -136,6 +137,18 @@ async fn finish_handoff(
 ) -> Option<DrainPermission> {
     let session_id = owner.session_id();
     let settlement = owner.take_settlement();
+    // Whatever ended while this turn held the conversation was left to it.
+    await_ending(
+        session_id,
+        owner.id(),
+        "delivering what waited for the turn",
+        super::detached_delivery::deliver_as_turn_lets_go(
+            state,
+            session_id,
+            recorded.as_ref().map(|turn| turn.thread_id),
+        ),
+    )
+    .await;
     let final_state = recorded.as_ref().map(|turn| turn.state.clone());
     let ending = match &final_state {
         Some(ending) => ending.clone(),
@@ -238,14 +251,17 @@ async fn release_recorded(
     }
     forget_turn_events(state, turn_id).await;
     if relayed && let Some((code, mut message)) = error {
+        let mut provider_failure = None;
         if recorded == TurnState::Failed
             && let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
             && let Some(reason) = turn.failure_message
         {
             message = reason;
+            provider_failure = turn.provider_failure;
         }
         let event = match recorded {
             TurnState::Failed => Some(ServerEvent::TurnFailed {
+                provider_failure,
                 turn_id,
                 code,
                 message,
@@ -317,10 +333,20 @@ pub(crate) async fn record_failed_state(
     turn_id: Uuid,
     reason: &str,
 ) -> Result<TurnState, GatewayError> {
+    record_failure(state, session_id, turn_id, reason, None).await
+}
+
+async fn record_failure(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+    provider_failure: Option<ProviderFailure>,
+) -> Result<TurnState, GatewayError> {
     let turn_state = state
         .turn_ownership
         .session(session_id)
-        .conclude_failure(turn_id, reason)
+        .conclude_with_cause(turn_id, reason, provider_failure)
         .await;
     crate::heap_future::build(|| {
         write_ending(state, session_id, turn_id, turn_state.clone(), reason)
@@ -388,6 +414,29 @@ async fn write_ending(
                         .await?;
                     tell_messages_vetoed(state, session_id, &vetoed).await;
                     Ok(())
+                }
+                Some(TurnFailure {
+                    reason,
+                    provider_failure: Some(failure),
+                    ..
+                }) => {
+                    let turn = state.storage.get_turn(turn_id).await?.ok_or_else(|| {
+                        swage_core::StorageError::NotFound {
+                            entity: "turn".into(),
+                            id: turn_id.to_string(),
+                        }
+                    })?;
+                    state
+                        .storage
+                        .end_turn(
+                            turn.thread_id,
+                            turn_id,
+                            None,
+                            vec![],
+                            swage_storage::model::TurnEnding::ProviderFailed { reason, failure },
+                        )
+                        .await
+                        .map(|_| ())
                 }
                 failure => {
                     state
@@ -478,18 +527,43 @@ pub(crate) async fn record_terminal_state(
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
 
-/// Settle a reply whose graph dependency failed before the runtime started,
+/// Settle a reply whose preparation failed before the runtime started,
 /// tell its session how it ended, and return the state it settled in: failed,
 /// cancelled where a Stop was acknowledged first, or interrupted where a
 /// shutdown recorded its interruption first.
-pub(super) async fn end_on_required_step(
+pub(super) async fn end_on_preparation_failure(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
-    reason: &str,
+    config: &swage_config::ResolvedConfig,
+    error: &swage_agent::AgentError,
     events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<TurnState, GatewayError> {
-    let settled = record_failed_state(state, session_id, turn_id, reason).await?;
+    let provider_failure = error.key_failure(
+        config.default_model_id(),
+        config
+            .models
+            .default_model()
+            .map(|model| model.provider_id.as_str()),
+    );
+    let (code, message) = match &provider_failure {
+        Some(failure) => {
+            let wording = super::TurnFailureWording::new(
+                config.default_model_id(),
+                crate::startup::selected_provider_route(config).as_deref(),
+            );
+            ("agent_error", wording.error(failure.cause.clone(), true))
+        }
+        None => ("required_step_failed", error.to_string()),
+    };
+    let settled = record_failure(
+        state,
+        session_id,
+        turn_id,
+        &message,
+        provider_failure.clone(),
+    )
+    .await?;
     let event = match settled {
         TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
         TurnState::Interrupted => ServerEvent::Error {
@@ -497,9 +571,10 @@ pub(super) async fn end_on_required_step(
             message: crate::shutdown::TURN_SHUTDOWN_REASON.into(),
         },
         _ => ServerEvent::TurnFailed {
+            provider_failure,
             turn_id,
-            code: "required_step_failed".into(),
-            message: reason.into(),
+            code: code.into(),
+            message,
         },
     };
     let _ = events.send(event);
@@ -771,6 +846,8 @@ async fn announce_ending_rows(
                     message,
                 }
             }
+            // A notice about a workflow run is announced as it is recorded.
+            "user" if message.workflow_run_id.is_some() => continue,
             // A brief no person typed was shown as it was admitted, if it
             // was, and still reads as running where no reply followed it.
             "user"

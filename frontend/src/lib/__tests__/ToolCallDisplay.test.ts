@@ -88,7 +88,7 @@ function openCall(tool = "read_file"): void {
 /** The button that shows or folds a long result, found by what it says. */
 function resultToggle(): HTMLButtonElement | undefined {
   return [...document.querySelectorAll<HTMLButtonElement>("button")].find(
-    (button) => button.textContent?.trim() === "Show full result" || button.textContent?.trim() === "Show less",
+    (button) => ["Show full result", "Show more", "Show less"].includes(button.textContent?.trim() ?? ""),
   );
 }
 
@@ -518,6 +518,24 @@ describe("truncation notice", () => {
 
     const notice = document.querySelector(".truncated-notice");
     expect(notice?.textContent?.replace(/\s+/g, " ").trim()).toBe("Output truncated (4.0 KB total)");
+  });
+
+  it("does not offer the full result of one that was cut short", () => {
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeCompletedCall({ result: "y".repeat(500), truncated: true, total_bytes: 4096 }),
+        isLive: false,
+      },
+    });
+    openCall();
+
+    const toggle = resultToggle()!;
+    expect(toggle.textContent?.trim()).toBe("Show more");
+    flushSync(() => toggle.click());
+    expect(toggle.textContent?.trim()).toBe("Show less");
+    expect(document.querySelector(".truncated-notice")?.textContent).toContain("Output truncated");
+    expect(document.body.textContent).not.toContain("full result");
   });
 
   it("does not show a truncation notice when result was not truncated", () => {

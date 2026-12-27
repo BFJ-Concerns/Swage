@@ -1047,7 +1047,7 @@
         </label>
       {/if}
       <span class="actions">
-        {#if isStreamingHere}
+        {#if isStreamingHere || stream?.savingSend}
           <button type="button" class="btn small danger action stop" onclick={stop} disabled={stopping} title="Stop this turn">
             <Icon name="stop" /><span>{stopping ? "Stopping…" : "Stop"}</span>
           </button>
