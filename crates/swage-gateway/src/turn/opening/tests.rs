@@ -1320,7 +1320,17 @@ async fn a_program_goes_on_through_another_assembly_that_keeps_what_it_was_told_
         assert_eq!(claude.resumed(3).as_deref(), expected, "without {left_out}");
         if goes_on {
             assert!(claude.asked(3).contains("Tuesdays"));
+            continue;
         }
+        // What the assembly leaves out is in nothing the program is sent, and
+        // so there is nothing to take back later.
+        assert!(!claude.handed(3).contains("Tuesdays"));
+        assert!(!claude.asked(3).contains(NOTE));
+        let account = &conversation.accounts().await[2];
+        assert!(account.get("told").is_none(), "{account}");
+        conversation.turn("Fourth").await;
+        assert_eq!(claude.resumed(4).as_deref(), Some("conversation-3"));
+        assert!(!claude.asked(4).contains(NOTE));
     }
 }
 
