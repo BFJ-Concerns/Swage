@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::{Stream, StreamExt, future::BoxFuture};
 use swage_core::{
     CompletionRequest, CompletionResponse, EffortCapability, ProviderError, StreamChunk,
     ToolCompletionRequest, ToolCompletionResponse,
@@ -19,26 +19,30 @@ use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAtt
 
 use crate::attribution::{AttemptId, opening_attempt};
 use crate::provider::{
-    CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
-    spawn_stream_forwarder,
+    CallObservation, CallReport, LlmProvider, contains_user_visible_content,
+    may_forward_before_attempt_commits, spawn_stream_forwarder,
 };
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
+/// Why a refused request is worth sending again, changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Correction {
-    /// The provider stated a restriction the adapter has already learnt.
-    Learned,
-    /// Try an alternative once, keeping the original failure if it fails.
-    Trial,
+    /// The refusal named what to leave out. Whatever the changed request
+    /// fails on is something else, and is what the caller is told.
+    Stated,
+    /// The refusal may have been of how the request was laid out. Where the
+    /// changed request is refused as well, the caller is told of the first.
+    Guessed,
 }
 
 tokio::task_local! {
     static CORRECTED: Arc<OnceLock<Correction>>;
-    // Only the trial attempt and its snapshot use the alternative. Other
-    // calls to the same model continue to use the normal request.
+    // Only the attempts of the call that was refused, and their snapshots,
+    // use the alternative. Other calls to the same model continue to use the
+    // normal request until the alternative has brought an answer.
     static TRYING: bool;
 }
 
@@ -46,27 +50,58 @@ pub(crate) fn trying_correction() -> bool {
     TRYING.try_with(|trying| *trying).unwrap_or(false)
 }
 
-pub(crate) fn trial_request<T>(build: impl FnOnce() -> T) -> T {
-    TRYING.sync_scope(true, build)
+/// Captured before spawning the sender. Where a retry layer listens, an
+/// adapter tells it of the correction and fails with the refusal, and that
+/// layer sends the changed request as an attempt of its own. A bare adapter
+/// makes the corrected request itself.
+pub(crate) fn correction_reporter() -> Option<impl FnOnce(Correction)> {
+    let corrected = CORRECTED.try_with(Arc::clone).ok()?;
+    Some(move |correction| {
+        let _ = corrected.set(correction);
+    })
 }
 
-/// Captured before spawning the sender. A bare adapter makes the
-/// corrected request itself. Whole replies share the flag across retries.
-pub(crate) fn correction_reporter() -> Option<impl FnOnce(Correction) -> bool> {
-    let corrected = CORRECTED.try_with(Arc::clone).ok()?;
-    Some(move |kind| corrected.set(kind).is_ok())
+/// Go on from the `refusal` of a request for a whole reply that a
+/// `correction` may put right. `resend` makes the changed request, which a
+/// bare adapter sends here.
+pub(crate) async fn resend_whole<T>(
+    correction: Correction,
+    refusal: ProviderError,
+    key: Option<&str>,
+    report: &CallReport<'_>,
+    resend: impl Future<Output = Result<T, ProviderError>>,
+) -> Result<T, ProviderError> {
+    if let Some(corrected) = correction_reporter() {
+        corrected(correction);
+        return Err(refusal);
+    }
+    let refused = |error: &ProviderError, resending| {
+        report(CallObservation::Refused {
+            message: crate::provider::without_key(&error.to_string(), key),
+            resending,
+        });
+    };
+    refused(&refusal, true);
+    match TRYING.scope(true, resend).await {
+        Err(error)
+            if correction == Correction::Guessed && crate::http::rejects_the_request(&error) =>
+        {
+            refused(&error, false);
+            Err(refusal)
+        }
+        outcome => outcome,
+    }
 }
 
 /// A bare adapter has no attempt recorder to resend a corrected request.
 /// Tell its reader that the first ended on `refusal`, then the new request,
-/// before forwarding the second stream. A correction that is only a `trial`
-/// ends the stream on the first refusal where it fails as well.
+/// before forwarding the second stream.
 pub(crate) async fn resend_stream(
+    correction: Correction,
     provider: &dyn LlmProvider,
     request: CompletionRequest,
     tx: tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     refusal: StreamChunk,
-    trial: bool,
 ) {
     let refused = |chunk: &StreamChunk, resending| {
         let message = match chunk {
@@ -85,18 +120,16 @@ pub(crate) async fn resend_stream(
         || tx
             .send(StreamChunk::ProviderRequestSent {
                 request: TRYING
-                    .sync_scope(trial, || provider.provider_request_snapshot(&request, true)),
+                    .sync_scope(true, || provider.provider_request_snapshot(&request, true)),
                 destination: provider.provider_request_destination(&request, true),
             })
             .is_err()
     {
         return;
     }
-    let mut stream = TRYING.sync_scope(trial, || provider.stream(request));
-    let mut output_started = false;
+    let mut stream = TRYING.sync_scope(true, || provider.stream(request));
     while let Some(chunk) = stream.next().await {
-        output_started |= contains_user_visible_content(&chunk);
-        if !output_started && trial && can_replace_refusal(&chunk) {
+        if correction == Correction::Guessed && ends_on_a_rejection(&chunk) {
             if refused(&chunk, false) {
                 let _ = tx.send(refusal);
             }
@@ -222,8 +255,7 @@ impl RetryProvider {
 /// request after which this has changed taught the provider the model's
 /// limit — an undocumented model's refusal states it — so the request it
 /// would send now differs from the refused one, and is sent at once as a new
-/// attempt, outside the transient-retry budget and without backoff. That
-/// happens once per call: a second change is treated as an ordinary failure.
+/// attempt, outside the transient-retry budget and without backoff.
 fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option<u32> {
     inner.output_limit(model.unwrap_or_else(|| inner.model_id()))
 }
@@ -241,13 +273,108 @@ fn can_correct(error: &ProviderError) -> bool {
     )
 }
 
-fn can_replace_refusal(chunk: &StreamChunk) -> bool {
-    matches!(
-        chunk,
-        StreamChunk::Error { .. }
-            | StreamChunk::ProviderAnomaly { .. }
-            | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
-    )
+fn ends_on_a_rejection(chunk: &StreamChunk) -> bool {
+    matches!(chunk, StreamChunk::ProviderFailure(error) if crate::http::rejects_the_request(error))
+}
+
+/// How one call's request has been changed by the refusals it met. Each kind
+/// of change is made once per call: a second is an ordinary failure.
+struct Changes<E> {
+    learned_limit: bool,
+    corrected: bool,
+    /// The next attempt is made as the correction has it. It stays so after
+    /// a failure that says nothing of the correction, such as a busy server.
+    trying: bool,
+    /// The refusal the caller is told of should a guess be refused as well.
+    first_refusal: Option<E>,
+}
+
+impl<E> Changes<E> {
+    fn none() -> Self {
+        Self {
+            learned_limit: false,
+            corrected: false,
+            trying: false,
+            first_refusal: None,
+        }
+    }
+
+    /// `None` where the request is to be sent again at once, changed after
+    /// `refusal`, which is otherwise handed back as an ordinary failure.
+    fn resend(&mut self, refusal: E, limit_changed: bool, found: Option<Correction>) -> Option<E> {
+        // A stated limit is what was wrong. The same request at that limit
+        // comes before a guess at its layout.
+        if limit_changed && !self.learned_limit {
+            self.learned_limit = true;
+            return None;
+        }
+        match found {
+            Some(correction) if !self.corrected => {
+                self.corrected = true;
+                self.trying = true;
+                if correction == Correction::Guessed {
+                    self.first_refusal = Some(refusal);
+                }
+                None
+            }
+            _ => Some(refusal),
+        }
+    }
+
+    /// The failure that decides whether to retry, and that the caller is
+    /// told of. A guess the endpoint `rejected` too is given up.
+    fn settle(&mut self, failure: E, rejected: bool) -> E {
+        if rejected && let Some(first) = self.first_refusal.take() {
+            self.trying = false;
+            first
+        } else {
+            failure
+        }
+    }
+
+    fn count(&self) -> u32 {
+        u32::from(self.learned_limit) + u32::from(self.corrected)
+    }
+}
+
+impl RetryProvider {
+    /// Send a request for a whole reply, retrying on transient failures and
+    /// sending it again at once where a refusal has changed it.
+    async fn whole<'a, T>(
+        &self,
+        model: Option<&str>,
+        max_tokens: Option<u32>,
+        send: impl Fn() -> BoxFuture<'a, Result<T, ProviderError>>,
+    ) -> Result<T, ProviderError> {
+        let mut attempt = 0u32;
+        let mut changes = Changes::none();
+        loop {
+            let limit_before = provider_output_limit(self.inner.as_ref(), model);
+            let corrected = Arc::new(OnceLock::new());
+            let mut failure = match CORRECTED
+                .scope(corrected.clone(), TRYING.scope(changes.trying, send()))
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if can_correct(&failure) {
+                let limit_changed = max_tokens.is_none()
+                    && provider_output_limit(self.inner.as_ref(), model) != limit_before;
+                match changes.resend(failure, limit_changed, corrected.get().copied()) {
+                    None => continue,
+                    Some(ordinary) => failure = ordinary,
+                }
+            }
+            let rejected = crate::http::rejects_the_request(&failure);
+            let failure = changes.settle(failure, rejected);
+            if !failure.is_retriable() || attempt >= self.config.max_retries {
+                return Err(failure);
+            }
+            tokio::time::sleep(self.compute_backoff(attempt, &failure)).await;
+            attempt += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,37 +444,11 @@ impl LlmProvider for RetryProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let mut attempt = 0u32;
-        let mut resent_at_learned_limit = false;
-        let corrected = Arc::new(OnceLock::new());
-        loop {
-            let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match CORRECTED
-                .scope(
-                    corrected.clone(),
-                    self.inner.complete_reporting(request.clone(), report),
-                )
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error)
-                    if can_correct(&error)
-                        && !resent_at_learned_limit
-                        && request.max_tokens.is_none()
-                        && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
-                            != limit_before =>
-                {
-                    resent_at_learned_limit = true;
-                }
-                Err(err) if err.is_retriable() && attempt < self.config.max_retries => {
-                    let delay = self.compute_backoff(attempt, &err);
-                    tokio::time::sleep(delay).await;
-                    attempt += 1;
-                }
-                // Non-retriable error or retries exhausted — pass through.
-                Err(err) => return Err(err),
-            }
-        }
+        let (model, max_tokens) = (request.model.clone(), request.max_tokens);
+        self.whole(model.as_deref(), max_tokens, || {
+            self.inner.complete_reporting(request.clone(), report)
+        })
+        .await
     }
 
     /// Send a tool-completion request, retrying on transient failures.
@@ -363,37 +464,12 @@ impl LlmProvider for RetryProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        let mut attempt = 0u32;
-        let mut resent_at_learned_limit = false;
-        let corrected = Arc::new(OnceLock::new());
-        loop {
-            let limit_before = provider_output_limit(self.inner.as_ref(), request.model.as_deref());
-            match CORRECTED
-                .scope(
-                    corrected.clone(),
-                    self.inner
-                        .complete_with_tools_reporting(request.clone(), report),
-                )
-                .await
-            {
-                Ok(response) => return Ok(response),
-                Err(error)
-                    if can_correct(&error)
-                        && !resent_at_learned_limit
-                        && request.max_tokens.is_none()
-                        && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
-                            != limit_before =>
-                {
-                    resent_at_learned_limit = true;
-                }
-                Err(err) if err.is_retriable() && attempt < self.config.max_retries => {
-                    let delay = self.compute_backoff(attempt, &err);
-                    tokio::time::sleep(delay).await;
-                    attempt += 1;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let (model, max_tokens) = (request.model.clone(), request.max_tokens);
+        self.whole(model.as_deref(), max_tokens, || {
+            self.inner
+                .complete_with_tools_reporting(request.clone(), report)
+        })
+        .await
     }
 
     /// Start a streaming completion, retrying errors that precede all output.
@@ -416,15 +492,14 @@ impl LlmProvider for RetryProvider {
             let sends = inner.sends_requests(&request);
             let mut attempt = 0u32;
             let mut active_retry: Option<u32> = None;
-            let mut resent_after_refusal = false;
-            let mut first_refusal = None;
+            let mut changes = Changes::none();
 
             loop {
                 if tx.is_closed() {
                     return;
                 }
                 let limit_before = provider_output_limit(inner.as_ref(), request.model.as_deref());
-                let trying = first_refusal.is_some();
+                let trying = changes.trying;
                 let snapshot =
                     TRYING.sync_scope(trying, || inner.provider_request_snapshot(&request, true));
                 let mut attempt_record = ProviderAttemptRecord {
@@ -444,7 +519,7 @@ impl LlmProvider for RetryProvider {
                     request: Some(snapshot),
                     id: format!("{:032x}", rand::random::<u128>()),
                     round: 0,
-                    attempt: attempt + u32::from(resent_after_refusal) + 1,
+                    attempt: attempt + changes.count() + 1,
                     started_at_ms: now_ms(),
                     ended_at_ms: None,
                     outcome: ProviderAttemptOutcome::Outstanding,
@@ -677,30 +752,26 @@ impl LlmProvider for RetryProvider {
                     return;
                 }
 
-                if matches!(
+                let terminal = if matches!(
                     terminal,
                     StreamChunk::Error { .. }
                         | StreamChunk::ProviderFailure(ProviderError::HttpError { .. })
-                ) && !resent_after_refusal
-                    && (corrected.get().is_some()
-                        || (request.max_tokens.is_none()
-                            && provider_output_limit(inner.as_ref(), request.model.as_deref())
-                                != limit_before))
-                {
-                    resent_after_refusal = true;
-                    if corrected.get() == Some(&Correction::Trial) {
-                        first_refusal = Some(terminal);
+                ) {
+                    let limit_changed = request.max_tokens.is_none()
+                        && provider_output_limit(inner.as_ref(), request.model.as_deref())
+                            != limit_before;
+                    match changes.resend(terminal, limit_changed, corrected.get().copied()) {
+                        None => continue,
+                        Some(ordinary) => ordinary,
                     }
-                    continue;
-                }
-
-                // Both attempts keep their actual errors in the record.
-                // Only the first decides normal retries and what is shown.
-                let terminal = if can_replace_refusal(&terminal) {
-                    first_refusal.take().unwrap_or(terminal)
                 } else {
                     terminal
                 };
+
+                // Every attempt keeps its actual error in the record. Only
+                // this one decides normal retries and what is shown.
+                let rejected = ends_on_a_rejection(&terminal);
+                let terminal = changes.settle(terminal, rejected);
                 let permanent = match &terminal {
                     StreamChunk::ProviderFailure(error) => !error.is_retriable(),
                     StreamChunk::ProviderClientUnavailable { .. }

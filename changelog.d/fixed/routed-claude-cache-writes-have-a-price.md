@@ -1,3 +1,3 @@
-- A reply from a routed model is charged the same for its prompt cache
-  whether or not it is streamed. A Claude model reached through OpenRouter
-  now has a known cost for what it writes to the cache.
+- What a Claude model reached through OpenRouter writes to Anthropic's
+  one-hour cache is priced at the model's longer cache write price where you
+  have set one. It used to be priced as any other write to the cache.

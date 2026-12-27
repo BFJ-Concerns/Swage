@@ -518,6 +518,7 @@ fn held_worker_route_config(threshold_ms: Option<u64>) -> swage_config::Resolved
             generation_preset: None,
             default_effort: Some(swage_protocol::client::settings::Effort::Low),
             capabilities: swage_config::ModelCapabilitiesConfig {
+                instruction_layout: Default::default(),
                 reasoning_replay: None,
                 effort: Some(swage_core::EffortCapability::Levels {
                     levels: vec![swage_core::Effort::Low, swage_core::Effort::High],

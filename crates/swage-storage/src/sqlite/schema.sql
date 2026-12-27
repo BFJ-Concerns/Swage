@@ -385,6 +385,10 @@ CREATE INDEX idx_audit_events_agent_session
 CREATE INDEX idx_audit_events_acted_on_session
         ON audit_events(json_extract(metadata_json, '$.acted_on_session_id'));
 
+-- What was recorded of one turn, found from the turn.
+CREATE INDEX idx_audit_events_turn
+        ON audit_events(json_extract(metadata_json, '$.turn_id'), event_kind);
+
 -- Each provider call's use of its prompt cache: how much of its input the
 -- cache served and wrote, and how it fared with the cache it could expect
 -- from the earlier requests of its conversation on the same provider and

@@ -175,6 +175,10 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("models.*.aliases", "Name"),
     ("models.*.default_effort", "Default effort"),
     (
+        "models.*.capabilities.instruction_layout",
+        "Instruction layout",
+    ),
+    (
         "models.*.capabilities.reasoning_replay",
         "Earlier reasoning",
     ),

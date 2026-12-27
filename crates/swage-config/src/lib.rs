@@ -10,6 +10,7 @@ pub mod instructions;
 mod masked_string;
 pub mod merge;
 pub mod model;
+pub mod model_connection;
 pub mod model_listing;
 mod preset_file;
 pub mod prompt_rule;
@@ -34,22 +35,23 @@ pub use model::{
     CapabilitySource, ChannelsConfig, Checked, CheckedCapabilities, CommunicationConfig,
     ContextConfig, ContextTransferConfig, ContextTransferField, ContextTransferMode,
     ContextTransferTargetConfig, EffortParameters, GenerationConfig, GenerationPresetConfig,
-    HierarchyLevel, HitlConfig, JudgeConfig, ListedCapabilities, LogLevel, LoggingConfig,
-    MemoryConfig, ModelAnswers, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig,
-    ModelPricing, ObservabilityConfig, OpenAiApi, OutputConfig, PlaintextCredentialPolicy,
-    PricingConfig, Protocol, ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute,
-    PythonExecuteToolConfig, PythonRuntimePolicy, QuestionTimers, ReasoningReplay,
-    RequireApprovalEntry, ResolvedConfig, SandboxConfig, SandboxNetwork, ScopedToolLists,
-    SearchProviderConfig, ServerConfig, SessionsConfig, SettledAnswer, Sourced,
-    TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, is_openais_own,
-    resolve_provider_route,
+    HierarchyLevel, HitlConfig, InstructionLayout, JudgeConfig, ListedCapabilities, LogLevel,
+    LoggingConfig, MemoryConfig, ModelAnswers, ModelCapabilitiesConfig, ModelCatalogConfig,
+    ModelEndpointConfig, ModelPricing, ObservabilityConfig, OpenAiApi, OutputConfig,
+    PlaintextCredentialPolicy, PricingConfig, Protocol, ProviderCatalogConfig,
+    ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig, PythonRuntimePolicy,
+    QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig, SandboxConfig,
+    SandboxNetwork, ScopedToolLists, SearchProviderConfig, ServerConfig, SessionsConfig,
+    SettledAnswer, Sourced, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
+    is_openais_own, resolve_provider_route,
 };
 
 pub use agent_set_endpoints::{
     AGENT_SET_ENDPOINTS_FILE, AgentSetEndpoints, EndpointChosenBy, SEARCH_ADDRESS_SETTING,
     provider_address_setting,
 };
-pub use model_listing::{ListingEndpoint, ModelListings, listing_key};
+pub use model_connection::{KeyMark, ModelConnection, ModelServer, ProviderAccount};
+pub use model_listing::{CheckApi, ListingEndpoint, ModelListings, listing_key};
 pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlacement};
 
 // Error types
