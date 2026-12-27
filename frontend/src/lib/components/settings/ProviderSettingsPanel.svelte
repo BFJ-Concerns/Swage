@@ -10,7 +10,7 @@
   import { nameRefusal, refusedNames } from "../../model-names";
   import { offeredModelKeys } from "./offered-models";
   import { providerAddresses } from "../../protocol/provider-addresses";
-  import { providerBaseUrlError } from "./provider-endpoint";
+  import { providerBaseUrlError, type KeyReviewReason } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
@@ -27,7 +27,9 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
-    keysAwaitingReview: Record<string, "address" | "key">;
+    heldProviders: ReadonlySet<string>;
+    discardHeld: (group: "providers" | "models", id: string) => boolean;
+    keysAwaitingReview: Record<string, KeyReviewReason>;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
     baseUrlDrafts?: Record<string, string>;
@@ -49,7 +51,7 @@
     focusProvider = null,
     isPersisting,
     error = $bindable(),
-    keysAwaitingReview, onreviewkey,
+    heldProviders, discardHeld, keysAwaitingReview, onreviewkey,
     baseUrlDrafts = $bindable({}),
     gatewayRun,
     readings = 0,
@@ -245,7 +247,7 @@
     const provider = settings.providers[id];
     const saved = savedProviders[id];
     if (!provider) return false;
-    if (provider.api_key?.trim()) return true;
+    if (heldProviders.has(id) || keysAwaitingReview[id] || provider.api_key?.trim()) return true;
     if (saved) return discoveryFields(provider) !== discoveryFields(saved);
     return Boolean(provider.api_key_secret_ref || provider.api_key_env || endpointHasCredentials(provider.base_url));
   }
@@ -525,6 +527,7 @@
   }
 
   function removeProvider(id: string): void {
+    if (discardHeld("providers", id)) return;
     const { [id]: _dropped, ...drafts } = baseUrlDrafts;
     baseUrlDrafts = drafts;
     for (const modelId of Object.keys(settings.models).sort()) {
@@ -586,7 +589,7 @@
   }
 
   function removeModel(id: string): void {
-
+    if (discardHeld("models", id)) return;
     delete settings.models[id];
     // Removing the default leaves the choice to Swage, which settles it
     // from what is still offered.
@@ -616,7 +619,7 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedProvider={savedProviders[id]} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        savedProvider={savedProviders[id]} draftHeld={heldProviders.has(id)} reviewReason={keysAwaitingReview[id]} reviewKey={!heldProviders.has(id) && keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
         {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id, settings.providers)} savedKeySharedWith={keySharedWith(id, savedProviders)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         keyUnavailable={currentListing(id)?.keyUnavailable}
         listingError={currentListing(id)?.error}

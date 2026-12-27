@@ -90,7 +90,7 @@ const behindPending = new WeakMap<Window, Pick<SettingsResponse, "display" | "re
  * they were taken since, either may be the later: nothing is drawn, and the
  * answer is false.
  */
-function takeAnswer(answer: SettingsResponse, asked: SettingsRevision | null, page: Window): boolean {
+function takeAnswer(answer: Pick<SettingsResponse, "display" | "revision">, asked: SettingsRevision | null, page: Window): boolean {
   const held = settleHeld(page);
   const apart = revisionsApart(answer.revision, held.revision);
   if (apart === null && revisionsApart(held.revision, asked) !== 0) return false;
@@ -179,12 +179,16 @@ async function sendChoice(choice: Partial<DisplayPreferences>, page: Window): Pr
     answer = await changeSettings({ change: { display: { ...choice } } });
   } catch (error) {
     // A save can fail after the gateway took the change, or lose its answer.
-    // Settings the gateway has not changed since leave the choice drawn here.
-    void readGatewayChoices(page, (read) => revisionsApart(read.revision, settleHeld(page).revision) !== 0);
-    throw error;
-  } finally {
+    // Reveal a newer answer hidden by this choice, even if the recovery
+    // read also fails. With no change since sending, keep the local choice.
     unansweredByPage.get(page)?.delete(choice);
+    const pending = behindPending.get(page);
+    if (pending && revisionsApart(pending.revision, asked) !== 0) takeAnswer(pending, asked, page);
+    else if (!unansweredByPage.get(page)?.size) behindPending.delete(page);
+    void readGatewayChoices(page, (read) => revisionsApart(read.revision, asked) !== 0);
+    throw error;
   }
+  unansweredByPage.get(page)?.delete(choice);
   // Taking the answer keeps a read sent before the change from undoing it.
   if (!takeAnswer(answer, asked, page)) await readGatewayChoices(page, () => true);
 }
