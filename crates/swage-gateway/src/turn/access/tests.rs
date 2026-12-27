@@ -1304,8 +1304,10 @@ async fn a_command_leaves_the_sandbox_only_on_a_yes_and_only_for_itself() {
     assert!(allowed.notes.join("a").exists());
     let result = allowed.call("shell", write("b", json!([])));
     assert_eq!(result.await.unwrap()["success"], false);
-    // A second command that names it is a second question.
-    let result = allowed.call("shell", write("c", json!(["unconfined"])));
+    // A second command that names it is a second question, and one that names
+    // it twice is no more than that.
+    let twice = json!(["unconfined", "unconfined"]);
+    let result = allowed.call("shell", write("c", twice));
     assert_eq!(result.await.unwrap()["success"], true);
     let person = allowed.ctx.person.as_ref().unwrap();
     assert_eq!(person.asked.lock().unwrap().len(), 2);

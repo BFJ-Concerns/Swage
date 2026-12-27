@@ -517,7 +517,12 @@ impl TurnAccess {
                 Standing::Has => {
                     self.note_had(&access, &resource, &call.recorded()).await?;
                 }
-                Standing::CanTake | Standing::MustAsk => wanted.push((resource, standing)),
+                Standing::CanTake | Standing::MustAsk => {
+                    let once = (resource, standing);
+                    if !wanted.contains(&once) {
+                        wanted.push(once);
+                    }
+                }
                 Standing::CannotHave => {
                     self.record(
                         &resource,
