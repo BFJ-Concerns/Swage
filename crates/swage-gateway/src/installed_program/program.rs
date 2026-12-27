@@ -148,11 +148,9 @@ pub(super) trait Worker: Send + Sync {
     }
 
     /// Stop whatever of the turn's work still goes on, now that the turn has
-    /// ended and its ending is on the record. Gives what the program did
-    /// since [`Self::rest`] was asked.
-    async fn leave(&self) -> Vec<Heard> {
-        Vec::new()
-    }
+    /// ended and its ending is on the record. Says what the program did since
+    /// [`Self::rest`] was asked, as soon as it is known.
+    async fn leave(&self, _told: mpsc::UnboundedSender<Heard>) {}
 }
 
 /// One prompt for a program to work on.

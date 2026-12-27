@@ -195,11 +195,18 @@ impl ProgramTurn {
     /// Have the program stop what of the turn still goes on. The turn has
     /// ended, so what was done meanwhile is in its record alone.
     async fn leave(&self, state: &AppState, worker: &dyn Worker) {
-        for (kind, item) in worker.leave().await.into_iter().filter_map(kept_as) {
-            if let Err(error) = note(state, self, &kind, item).await {
-                tracing::warn!(%error, "failed to record what a program did as its turn ended");
+        let (told, mut late) = mpsc::unbounded_channel();
+        let recording = async {
+            while let Some(heard) = late.recv().await {
+                let Some((kind, item)) = kept_as(heard) else {
+                    continue;
+                };
+                if let Err(error) = note(state, self, &kind, item).await {
+                    tracing::warn!(%error, "failed to record what a program did as its turn ended");
+                }
             }
-        }
+        };
+        tokio::join!(worker.leave(told), recording);
     }
 
     /// The program's own conversation that holds this thread as it stands:

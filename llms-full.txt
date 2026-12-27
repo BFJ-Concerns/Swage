@@ -3720,8 +3720,10 @@ with, or null: Codex keeps the last effort it was given, and answers
   read; before, the interrupt is sent again until Codex takes it, for as long as
   one request may take.
 - What Codex still did not stop is recorded as `installed_program_not_stopped`,
-  with its `turns`, `commands_on_threads` and
-  `may_have_started_a_turn`. A command cut off is recorded as cancelled only
+  with its `turns`, `commands_on_threads` and `may_have_started_a_turn`; where
+  it is all stopped after that, `installed_program_stopped` says so. Codex tells
+  of a command it ended in the words of one that failed, so what failed from the
+  moment Codex was asked to stop, as what was cut off, is recorded as cancelled
   where Codex has said that nothing of its thread goes on. Otherwise, a gateway
   that is shutting down included, it is recorded as Codex told its end, or with
   `completion` `unknown` and a `note` that it may still be running.
@@ -3737,9 +3739,10 @@ with, or null: Codex keeps the last effort it was given, and answers
 - The ending of a turn cut short waits up to two seconds for Codex to stop.
   What Codex says meanwhile joins the turn: the last of its reply, its usage,
   and items first heard of then. A gateway that is shutting down does not
-  wait. Where Codex has yet to answer `turn/start` then, what it has told of a
-  turn on the thread is taken for that turn's, and
-  `may_have_started_a_turn` is recorded at once.
+  wait: where Codex has not stopped within a moment of the shutdown, what it
+  has told by then and `installed_program_not_stopped` are recorded before the
+  gateway is gone. Where it has yet to answer `turn/start`, what it has told of
+  a turn on the thread is taken for that turn's.
 - Codex's error output goes to the gateway's debug log with stored secrets
   masked. Of a line on its output that is no JSON, only the length is logged.
 

@@ -11,6 +11,7 @@ async fn next_method(events: &mut ThreadEvents) -> Option<String> {
     Some(match events.recv().await? {
         ThreadEvent::Notification(notification) => notification.method,
         ThreadEvent::Request(request) => format!("request:{}", request.method),
+        ThreadEvent::StopAsked => "stop asked".to_owned(),
     })
 }
 

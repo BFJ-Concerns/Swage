@@ -4173,6 +4173,8 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         held: Vec::new(),
         said: None,
         total: None,
+        stop_asked: false,
+        ended_since: Vec::new(),
     };
     drop(turns.start(&client, "fake-thread", json!({})));
     let goes_on = stop_all(&turns, Some(&mut thread), &mut Vec::new()).await;
@@ -4184,7 +4186,7 @@ async fn what_a_turn_codex_began_late_started_is_stopped_and_recorded() {
         turn_id: Uuid::new_v4(),
         topic_id: None,
     };
-    let followed = follow_late_start(state, execution, turns.clone(), Some(thread));
+    let followed = follow_late_start(state, execution, turns.clone(), Some(thread), goes_on);
     tokio::time::timeout(std::time::Duration::from_secs(5), followed)
         .await
         .expect("the late turn is seen to");
@@ -4281,6 +4283,257 @@ async fn a_stop_that_reaches_codex_before_its_turn_has_begun_is_asked_again() {
     assert_eq!(ran.turn().await.state, TurnState::Cancelled);
     let not_stopped = ran.recorded("installed_program_not_stopped").await;
     assert!(not_stopped.is_empty(), "{not_stopped:?}");
+}
+
+fn failed_command(id: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"item/completed","params":{"item":{
+        "id":id,"type":"commandExecution","command":id,"status":"failed","exitCode":137
+    }}})
+}
+
+fn turn_interrupted() -> Value {
+    json!({"jsonrpc":"2.0","method":"turn/completed","params":{
+        "turn":{"id":"fake-turn","status":"interrupted","error":null}
+    }})
+}
+
+/// The requests to stop the turn and its commands, answered in whichever
+/// order they come. Codex says `first` as it stops the turn.
+fn stops_saying(first: impl IntoIterator<Item = Value>) -> Value {
+    json!({"anyOrder":[
+        saying_first(first, interrupted()),
+        commands_stopped("fake-thread"),
+        commands_stopped("fake-thread"),
+    ]})
+}
+
+/// Codex tells of a command it ended for Swage as of one that failed. Where
+/// access was taken away it is ended before the turn is, and is shown as
+/// stopped all the same.
+#[tokio::test]
+async fn a_command_stopped_as_access_is_withdrawn_is_shown_as_cancelled() {
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        grants_change_at_a_question: true,
+        reach_once_asked: Some(swage_sandbox::SandboxConfig {
+            read_only_paths: vec!["/work/kept".into()],
+            ..workspace_reach()
+        }),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([started_command("make"), command_request("command", "ls")]),
+            stops_saying([failed_command("make"), turn_interrupted()]),
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::AccessWithdrawn)));
+    let (call, item) = one_command(&ran).await;
+    assert_eq!(item["exitCode"], 137);
+    assert_eq!(
+        call.status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+}
+
+/// One that failed by itself before anybody stopped anything is still shown
+/// as failed.
+#[tokio::test]
+async fn a_command_that_failed_before_the_stop_is_shown_as_failed() {
+    let ran = Scripted {
+        dispatcher: attended_workspace(asked_about()),
+        stops_at_an_open_question: true,
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([
+                started_command("make"),
+                failed_command("make"),
+                command_request("command", "ls"),
+            ]),
+            stops_saying([turn_interrupted()]),
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    let (call, _) = one_command(&ran).await;
+    assert_eq!(call.execution.unwrap().outcome, ToolOutcome::Failed);
+}
+
+/// The turn may still be waiting for a call of its own to say how it stopped
+/// when Codex says how its command ended.
+#[tokio::test]
+async fn a_command_stopped_while_the_turn_sees_a_call_out_is_shown_as_cancelled() {
+    /// Has the turn stopped while it runs, and takes a while to say so.
+    struct SlowToStop(CancellationToken);
+    #[async_trait::async_trait]
+    impl Tool for SlowToStop {
+        fn name(&self) -> &str {
+            "file_read"
+        }
+
+        fn description(&self) -> &str {
+            "Test tool"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(
+            &self,
+            _: Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            let mut stop = ctx.call_stop().expect("the turn can stop it").attend();
+            self.0.cancel();
+            stop.raised().await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            stop.answered();
+            Ok(json!("read"))
+        }
+    }
+    let cancellation = CancellationToken::new();
+    let ran = Scripted {
+        dispatcher: ToolDispatcher::allow_all([
+            Arc::new(SlowToStop(cancellation.clone())) as Arc<dyn Tool>
+        ]),
+        cancellation,
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([
+                started_command("make"),
+                json!({"jsonrpc":"2.0","id":"read","method":"item/tool/call","params":{
+                    "tool":"file_read","callId":"read","arguments":{}
+                }}),
+            ]),
+            stops_saying([failed_command("make"), turn_interrupted()]),
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    let command = calls.iter().find(|call| call.tool == "shell").unwrap();
+    assert_eq!(
+        command.status.as_deref(),
+        Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+    );
+}
+
+/// A command Codex shows no item for is known by the call its model made. The
+/// answer to it, given while the turn is being stopped, is how it ended.
+#[tokio::test]
+async fn a_call_answered_as_the_turn_is_stopped_is_recorded_with_its_answer() {
+    let call = json!({"type":"function_call","name":"exec_command","call_id":"c",
+        "arguments":"{\"cmd\":\"touch /etc/x\"}"});
+    let answer = json!({"type":"function_call_output","call_id":"c","output":"sandbox: denied"});
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(300)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([raw(call)]),
+            stops_saying([raw(answer), turn_interrupted()]),
+        ]}))
+    }
+    .run()
+    .await;
+    assert!(matches!(ran.result, Err(AgentError::Cancelled)));
+    let items = ran.recorded("installed_program_item").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["item"]["item"]["output"], "sandbox: denied");
+    let calls = ran
+        .storage
+        .list_tool_calls_by_turn(ran.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1, "it was made, so it is a call of the turn");
+    assert!(
+        calls[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .contains("sandbox: denied")
+    );
+}
+
+/// Codex can count a call of the model before it has answered that the turn
+/// began, and the count is that turn's.
+#[tokio::test]
+async fn tokens_counted_before_codex_says_it_began_the_turn_are_kept() {
+    let on = |method: &str, mut params: Value| {
+        params["threadId"] = "fake-thread".into();
+        params["turnId"] = "fake-turn".into();
+        json!({"jsonrpc":"2.0","method":method,"params":params})
+    };
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(200)),
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            {"receive":{"method":"turn/start"},"send":[
+                {"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"fake-turn"}}},
+                on("thread/tokenUsage/updated", json!({"tokenUsage":{
+                    "total":{"totalTokens":78},"last":{"inputTokens":70,"outputTokens":8}
+                }})),
+                {"wait_ms":600},
+                {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+            ]},
+            stops_saying([turn_interrupted()]),
+        ]}))
+    }
+    .run()
+    .await;
+    let turn = ran.turn().await;
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!((turn.input_tokens, turn.output_tokens), (Some(70), Some(8)));
+}
+
+/// A gateway that shuts down may be gone before Codex answers that it stopped
+/// the turn it was at work on. The record says by then that it may go on, and
+/// has what Codex told meanwhile.
+#[tokio::test]
+async fn a_turn_codex_has_yet_to_stop_is_on_the_record_of_a_shutdown() {
+    let began = chrono::Utc::now();
+    let ran = Scripted {
+        stops_after: Some(std::time::Duration::from_millis(200)),
+        shuts_down: true,
+        // It never answers for the turn, which is given up after two seconds.
+        ..Scripted::new(json!({"steps":[
+            opening(),
+            turn_sending([]),
+            {"anyOrder":[
+                {"receive":{"method":"turn/interrupt"},"send":[{"wait_ms":50}, failed_command("make")]},
+                {"receive":{"method":"thread/backgroundTerminals/clean"}},
+            ]},
+            {"receive":{"method":"thread/backgroundTerminals/clean"}},
+        ]}))
+    }
+    .run()
+    .await;
+    assert_eq!(ran.turn().await.state, TurnState::Interrupted);
+    let in_time: Vec<_> = ran
+        .storage
+        .list_audit_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.created_at - began < chrono::Duration::milliseconds(1500))
+        .collect();
+    let of = |kind: &str| {
+        let event = in_time.iter().find(|event| event.event_kind == kind);
+        &event
+            .unwrap_or_else(|| panic!("no {kind} in {in_time:?}"))
+            .metadata
+    };
+    assert_eq!(
+        of("installed_program_not_stopped")["turns"],
+        json!(["fake-turn"])
+    );
+    assert_eq!(of("installed_program_item")["item"]["item"]["id"], "make");
 }
 
 /// Work cut off with its turn was not done, whatever kind it is: Codex gives

@@ -48,6 +48,10 @@ pub struct ServerRequest {
 pub enum ThreadEvent {
     Notification(ServerEvent),
     Request(ServerRequest),
+    /// The server is being asked to stop what goes on on the thread
+    /// ([`AppServerClient::mark_stop`]): it sent what comes before this
+    /// without knowing of that.
+    StopAsked,
 }
 
 /// Who is listening to which thread. One app server carries every session's
@@ -144,6 +148,7 @@ impl Routes {
         let params = match &event {
             ThreadEvent::Notification(notification) => &notification.params,
             ThreadEvent::Request(request) => &request.params,
+            ThreadEvent::StopAsked => return Err(event),
         };
         let listener = params
             .get("threadId")
@@ -326,6 +331,15 @@ impl AppServerClient {
     /// a request for one before it has, and cannot stop it until then.
     pub fn has_announced(&self, turn_id: &str) -> bool {
         lock(&self.routes).announced.contains(turn_id)
+    }
+
+    /// Tell whoever listens to `thread_id`, among what the server sends, that
+    /// it is now being asked to stop what goes on there.
+    pub fn mark_stop(&self, thread_id: &str) {
+        if let Some(listener) = lock(&self.routes).listener(thread_id) {
+            // One that has gone wants to know nothing more.
+            let _ = listener.events.send(ThreadEvent::StopAsked);
+        }
     }
 
     pub async fn closed(&self) {

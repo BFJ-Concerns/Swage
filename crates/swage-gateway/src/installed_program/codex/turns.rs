@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use swage_codex::{AppServerClient, ClientError, ServerEvent};
 use swage_core::secret_masking::RegisteredSecretValues;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// The request that ends every command left running on a thread.
@@ -53,6 +54,9 @@ struct Account {
     /// By their id.
     turns: HashMap<String, CodexTurn>,
     client: Option<AppServerClient>,
+    /// The thread the turn itself works on, where its agents' are told of
+    /// too.
+    thread_id: Option<String>,
     /// The turn Codex has been asked to start and has not answered for.
     starting: Option<Starting>,
     /// The turn last asked for, once Codex has named it. The rest work for
@@ -110,7 +114,8 @@ pub(super) enum NotStarted {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct GoesOn {
     pub(super) turns: Vec<String>,
-    /// The threads whose commands it would not stop.
+    /// The threads whose commands it would not stop, or has yet to be asked
+    /// about.
     pub(super) commands_on: Vec<String>,
     /// Whether it has yet to say that it began a turn it was asked for, or
     /// that it did not.
@@ -183,14 +188,16 @@ impl Account {
             .map(|(id, _)| id.clone())
             .collect();
         turns.sort_unstable();
+        let threads: BTreeSet<_> = self.turns.values().map(|turn| &turn.thread_id).collect();
+        let goes_on = |thread_id: &&String| {
+            matches!(
+                self.commands.get(*thread_id),
+                None | Some(Commands::NotStopped)
+            )
+        };
         GoesOn {
             turns,
-            commands_on: self
-                .commands
-                .iter()
-                .filter(|(_, commands)| **commands == Commands::NotStopped)
-                .map(|(thread_id, _)| thread_id.clone())
-                .collect(),
+            commands_on: threads.into_iter().filter(goes_on).cloned().collect(),
             may_have_started: self.starting.is_some() || self.any_not_begun(),
         }
     }
@@ -223,6 +230,7 @@ impl CodexTurns {
         let (turns, client, thread_id) = (self.clone(), client.clone(), thread_id.to_owned());
         let mut account = self.account();
         account.client = Some(client.clone());
+        account.thread_id = Some(thread_id.clone());
         account.asked_for = None;
         let starting = async move {
             let answer = client.request_until_answered("turn/start", params).await;
@@ -377,6 +385,7 @@ impl CodexTurns {
     /// already it is not asked again. Dropped before it is done, it leaves
     /// the rest to the next. Gives what goes on all the same.
     pub(super) async fn stop(&self) -> GoesOn {
+        self.mark_stop();
         let _one_at_a_time = self.stopping.lock().await;
         let client = self.account().client.clone();
         let Some(client) = &client else {
@@ -403,6 +412,24 @@ impl CodexTurns {
                 () = &mut start_told, if awaits_start => awaits_start = false,
                 () = self.added.notified() => {}
             }
+        }
+    }
+
+    /// [`Self::stop`], which goes on where nobody waits for its end any more:
+    /// what Codex has been asked is not to be asked again.
+    pub(super) fn stop_apart(&self) -> JoinHandle<GoesOn> {
+        // Now, and not once the task is run.
+        self.mark_stop();
+        let turns = self.clone();
+        tokio::spawn(async move { turns.stop().await })
+    }
+
+    /// Have whoever listens to these turns know, among what Codex says, from
+    /// where on it may tell of what it was stopped at.
+    fn mark_stop(&self) {
+        let account = self.account();
+        if let (Some(client), Some(thread_id)) = (&account.client, &account.thread_id) {
+            client.mark_stop(thread_id);
         }
     }
 
@@ -564,7 +591,7 @@ impl StopsIfDropped {
 impl Drop for StopsIfDropped {
     fn drop(&mut self) {
         if let Some(turns) = self.0.take() {
-            tokio::spawn(async move { turns.stop().await });
+            drop(turns.stop_apart());
         }
     }
 }
