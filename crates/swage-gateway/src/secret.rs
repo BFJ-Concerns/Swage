@@ -1309,14 +1309,16 @@ impl SecretManager {
     /// Read an active secret's value, with no record that anything was given
     /// it.
     async fn value_of(&self, record: SecretRecord) -> Result<ResolvedSecret, GatewayError> {
+        let reading = self
+            .storage
+            .registered_secret_values()
+            .begin_read_of(record.id);
         let BackendValue { value, observed_at } = self.read_backend_value(&record).await?;
         validate_resolved_material(&record.material_kind, &value)?;
         // It is masked before anything is given it. What the last reading of
         // every value found can be out of date: a file may have been
         // rewritten since.
-        self.storage
-            .registered_secret_values()
-            .keep_read(record.id, &value);
+        reading.found(&value);
         Ok(ResolvedSecret {
             record,
             value,
@@ -1408,11 +1410,13 @@ impl SecretManager {
     /// Read `record` from the person's password store to have it masked, and
     /// say whether it could be.
     async fn read_from_its_store(&self, record: &SecretRecord) -> bool {
+        let reading = self
+            .storage
+            .registered_secret_values()
+            .begin_read_of(record.id);
         match self.read_backend_value(record).await {
             Ok(read) => {
-                self.storage
-                    .registered_secret_values()
-                    .keep_read(record.id, &read.value);
+                reading.found(&read.value);
                 true
             }
             Err(error) => {
@@ -1606,6 +1610,10 @@ impl SecretManager {
             }
             FILE_BACKEND => read_file_backend(record).await,
             COMMAND_BACKEND => {
+                let reading = self
+                    .storage
+                    .registered_secret_values()
+                    .begin_read_of(record.id);
                 let read = tokio::select! {
                     biased;
                     () = self.stopping.cancelled() => {
@@ -1614,9 +1622,7 @@ impl SecretManager {
                     read = other_store::read(record) => read,
                 };
                 if read.is_err() {
-                    self.storage
-                        .registered_secret_values()
-                        .note_unread(record.id);
+                    reading.failed();
                 }
                 Ok(BackendValue {
                     value: read?,
@@ -1745,8 +1751,6 @@ fn one_time_codes(setup: &str) -> Result<OneTimeCodes, GatewayError> {
     })
 }
 
-/// Whether two names are one login's: a name is compared without regard to
-/// case, as a person says it.
 /// What the store would not do in the words it gives for it, and any other
 /// failure of the store as one.
 fn refused_or_failed(error: StorageError) -> GatewayError {
@@ -1756,6 +1760,8 @@ fn refused_or_failed(error: StorageError) -> GatewayError {
     }
 }
 
+/// Whether two names are one login's: a name is compared without regard to
+/// case, as a person says it.
 pub(crate) fn same_login_name(one: &str, other: &str) -> bool {
     name_as_compared(one) == name_as_compared(other)
 }
@@ -3679,6 +3685,54 @@ pub(crate) mod tests {
             remove_command: format!("rm {file}"),
         });
         by_the_id.create_secret(login("bank")).await.unwrap();
+    }
+
+    /// The store can ask to be unlocked for the old entry while the login is
+    /// replaced from elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_failure_to_read_an_old_entry_says_nothing_of_the_one_in_its_place() {
+        let _guard = with_secret_env().await;
+        let root = tempfile::tempdir().unwrap();
+        let at = root.path().display();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage).storing_in(&LoginsConfig {
+            save_command: format!("cat > '{at}/'$SWAGE_LOGIN_ID"),
+            read_command: format!(
+                "if [ -e '{at}/slow' ]; then rm '{at}/slow'; touch '{at}/reading'; \
+                 until [ -e '{at}/go' ]; do sleep 0.01; done; fi; cat '{at}/'$SWAGE_LOGIN_ID"
+            ),
+            remove_command: format!("rm '{at}/'$SWAGE_LOGIN_ID"),
+        });
+        let mail = manager.create_secret(login("mail")).await.unwrap();
+        std::fs::write(root.path().join("slow"), "").unwrap();
+        let reading = {
+            let (manager, reference) = (manager.clone(), mail.reference.clone());
+            tokio::spawn(async move { manager.resolve(&reference).await })
+        };
+        crate::test_support::observe_until(async || {
+            root.path().join("reading").exists().then_some(())
+        })
+        .await
+        .expect("the old entry is being read");
+        manager
+            .rotate_secret(
+                mail.id,
+                RotateSecretRequest {
+                    value: Some("another-value".into()),
+                    external_reference: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::write(root.path().join("go"), "").unwrap();
+        assert!(reading.await.unwrap().is_err());
+        let problems = manager.list_secrets().await.unwrap().problems;
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            manager.resolve(&mail.reference).await.unwrap().value,
+            "another-value"
+        );
     }
 
     /// A person's own script may go by the id with nothing in the settings to

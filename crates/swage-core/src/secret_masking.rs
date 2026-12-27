@@ -71,6 +71,15 @@ struct RegisteredSet {
     newest_read: u64,
 }
 
+impl RegisteredSet {
+    /// Whether the value kept for `secret` is from a reading begun after `began`.
+    fn read_since(&self, secret: Uuid, began: u64) -> bool {
+        self.last_read
+            .get(&secret)
+            .is_some_and(|last| last.began > began)
+    }
+}
+
 #[derive(Debug)]
 struct ReadValue {
     value: String,
@@ -160,6 +169,45 @@ impl SecretValuesRead {
     }
 }
 
+/// One reading of a single secret, from
+/// [`RegisteredSecretValues::begin_read_of`]. What it says of the secret stands
+/// unless a value given or read since says otherwise: the secret can have been
+/// given another place to be read from meanwhile.
+#[must_use = "a reading changes the set only when its outcome is told"]
+pub struct SecretValueRead {
+    values: RegisteredSecretValues,
+    secret: Uuid,
+    began: u64,
+}
+
+impl SecretValueRead {
+    /// Mask `value`, which was read for the secret. It stays while readings of
+    /// every value name the secret and read nothing for it.
+    pub fn found(self, value: &str) {
+        let mut set = self.values.write();
+        if !set.read_since(self.secret, self.began) {
+            let read = ReadValue {
+                value: value.to_owned(),
+                began: self.began,
+            };
+            set.last_read.insert(self.secret, read);
+            set.unread.remove(&self.secret);
+        }
+        let mut values = set.current.as_ref().clone();
+        values.push(value.to_owned());
+        set.current = Arc::new(masked_values(values));
+    }
+
+    /// Take note that the secret could not be read, until it is. What was last
+    /// read for it stays masked.
+    pub fn failed(self) {
+        let mut set = self.values.write();
+        if !set.read_since(self.secret, self.began) {
+            set.unread.insert(self.secret);
+        }
+    }
+}
+
 /// A value announced by [`RegisteredSecretValues::hold`]. Once stored, it is
 /// given its secret with [`Self::stored_as`] and stays masked until a reading
 /// begun later reads that secret or no longer finds it. Dropped without, as
@@ -239,21 +287,22 @@ impl RegisteredSecretValues {
         }
     }
 
-    /// Mask `value`, which was just read for `secret` on its own, in place of
-    /// the value last read for it. It stays while readings of every value
-    /// name the secret and read nothing for it.
-    pub fn keep_read(&self, secret: Uuid, value: &str) {
+    /// Open a reading of `secret` on its own, before it is read.
+    pub fn begin_read_of(&self, secret: Uuid) -> SecretValueRead {
         let mut set = self.write();
         set.clock += 1;
-        let read = ReadValue {
-            value: value.to_owned(),
+        SecretValueRead {
+            values: self.clone(),
+            secret,
             began: set.clock,
-        };
-        set.last_read.insert(secret, read);
-        set.unread.remove(&secret);
-        let mut values = set.current.as_ref().clone();
-        values.push(value.to_owned());
-        set.current = Arc::new(masked_values(values));
+        }
+    }
+
+    /// Mask `value`, which `secret` has just been given, in place of the value
+    /// last read for it. It stays while readings of every value name the
+    /// secret and read nothing for it.
+    pub fn keep_read(&self, secret: Uuid, value: &str) {
+        self.begin_read_of(secret).found(value);
     }
 
     /// Mask `value` from now until this process ends: it is about to be given
@@ -265,12 +314,6 @@ impl RegisteredSecretValues {
         let mut values = set.current.as_ref().clone();
         values.push(value.to_owned());
         set.current = Arc::new(masked_values(values));
-    }
-
-    /// Take note that `secret` could not be read just now, until it is
-    /// ([`Self::keep_read`]). What was last read for it stays masked.
-    pub fn note_unread(&self, secret: Uuid) {
-        self.write().unread.insert(secret);
     }
 
     /// Whether the last reading of `secret` on its own failed.
