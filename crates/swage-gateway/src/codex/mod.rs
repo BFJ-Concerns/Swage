@@ -703,13 +703,7 @@ async fn run_model(
                 continue;
             }
             match notification.method.as_str() {
-                "model/rerouted" => {
-                    if let Some(model) = &mut serving_model
-                        && let Some(target) = params["toModel"].as_str()
-                    {
-                        model.model_id = target.to_owned();
-                    }
-                }
+                "model/rerouted" => reroute(&mut serving_model, params),
                 "item/agentMessage/delta" => {
                     if let Some(delta) = params["delta"].as_str() {
                         record_output_model(&serving_model);
@@ -735,9 +729,7 @@ async fn run_model(
                     }
                 }
                 "thread/tokenUsage/updated" => {
-                    let last = params
-                        .pointer("/tokenUsage/last")
-                        .or_else(|| params.get("last"));
+                    let last = last_call(params);
                     record_cache_use(state, request, last, serving_model.as_ref()).await;
                     // Each notification is of one model call: an attempt
                     // that calls a tool makes several, and took what they
@@ -793,7 +785,7 @@ async fn run_model(
         if outcome.is_err() {
             // What arrived and was not read is still this turn's: an agent
             // Codex started just now is stopped with the rest, and what
-            // Codex did just now is recorded.
+            // Codex did and used just now is recorded.
             while let Some(event) = events.unread() {
                 match event {
                     ThreadEvent::Notification(notification) => {
@@ -802,6 +794,17 @@ async fn run_model(
                             && let Some(piece) = work.note(&notification)
                         {
                             record_piece(state, turn, &piece).await;
+                        }
+                        let params = &notification.params;
+                        match notification.method.as_str() {
+                            _ if !is_this_turn(params) => {}
+                            "model/rerouted" => reroute(&mut serving_model, params),
+                            "thread/tokenUsage/updated" => {
+                                let last = last_call(params);
+                                record_cache_use(state, request, last, serving_model.as_ref())
+                                    .await;
+                            }
+                            _ => {}
                         }
                     }
                     ThreadEvent::Request(request) => client.refuse_stray(request),
@@ -959,6 +962,22 @@ async fn run_model(
         tool_calls_count: tool_count,
         structured_output,
     })
+}
+
+/// Take in that Codex moved the turn to another model.
+fn reroute(serving: &mut Option<TurnServingModel>, params: &Value) {
+    if let Some(model) = serving
+        && let Some(target) = params["toModel"].as_str()
+    {
+        model.model_id = target.to_owned();
+    }
+}
+
+/// What Codex reported of the model call it last made.
+fn last_call(params: &Value) -> Option<&Value> {
+    params
+        .pointer("/tokenUsage/last")
+        .or_else(|| params.get("last"))
 }
 
 /// What model calls took together, as Codex reported each of them.
@@ -1142,7 +1161,8 @@ async fn record_cache_use(
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
-    crate::model_calls::record_program_call(state, observation).await;
+    // Codex tells of a call once it has ended.
+    crate::model_calls::record_program_call(state, observation, true).await;
 }
 #[cfg(test)]
 mod tests {
@@ -1268,6 +1288,8 @@ mod tests {
         /// Whether the app server serving the turn is the one that started
         /// the kept thread.
         same_server: bool,
+        /// What the turn's models cost.
+        price: Option<swage_config::ModelPricing>,
     }
 
     struct Ran {
@@ -1329,6 +1351,7 @@ mod tests {
                 grants_change_at_a_question: false,
                 kept_thread: None,
                 same_server: true,
+                price: None,
             }
         }
 
@@ -1337,6 +1360,15 @@ mod tests {
             let (mut state, session_id) =
                 crate::test_support::make_state_with_storage(Vec::new(), Arc::clone(&storage))
                     .await;
+            if let Some(price) = self.price {
+                let mut config = state.active_config();
+                for model in ["fake-codex", "fallback"] {
+                    let models = &mut config.runtime.pricing.models;
+                    models.insert(model.into(), price.clone());
+                }
+                let provider = state.active_provider();
+                state.replace_runtime(config, provider, ToolDispatcher::allow_all(vec![]));
+            }
             let thread = state
                 .storage
                 .list_by_session(session_id)
@@ -1435,6 +1467,9 @@ mod tests {
                 step_failures: self.step_failures,
                 failure_wording,
             };
+            // As the turn's coordinator does before it hands the turn over.
+            let costs = crate::completion_record::turn_cost::TurnCosts::watch(&state, turn.id);
+            crate::completion_record::turn_cost::reply_unrecorded(turn.id);
             let person_state = state.clone();
             let mut answers = self.answers.into_iter();
             let stops = self.stops_at_an_open_question;
@@ -1481,6 +1516,7 @@ mod tests {
             )
             .await
             .expect("scripted turn timed out");
+            drop(costs);
             let frames = match tokio::time::timeout(
                 std::time::Duration::from_millis(100),
                 &mut server,
@@ -2578,6 +2614,117 @@ mod tests {
             }
             Ok(json!("read"))
         }
+    }
+
+    /// Stops the turn as it runs, once Codex has had the time to say more.
+    struct StopsTheTurn(CancellationToken);
+
+    #[async_trait::async_trait]
+    impl Tool for StopsTheTurn {
+        fn name(&self) -> &str {
+            "file_read"
+        }
+
+        fn description(&self) -> &str {
+            "Test tool"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(
+            &self,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            // Holds the turn up with this, so that what Codex says meanwhile
+            // is waiting for it.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.0.cancel();
+            std::future::pending().await
+        }
+    }
+
+    /// What Codex reported of its calls is in a stopped turn's cost, what was
+    /// still waiting to be read as the turn stopped included, each call at
+    /// the price of the model that served it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_codex_turn_is_charged_for_the_calls_still_waiting_to_be_read() {
+        let took = |turn: &str, input: u32| {
+            json!({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{
+                "threadId":"fake-thread","turnId":turn,
+                "tokenUsage":{"last":{"inputTokens":input,"outputTokens":3}}
+            }})
+        };
+        let scenario = json!({"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{
+                    "thread":{"id":"fake-thread"},"model":"fake-codex","modelProvider":"openai"
+                }}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","id":"tool-1","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}},
+                    took("fake-turn", 10),
+                    took("fake-turn", 200),
+                    took("an-earlier-turn", 5000),
+                    {"jsonrpc":"2.0","method":"model/rerouted","params":{
+                        "threadId":"fake-thread","turnId":"fake-turn","toModel":"fallback"
+                    }},
+                    took("fake-turn", 400)
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }
+        ]});
+        let cancellation = CancellationToken::new();
+        let ran = Scripted {
+            dispatcher: ToolDispatcher::allow_all([
+                Arc::new(StopsTheTurn(cancellation.clone())) as Arc<dyn Tool>
+            ]),
+            cancellation,
+            price: Some(swage_config::ModelPricing {
+                input_price_per_mtok: 1_000_000,
+                output_price_per_mtok: 1_000_000,
+                ..Default::default()
+            }),
+            ..Scripted::new(scenario)
+        }
+        .run()
+        .await;
+        assert!(
+            matches!(ran.result, Err(AgentError::Cancelled)),
+            "{:?}",
+            ran.result
+        );
+        let written = std::time::Duration::from_secs(5);
+        crate::completion_record::completion_records_written(written).await;
+        let calls: Vec<_> = ran
+            .storage
+            .db
+            .lock()
+            .await
+            .prompt_cache_observations
+            .iter()
+            .map(|call| (call.model.clone(), call.input_tokens))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("fake-codex".to_owned(), Some(10)),
+                ("fake-codex".to_owned(), Some(200)),
+                ("fallback".to_owned(), Some(400)),
+            ]
+        );
+        let turn = ran.turn().await;
+        assert_eq!(turn.known_cost_microcents, Some(13 + 203 + 403));
+        assert_eq!(turn.cost_microcents, None);
     }
 
     /// Two calls sharing a call id each run under their own record, which

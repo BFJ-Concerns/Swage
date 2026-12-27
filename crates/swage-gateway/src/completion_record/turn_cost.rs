@@ -130,7 +130,8 @@ impl Figures {
     /// A reply attempt and its recorded call are the same request, so the
     /// reply is counted from one or the other. So is one an installed
     /// program made: by the figure it gave for the whole of it, or else by
-    /// the calls it had told of. Every other call, a failed try at a summary
+    /// the calls it had told of. That figure is no total where a call behind
+    /// it was cut short. Every other call, a failed try at a summary
     /// included, is counted beside it.
     fn cost(&self) -> TurnCost {
         let recorded = self.calls.iter().any(|call| call.part == Part::Reply);
@@ -140,7 +141,11 @@ impl Figures {
             None => match self.unrecorded {
                 UnrecordedReply::None => None,
                 UnrecordedReply::Unpriced => Some((None, false)),
-                UnrecordedReply::Cost(cost) => Some((Some(cost), true)),
+                UnrecordedReply::Cost(cost) => {
+                    let mut told = self.calls.iter().filter(|call| call.part == Part::Program);
+                    let whole = told.all(|call| call.charge.get().is_some_and(Charge::whole));
+                    Some((Some(cost), whole))
+                }
             },
         };
         let told_whole = matches!(reply, Some((Some(_), _)));
@@ -286,8 +291,14 @@ pub(super) fn started(completion: &CompletionAccount) -> Option<Call> {
     })
 }
 
-/// An installed program told what one of its own calls for the turn used.
-pub(crate) fn program_call(turn: Uuid, model: String, usage: swage_core::TokenUsage) {
+/// An installed program told what one of its own calls for the turn used, or
+/// had used when it was cut short where it was not `finished`.
+pub(crate) fn program_call(
+    turn: Uuid,
+    model: String,
+    usage: swage_core::TokenUsage,
+    finished: bool,
+) {
     if let Some(account) = account(turn) {
         let recorded = CancellationToken::new();
         recorded.cancel();
@@ -298,7 +309,7 @@ pub(crate) fn program_call(turn: Uuid, model: String, usage: swage_core::TokenUs
                 usage,
                 cost_usd: None,
                 sent: true,
-                finished: true,
+                finished,
             })),
             recorded,
         });

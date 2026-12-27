@@ -655,8 +655,8 @@ struct Work<'a> {
 struct Round {
     model: Option<TurnServingModel>,
     reasoning: String,
-    /// Whether anything has come of it: words, an action, a call of the model
-    /// or of a tool.
+    /// Whether anything has come of it: words, an action, a finished call of
+    /// the model or a call of a tool.
     began: bool,
     usage: Option<(u32, u32)>,
     cached: CachedInput,
@@ -917,8 +917,9 @@ impl Round {
                 self.began = true;
                 self.reasoning.push_str(&text);
             }
-            Heard::ModelCall(usage) => {
-                self.began = true;
+            Heard::ModelCall { usage, finished } => {
+                // One cut short brought nothing the turn has not heard.
+                self.began |= finished;
                 let (input, output) = self.usage.unwrap_or_default();
                 self.usage = Some((
                     input.saturating_add(usage.input),
@@ -929,7 +930,7 @@ impl Round {
                     written: usage.cache_write.unwrap_or(0),
                     written_for_longer: usage.cache_write_long.unwrap_or(0),
                 });
-                record_cache_use(state, request, usage, self.model.as_ref()).await;
+                record_cache_use(state, request, usage, finished, self.model.as_ref()).await;
             }
             Heard::Did(item) => {
                 self.began = true;
@@ -982,13 +983,15 @@ async fn record_audit(
 }
 
 /// Record one model call the program made, in the turn's cost and the record
-/// of prompt-cache use, from the use it reported. The program sends its requests itself, so the call
-/// is judged by its own report alone, and has no `completion` event for its
-/// record to name.
+/// of prompt-cache use, from the use it reported: all of it where the call
+/// `finished`. The program sends its requests itself, so the call is judged
+/// by its own report alone, and has no `completion` event for its record to
+/// name.
 async fn record_cache_use(
     state: &AppState,
     request: &ProgramTurn,
     usage: CallUsage,
+    finished: bool,
     serving: Option<&TurnServingModel>,
 ) {
     let reported = TokenUsage::new(usage.input, usage.output).with_cache(
@@ -1014,5 +1017,5 @@ async fn record_cache_use(
         expected_tokens: None,
         stated_lifetime_seconds: None,
     };
-    crate::model_calls::record_program_call(state, observation).await;
+    crate::model_calls::record_program_call(state, observation, finished).await;
 }

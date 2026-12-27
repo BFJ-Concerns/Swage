@@ -133,7 +133,12 @@ pub(crate) async fn record_installed_program_turn(
 /// Keep what an installed program told of one model call it made for a
 /// turn: in the turn's cost, and in the record of prompt-cache use. The
 /// record is reconstructive: a failed write is logged and the turn goes on.
-pub(crate) async fn record_program_call(state: &AppState, call: PromptCacheObservation) {
+/// A call that was not `finished` can have taken more than the program told.
+pub(crate) async fn record_program_call(
+    state: &AppState,
+    call: PromptCacheObservation,
+    finished: bool,
+) {
     if let Some(turn_id) = call.turn_id {
         let usage = swage_core::TokenUsage::reported(call.input_tokens, call.output_tokens)
             .with_cache(
@@ -141,7 +146,12 @@ pub(crate) async fn record_program_call(state: &AppState, call: PromptCacheObser
                 call.cache_write_tokens,
                 call.cache_write_long_tokens,
             );
-        crate::completion_record::turn_cost::program_call(turn_id, call.model.clone(), usage);
+        crate::completion_record::turn_cost::program_call(
+            turn_id,
+            call.model.clone(),
+            usage,
+            finished,
+        );
     }
     if let Err(error) = state.storage.record_prompt_cache_observation(call).await {
         tracing::warn!(%error, "failed to record what an installed program told of a model call");

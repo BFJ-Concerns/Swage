@@ -147,7 +147,12 @@ pub(super) async fn run(task: &Task<'_>) -> Result<(), Failure> {
 }
 
 async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
-    let mut said = Said::default();
+    let mut said = Said {
+        task,
+        message: String::new(),
+        block: 0,
+        usage: Map::new(),
+    };
     while let Some(message) = running
         .next()
         .await
@@ -172,7 +177,7 @@ async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
                     ));
                 }
             }
-            "stream_event" => said.piece(task, &message["event"]),
+            "stream_event" => said.piece(&message["event"]),
             "assistant" if message["error"].is_string() => {
                 if message["error"] == "authentication_failed" {
                     return Err(Failure::SignedOut);
@@ -185,21 +190,31 @@ async fn listen(task: &Task<'_>, running: &mut Running) -> Result<(), Failure> {
     Err(Failure::closed(running))
 }
 
-/// The message being streamed.
-#[derive(Default)]
-struct Said {
+/// The message being streamed. Let go of before its end, it tells the turn
+/// what its call had taken by then.
+struct Said<'a> {
+    task: &'a Task<'a>,
     message: String,
     block: u64,
-    /// The call's tokens as counted so far, by Anthropic's names for them.
+    /// The call's tokens as counted so far, by Anthropic's names for them;
+    /// empty once the turn has been told of them.
     usage: Map<String, Value>,
 }
 
-impl Said {
-    fn piece(&mut self, task: &Task<'_>, event: &Value) {
+impl Drop for Said<'_> {
+    fn drop(&mut self) {
+        self.tell_usage(false);
+    }
+}
+
+impl Said<'_> {
+    fn piece(&mut self, event: &Value) {
+        let task = self.task;
         match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
+                // The program makes a call that broke off again.
+                self.tell_usage(false);
                 self.message = text(&event["message"], "id");
-                self.usage.clear();
                 self.count(&event["message"]["usage"]);
                 task.hear(Heard::Model(text(&event["message"], "model")));
             }
@@ -218,12 +233,21 @@ impl Said {
             // Sent once, as the message ends.
             "message_delta" => {
                 self.count(&event["usage"]);
-                if !self.usage.is_empty() {
-                    let usage = std::mem::take(&mut self.usage);
-                    task.hear(Heard::ModelCall(call_usage(&usage.into())));
-                }
+                self.tell_usage(true);
             }
             _ => {}
+        }
+    }
+
+    /// Tell the turn what the call took, or had taken by the time it was cut
+    /// short, where the program counted any of it.
+    fn tell_usage(&mut self, finished: bool) {
+        if !self.usage.is_empty() {
+            let usage = std::mem::take(&mut self.usage);
+            self.task.hear(Heard::ModelCall {
+                usage: call_usage(&usage.into()),
+                finished,
+            });
         }
     }
 
