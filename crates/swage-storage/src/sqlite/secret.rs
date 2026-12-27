@@ -411,7 +411,6 @@ fn forget_answers_about(conn: &Connection, id: Uuid, source: &str) -> rusqlite::
     }
     super::approval::spend_unused_answers(conn, |question| {
         question
-            .subject
             .allows()
             .iter()
             .any(|allowed| is_about(allowed, id))
@@ -1562,7 +1561,7 @@ mod tests {
         let mut taken = Vec::new();
         for (_, subject) in asked {
             let answer = storage
-                .use_answer(vec![session], None, subject, None)
+                .use_answer(vec![session], None, subject, None, Vec::new())
                 .await
                 .unwrap();
             taken.push(answer.is_some());

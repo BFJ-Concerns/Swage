@@ -114,7 +114,7 @@ pub(crate) async fn put_on_the_list(
     // answer and waits on its question for the work to take it up.
     let mut unused = Vec::new();
     for question in (state.storage.unused_answers().await).map_err(unread)? {
-        if (question.subject.allows().iter())
+        if (question.allows().iter())
             .any(|allowed| listed.iter().any(|thing| opens(allowed, thing)))
             && is_asked_within(state, question.session_id, scope).await
         {

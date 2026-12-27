@@ -20,6 +20,7 @@ use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing,
 };
 use swage_sandbox::SandboxConfig;
+use swage_tool::admission::Admission;
 use swage_tool::run_access::RunAccess;
 use swage_tool::tool::Tool;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +41,8 @@ pub(crate) struct ProgramAction<'a> {
     arguments: Value,
     /// Cancelled once the program waits for no answer about it.
     gone: CancellationToken,
+    /// What the person was told of it as they were asked, and allowed.
+    admission: Admission,
     /// Whether it was given the tool. One yes to a tool the person asked to
     /// be asked about is this action's alone, and the run's account does not
     /// show it.
@@ -49,15 +52,16 @@ pub(crate) struct ProgramAction<'a> {
 /// Whether an action goes on to a review as a call of the session's tool.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reviewed {
-    /// The review comes next. In a session that asks before changes it puts
-    /// the whole action to the person, so a place in the session's own
-    /// folders is not asked about by itself as well.
+    /// It does. In a session that asks before changes its review puts the
+    /// whole action to the person, so a place in the session's own folders is
+    /// not asked about by itself as well.
     Next,
     No,
 }
 
 impl<'a> ProgramAction<'a> {
-    /// None where the session has no such tool.
+    /// None where the session has no such tool. The parts of one action share
+    /// its `admission`.
     pub(crate) fn new(
         turn: &'a HostedTurn,
         reach: &'a dyn GrantedReach,
@@ -65,6 +69,7 @@ impl<'a> ProgramAction<'a> {
         id: &str,
         arguments: Value,
         gone: &CancellationToken,
+        admission: &Admission,
     ) -> Option<Self> {
         Some(Self {
             turn,
@@ -73,6 +78,7 @@ impl<'a> ProgramAction<'a> {
             id: id.to_owned(),
             arguments,
             gone: gone.clone(),
+            admission: admission.clone(),
             has_the_tool: AtomicBool::new(false),
         })
     }
@@ -89,7 +95,10 @@ impl<'a> ProgramAction<'a> {
     {
         let settled = self
             .turn
-            .settling(&self.id, self.gone.cancelled(), settle)
+            .settling(&self.id, self.gone.cancelled(), |mut ctx| {
+                ctx.admission = self.admission.clone();
+                settle(ctx)
+            })
             .await?;
         Ok(settled.unwrap_or_else(|| {
             Err(ToolError::ExecutionFailed {
@@ -110,7 +119,8 @@ impl<'a> ProgramAction<'a> {
     }
 
     /// Have the session's tool that does the same, which can wait for a yes
-    /// though the session was given it ([`TurnAccess::granted_tool_waits`]). The outer error ends the turn.
+    /// though the session was given it ([`TurnAccess::granted_tool_waits`]).
+    /// The outer error ends the turn.
     pub(crate) async fn have_the_tool(&self) -> Result<Result<(), ToolError>, AgentError> {
         let access = self.reach.access();
         if self.has_the_tool.load(Ordering::SeqCst)
@@ -135,32 +145,41 @@ impl<'a> ProgramAction<'a> {
         Ok(had)
     }
 
-    /// Have the tool, and each of `wanted`, a path the action touches and
-    /// what names it, for the run. `open` says whether the turn's policy opens a path to
-    /// the action. A place the policy holds read-only of its own accord stays
-    /// so whatever is had around it, so nobody is asked for one.
-    ///
-    /// The outer error ends the turn.
-    pub(crate) async fn have(
+    /// Have the next question about the action say which of `needs` it would
+    /// otherwise ask for by itself. Something it cannot have is refused here,
+    /// before the person is asked anything. The outer error ends the turn.
+    pub(crate) async fn tell(
+        &self,
+        needs: &[Resource],
+    ) -> Result<Result<(), ToolError>, AgentError> {
+        let access = self.reach.access();
+        let ctx = self.turn.action_context(&self.id);
+        if let Some(waiting) = access.waiting_among(needs, self.call(&ctx)).await {
+            self.admission.tell(waiting);
+            return Ok(Ok(()));
+        }
+        let refused = self
+            .settling(|ctx| async move { access.obtain(needs, self.call(&ctx)).await })
+            .await?;
+        Ok(refused.map(drop))
+    }
+
+    /// What names each of `wanted`, a path the action touches and its name,
+    /// that the action does not have. `open` says whether the turn's policy
+    /// opens a path to the action. A place the policy holds read-only of its
+    /// own accord stays so whatever is had around it, so nobody is asked for
+    /// one.
+    pub(crate) async fn lacks(
         &self,
         wanted: &[(PathBuf, Resource)],
         reviewed: Reviewed,
         open: impl Fn(&SandboxConfig, &Path) -> bool,
-    ) -> Result<Result<(), ToolError>, AgentError> {
-        if let Err(error) = self.have_the_tool().await? {
-            return Ok(Err(error));
-        }
-        let now = match self.reach_now().await {
-            Ok(now) => now,
-            Err(error) => return Ok(Err(error)),
-        };
+    ) -> Result<Vec<Resource>, ToolError> {
+        let now = self.reach_now().await?;
         let access = self.reach.access();
         let account = access.now().await;
         let own = &self.turn.config().allowed_paths;
         let mut needs = Vec::new();
-        let opened_by_the_review = |path: &Path, resource: &Resource| {
-            reviewed == Reviewed::Next && self.opens_on_a_yes(&account, path, resource)
-        };
         for (path, resource) in wanted {
             // The policy shows whatever no place hides, which a command
             // needs. Reading a file by itself is the run's where it was
@@ -177,19 +196,39 @@ impl<'a> ProgramAction<'a> {
                 }
                 _ => true,
             };
-            if (given && open(&now, path)) || opened_by_the_review(path, resource) {
+            let opened_by_the_review =
+                reviewed == Reviewed::Next && self.opens_on_a_yes(&account, path, resource);
+            if (given && open(&now, path)) || opened_by_the_review {
                 continue;
             }
             if kept_read_only(&now, &account, path) {
-                return Ok(Err(self.not_offered(resource).await));
+                return Err(self.not_offered(resource).await);
             }
             if !needs.contains(resource) {
                 needs.push(resource.clone());
             }
         }
-        if needs.is_empty() {
-            return Ok(Ok(()));
+        Ok(needs)
+    }
+
+    /// Have the tool, and each of `wanted` that the action lacks
+    /// ([`Self::lacks`]), for the run. The outer error ends the turn.
+    pub(crate) async fn have(
+        &self,
+        wanted: &[(PathBuf, Resource)],
+        reviewed: Reviewed,
+        open: impl Fn(&SandboxConfig, &Path) -> bool,
+    ) -> Result<Result<(), ToolError>, AgentError> {
+        if let Err(error) = self.have_the_tool().await? {
+            return Ok(Err(error));
         }
+        let needs = match self.lacks(wanted, reviewed, &open).await {
+            Ok(needs) if needs.is_empty() => return Ok(Ok(())),
+            Ok(needs) => needs,
+            Err(error) => return Ok(Err(error)),
+        };
+        let access = self.reach.access();
+        let account = access.now().await;
         let needs = &needs;
         let obtained = self
             .settling(|ctx| async move { access.obtain(needs, self.call(&ctx)).await })
@@ -202,7 +241,9 @@ impl<'a> ProgramAction<'a> {
             Err(error) => return Ok(Err(error)),
         };
         for (path, resource) in wanted {
-            if !open(&now, path) && !opened_by_the_review(path, resource) {
+            let opened_by_the_review =
+                reviewed == Reviewed::Next && self.opens_on_a_yes(&account, path, resource);
+            if !open(&now, path) && !opened_by_the_review {
                 return Ok(Err(self.not_offered(resource).await));
             }
         }
@@ -251,24 +292,21 @@ impl<'a> ProgramAction<'a> {
         self.reach.access().now().await.standing(resource) == Standing::Has
     }
 
-    /// [`Self::have`] for the files at `paths`, whose links are resolved.
-    pub(crate) async fn have_files(
+    /// The files at `paths`, whose links are resolved, with what names each
+    /// for [`Self::have`].
+    pub(crate) async fn named(
         &self,
         paths: &[PathBuf],
         access: LocationAccess,
-        open: impl Fn(&SandboxConfig, &Path) -> bool,
-    ) -> Result<Result<(), ToolError>, AgentError> {
-        let now = match self.reach_now().await {
-            Ok(now) => now,
-            Err(error) => return Ok(Err(error)),
-        };
-        let wanted: Option<Vec<_>> = paths
+    ) -> Result<Vec<(PathBuf, Resource)>, ToolError> {
+        let now = self.reach_now().await?;
+        let named: Option<Vec<_>> = paths
             .iter()
             .map(|path| Some((path.clone(), place_to_name(path, access, &now)?)))
             .collect();
-        match wanted {
-            Some(wanted) => self.have(&wanted, Reviewed::Next, open).await,
-            None => Ok(Err(self.not_offered(&unconfined()).await)),
+        match named {
+            Some(named) => Ok(named),
+            None => Err(self.not_offered(&unconfined()).await),
         }
     }
 

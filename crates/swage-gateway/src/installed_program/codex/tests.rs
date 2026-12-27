@@ -394,7 +394,7 @@ impl Scripted {
         let failure_wording = crate::turn::TurnFailureWording::new("fake-codex", None);
         let access = crate::turn::TurnAccess::of_test_turn(&state, &self.config).under(self.limits);
         if let Some((tool, Listed::BeforeCodexStarts)) = self.lists {
-            put_on_the_list(&state, tool).await;
+            Box::pin(put_on_the_list(&state, tool)).await;
         }
         let mut lists = (self.lists)
             .filter(|(_, when)| *when == Listed::WhileCodexWorks)
@@ -477,7 +477,7 @@ impl Scripted {
                 if matches!(event, AgentEvent::Token { .. })
                     && let Some(tool) = lists.take()
                 {
-                    put_on_the_list(&person_state, tool).await;
+                    Box::pin(put_on_the_list(&person_state, tool)).await;
                 }
                 if let AgentEvent::ApprovalRequired { approval_id, .. } = &event {
                     asked.store(true, std::sync::atomic::Ordering::SeqCst);

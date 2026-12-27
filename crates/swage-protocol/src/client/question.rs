@@ -486,6 +486,79 @@ pub struct RememberedAnswerListResponse {
     pub answers: Vec<RememberedAnswerEntry>,
 }
 
+/// Something a yes to the question about a call opens as well: what the call
+/// needs that waits for a yes of its own. The question says it, so that the
+/// person is asked once, and keeps it in its context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlsoOpens {
+    pub resource: Resource,
+    /// For a login, how often it had been marked to wait for a yes as the
+    /// question was asked. A mark made since ends the yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times_marked: Option<u32>,
+    /// What the agent could then do and for how long, after "lets it".
+    pub words: String,
+    /// What the person should know of it before they say yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl AlsoOpens {
+    /// Where a question's context holds them.
+    const KEY: &str = "also_opens";
+
+    /// Those the question kept with `context` says.
+    pub fn told_in(context: Option<&serde_json::Value>) -> Vec<Self> {
+        context
+            .and_then(|context| context.get(Self::KEY))
+            .and_then(|told| Deserialize::deserialize(told).ok())
+            .unwrap_or_default()
+    }
+
+    /// The context of a question that says `told`, beside what its asker
+    /// gives it.
+    pub fn kept_in(told: &[Self], context: Option<serde_json::Value>) -> Option<serde_json::Value> {
+        use serde_json::Value;
+        if told.is_empty() {
+            return context;
+        }
+        let mut kept = match context {
+            Some(Value::Object(fields)) => fields,
+            Some(other) => serde_json::Map::from_iter([("context".to_owned(), other)]),
+            None => serde_json::Map::new(),
+        };
+        kept.insert(Self::KEY.to_owned(), serde_json::json!(told));
+        Some(Value::Object(kept))
+    }
+
+    /// `question`, saying `told` right after what it asks, before anything
+    /// it says beneath.
+    pub fn said_with(told: &[Self], question: String) -> String {
+        if told.is_empty() {
+            return question;
+        }
+        let words: Vec<&str> = told.iter().map(|opens| opens.words.as_str()).collect();
+        let words = match words.as_slice() {
+            [first @ .., last] if !first.is_empty() => format!("{}, and {last}", first.join(", ")),
+            words => words.concat(),
+        };
+        let (asked, beneath) = match question.split_once("\n\n") {
+            Some((asked, beneath)) => (asked, Some(beneath)),
+            None => (question.as_str(), None),
+        };
+        std::iter::once(format!("{asked} A yes also lets it {words}."))
+            .chain(told.iter().filter_map(|opens| opens.note.clone()))
+            .chain(beneath.map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Whether a yes to a question that said this allows `asked` too.
+    pub fn allows(&self, asked: &Self) -> bool {
+        self.resource == asked.resource && self.times_marked == asked.times_marked
+    }
+}
+
 impl QuestionSubject {
     /// The question whether an agent may use `resource`.
     pub fn for_resource(resource: &Resource) -> Self {

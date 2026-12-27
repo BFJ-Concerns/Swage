@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use swage_core::StorageError;
-use swage_protocol::client::question::{QuestionPlace, RememberedAnswer};
+use swage_protocol::client::question::{AlsoOpens, QuestionPlace, RememberedAnswer};
 use swage_protocol::hosting::SecretProblem;
 
 use crate::model::{
@@ -2099,7 +2099,8 @@ pub trait ApprovalStore: Send + Sync {
     /// Take up the oldest yes the person gave to `asked` in one of
     /// `sessions` while nothing was waiting on it, so that it allows this one
     /// time and no other. `call` is the call that asks, by tool and
-    /// arguments ([`ApprovalRequest::allows_once`]). The audit trail keeps
+    /// arguments, and `also_opens` what its question would say a yes opens
+    /// beside ([`ApprovalRequest::allows_once`]). The audit trail keeps
     /// which work took it, the first of `sessions` in `turn_id`.
     async fn use_answer(
         &self,
@@ -2107,6 +2108,7 @@ pub trait ApprovalStore: Send + Sync {
         turn_id: Option<Uuid>,
         asked: swage_protocol::client::question::QuestionSubject,
         call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError>;
 
     /// The questions whose yes waits for their work to take it up once
@@ -4801,6 +4803,7 @@ mod tests {
             _: Option<Uuid>,
             _: swage_protocol::client::question::QuestionSubject,
             _: Option<(String, serde_json::Value)>,
+            _: Vec<AlsoOpens>,
         ) -> Result<Option<ApprovalRequest>, StorageError> {
             unimplemented!()
         }

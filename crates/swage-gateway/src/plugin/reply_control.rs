@@ -1952,18 +1952,7 @@ mod tests {
         let call = call(&fixture, fixture.reply_id, "save_note", 1, None);
         let pressed =
             tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
-        let (approval_id, _, subject, _) = next_question(&mut listened).await;
-        assert!(
-            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == "file_write"),
-            "{subject:?}"
-        );
-        answer_question(
-            &fixture,
-            approval_id,
-            swage_protocol::client::approval::ApprovalDecisionValue::Approved,
-            swage_protocol::client::question::AnswerScope::Session,
-        )
-        .await;
+        // One question asks for the write and for where it reaches.
         let (approval_id, owner, subject, tool_name) = next_question(&mut listened).await;
         assert!(
             matches!(
@@ -1972,14 +1961,14 @@ mod tests {
             ),
             "{owner:?}"
         );
-        let QuestionSubject::Location { path, .. } = &subject else {
-            panic!("the question is about the location: {subject:?}");
-        };
         assert!(
-            destination.starts_with(path),
-            "{path} covers {}",
-            destination.display()
+            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == "file_write"),
+            "{subject:?}"
         );
+        let asked = swage_storage::ApprovalStore::get_approval(&*fixture.storage, approval_id);
+        let prompt = asked.await.unwrap().unwrap().prompt;
+        let asks = prompt.split("\n\n").next().unwrap();
+        assert!(asks.contains(outside.path().to_str().unwrap()), "{prompt}");
         assert_eq!(tool_name.as_deref(), Some("file_write"));
         assert!(
             !destination.exists(),

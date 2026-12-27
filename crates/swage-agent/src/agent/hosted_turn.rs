@@ -38,7 +38,9 @@ use std::time::Instant;
 
 use swage_core::StorageError;
 use swage_protocol::client::conversation::{ToolExecution, ToolOutcome};
+use swage_protocol::client::question::AlsoOpens;
 use swage_storage::store::CANCELLED_TOOL_STATUS;
+use swage_tool::admission::Admission;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +75,9 @@ pub struct ProposedAction {
     /// What the person should know beyond the question itself, shown
     /// beneath it.
     pub note: Option<String>,
+    /// Whose questions say what else the action needs a yes for, which one
+    /// yes then opens ([`Admission::tell`]). The parts of an action share it.
+    pub admission: Admission,
 }
 
 /// Whether an action may go ahead, and why, in words for the record.
@@ -737,6 +742,7 @@ impl HostedTurn {
             tool,
             arguments,
             note,
+            admission,
             ..
         } = action;
         let OpenQuestion {
@@ -791,7 +797,7 @@ impl HostedTurn {
                 &tool,
                 &arguments,
                 prompt,
-                hook_context,
+                AlsoOpens::kept_in(&admission.to_tell(), hook_context),
                 timer,
                 &self.event_tx,
                 wanted,
@@ -799,7 +805,8 @@ impl HostedTurn {
             )
             .await?;
         match outcome {
-            ApprovalGateOutcome::Approved { .. } => {
+            ApprovalGateOutcome::Approved { login_marks, .. } => {
+                admission.allow(login_marks);
                 Ok(ActionReview::Allowed("allowed by the person".into()))
             }
             ApprovalGateOutcome::Rejected { .. } => {
@@ -1053,6 +1060,7 @@ mod tests {
             arguments: json!({"command": "make"}),
             confined: false,
             note: Some("The program runs it.".to_owned()),
+            admission: Admission::default(),
         }
     }
 

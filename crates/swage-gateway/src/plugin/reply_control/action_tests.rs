@@ -501,6 +501,56 @@ async fn a_python_program_asks_about_a_location_outside_the_session() {
     );
 }
 
+/// Where the write is itself asked about, the one question says it reaches
+/// a place outside the session, and one yes gives both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_python_programs_write_outside_the_session_asks_once() {
+    let fixture = tools_fixture(vec![python_tool()]).await;
+    remember_tool(&fixture, "python_execute").await;
+    let outside = tempfile::tempdir().unwrap();
+    let destination = outside.path().join("scratch.txt");
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+    let program = format!(
+        "swage.write_file({:?}, 'from python')\nprint('written')",
+        destination.to_str().unwrap()
+    );
+    let state = fixture.state.clone();
+    let call = call_for(&fixture, fixture.reply_id, "run_python", 1, Some(&program));
+    let mut pressed =
+        tokio::spawn(async move { invoke(&state, &RouteCaller::default(), call).await });
+    let (approval_id, _, subject, _) = super::tests::next_question(&mut listened).await;
+    assert!(
+        matches!(&subject, QuestionSubject::ToolCall { .. }),
+        "{subject:?}"
+    );
+    let asked = swage_storage::ApprovalStore::get_approval(&*fixture.storage, approval_id);
+    let prompt = asked.await.unwrap().unwrap().prompt;
+    assert!(
+        prompt.contains(outside.path().to_str().unwrap()),
+        "{prompt}"
+    );
+    super::tests::answer_question(
+        &fixture,
+        approval_id,
+        swage_protocol::client::approval::ApprovalDecisionValue::Approved,
+        swage_protocol::client::question::AnswerScope::Once,
+    )
+    .await;
+    let ran = tokio::select! {
+        ran = &mut pressed => ran.unwrap().expect("the program runs"),
+        again = super::tests::next_question(&mut listened) => panic!("asked again: {again:?}"),
+    };
+    assert!(ran.message.contains("written"), "{}", ran.message);
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "from python"
+    );
+}
+
 const PERSISTENT_MANIFEST: &str = r#"
     name = "reply-persistent"
     version = "1.0.0"

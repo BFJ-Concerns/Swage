@@ -847,6 +847,10 @@ impl NestedToolRuntime {
                                 &gateway_ctx,
                             )
                             .await;
+                        let context = self
+                            .dispatcher
+                            .question_context(&gated_name, &gated_arguments, None, &gateway_ctx)
+                            .await;
                         let login_marks = ask(
                             &gateway_ctx,
                             ToolQuestion {
@@ -854,7 +858,7 @@ impl NestedToolRuntime {
                                 tool_name: gated_name.clone(),
                                 arguments: gated_arguments.clone(),
                                 prompt,
-                                context: None,
+                                context,
                                 timeout_secs,
                                 timeout_policy,
                                 hook_name: None,

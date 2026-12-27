@@ -17,15 +17,16 @@ use serde_json::{Value, json};
 use swage_agent::{ActionReview, AgentError, HostedToolResult, HostedTurn, ProposedAction};
 use swage_core::{ToolCall, ToolError};
 use swage_protocol::client::question::LocationAccess;
-use swage_protocol::client::resource::ResourceRefusal;
+use swage_protocol::client::resource::{Resource, ResourceRefusal};
 use swage_sandbox::SandboxConfig;
+use swage_tool::admission::Admission;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::reach;
 use super::record_audit;
 use crate::state::AppState;
-use crate::turn::{GrantedReach, ProgramAction, resolved};
+use crate::turn::{GrantedReach, ProgramAction, Reviewed, resolved, unconfined};
 
 /// A command a program runs itself is judged, and told, as this tool's call.
 pub(super) const COMMAND_TOOL: &str = "shell";
@@ -103,8 +104,13 @@ impl From<ToolError> for Refused {
 /// itself. The outer error of each ends the turn.
 #[async_trait]
 pub(super) trait Named: Send + Sync {
-    /// Have it for the run, as a call of the session's own tool would.
-    async fn have(&self, action: &ProgramAction<'_>) -> Result<Result<(), Refused>, AgentError>;
+    /// The places it names that the program's own sandbox keeps shut, each
+    /// with the name it is had by, or why it cannot have what it names.
+    async fn places(&self, action: &ProgramAction<'_>)
+    -> Result<Vec<(PathBuf, Resource)>, Refused>;
+
+    /// Whether what names them goes on to a review.
+    fn reviewed(&self) -> Reviewed;
 
     /// Let the program have it, once nothing more is asked about the action.
     async fn give(&self, action: &ProgramAction<'_>) -> Result<Result<(), Refused>, AgentError>;
@@ -308,7 +314,8 @@ type Opens = fn(&SandboxConfig, &Path) -> bool;
 /// program says which files it would touch, and that names them: one the
 /// session does not have is had as the session's own tools would have it, and
 /// so is what a command names. A command no sandbox holds to what the session
-/// may reach waits for the yes that running outside Swage's limits does.
+/// may reach waits for the yes that running outside Swage's limits does. A
+/// question about the action itself says all of that, and its yes gives it.
 async fn judge_as_the_session_s(
     turn: &HostedTurn,
     reach: Option<&dyn GrantedReach>,
@@ -328,14 +335,16 @@ async fn judge_as_the_session_s(
         let reason = "the session's commands and files are on another machine";
         return Ok(Judged::refused(None, reason));
     };
+    let admission = Admission::default();
     if let [ActionKind::More { shown, named }] = parts {
-        let action = ProgramAction::new(turn, reach, COMMAND_TOOL, id, shown.clone(), gone);
+        let shown = shown.clone();
+        let action = ProgramAction::new(turn, reach, COMMAND_TOOL, id, shown, gone, &admission);
         return have_more(action, named.as_ref()).await;
     }
     let Some(proposed) = parts
         .iter()
         .enumerate()
-        .map(|(at, part)| propose(id, parts, at, part))
+        .map(|(at, part)| propose(id, parts, at, part, &admission))
         .collect::<Option<Vec<_>>>()
     else {
         let reason = "it is nothing a tool of the session does";
@@ -350,9 +359,47 @@ async fn judge_as_the_session_s(
     let mut actions = Vec::with_capacity(parts.len());
     for part in &proposed {
         let arguments = part.arguments.clone();
-        match ProgramAction::new(turn, reach, &part.tool, id, arguments, gone) {
+        match ProgramAction::new(turn, reach, &part.tool, id, arguments, gone, &admission) {
             Some(action) => actions.push(action),
             None => return refuse("the session has no tool that does this".into()),
+        }
+    }
+    let Some(touched) = touched(parts, &turn.config().working_directory) else {
+        return refuse("the files it would touch are not known".into());
+    };
+    let mut needed: Vec<Needed<'_>> = Vec::new();
+    for files in &touched {
+        let action = &actions[files.part];
+        match action.named(&files.paths, files.access).await {
+            Ok(places) => {
+                needed.push(Needed::new(action, places, Reviewed::Next, files.opens));
+            }
+            Err(error) => return refuse(error.into()),
+        }
+    }
+    for (part, action) in parts.iter().zip(&actions) {
+        if let ActionKind::Command {
+            named: Some(named), ..
+        } = part
+        {
+            match Needed::by(action, named.as_ref()).await {
+                Ok(places) => needed.push(places),
+                Err(refused) => return refuse(refused),
+            }
+        }
+    }
+    let mut held = Vec::with_capacity(parts.len());
+    for (part, action) in parts.iter().zip(&actions) {
+        held.push(is_held(turn, part, action).await);
+    }
+    for needed in &mut needed {
+        if let Err(error) = needed.tell().await? {
+            return refuse(error.into());
+        }
+    }
+    for (action, held) in actions.iter().zip(&held) {
+        if !held && let Err(error) = action.tell(&[unconfined()]).await? {
+            return refuse(error.into());
         }
     }
     for action in &actions {
@@ -360,34 +407,16 @@ async fn judge_as_the_session_s(
             return refuse(error.into());
         }
     }
-    let Some(touched) = touched(parts, &turn.config().working_directory) else {
-        return refuse("the files it would touch are not known".into());
-    };
-    for files in &touched {
-        let had = actions[files.part]
-            .have_files(&files.paths, files.access, files.opens)
-            .await?;
-        if let Err(error) = had {
-            return refuse(error.into());
-        }
-    }
-    for (part, action) in parts.iter().zip(&actions) {
-        if let ActionKind::Command {
-            named: Some(named), ..
-        } = part
-            && let Err(refused) = named.have(action).await?
-        {
-            return refuse(refused);
-        }
-    }
-    let mut held = Vec::with_capacity(parts.len());
-    for (part, action) in parts.iter().zip(&actions) {
-        held.push(is_held(turn, part, action).await);
-    }
     let reason = match turn.review(proposed, gone.cancelled()).await? {
         ActionReview::Allowed(reason) => reason,
         ActionReview::Declined(reason) => return refuse(reason.as_str().into()),
     };
+    // What the review's yes did not open is asked about now, by itself.
+    for needed in &needed {
+        if let Err(error) = needed.have().await? {
+            return refuse(error.into());
+        }
+    }
     // The program goes ahead on this answer alone, and what the session may
     // touch can have narrowed while the person thought.
     let narrowed = "what the session may reach narrowed while it was reviewed";
@@ -432,13 +461,21 @@ async fn have_more(
         let reason = "the session has no tool that does this";
         return Ok(Judged::refused(None, reason));
     };
-    let had = match named.have(&action).await? {
-        Ok(()) => named.give(&action).await?,
-        Err(refused) => Err(refused),
+    let refuse = |why: Refused| Ok(Judged::refused(None, why));
+    let mut needed = match Needed::by(&action, named).await {
+        Ok(needed) => needed,
+        Err(refused) => return refuse(refused),
     };
+    if let Err(error) = needed.tell().await? {
+        return refuse(error.into());
+    }
+    if let Err(error) = needed.have().await? {
+        return refuse(error.into());
+    }
+    let given = named.give(&action).await?;
     Ok(Judged {
         reviewed: None,
-        outcome: had.map(|()| "the session has what was named".to_owned()),
+        outcome: given.map(|()| "the session has what was named".to_owned()),
     })
 }
 
@@ -459,7 +496,13 @@ async fn is_held(turn: &HostedTurn, part: &ActionKind, action: &ProgramAction<'_
 
 /// `part`, the `at`th of `parts`, as the call of the session's tool it amounts
 /// to. None where it amounts to none.
-fn propose(id: &str, parts: &[ActionKind], at: usize, part: &ActionKind) -> Option<ProposedAction> {
+fn propose(
+    id: &str,
+    parts: &[ActionKind],
+    at: usize,
+    part: &ActionKind,
+    admission: &Admission,
+) -> Option<ProposedAction> {
     let (tool, arguments) = match part {
         ActionKind::Command { shown, .. } => (COMMAND_TOOL, shown.clone()),
         ActionKind::Read { paths } => (READ_TOOL, json!({ "path": paths.first() })),
@@ -478,6 +521,7 @@ fn propose(id: &str, parts: &[ActionKind], at: usize, part: &ActionKind) -> Opti
         tool: tool.to_owned(),
         arguments,
         confined: true,
+        admission: admission.clone(),
         note: (!also.is_empty()).then(|| {
             format!(
                 "This is one part of a change the program makes whole or not at all. The change also {}.",
@@ -495,6 +539,67 @@ fn does(part: &ActionKind) -> Option<&'static str> {
         ActionKind::Write { .. } => Some("creates, deletes or moves files"),
         ActionKind::Edit { .. } => Some("edits files"),
         ActionKind::More { .. } | ActionKind::OwnBusiness | ActionKind::Never(_) => None,
+    }
+}
+
+/// Places an action needs, each with the name it is had by.
+struct Needed<'a> {
+    action: &'a ProgramAction<'a>,
+    places: Vec<(PathBuf, Resource)>,
+    reviewed: Reviewed,
+    /// Whether a policy opens such a place.
+    opens: Opens,
+    /// Whether it lacked any of them before the person was asked anything.
+    lacks: bool,
+}
+
+impl<'a> Needed<'a> {
+    fn new(
+        action: &'a ProgramAction<'a>,
+        places: Vec<(PathBuf, Resource)>,
+        reviewed: Reviewed,
+        opens: Opens,
+    ) -> Self {
+        Self {
+            action,
+            places,
+            reviewed,
+            opens,
+            lacks: false,
+        }
+    }
+
+    async fn by(action: &'a ProgramAction<'a>, named: &dyn Named) -> Result<Self, Refused> {
+        let places = named.places(action).await?;
+        Ok(Self::new(
+            action,
+            places,
+            named.reviewed(),
+            reach::may_write,
+        ))
+    }
+
+    /// Have the next question about the action say what of them it lacks.
+    async fn tell(&mut self) -> Result<Result<(), ToolError>, AgentError> {
+        let lacks = self.action.lacks(&self.places, self.reviewed, self.opens);
+        match lacks.await {
+            Ok(lacks) => {
+                self.lacks = !lacks.is_empty();
+                self.action.tell(&lacks).await
+            }
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Have those it lacked. One closed since then is not asked for again:
+    /// whoever goes ahead finds that it is no longer open.
+    async fn have(&self) -> Result<Result<(), ToolError>, AgentError> {
+        if !self.lacks {
+            return self.action.have_the_tool().await;
+        }
+        self.action
+            .have(&self.places, self.reviewed, self.opens)
+            .await
     }
 }
 
@@ -554,7 +659,9 @@ pub(super) async fn note_what_stopped(
     let id = item["id"].as_str().unwrap_or_default();
     let action = reach.and_then(|reach| {
         let gone = CancellationToken::new();
-        ProgramAction::new(turn, reach, COMMAND_TOOL, id, item["input"].clone(), &gone)
+        let input = item["input"].clone();
+        let asks_nothing = Admission::default();
+        ProgramAction::new(turn, reach, COMMAND_TOOL, id, input, &gone, &asks_nothing)
     });
     if let Some(action) = action {
         let roots = &turn.config().allowed_paths;

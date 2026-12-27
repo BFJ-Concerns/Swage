@@ -10,7 +10,9 @@ use swage_config::QuestionTimers;
 use swage_plugin::HostCallFailure;
 use swage_protocol::client::{
     conversation::{ToolExecution, ToolInvocation, ToolOutcome},
-    question::{AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef},
+    question::{
+        AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, ReplyActionRef,
+    },
 };
 use swage_storage::{NewApprovalRequest, NewAuditEvent, Storage};
 
@@ -579,6 +581,8 @@ pub(crate) struct ActionQuestion<'a> {
 /// What the person answered a reply action's question.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActionAnswer {
+    /// By an answer remembered from an earlier question.
+    AllowedBefore,
     Allowed(AnswerScope, Option<u32>),
     Refused(String),
     Expired(String),
@@ -624,7 +628,7 @@ impl ReplyAction {
                 )
                 .await
             };
-            let (subject, prompt, timeout_secs, timeout_policy) = match dispatched {
+            let (subject, prompt, tells, timeout_secs, timeout_policy) = match dispatched {
                 Err(swage_core::ToolError::RequiresApproval { call }) if !tool_allowed => {
                     let swage_core::PausedCall {
                         name: gated_name,
@@ -644,7 +648,10 @@ impl ReplyAction {
                         prompt.push_str("\n\n");
                         prompt.push_str(&note);
                     }
-                    (subject, prompt, timeout_secs, timeout_policy)
+                    let tells = dispatcher
+                        .question_context(&name, &arguments, None, &context)
+                        .await;
+                    (subject, prompt, tells, timeout_secs, timeout_policy)
                 }
                 Err(swage_core::ToolError::RequiresLocationApproval { request })
                     if !locations_asked.contains(&request.path) =>
@@ -734,7 +741,7 @@ impl ReplyAction {
                     if let Some(holds) = holds {
                         prompt = format!("{prompt}\n\n{holds}");
                     }
-                    (subject, prompt, timeout_secs, timeout_policy)
+                    (subject, prompt, None, timeout_secs, timeout_policy)
                 }
                 other => break other,
             };
@@ -754,7 +761,7 @@ impl ReplyAction {
                         tool_name: Some(name.clone()),
                         tool_arguments: Some(arguments.clone()),
                         prompt,
-                        context: None,
+                        context: tells,
                         each_time,
                         clock: timer.into(),
                     },
@@ -774,6 +781,9 @@ impl ReplyAction {
                     ),
                 })?;
             match answer {
+                // The person was asked nothing now, so nothing beside the
+                // tool is opened by it.
+                ActionAnswer::AllowedBefore => tool_allowed = true,
                 ActionAnswer::Allowed(_, login_marks) => match location {
                     Some(path) => context = context.with_allowed_path(path),
                     None => {
@@ -837,7 +847,7 @@ impl ReplyAction {
                 .within(self.handed_on.as_ref())
                 .cover(&question.subject);
         if remembered {
-            return Ok(ActionAnswer::Allowed(AnswerScope::Once, None));
+            return Ok(ActionAnswer::AllowedBefore);
         }
         let mut offered = question.subject.offered_scopes(&self.place);
         if question.each_time {
@@ -853,6 +863,8 @@ impl ReplyAction {
         // or stopped action, or a gateway shutting down, ends it and settles
         // the stored question, as the question's answer or timer would.
         let mut context = json!({ "plugin": self.lifetime.plugin });
+        let tells = AlsoOpens::told_in(question.context.as_ref());
+        let prompt = AlsoOpens::said_with(&tells, question.prompt);
         if let Some(detail) = question.context {
             context["tool_question"] = detail;
         }
@@ -867,7 +879,7 @@ impl ReplyAction {
                 offered,
                 tool_name: question.tool_name,
                 tool_arguments: question.tool_arguments,
-                prompt: format!("{} — {}", self.label, question.prompt),
+                prompt: format!("{} — {prompt}", self.label),
                 context,
                 clock: question.clock,
                 open: None,
@@ -946,6 +958,7 @@ impl AskQuestion for ReplyActionQuestions {
             .await
             .map_err(|_| QuestionError::Unavailable)?
         {
+            ActionAnswer::AllowedBefore => Ok((AnswerScope::Once, None)),
             ActionAnswer::Allowed(scope, marks) => Ok((scope, marks)),
             ActionAnswer::Refused(_) => Err(QuestionError::Rejected),
             ActionAnswer::Expired(_) => Err(QuestionError::Expired),

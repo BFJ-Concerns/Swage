@@ -347,13 +347,14 @@ impl NamedFolders {
 
 #[async_trait]
 impl Named for NamedFolders {
-    async fn have(&self, action: &ProgramAction<'_>) -> Result<Result<(), Refused>, AgentError> {
-        if let Err(network) = self.withhold_the_network(action).await {
-            return Ok(Err(network));
-        }
+    async fn places(
+        &self,
+        action: &ProgramAction<'_>,
+    ) -> Result<Vec<(PathBuf, Resource)>, Refused> {
+        self.withhold_the_network(action).await?;
         // A pattern, or a place Codex has a word for, is no one thing.
         if self.unreadable {
-            return Ok(Err(action.not_offered(&unconfined()).await.into()));
+            return Err(action.not_offered(&unconfined()).await.into());
         }
         let confinement = &self.confinement;
         let mut wanted = Vec::new();
@@ -363,32 +364,32 @@ impl Named for NamedFolders {
                 let resource = Resource::folder(path.to_str()?, *access);
                 Some((path, resource))
             }) else {
-                return Ok(Err("a folder it names cannot be found".into()));
+                return Err("a folder it names cannot be found".into());
             };
             if confinement.hides(&resolved) {
-                return Ok(Err(Refused {
+                return Err(Refused {
                     nameable: Nameable::Nowhere,
                     ..action.not_offered(&resource).await.into()
-                }));
+                });
             }
             // Its sandbox shows a command whatever it does not hide.
             if *access == LocationAccess::Write && !confinement.may_write(&resolved) {
                 // Nobody is asked for what a yes would not give.
                 if self.lasts == Lasts::ForTheCommand && self.opens_in_part(action, &resolved).await
                 {
-                    return Ok(Err(only_for_the_turn(action, &resource).await));
+                    return Err(only_for_the_turn(action, &resource).await);
                 }
                 wanted.push((resolved, resource));
             }
         }
-        let reviewed = match self.lasts {
+        Ok(wanted)
+    }
+
+    fn reviewed(&self) -> Reviewed {
+        match self.lasts {
             Lasts::ForTheCommand => Reviewed::Next,
             Lasts::ForTheTurn => Reviewed::No,
-        };
-        Ok(action
-            .have(&wanted, reviewed, may_write)
-            .await?
-            .map_err(Refused::from))
+        }
     }
 
     /// Codex keeps the folders it is given, so the turn ends should one that

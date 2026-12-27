@@ -6,7 +6,7 @@ use uuid::Uuid;
 use swage_core::StorageError;
 
 use swage_protocol::client::question::{
-    AnswerScope, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
+    AlsoOpens, AnswerScope, QuestionPlace, QuestionSubject, RememberedAnswer, RememberedFor,
 };
 
 use crate::model::{
@@ -284,6 +284,12 @@ fn reaches_the_work_again(answer: &RememberedAnswer) -> bool {
         RememberedFor::Session { .. } | RememberedFor::Schedule { .. }
     )
 }
+
+/// When a yes that is remembered for longer counts as used, given as the next
+/// parameter: at once, but where its question said that it opens something
+/// beside its subject. That is opened to this one call, which still has to
+/// take it up.
+const USED_WHERE_REMEMBERED: &str = "CASE WHEN json_extract(context, '$.also_opens') IS NULL THEN";
 
 /// Keep `approval` as an open question, its parts masked already
 /// ([`SqliteStorage::masked_question`]).
@@ -676,10 +682,13 @@ impl ApprovalStore for SqliteStorage {
                     }
                 };
                 tx.execute(
-                    "UPDATE approval_requests
-                     SET state = ?1, decision_reason = ?2, decided_at = ?3, used_at = ?5,
+                    &format!(
+                        "UPDATE approval_requests
+                     SET state = ?1, decision_reason = ?2, decided_at = ?3,
+                         used_at = {USED_WHERE_REMEMBERED} ?5 END,
                          allowed_for = ?6, follow_up_due = ?7
-                     WHERE id = ?4",
+                     WHERE id = ?4"
+                    ),
                     params![
                         outcome.to_string(),
                         reason,
@@ -843,7 +852,8 @@ impl ApprovalStore for SqliteStorage {
                 &format!(
                     "UPDATE approval_requests
                      SET {GIVE_TO_SESSION}, state = 'approved', decision_reason = NULL,
-                         decided_at = ?3, used_at = ?4, allowed_for = ?5, follow_up_due = 1
+                         decided_at = ?3, used_at = {USED_WHERE_REMEMBERED} ?4 END,
+                         allowed_for = ?5, follow_up_due = 1
                      WHERE id = ?1 AND state IN ('rejected', 'expired')
                        AND (turn_id IS NOT NULL OR owner_session_id IS NOT NULL)"
                 ),
@@ -873,6 +883,7 @@ impl ApprovalStore for SqliteStorage {
         turn_id: Option<Uuid>,
         asked: QuestionSubject,
         call: Option<(String, serde_json::Value)>,
+        also_opens: Vec<AlsoOpens>,
     ) -> Result<Option<ApprovalRequest>, StorageError> {
         // A question's arguments are kept masked, so the call is compared as
         // it would be kept.
@@ -901,7 +912,7 @@ impl ApprovalStore for SqliteStorage {
             };
             let Some(mut answer) = unused
                 .into_iter()
-                .find(|answer| answer.allows_once(&asked, call.as_ref()))
+                .find(|answer| answer.allows_once(&asked, call.as_ref(), &also_opens))
             else {
                 return Ok(None);
             };
@@ -925,7 +936,7 @@ impl ApprovalStore for SqliteStorage {
     }
 
     async fn unused_answers(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
-        self.with_conn(|conn| unused_answers(conn)).await
+        self.with_conn(unused_answers).await
     }
 
     async fn end_unused_answers(&self, ids: Vec<Uuid>) -> Result<(), StorageError> {
@@ -2045,6 +2056,7 @@ mod tests {
                 None,
                 subject.clone(),
                 Some((tool.clone(), arguments)),
+                Vec::new(),
             )
         };
         assert_eq!(use_with(arguments.clone()).await.unwrap().map(|_| ()), None);
@@ -2092,7 +2104,13 @@ mod tests {
         assert!(allow().await.unwrap());
         // A folder is allowed whatever the call that comes to use it.
         let used = storage
-            .use_answer(vec![session_id], None, read_of("/srv/a/in"), None)
+            .use_answer(
+                vec![session_id],
+                None,
+                read_of("/srv/a/in"),
+                None,
+                Vec::new(),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2186,7 +2204,7 @@ mod tests {
         let call = asked.tool_name.zip(asked.tool_arguments);
         assert!(
             storage
-                .use_answer(vec![session_id], None, asked.subject, call)
+                .use_answer(vec![session_id], None, asked.subject, call, Vec::new())
                 .await
                 .unwrap()
                 .is_none()
@@ -2292,7 +2310,13 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let take = async || {
             storage
-                .use_answer(vec![session_id], Some(turn_id), read_of("/srv/a"), None)
+                .use_answer(
+                    vec![session_id],
+                    Some(turn_id),
+                    read_of("/srv/a"),
+                    None,
+                    Vec::new(),
+                )
                 .await
                 .unwrap()
                 .is_some()
@@ -2352,7 +2376,7 @@ mod tests {
         storage.forget_answer(kept.id, "test", None).await.unwrap();
         let take = async || {
             storage
-                .use_answer(vec![session_id], None, read_of("/srv/a"), None)
+                .use_answer(vec![session_id], None, read_of("/srv/a"), None, Vec::new())
                 .await
                 .unwrap()
                 .is_some()

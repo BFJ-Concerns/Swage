@@ -49,7 +49,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::question::{
-    AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
+    AlsoOpens, AnswerScope, LocationAccess, QuestionOwner, QuestionPlace, QuestionSubject,
 };
 use swage_protocol::client::resource::{
     LackedResource, RefusedBecause, Resource, ResourceItem, ResourceRefusal, Standing, WaitsForYes,
@@ -488,6 +488,103 @@ impl TurnAccess {
         super::session_policy(&self.config).skip_questions
     }
 
+    /// What of `needs` waits for the person's yes, for a question about
+    /// `call` to say that a yes to it opens it too. None where the call would
+    /// be refused one of them whatever they say.
+    pub(crate) async fn waiting_among(
+        &self,
+        needs: &[Resource],
+        call: NamingCall<'_>,
+    ) -> Option<Vec<AlsoOpens>> {
+        if needs.is_empty() {
+            return Some(Vec::new());
+        }
+        let (mut access, logins) = self.now_with_logins().await;
+        let mut settled = Vec::with_capacity(needs.len());
+        for named in needs {
+            settled.push(self.settle(named, call, &logins).ok()?);
+        }
+        settled.sort_by_key(folders_first);
+        let mut waiting = Vec::new();
+        for resource in settled {
+            match access.standing(&resource) {
+                Standing::Has => continue,
+                Standing::CannotHave => return None,
+                Standing::CanTake => {}
+                Standing::MustAsk => waiting.push(AlsoOpens {
+                    times_marked: logins.times_marked(&resource),
+                    words: words_of_opening(&resource),
+                    note: match &resource.item {
+                        ResourceItem::Folder { path, .. } => {
+                            crate::tool::workspace::what_it_holds(call.ctx, Path::new(path))
+                        }
+                        _ => None,
+                    },
+                    resource: resource.clone(),
+                }),
+            }
+            // It covers what is inside it, once it is had.
+            access.own.push(resource);
+        }
+        // Nothing is asked where questions are skipped.
+        if self.skips_questions() {
+            waiting.clear();
+        }
+        Some(waiting)
+    }
+
+    /// Whether the run has `resource` by a yes to a question that said it
+    /// opens each of `told`, and was given at the time beside it.
+    async fn was_told_of(&self, resource: &Resource, told: &[(AlsoOpens, Instant)]) -> bool {
+        if told.is_empty() {
+            return false;
+        }
+        let (mut access, logins) = self.now_with_logins().await;
+        let still_allowed = told.iter().filter(|(opens, at)| {
+            opens.times_marked == logins.times_marked(&opens.resource)
+                && !self.listed_after(&opens.resource, *at)
+        });
+        access
+            .own
+            .extend(still_allowed.map(|(opens, _)| opens.resource.clone()));
+        access.standing(resource) == Standing::Has
+    }
+
+    /// What a yes the person gave to this very call while nothing waited on
+    /// it opens to it, where that is all that `waiting` holds. The tool may
+    /// be had by then without that yes, as where it was for more than one
+    /// time.
+    async fn told_earlier(
+        &self,
+        waiting: Vec<AlsoOpens>,
+        call: NamingCall<'_>,
+    ) -> Vec<(AlsoOpens, Instant)> {
+        let (Some(first), Ok(session_id)) = (waiting.first(), call.ctx.session_id().parse()) else {
+            return Vec::new();
+        };
+        let raised = (call.tool.name().to_owned(), call.arguments.clone());
+        let used = crate::question::waiting::use_answer(
+            &self.state,
+            session_id,
+            call.ctx.turn_id(),
+            &QuestionSubject::for_resource(&first.resource),
+            Some(raised),
+            &waiting,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
+            None
+        });
+        match used {
+            Some(_) => {
+                let now = Instant::now();
+                waiting.into_iter().map(|opens| (opens, now)).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
     /// Have each of `needs` before `call` runs, or refuse the call with none
     /// of it run. Nothing is taken for a call that names something it cannot
     /// have. A login the person allowed once is had until what this returns
@@ -539,10 +636,22 @@ impl TurnAccess {
             return Err(self.refused(call, lacks, &access).await);
         }
         // A folder comes before those inside it, which it then covers.
-        wanted.sort_by_key(|(resource, _)| match &resource.item {
-            ResourceItem::Folder { path, .. } => Path::new(path).components().count(),
-            _ => 0,
-        });
+        wanted.sort_by_key(|(resource, _)| folders_first(resource));
+        // What the person allowed as they allowed the call itself.
+        let mut told = call
+            .ctx
+            .call_admission()
+            .map(|admission| admission.allowed_beside())
+            .unwrap_or_default();
+        let waiting: Vec<_> = wanted
+            .iter()
+            .filter(|(_, standing)| *standing == Standing::MustAsk)
+            .map(|(resource, _)| resource.clone())
+            .collect();
+        if told.is_empty() && !waiting.is_empty() {
+            let waiting = self.waiting_among(&waiting, call).await;
+            told = self.told_earlier(waiting.unwrap_or_default(), call).await;
+        }
         for (resource, standing) in wanted {
             if self.now().await.standing(&resource) == Standing::Has {
                 continue;
@@ -552,9 +661,14 @@ impl TurnAccess {
                     let asked = &Decision::Asked;
                     self.record(&resource, standing, asked, &call.recorded())
                         .await?;
-                    let subject = QuestionSubject::for_resource(&resource);
-                    let prompt = prompt(&subject, call.ctx);
-                    self.ask(subject, prompt, call).await
+                    if self.was_told_of(&resource, &told).await {
+                        let marks = logins.times_marked(&resource);
+                        (Decision::Allowed(AnswerScope::Once), marks)
+                    } else {
+                        let subject = QuestionSubject::for_resource(&resource);
+                        let prompt = prompt(&subject, call.ctx);
+                        self.ask(subject, prompt, call).await
+                    }
                 }
                 _ => (Decision::Taken, None),
             };
@@ -656,8 +770,13 @@ impl TurnAccess {
                 let lacks = vec![lacked(&resource, standing, None)];
                 return Err(self.refused(call, lacks, &access).await);
             }
-            // What the person said waits for their own yes is no judge's.
-            Standing::MustAsk if self.has_a_judge() && !access.lists(&resource) => {
+            // What the person said waits for their own yes is no judge's, and
+            // neither is what they have said yes to.
+            Standing::MustAsk
+                if self.has_a_judge()
+                    && !access.lists(&resource)
+                    && !self.allowed_with_the_call(&resource, call).await =>
+            {
                 return Ok(None);
             }
             Standing::MustAsk | Standing::CannotHave => {
@@ -665,6 +784,17 @@ impl TurnAccess {
             }
         }
         Ok(Some((request.path.clone().into(), request.access)))
+    }
+
+    /// Whether the person allowed `resource` as they allowed `call` itself.
+    async fn allowed_with_the_call(&self, resource: &Resource, call: NamingCall<'_>) -> bool {
+        match call.ctx.call_admission() {
+            Some(admission) => {
+                self.was_told_of(resource, &admission.allowed_beside())
+                    .await
+            }
+            None => false,
+        }
     }
 
     /// Have `tool`, which the turn's grants do not reach, for the call that
@@ -930,19 +1060,30 @@ impl TurnAccess {
         let Some(questions) = call.ctx.questions() else {
             return (Decision::Refused(Some(RefusedBecause::NobodyToAsk)), None);
         };
+        // A question whether the call may have its tool stands for the call,
+        // so it says what else the call would ask for.
+        let admission = call.ctx.call_admission().filter(|_| {
+            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == call.tool.name())
+        });
+        let also_opens = admission
+            .map(|admission| admission.to_tell())
+            .unwrap_or_default();
         let answer = questions
             .ask_with_marks(ToolQuestion {
                 prompt,
                 subject,
                 tool_name: call.tool.name().to_owned(),
                 arguments: call.arguments.clone(),
-                context: None,
+                context: AlsoOpens::kept_in(&also_opens, None),
                 timeout_secs: None,
                 timeout_policy: None,
                 hook_name: None,
                 under_way: None,
             })
             .await;
+        if let (Some(admission), Ok(_)) = (admission, &answer) {
+            admission.allow_what_was_told();
+        }
         let marks = answer.as_ref().ok().and_then(|(_, marks)| *marks);
         (answered(&answer.map(|(scope, _)| scope)), marks)
     }
@@ -1562,6 +1703,25 @@ fn refusal(tool: &dyn Tool, lacks: Vec<LackedResource>, access: &RunAccess) -> R
         open,
         name_in: names_needs(tool).then(|| NEEDS.to_owned()),
     }
+}
+
+/// Where a folder comes among what a call needs: before those inside it,
+/// which it covers.
+fn folders_first(resource: &Resource) -> usize {
+    match &resource.item {
+        ResourceItem::Folder { path, .. } => Path::new(path).components().count(),
+        _ => 0,
+    }
+}
+
+/// What a yes to a call lets the agent do besides, and for how long.
+fn words_of_opening(resource: &Resource) -> String {
+    let lasts = match &resource.item {
+        ResourceItem::Login { .. } | ResourceItem::Unconfined => "for this command",
+        _ => "until it has finished this turn",
+    };
+    let act = crate::question::wording::resource_words(resource);
+    format!("{act} {lasts}")
 }
 
 /// What the person reads with the question.

@@ -286,7 +286,7 @@ async fn the_home_folder_is_not_asked_for_by_one_command() {
 }
 
 /// A folder closed while the person considers the command that names it is
-/// not given to the command.
+/// not given to the command, and the model is told that it lacks it.
 #[tokio::test]
 async fn a_command_allowed_after_a_folder_it_names_was_closed_is_declined() {
     let (_folder, notes) = notes();
@@ -307,6 +307,7 @@ async fn a_command_allowed_after_a_folder_it_names_was_closed_is_declined() {
             vec![
                 opening(),
                 turn_sending(command_naming("first", to_write(&notes))),
+                told(),
                 answered("first", "decline", successful_turn_notifications()),
             ],
         )
@@ -422,6 +423,58 @@ async fn each_command_outside_the_sandbox_waits_for_its_own_yes() {
             ],
             "{preset:?}"
         );
+    }
+}
+
+/// Where the person is asked about each command, the question says what the
+/// command needs besides, and one yes gives both.
+#[tokio::test]
+async fn a_question_about_a_command_asks_for_what_it_needs_too() {
+    let (_folder, notes) = notes();
+    let folder = format!("folder:{notes}");
+    for (asks, needed, said) in [
+        (
+            command_naming("first", to_write(&notes)),
+            folder.as_str(),
+            notes.as_str(),
+        ),
+        (
+            asks_to_run_outside("first", "make"),
+            "unconfined",
+            "outside Swage’s limits",
+        ),
+    ] {
+        for (answer, decision) in [(Approved, "accept"), (Rejected, "decline")] {
+            let ran = Scripted {
+                dispatcher: attended_workspace(asked_about()),
+                answers: vec![(answer, Once)],
+                ..turn(
+                    PermissionPreset::Workspace,
+                    vec![
+                        opening(),
+                        turn_sending(asks.clone()),
+                        answered("first", decision, successful_turn_notifications()),
+                    ],
+                )
+            }
+            .run()
+            .await;
+            ran.done();
+            let prompts: Vec<_> = (ran.events.iter())
+                .filter_map(|event| match event {
+                    AgentEvent::ApprovalRequired { prompt, .. } => Some(prompt.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(prompts.len(), 1, "{prompts:?}");
+            assert!(prompts[0].contains(said), "{prompts:?}");
+            let given = ran
+                .decided()
+                .await
+                .iter()
+                .any(|(resource, decision, _)| resource == needed && decision == "allowed");
+            assert_eq!(given, answer == Approved);
+        }
     }
 }
 

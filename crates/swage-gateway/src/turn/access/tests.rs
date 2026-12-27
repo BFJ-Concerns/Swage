@@ -21,6 +21,7 @@ use crate::turn::{GatewayDispatcherRequest, SandboxGuard, build_gateway_dispatch
 
 mod handed_on;
 mod listed;
+mod one_question;
 
 /// A person who gives every question the same answer, or nobody.
 struct Person {
@@ -452,14 +453,8 @@ async fn a_command_has_the_folder_it_names_with_nobody_asked() {
     turn.end().await;
 }
 
-/// A command the person said yes to may read a folder attached for writing
-/// and write in the turn's own; it writes in the attached one on a yes of its
-/// own.
-#[tokio::test(flavor = "multi_thread")]
-async fn asking_before_changes_opens_an_attached_folder_only_on_a_yes() {
-    let Some(turn) = turn(ASKS_BEFORE_CHANGES, Some(|| Ok(AnswerScope::Once))).await else {
-        return;
-    };
+/// Attach `notes` to the turn's topic, to read and write in.
+async fn attach_notes(turn: &Turn) {
     let topic = turn.state.topic_store.general_scope().await.unwrap();
     turn.state
         .storage
@@ -473,6 +468,17 @@ async fn asking_before_changes_opens_an_attached_folder_only_on_a_yes() {
         .await
         .unwrap();
     turn.state.sandbox_grants.changed();
+}
+
+/// A command the person said yes to may read a folder attached for writing
+/// and write in the turn's own. It writes in the attached one only where it
+/// named it, on a yes that was asked for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_before_changes_opens_an_attached_folder_only_on_a_yes() {
+    let Some(turn) = turn(ASKS_BEFORE_CHANGES, Some(|| Ok(AnswerScope::Once))).await else {
+        return;
+    };
+    attach_notes(&turn).await;
 
     assert!(matches!(
         turn.write("a", None).await,

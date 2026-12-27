@@ -15,7 +15,7 @@ use swage_core::{
     extract_tool_result_metadata, tool_result_reference,
 };
 use swage_hook::{HookEvent, HookOutcome, HookRegistry};
-use swage_protocol::client::question::QuestionOwner;
+use swage_protocol::client::question::{AlsoOpens, QuestionOwner};
 use swage_protocol::client::resource::{RefusedBecause, Resource, ResourceItem, Standing};
 use swage_provider::LlmProvider;
 use swage_safety::LeakDetector;
@@ -4878,6 +4878,9 @@ impl Agent {
                 let prompt = dispatcher
                     .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
                     .await;
+                let context = dispatcher
+                    .question_context(&gated_name, &gated_arguments, None, &ctx)
+                    .await;
                 match self
                     .ask_about_call(
                         execution,
@@ -4886,7 +4889,7 @@ impl Agent {
                         &gated_name,
                         &gated_arguments,
                         prompt,
-                        None,
+                        context,
                         timer,
                         event_tx,
                         cancel_token,
@@ -5421,7 +5424,11 @@ impl Agent {
         if let Some(dispatcher) = &self.tool_dispatcher {
             let ctx = self.question_context(execution);
             let raised = tool_name.clone().zip(tool_arguments.clone());
-            if let Some(yes) = dispatcher.use_answer(&subject, raised.clone(), &ctx).await {
+            let also_opens = AlsoOpens::told_in(context.as_ref());
+            if let Some(yes) = dispatcher
+                .use_answer(&subject, raised.clone(), &also_opens, &ctx)
+                .await
+            {
                 approval_scope.taken.answers.push((yes.id, subject));
                 return Ok(ApprovalGateOutcome::Approved {
                     scope: crate::approval::AnswerScope::Once,
@@ -5443,6 +5450,7 @@ impl Agent {
                     .question_in_words(&subject, raised.as_ref(), prompt, &ctx)
                     .await;
             }
+            prompt = AlsoOpens::said_with(&also_opens, prompt);
             if !self.config.approval_prompts_enabled {
                 let left = dispatcher
                     .leave_question(

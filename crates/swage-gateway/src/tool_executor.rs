@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use swage_config::ResolvedConfig;
 use swage_core::{SandboxError, ToolError};
-use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::question::{AlsoOpens, LocationAccess, QuestionSubject};
 use swage_protocol::client::resource::ResourceItem;
 use swage_sandbox::Sandbox;
 use swage_storage::{SecretRecord, store::Storage};
@@ -616,6 +616,27 @@ impl GatewayExecutionStrategy {
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx
     }
+
+    /// The context in which what a call needs is decided, which knows what
+    /// the person has allowed the call.
+    fn naming_context(&self, ctx: &dyn ToolContext) -> GatewayToolContext {
+        let mut naming = self.gateway_context(ctx);
+        naming.call_admission = ctx.call_admission().cloned();
+        naming
+    }
+
+    /// Have the question whether the call may have `tool` say what else the
+    /// call would ask for.
+    async fn tell_what_else_it_needs(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) {
+        if let Some(admission) = ctx.call_admission() {
+            admission.tell(self.also_opens(tool, params, ctx).await);
+        }
+    }
 }
 
 #[async_trait]
@@ -698,16 +719,54 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         tool.approval_note(params, &gateway_ctx).await
     }
 
+    /// What the call names that it needs, and for a file tool the places it
+    /// would find shut as it runs.
+    async fn also_opens(
+        &self,
+        tool: &dyn Tool,
+        params: &Value,
+        ctx: &dyn ToolContext,
+    ) -> Vec<AlsoOpens> {
+        let Some(access) = &self.access else {
+            return Vec::new();
+        };
+        let mut unnamed = params.clone();
+        // What is wrong with the names is said as the call runs.
+        let Ok(mut needs) = swage_tool::run_access::take_needs(tool, &mut unnamed) else {
+            return Vec::new();
+        };
+        let here = self.remote_device().is_none();
+        if here && crate::tool::workspace::asks_for_its_places(tool.name()) {
+            needs.extend(crate::tool::workspace::places_shut_to(
+                tool.name(),
+                &unnamed,
+                access.held().await.as_ref(),
+                access.opened_since(ctx.allowed_paths()),
+                &self.file_access_context(ctx).await,
+            ));
+        }
+        let call = crate::turn::NamingCall {
+            tool,
+            arguments: params,
+            ctx: &self.naming_context(ctx),
+            here,
+        };
+        // What the call is refused is said as it runs.
+        access.waiting_among(&needs, call).await.unwrap_or_default()
+    }
+
     async fn use_answer(
         &self,
         subject: &QuestionSubject,
         call: Option<(String, Value)>,
+        also_opens: &[AlsoOpens],
         ctx: &dyn ToolContext,
     ) -> Option<swage_tool::question::TakenYes> {
         let (Some(state), Ok(session_id)) = (&self.app_state, ctx.session_id().parse()) else {
             return None;
         };
-        crate::question::waiting::use_answer(state, session_id, ctx.turn_id(), subject, call)
+        let turn_id = ctx.turn_id();
+        crate::question::waiting::use_answer(state, session_id, turn_id, subject, call, also_opens)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%session_id, %error, "cannot read the answers given earlier; the person is asked");
@@ -780,10 +839,13 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Err(refusal);
         };
+        if !reviewed {
+            self.tell_what_else_it_needs(tool, params, ctx).await;
+        }
         let call = crate::turn::NamingCall {
             tool,
             arguments: params,
-            ctx: &self.gateway_context(ctx),
+            ctx: &self.naming_context(ctx),
             // The turn has a tool, on whichever machine a call of it runs.
             here: true,
         };
@@ -800,10 +862,16 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let Some(access) = &self.access else {
             return Ok(());
         };
+        if !access.granted_tool_waits(tool.name()).await {
+            return Ok(());
+        }
+        if !reviewed {
+            self.tell_what_else_it_needs(tool, params, ctx).await;
+        }
         let call = crate::turn::NamingCall {
             tool,
             arguments: params,
-            ctx: &self.gateway_context(ctx),
+            ctx: &self.naming_context(ctx),
             here: true,
         };
         access.have_granted_tool(reviewed, call).await
@@ -831,7 +899,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         let arguments = params.clone();
         let needs = swage_tool::run_access::take_needs(tool, &mut params)
             .map_err(ToolError::before_execution)?;
-        let naming_ctx = self.gateway_context(ctx);
+        let naming_ctx = self.naming_context(ctx);
         let call = crate::turn::NamingCall {
             tool,
             arguments: &arguments,

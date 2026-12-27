@@ -236,6 +236,19 @@ impl Agent {
                             // Hook-driven approval gate.
                             use crate::approval::ApprovalGateOutcome;
                             let timer = self.question_timer(subject.kind(), timeout, None);
+                            let context = match &self.tool_dispatcher {
+                                Some(dispatcher) => {
+                                    dispatcher
+                                        .question_context(
+                                            &call.name,
+                                            &call.arguments,
+                                            context,
+                                            &ctx,
+                                        )
+                                        .await
+                                }
+                                None => context,
+                            };
                             match self
                                 .ask_about_call(
                                     execution,

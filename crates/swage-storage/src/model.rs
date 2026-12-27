@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use swage_core::{Role, StorageError};
 pub use swage_protocol::client::conversation::MessageOrigin;
 use swage_protocol::client::question::{
-    AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
+    AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject, RememberedAnswer,
 };
 pub use swage_protocol::client::surface::ModuleDelivery;
 use uuid::Uuid;
@@ -2948,18 +2948,42 @@ pub struct ApprovalRequest {
 impl ApprovalRequest {
     /// Whether this question, once allowed, allows `asked` this one time. A
     /// question about a call is allowed for that call as it was shown, tool
-    /// and arguments; any other for the thing it names.
+    /// and arguments; any other for the thing it names. What it said a yes
+    /// opens beside is allowed for the call it was raised by.
+    ///
+    /// `also_opens` is what the question now to be asked would say so. A yes
+    /// allows nothing where its own question left one of those out.
     pub fn allows_once(
         &self,
         asked: &QuestionSubject,
         call: Option<&(String, serde_json::Value)>,
+        also_opens: &[AlsoOpens],
     ) -> bool {
-        self.subject.covers(asked)
-            && (!self.subject.is_about_the_call()
-                || call.is_some_and(|(tool, arguments)| {
-                    self.tool_name.as_deref() == Some(tool)
-                        && self.tool_arguments.as_ref() == Some(arguments)
-                }))
+        let raised_by_it = call.is_some_and(|(tool, arguments)| {
+            self.tool_name.as_deref() == Some(tool)
+                && self.tool_arguments.as_ref() == Some(arguments)
+        });
+        let told = AlsoOpens::told_in(self.context.as_ref());
+        let covers = if self.subject.covers(asked) {
+            raised_by_it || !self.subject.is_about_the_call()
+        } else {
+            raised_by_it
+                && (told.iter())
+                    .any(|opens| QuestionSubject::for_resource(&opens.resource).covers(asked))
+        };
+        covers
+            && also_opens
+                .iter()
+                .all(|needed| told.iter().any(|opens| opens.allows(needed)))
+    }
+
+    /// What a yes to this question allows, what it opens beside its subject
+    /// included.
+    pub fn allows(&self) -> Vec<QuestionSubject> {
+        let told = AlsoOpens::told_in(self.context.as_ref());
+        let mut allows = self.subject.allows();
+        allows.extend((told.iter()).map(|opens| QuestionSubject::for_resource(&opens.resource)));
+        allows
     }
 }
 

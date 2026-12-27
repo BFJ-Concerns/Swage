@@ -11,7 +11,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
-use swage_protocol::client::question::{LocationAccess, QuestionSubject};
+use swage_protocol::client::question::{AlsoOpens, LocationAccess, QuestionSubject};
 use swage_safety::LeakDetector;
 
 use crate::context::ToolContext;
@@ -109,13 +109,26 @@ pub trait ToolExecutionStrategy: Send + Sync {
         tool.approval_note(params, ctx).await
     }
 
+    /// What a call of `tool` with `params` needs that waits for a yes of its
+    /// own, for the question about the call to ask for with it.
+    async fn also_opens(
+        &self,
+        _tool: &dyn Tool,
+        _params: &Value,
+        _ctx: &dyn ToolContext,
+    ) -> Vec<AlsoOpens> {
+        Vec::new()
+    }
+
     /// Take up a yes the person gave to `subject`, raised by `call` (a tool's
-    /// name and its arguments), while nothing was waiting on it. Each such
-    /// yes is taken up once, and named so that it can be given back.
+    /// name and its arguments), while nothing was waiting on it, where its
+    /// question said that a yes opens all of `also_opens`. Each such yes is
+    /// taken up once, and named so that it can be given back.
     async fn use_answer(
         &self,
         _subject: &QuestionSubject,
         _call: Option<(String, Value)>,
+        _also_opens: &[AlsoOpens],
         _ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         None
@@ -532,10 +545,11 @@ impl ToolDispatcher {
         &self,
         subject: &swage_protocol::client::question::QuestionSubject,
         call: Option<(String, Value)>,
+        also_opens: &[AlsoOpens],
         ctx: &dyn ToolContext,
     ) -> Option<crate::question::TakenYes> {
         match &self.execution_strategy {
-            Some(strategy) => strategy.use_answer(subject, call, ctx).await,
+            Some(strategy) => strategy.use_answer(subject, call, also_opens, ctx).await,
             None => None,
         }
     }
@@ -588,6 +602,29 @@ impl ToolDispatcher {
             Some(strategy) => strategy.leave_question(question, ctx).await,
             None => crate::question::QuestionError::Unavailable,
         }
+    }
+
+    /// The context to keep with a question about a held call of `tool_name`
+    /// with `arguments`, beside the `context` its asker gives it: what else
+    /// the call needs a yes for (`ToolExecutionStrategy::also_opens`), which
+    /// the question then says. A yes to it opens that too, through the call's
+    /// [`Admission`](crate::admission::Admission).
+    pub async fn question_context(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        context: Option<Value>,
+        ctx: &dyn ToolContext,
+    ) -> Option<Value> {
+        let Some(admission) = ctx.call_admission() else {
+            return context;
+        };
+        if let (Some(strategy), Some(tool)) =
+            (&self.execution_strategy, self.registry.get(tool_name))
+        {
+            admission.tell(strategy.also_opens(tool.as_ref(), arguments, ctx).await);
+        }
+        AlsoOpens::kept_in(&admission.to_tell(), context)
     }
 
     /// What a person is told beneath the question about a held call of

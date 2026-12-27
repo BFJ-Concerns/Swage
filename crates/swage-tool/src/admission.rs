@@ -58,11 +58,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_protocol::client::conversation::{ToolExecution, ToolInvocation, ToolOutcome};
-use swage_protocol::client::question::QuestionSubject;
+use swage_protocol::client::question::{AlsoOpens, QuestionSubject};
 
 /// Where a raised call's record takes what the call was handed over as.
 #[async_trait]
@@ -83,6 +84,14 @@ struct RecordedCall {
     holds_handover: AtomicBool,
 }
 
+/// Something a question about a call says a yes opens as well.
+#[derive(Debug, Clone)]
+struct Told {
+    opens: AlsoOpens,
+    /// When the person said yes to that.
+    allowed_at: Option<Instant>,
+}
+
 /// The invocation one raised call was handed to execution as, shared between
 /// the context the dispatcher reports to and the code that settles the call.
 #[derive(Clone, Default)]
@@ -91,6 +100,8 @@ pub struct Admission {
     review: Arc<Mutex<Option<QuestionSubject>>>,
     /// For a login review answered in person, its mark count at that yes.
     login_marks: Arc<Mutex<Option<u32>>>,
+    /// What the questions about the call say.
+    told: Arc<Mutex<Vec<Told>>>,
     /// Whether the admitted invocation was withdrawn from execution: the
     /// call came back to wait and is kept for its next dispatch, but nothing
     /// of it runs until it is handed over again.
@@ -105,6 +116,7 @@ impl std::fmt::Debug for Admission {
             .field("admitted", &self.admitted())
             .field("review", &self.review())
             .field("login_marks", &self.login_marks)
+            .field("told", &self.told)
             .field("withdrawn", &self.withdrawn.load(Ordering::SeqCst))
             .field("recorded", &self.recorded.is_some())
             .finish()
@@ -119,7 +131,7 @@ impl Admission {
     pub(crate) fn bind_review(&self, subject: QuestionSubject) {
         let mut review = self.review.lock().unwrap_or_else(PoisonError::into_inner);
         if review.as_ref() != Some(&subject) {
-            self.allow(None);
+            self.set_login_marks(None);
         }
         *review = Some(subject);
     }
@@ -128,6 +140,56 @@ impl Admission {
     /// call can pass its review with nobody asked, by an answer remembered
     /// earlier or in a turn nobody attends, which is not the same.
     pub fn allow(&self, login_marks: Option<u32>) {
+        self.set_login_marks(login_marks);
+        self.allow_what_was_told();
+    }
+
+    /// As [`Self::allow`], where what they were asked about was the tool, and
+    /// not yet the call's review.
+    pub fn allow_what_was_told(&self) {
+        for told in self.lock_told().iter_mut() {
+            told.allowed_at.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Have the next question about this call say that a yes opens `more` as
+    /// well.
+    pub fn tell(&self, more: Vec<AlsoOpens>) {
+        let mut told = self.lock_told();
+        for opens in more {
+            if !told.iter().any(|told| told.opens.allows(&opens)) {
+                told.push(Told {
+                    opens,
+                    allowed_at: None,
+                });
+            }
+        }
+    }
+
+    /// What the next question about this call says a yes opens as well: what
+    /// no yes has opened yet.
+    pub fn to_tell(&self) -> Vec<AlsoOpens> {
+        let told = self.lock_told();
+        told.iter()
+            .filter(|told| told.allowed_at.is_none())
+            .map(|told| told.opens.clone())
+            .collect()
+    }
+
+    /// What the person was told a yes to this call opens as well, and said
+    /// yes to, each with when they did.
+    pub fn allowed_beside(&self) -> Vec<(AlsoOpens, Instant)> {
+        let told = self.lock_told();
+        told.iter()
+            .filter_map(|told| Some((told.opens.clone(), told.allowed_at?)))
+            .collect()
+    }
+
+    fn lock_told(&self) -> std::sync::MutexGuard<'_, Vec<Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_login_marks(&self, login_marks: Option<u32>) {
         *self
             .login_marks
             .lock()
@@ -163,6 +225,7 @@ impl Admission {
             admitted: Arc::default(),
             review: Arc::default(),
             login_marks: Arc::default(),
+            told: Arc::default(),
             withdrawn: Arc::default(),
             recorded: Some(Arc::new(RecordedCall {
                 raised: ToolInvocation {

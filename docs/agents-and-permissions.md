@@ -1508,6 +1508,11 @@ or cannot be allowed for whom you say, Swage says that your answer changed
 nothing. Asked to use a page yourself, you open it with **Open the page**, since
 saying yes does not do it. You can say "not now" from anywhere.
 
+One call is one question. Where a call has to wait for your yes and also needs
+something you would be asked about by itself, such as a folder to write in or a
+login, the question says what else a yes lets the agent do, and for how long.
+Your yes gives all of it, and with a no nothing runs.
+
 A question about a schedule's or a helper's work goes to the conversation the
 work belongs to and, where that is nobody's conversation, to every linked
 chat.
@@ -1554,7 +1559,9 @@ is a setting under Security.
 
 A remembered answer covers what you were asked and nothing more. When you pick
 one that lasts longer than this once, the question says beneath the buttons
-what it will allow. Allowing one tool says nothing about another tool, or about a location. Trusting a
+what it will allow. Allowing one tool says nothing about another tool, or about
+a location: what else a call's question asked for is allowed for that call or
+that turn alone, however long you allow the tool for. Trusting a
 skill covers loading it and running its scripts directly, also after its
 files change.
 Allowing a secret on a website covers that secret on that site alone, and

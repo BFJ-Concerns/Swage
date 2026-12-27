@@ -1983,9 +1983,8 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
     session.answers = vec![
         ApprovalDecisionValue::Approved,
         ApprovalDecisionValue::Rejected,
-        // The shell's own question, then the one about its limits.
+        // Whether the command may run, and outside the limits.
         ApprovalDecisionValue::Approved,
-        ApprovalDecisionValue::Rejected,
     ];
     let outside = tempfile::tempdir().unwrap();
     let outside = outside.path().canonicalize().unwrap();
@@ -2001,7 +2000,7 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
                 (reading(&outside.join("a")), true),
                 (reading(Path::new("/etc/passwd")), false),
                 (writing(&git), false),
-                (unheld, false),
+                (unheld, true),
             ])],
         )
         .await;
@@ -2059,7 +2058,7 @@ async fn what_antigravity_lacks_is_settled_as_for_the_session_s_own_tools() {
             row("shell", "tool:shell".into(), "asked", ""),
             row("shell", "tool:shell".into(), "allowed", ""),
             row("shell", "unconfined".into(), "asked", ""),
-            row("shell", "unconfined".into(), "refused", "declined"),
+            row("shell", "unconfined".into(), "allowed", ""),
         ]
     );
 }

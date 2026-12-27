@@ -4606,8 +4606,8 @@ for the action, and pressing the control answers no question. A
 **When a call needs your answer.** A call that needs approval, such as
 `file_write` where `require_approval` lists it, or that reaches a location outside
 what the session may reach, is asked about in the reply's conversation as the
-action's own question: the tool first, then the location. You answer it as you
-answer a turn's question, with the same remembered scopes. It waits beside any
+action's own question. Where it is both, the one question asks for both. You
+answer it as you answer a turn's question, with the same remembered scopes. It waits beside any
 turn of the conversation without holding it, and is offered again whenever the
 conversation reconnects. An `approval_required` event names the action
 (`reply_action`, with its `invocation_id` and `message_id`) where a turn's names

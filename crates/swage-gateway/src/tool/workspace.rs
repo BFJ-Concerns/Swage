@@ -395,6 +395,12 @@ fn private_place_note(path: &Path, private: &[PrivatePlace]) -> Option<String> {
     (!sentences.is_empty()).then(|| sentences.join(" "))
 }
 
+/// What a person is told that `path` holds before they open it
+/// ([`private_place_note`]).
+pub(crate) fn what_it_holds(ctx: &dyn ToolContext, path: &Path) -> Option<String> {
+    private_place_note(path, &private_places(ctx))
+}
+
 /// The question whether a turn may use a location, as the person reads it:
 /// what it holds that they should know is said beneath.
 pub(crate) fn location_question(
@@ -403,7 +409,7 @@ pub(crate) fn location_question(
     access: LocationAccess,
 ) -> String {
     let question = format!("Approval required to {access} location: {}", path.display());
-    match private_place_note(path, &private_places(ctx)) {
+    match what_it_holds(ctx, path) {
         Some(holds) => format!("{question}\n\n{holds}"),
         None => question,
     }
@@ -701,17 +707,8 @@ pub(crate) fn require_open_for_writing(
     params: &Value,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    use swage_protocol::client::resource::{Resource, Standing};
     for requested in native_write_paths(tool_name, params)? {
-        let Some(path) = resolve_request(ctx, requested) else {
-            // The tool says itself what is wrong with the path.
-            continue;
-        };
-        let open = opened.iter().any(|folder| path.starts_with(folder))
-            || path.to_str().is_some_and(|path| {
-                held.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
-            });
-        if !open {
+        if !is_open_for_writing(held, opened, requested, ctx) {
             return Err(location_approval_error(
                 tool_name,
                 ctx,
@@ -722,6 +719,75 @@ pub(crate) fn require_open_for_writing(
         }
     }
     Ok(())
+}
+
+fn is_open_for_writing(
+    held: &swage_tool::run_access::RunAccess,
+    opened: &[PathBuf],
+    requested: &str,
+    ctx: &dyn ToolContext,
+) -> bool {
+    use swage_protocol::client::resource::{Resource, Standing};
+    let Some(path) = resolve_request(ctx, requested) else {
+        // The tool says itself what is wrong with the path.
+        return true;
+    };
+    opened.iter().any(|folder| path.starts_with(folder))
+        || path.to_str().is_some_and(|path| {
+            held.standing(&Resource::folder(path, LocationAccess::Write)) == Standing::Has
+        })
+}
+
+/// Whether `tool_name` is a file tool, which finds a place shut to it as it
+/// runs and asks for it then.
+pub(crate) fn asks_for_its_places(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "file_write" | "file_edit" | "file_read" | "file_list" | "file_search"
+    )
+}
+
+/// The places that such a call would find shut under `ctx`, the context it
+/// would run in, as it would then ask for them. `held` and `opened` are as for
+/// [`require_open_for_writing`].
+pub(crate) fn places_shut_to(
+    tool_name: &str,
+    params: &Value,
+    held: Option<&swage_tool::run_access::RunAccess>,
+    opened: &[PathBuf],
+    ctx: &dyn ToolContext,
+) -> Vec<swage_protocol::client::resource::Resource> {
+    use LocationAccess::{Read, Write};
+    let writes = native_write_paths(tool_name, params).unwrap_or_default();
+    let shut_to_writes = writes.into_iter().filter_map(|path| {
+        let found = if tool_name == "file_edit" {
+            resolve_context_path_to_change(ctx, path)
+        } else {
+            resolve_new_context_path(ctx, path)
+        };
+        let open =
+            found.is_ok() && held.is_none_or(|held| is_open_for_writing(held, opened, path, ctx));
+        (!open).then_some((path, Write, false))
+    });
+    let read = match tool_name {
+        "file_read" => params["path"].as_str().map(|path| (path, false)),
+        "file_list" | "file_search" => Some((params["path"].as_str().unwrap_or("."), true)),
+        _ => None,
+    };
+    let shut_to_reads = read
+        .filter(|(path, _)| resolve_context_path(ctx, path).is_err())
+        .map(|(path, is_folder)| (path, Read, is_folder));
+    shut_to_writes
+        .chain(shut_to_reads)
+        .filter_map(|(path, access, is_folder)| {
+            match location_approval_error(tool_name, ctx, path, access, is_folder) {
+                ToolError::RequiresLocationApproval { request } => Some(
+                    swage_protocol::client::resource::Resource::folder(request.path, access),
+                ),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Checks attachment access before native file mutations leave the gateway.

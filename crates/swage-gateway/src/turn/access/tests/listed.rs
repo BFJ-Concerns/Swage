@@ -10,7 +10,7 @@ const ONCE: fn() -> Result<AnswerScope, QuestionError> = || Ok(AnswerScope::Once
 
 /// The person adds `name` to the list of what waits for their yes, in
 /// Settings, for everything.
-async fn put_on_the_list(state: &AppState, name: &str) {
+pub(super) async fn put_on_the_list(state: &AppState, name: &str) {
     let settings =
         crate::security_settings::read_security_settings(state, SettingsScope::Install).await;
     let mut list = settings.unwrap().effective.waits_for_yes;

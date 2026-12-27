@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use swage_agent::HostedTurn;
 use swage_codex::{AppServerClient, ServerEvent};
 use swage_protocol::client::resource::ResourceRefusal;
+use swage_tool::admission::Admission;
 use swage_tool::run_access::REFUSED;
 use tokio_util::sync::CancellationToken;
 
@@ -181,6 +182,7 @@ pub(super) async fn explain(
             &ended.call_id,
             Value::Null,
             &gone,
+            &Admission::default(),
         )
     });
     let Some(action) = action else {

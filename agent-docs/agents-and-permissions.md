@@ -1210,6 +1210,17 @@ with the person is what it does meanwhile. A question a tool put itself
 (`ToolContext::ask`) and left with the person ends the call as
 `ToolError::WaitsForYes`, whose words reach the model whole.
 
+A call that waits for a yes itself and needs something that waits too is one
+question. Whoever asks about the call gets the question's context from
+`ToolDispatcher::question_context`, or tells the call's `Admission` what it
+needs, as `ProgramAction::tell` does. `TurnAccess::waiting_among` works it out,
+each thing is kept with the question as an `AlsoOpens`, and
+`AlsoOpens::said_with` puts it in the question's words. A yes marks them
+allowed on the `Admission`, and `obtain` then gives them without asking, each
+recorded as the person's answer for once. A thing that was listed, or a login
+that was marked, since the yes is asked about after all. A longer yes remembers
+the tool alone.
+
 | Kind | How it is named | What opens it |
 |---|---|---|
 | `folder:` | In `needs`, of `shell`, `python_execute`, `file_write` and `file_edit`. A file tool that raises a location is answered by `TurnAccess::reach_place`: a folder to write in that was not named is refused with its name, since a path is easily mistaken | The sandbox policy, and `GatewayToolContext::taken_places` for the file tools |
@@ -1288,7 +1299,10 @@ asked for is refused. That holds in each place that opens something:
 What a program that runs the turn's model needs for its own commands and
 changes is settled by the same account: its adapter turns what the program says
 into resources and settles them through `ProgramAction`
-(`turn/access/program.rs`). Where the session asks before changes, the question
+(`turn/access/program.rs`). `judge_as_the_session_s`
+(`installed_program/requests.rs`) works out all an action lacks before anything
+is asked, has the question about the action say it, and has it once the action
+is allowed. Where the session asks before changes, the question
 about the action itself is what opens a place in the session's own folders
 (`Reviewed::Next`), so the person is not asked twice.
 
@@ -1730,7 +1744,7 @@ closed `<details>`.
 | An unattended turn needs a yes | `waiting::leave` stores the question owned by the conversation the work belongs to, sends it to every open view and linked chat, and the call returns with status `waiting`. The question keeps its timer. The same call tried again, or a schedule's second run, finds the first question and puts no other |
 | The person sends another message while a turn waits | `waiting::let_go` hands the question to the session and the turn goes on |
 | The gateway stops | `waiting::keep_through_restart` does the same; `unsandboxed` and a turn's hook questions expire instead |
-| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
+| The answer comes | `waiting::decide` remembers it, or keeps it on the row for `use_answer` to spend once. A yes for longer to a question that said it opens more is remembered and kept on the row too, since only the tool is remembered. `use_answer` records which turn spent it (`answer_used`), and a call that did not run after all gives it back |
 | The answer is stored | `follow_up_due` is set in the same write, and `waiting::follow_up` does what follows: it queues a platform message that starts the work again, in the thread of the turn that asked (`QuestionPlace::turn_id`, `waiting::thread_of`), says a no in the conversation, or undoes a change nobody kept. A failure is tried again, and `deadline::restore_timers` does what a stopped gateway had not |
 
 Several questions can be open at once. An answer in words goes to one a turn

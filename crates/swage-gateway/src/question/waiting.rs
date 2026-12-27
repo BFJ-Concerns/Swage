@@ -30,7 +30,7 @@ use futures::future::BoxFuture;
 use swage_core::GatewayError;
 use swage_protocol::client::approval::ApprovalDecision;
 use swage_protocol::client::question::{
-    AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject,
+    AlsoOpens, AnswerScope, QuestionOwner, QuestionPlace, QuestionSubject,
 };
 use swage_storage::model::{SessionQuestionDecision, SessionQuestionResult};
 use swage_storage::{ApprovalRequest, ApprovalState, MessageOrigin, NewApprovalRequest};
@@ -103,6 +103,7 @@ pub(crate) async fn leave(
         ..question_place(state, session_id).await?
     };
     let call = (question.tool_name, question.arguments);
+    let also_opens = AlsoOpens::told_in(question.context.as_ref());
     let same = |asked: &ApprovalRequest| match &asked.subject {
         together @ QuestionSubject::ScheduleNeeds { .. } => {
             let refused = asked.state == ApprovalState::Rejected;
@@ -111,7 +112,8 @@ pub(crate) async fn leave(
             })
         }
         subject => {
-            *subject == question.subject && asked.allows_once(&question.subject, Some(&call))
+            *subject == question.subject
+                && asked.allows_once(&question.subject, Some(&call), &also_opens)
         }
     };
     let earlier = match place.schedule_id {
@@ -256,19 +258,21 @@ async fn asked_from(state: &AppState, session_id: Uuid) -> Result<Vec<Uuid>, Gat
 
 /// Use, once, a yes the person gave to `asked` in this work's conversation
 /// while nothing was waiting on it. A login marked to wait since the yes has
-/// ended it (`times_marked`), so the marks are read before it is taken.
+/// ended it (`times_marked`), so the marks are read before it is taken. The
+/// question it was given to said that it opens all of `also_opens`.
 pub(crate) async fn use_answer(
     state: &AppState,
     session_id: Uuid,
     turn_id: Option<Uuid>,
     asked: &QuestionSubject,
     call: Option<(String, serde_json::Value)>,
+    also_opens: &[AlsoOpens],
 ) -> Result<Option<TakenYes>, GatewayError> {
     let sessions = asked_from(state, session_id).await?;
     let login_marks = super::login_marks(state, asked).await?;
     Ok(state
         .storage
-        .use_answer(sessions, turn_id, asked.clone(), call)
+        .use_answer(sessions, turn_id, asked.clone(), call, also_opens.to_vec())
         .await?
         .map(|answered| TakenYes {
             id: answered.id,
@@ -292,7 +296,7 @@ pub(crate) async fn is_open(
         if pending.iter().any(|question| {
             matches!(question.owner, QuestionOwner::Session(_))
                 && question.subject == *asked
-                && question.allows_once(asked, call)
+                && question.allows_once(asked, call, &[])
         }) {
             return Ok(true);
         }

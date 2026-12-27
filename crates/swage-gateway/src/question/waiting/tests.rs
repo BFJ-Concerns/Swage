@@ -56,10 +56,17 @@ async fn refused(gateway: &Fixture) -> Vec<Uuid> {
 }
 
 async fn uses_a_yes(gateway: &Fixture) -> bool {
-    use_answer(&gateway.state, gateway.session_id, None, &folder(), None)
-        .await
-        .unwrap()
-        .is_some()
+    use_answer(
+        &gateway.state,
+        gateway.session_id,
+        None,
+        &folder(),
+        None,
+        &[],
+    )
+    .await
+    .unwrap()
+    .is_some()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -271,6 +278,7 @@ async fn runs(gateway: &Fixture, command: &str) -> bool {
         None,
         &shell(),
         Some(call),
+        &[],
     )
     .await
     .unwrap()
