@@ -405,10 +405,18 @@ fn forget_answers_about(conn: &Connection, id: Uuid, source: &str) -> rusqlite::
     Ok(())
 }
 
-/// Show each remembered yes to the secret `id` under the name it has now.
-fn rename_in_answers(conn: &Connection, id: Uuid, now_called: &str) -> rusqlite::Result<()> {
-    for mut stored in answers_about(conn, id)? {
-        match &mut stored.answer.subject {
+/// Show each remembered yes to the secret `id` under the name it has now. Two
+/// given under different names for the same place are then one, so the second
+/// is forgotten.
+fn rename_in_answers(
+    conn: &Connection,
+    id: Uuid,
+    now_called: &str,
+    source: &str,
+) -> rusqlite::Result<()> {
+    for stored in answers_about(conn, id)? {
+        let mut subject = stored.answer.subject.clone();
+        match &mut subject {
             QuestionSubject::Secret { name, .. } => *name = now_called.to_owned(),
             QuestionSubject::Resource { resource } => {
                 if let ResourceItem::Login { name, .. } = &mut resource.item {
@@ -417,7 +425,9 @@ fn rename_in_answers(conn: &Connection, id: Uuid, now_called: &str) -> rusqlite:
             }
             _ => continue,
         }
-        super::approval::store_answers_subject(conn, stored.id, &stored.answer.subject)?;
+        if !super::approval::store_answers_subject(conn, stored.id, &subject)? {
+            super::approval::forget_remembered_answer(conn, &stored, source, None)?;
+        }
     }
     Ok(())
 }
@@ -670,7 +680,8 @@ fn answer(
             name,
         ],
     )?;
-    super::audit::insert_audit_event(conn, NewAuditEvent::login_request(&request, Some(name)))?;
+    let stored_as = request.secret_id.map(|_| name.as_str());
+    super::audit::insert_audit_event(conn, NewAuditEvent::login_request(&request, stored_as))?;
     Ok(Some(request))
 }
 
@@ -960,7 +971,7 @@ impl SecretStore for SqliteStorage {
             if after.times_marked != before.times_marked {
                 forget_answers_about(&transaction, id, maker.source)?;
             } else if after.name != before.name {
-                rename_in_answers(&transaction, id, &after.name)?;
+                rename_in_answers(&transaction, id, &after.name, maker.source)?;
             }
             transaction.commit()?;
             Ok(after)
@@ -1892,6 +1903,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(declined.state, LoginRequestState::Declined);
+        let record = crate::store::AuditStore::list_audit_events(&storage)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_kind == "login_request_declined")
+            .unwrap();
+        assert!(record.metadata["stored_as"].is_null(), "{record:?}");
         let late = login("another", LoginDetails::default());
         let id = late.id;
         assert!(
@@ -1915,5 +1933,62 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A question put before a login was renamed is remembered under the name
+    /// it had then, beside an answer that names it as it is now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_login_can_be_renamed_whatever_names_its_answers_were_given_under() {
+        use crate::store::ApprovalStore;
+        use swage_protocol::client::question::{RememberedAnswer, RememberedFor};
+
+        let _guard = with_managed_secret_key().await;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let details = LoginDetails {
+            waits_for_yes: true,
+            ..LoginDetails::default()
+        };
+        let stored = storage
+            .create_secret(login("mail", details.clone()))
+            .await
+            .unwrap();
+        for name in ["mail", "post"] {
+            storage
+                .remember_answer(
+                    RememberedAnswer {
+                        subject: QuestionSubject::Resource {
+                            resource: swage_protocol::client::resource::Resource::here(
+                                ResourceItem::Login {
+                                    name: name.into(),
+                                    id: Some(stored.id),
+                                },
+                            ),
+                        },
+                        remembered_for: RememberedFor::Everywhere,
+                        leaves_out: Vec::new(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let changed = LoginDetails {
+            purpose: Some("reading the post".into()),
+            ..details
+        };
+        let renamed = storage
+            .set_secret_details(stored.id, "letters".into(), changed.clone(), PERSON)
+            .await
+            .unwrap();
+        assert_eq!(
+            (renamed.name.as_str(), renamed.details),
+            ("letters", changed)
+        );
+        let answers = storage.every_remembered_answer().await.unwrap();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        let QuestionSubject::Resource { resource } = &answers[0].answer.subject else {
+            panic!("{answers:?}");
+        };
+        assert_eq!(resource.to_string(), "login:letters");
     }
 }
