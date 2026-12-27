@@ -794,6 +794,7 @@ impl CallWrapper for InstallCallWrapper {
                     entered: Arc::clone(&entered),
                     open: true,
                     rewrites: Vec::new(),
+                    held: 0,
                 });
             }
             let decision = wrapper
@@ -821,7 +822,25 @@ impl CallWrapper for InstallCallWrapper {
                 Ok((RequestDecision::Rewrite { body, headers }, _)) => {
                     let set = headers.clone();
                     let replaces_body = body.is_some();
-                    let given = bytes_of(&request.body);
+                    let given = request.body.clone();
+                    // What each header it sets held before: the value an
+                    // earlier wrapper gave it, or the one it was handed.
+                    let replaced = set
+                        .keys()
+                        .filter_map(|name| {
+                            let earlier = admitted
+                                .headers
+                                .get(name.as_str())
+                                .and_then(|value| value.to_str().ok());
+                            let value = earlier.or_else(|| {
+                                request
+                                    .headers
+                                    .get(&name.to_ascii_lowercase())
+                                    .map(String::as_str)
+                            })?;
+                            Some((name.clone(), value.to_owned()))
+                        })
+                        .collect();
                     // A replacement identical to the body it was given
                     // changes nothing, and is not what a refusal answers.
                     let changes_body = body
@@ -839,7 +858,7 @@ impl CallWrapper for InstallCallWrapper {
                     let proposed = event.clone();
                     let secrets = record.secret_values();
                     if let Some((before, after)) =
-                        request_change(given.as_ref(), &request.body, &set, &secrets)
+                        request_change(&given, &request.body, &replaced, &set, &secrets)
                     {
                         event.metadata["change"] = json!({ "before": before, "after": after });
                     }
@@ -1188,9 +1207,13 @@ struct PluginReplyReader {
     open: bool,
     /// The parts this wrapper has rewritten and not yet recorded.
     rewrites: Vec<RewrittenPart>,
+    /// How many more bytes this wrapper has been handed than it has passed
+    /// on. While it is not zero, a part passed on as it came lands elsewhere
+    /// in the reply than it stood, so it is recorded with the rewrites.
+    held: i64,
 }
 
-/// One part of a reply a wrapper rewrote.
+/// One part of a reply a wrapper rewrote, or moved past another.
 struct RewrittenPart {
     kind: ReplyPartKind,
     handed: Option<Bytes>,
@@ -1247,13 +1270,23 @@ impl PluginReplyReader {
                 if kind == ReplyPartKind::End {
                     self.open = false;
                 }
-                Ok(handed.unwrap_or_default())
+                let passed = handed.unwrap_or_default();
+                if self.held != 0 && !passed.is_empty() {
+                    self.rewrites.push(RewrittenPart {
+                        kind,
+                        handed: Some(passed.clone()),
+                        passed: passed.clone(),
+                    });
+                }
+                Ok(passed)
             }
             Ok(ReplyDecision::Rewrite { bytes }) => match bytes_of(&bytes) {
                 Some(passed) => {
                     if kind == ReplyPartKind::End {
                         self.open = false;
                     }
+                    self.held += handed.as_ref().map_or(0, Bytes::len) as i64;
+                    self.held -= passed.len() as i64;
                     self.rewrites.push(RewrittenPart {
                         kind,
                         handed,
@@ -1630,14 +1663,14 @@ fn body_part(bytes: &Bytes) -> ReplyPart {
 }
 
 /// Bytes as they cross the isolate's door: text where they are UTF-8.
-fn call_bytes(bytes: &[u8]) -> CallBytes {
+pub(crate) fn call_bytes(bytes: &[u8]) -> CallBytes {
     match std::str::from_utf8(bytes) {
         Ok(text) => CallBytes::Text(text.to_owned()),
         Err(_) => CallBytes::Base64(base64::engine::general_purpose::STANDARD.encode(bytes)),
     }
 }
 
-fn bytes_of(bytes: &CallBytes) -> Option<Bytes> {
+pub(crate) fn bytes_of(bytes: &CallBytes) -> Option<Bytes> {
     match bytes {
         CallBytes::Text(text) => Some(Bytes::copy_from_slice(text.as_bytes())),
         CallBytes::Base64(encoded) => base64::engine::general_purpose::STANDARD
@@ -1649,24 +1682,49 @@ fn bytes_of(bytes: &CallBytes) -> Option<Bytes> {
 
 /// The parts of a request a wrapper's rewrite changed, as it was handed them
 /// and as it passed them on, masked: the body's differing parts where both
-/// bodies are JSON, otherwise the bodies whole, and the headers it set.
+/// bodies are JSON, otherwise the bodies whole, and each header it gave
+/// another value. `None` where it set everything to what it already was.
 fn request_change(
-    given: Option<&Bytes>,
+    given: &CallBytes,
     passed: &CallBytes,
+    replaced: &std::collections::BTreeMap<String, String>,
     headers: &std::collections::BTreeMap<String, String>,
     secrets: &[String],
 ) -> Option<(serde_json::Value, serde_json::Value)> {
-    let shown = |body: Option<&Bytes>| {
-        let masked = body.map(|body| masked_run(std::slice::from_ref(body), secrets).concat());
-        masked.map_or(serde_json::Value::Null, |body| {
-            serde_json::from_slice(&body).unwrap_or_else(|_| json!(call_bytes(&body)))
-        })
-    };
-    let mut before = json!({ "body": shown(given) });
-    let mut after = json!({ "body": shown(bytes_of(passed).as_ref()), "headers": headers });
+    let json =
+        |body: &[u8]| serde_json::from_slice(body).unwrap_or_else(|_| json!(call_bytes(body)));
+    let (given, passed) = (
+        bytes_of(given).unwrap_or_default(),
+        bytes_of(passed).unwrap_or_default(),
+    );
+    let (mut before, mut after) = (json!({}), json!({}));
+    if crate::turn::changes::what_changed(&json(&given), &json(&passed)).is_some() {
+        let masked = |body: Bytes| json(&masked_run(&[body], secrets).concat());
+        // Bodies that differ only in what is masked differ all the same.
+        let hidden = || {
+            let hidden = json!(swage_core::secret_masking::REDACTED_SECRET);
+            (hidden.clone(), hidden)
+        };
+        (before["body"], after["body"]) =
+            crate::turn::changes::what_changed(&masked(given), &masked(passed))
+                .unwrap_or_else(hidden);
+    }
+    for (name, value) in headers {
+        let replaced = replaced.get(name);
+        if replaced == Some(value) {
+            continue;
+        }
+        if let Some(replaced) = replaced {
+            before["headers"][name] = json!(replaced);
+        }
+        after["headers"][name] = json!(value);
+    }
+    if after == json!({}) {
+        return None;
+    }
     swage_core::secret_masking::mask_json_strings(&mut before, secrets);
     swage_core::secret_masking::mask_json_strings(&mut after, secrets);
-    crate::turn::changes::what_changed(&before, &after)
+    Some((before, after))
 }
 
 /// Headers by lower-case name, a name that appears more than once given

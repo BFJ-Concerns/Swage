@@ -18,6 +18,14 @@ fn event(kind: &str, plugin: &str, metadata: Value) -> NewAuditEvent {
 }
 
 async fn changes_of(turn_id: Uuid, events: Vec<NewAuditEvent>) -> Vec<TurnChange> {
+    changes_while(turn_id, events, false).await
+}
+
+async fn changes_while(
+    turn_id: Uuid,
+    events: Vec<NewAuditEvent>,
+    running: bool,
+) -> Vec<TurnChange> {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new_with_config_root(
@@ -32,12 +40,12 @@ async fn changes_of(turn_id: Uuid, events: Vec<NewAuditEvent>) -> Vec<TurnChange
     for event in events {
         state.storage.create_audit_event(event).await.unwrap();
     }
-    turn_changes(&state, turn_id, &[]).await.unwrap()
+    turn_changes(&state, turn_id, &[], running).await.unwrap()
 }
 
 #[test]
 fn only_the_parts_that_differ_are_shown() {
-    let before = json!({ "model": "m", "messages": ["a", "b", "c"], "is_error": false });
+    let before = json!({ "model": "m", "messages": ["a", "b", "c"] });
     let after = json!({ "model": "m", "messages": ["a", "B", "new", "c"] });
     assert_eq!(
         what_changed(&before, &after),
@@ -46,10 +54,33 @@ fn only_the_parts_that_differ_are_shown() {
             json!({ "messages": ["B", "new"] })
         ))
     );
+    // A script hands a whole number back without its fraction.
     assert_eq!(
-        what_changed(&json!({ "x": 1, "y": null }), &json!({ "x": 1 })),
+        what_changed(&json!({ "x": [1.0, 2] }), &json!({ "x": [1, 2] })),
         None
     );
+    assert!(
+        what_changed(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992_u64)
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn an_empty_or_false_value_added_or_taken_away_is_a_change() {
+    for value in [json!(false), json!(null), json!(""), json!([]), json!({})] {
+        let without = json!({ "arguments": { "ref": "e1" } });
+        let with = json!({ "arguments": { "ref": "e1", "replace": value } });
+        let part = json!({ "arguments": { "replace": value } });
+        let none = json!({ "arguments": {} });
+        assert_eq!(
+            what_changed(&without, &with),
+            Some((none.clone(), part.clone()))
+        );
+        assert_eq!(what_changed(&with, &without), Some((part, none)));
+    }
 }
 
 #[test]
@@ -63,7 +94,7 @@ fn a_long_string_is_cut_and_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
     let turn_id = Uuid::new_v4();
-    let step = |position: &str, serves: &str, turn: Uuid, result: Value| {
+    let step = |position: &str, location: Value, turn: Uuid, result: Value| {
         event(
             "turn_graph_step",
             "tidy",
@@ -73,13 +104,13 @@ async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
                     "id": "tidy", "slot": "tool_dispatch", "position": position,
                     "filler": { "kind": "plugin", "name": "house" },
                 },
-                "implementation": serves,
+                "implementation": "plugin house", "location": location,
                 "input": { "call_id": "c1", "content": "raw", "is_error": false },
                 "result": result,
             }),
         )
     };
-    let tidied = json!({ "call_id": "c1", "content": "tidied" });
+    let tidied = json!({ "call_id": "c1", "content": "tidied", "is_error": false });
     let changes = changes_of(
         turn_id,
         vec![
@@ -100,16 +131,17 @@ async fn each_change_names_what_made_it_and_another_turns_are_left_out() {
                     "from": " hi", "to": "hi",
                 }),
             ),
-            step("after", "plugin house", turn_id, tidied.clone()),
-            step("after", "plugin house-two", turn_id, tidied.clone()),
+            step("after", Value::Null, turn_id, tidied.clone()),
+            // Drawn where another could have been, the named plugin or not.
+            step("after", json!("slot.tidy"), turn_id, tidied.clone()),
             // Handed back as it was, and another turn's.
             step(
                 "after",
-                "plugin house",
+                Value::Null,
                 turn_id,
-                json!({ "call_id": "c1", "content": "raw" }),
+                json!({ "call_id": "c1", "content": "raw", "is_error": false }),
             ),
-            step("after", "plugin house", Uuid::new_v4(), tidied),
+            step("after", Value::Null, Uuid::new_v4(), tidied),
         ],
     )
     .await;
@@ -233,5 +265,78 @@ async fn a_streamed_replys_rewrites_are_one_change_for_each_call() {
             (Part::Reply, json!("No."), json!("Perhaps.")),
             (Part::Reply, json!("x"), json!("y")),
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_handed_back_as_it_came_is_no_change() {
+    let turn_id = Uuid::new_v4();
+    let reply = |parts: Value| {
+        event(
+            REPLY_REWRITTEN_EVENT,
+            "holds",
+            json!({
+                "turn_id": turn_id, "call_id": "one", "wrapper": "holds", "location": null,
+                "parts": parts,
+            }),
+        )
+    };
+    // Held until the end, and split where the transport split a character.
+    let held = || {
+        vec![
+            reply(json!([{
+                "part": "body", "handed": { "base64": "Y2Fmww==" }, "passed": { "text": "" },
+            }])),
+            reply(json!([{
+                "part": "body", "handed": { "base64": "qSE=" }, "passed": { "text": "" },
+            }])),
+        ]
+    };
+    let mut whole = held();
+    whole.push(reply(
+        json!([{ "part": "end", "passed": { "text": "café!" } }]),
+    ));
+    assert_eq!(changes_of(turn_id, whole).await, []);
+
+    // Held, the reply is no change while more of it may come, and one once
+    // the turn has ended without it.
+    assert_eq!(changes_while(turn_id, held(), true).await, []);
+    let dropped = changes_of(turn_id, held()).await;
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(
+        (&dropped[0].before, &dropped[0].after),
+        (&json!("café!"), &json!(""))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_request_handed_back_as_it_came_is_no_change() {
+    let turn_id = Uuid::new_v4();
+    // The step is given the catalogue's name for the model; the request it
+    // leaves names the provider's.
+    let step = |said: &str| {
+        event(
+            "turn_graph_step",
+            "prepare",
+            json!({
+                "turn_id": turn_id, "site": "succession", "outcome": "completed",
+                "step": {
+                    "id": "prepare", "slot": "succession", "position": "before",
+                    "filler": { "kind": "plugin", "name": "house" },
+                },
+                "implementation": "plugin house", "location": null,
+                "input": { "messages": [{ "role": "user", "content": "raw" }], "model": "chosen" },
+                "result": {
+                    "messages": [{ "role": "user", "content": said }], "model": "upstream-id",
+                },
+            }),
+        )
+    };
+    let changes = changes_of(turn_id, vec![step("raw"), step("prepared")]).await;
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].changed, Part::SummaryRequest);
+    assert_eq!(
+        changes[0].after,
+        json!({ "messages": [{ "role": "user", "content": "prepared" }] })
     );
 }

@@ -8,13 +8,17 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 use swage_core::GatewayError;
 use swage_protocol::client::context::{
-    ProviderAttemptRecord, TurnChange, TurnChangeMaker, TurnChangePart as Part,
+    ProviderAttemptOutcome, ProviderAttemptRecord, TurnChange, TurnChangeMaker,
+    TurnChangePart as Part,
 };
 use swage_protocol::client::turn_graph::{StepFiller, StepPosition, TurnStep};
+use swage_protocol::plugin::provider_call::CallBytes;
 use swage_storage::{AuditEvent, AuditEventFilter};
 use uuid::Uuid;
 
-use crate::plugin::provider_wrapper::{REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT};
+use crate::plugin::provider_wrapper::{
+    REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, bytes_of, call_bytes,
+};
 use crate::plugin::slot::InboundRewrite;
 use crate::state::AppState;
 
@@ -23,10 +27,13 @@ const MAX_SHOWN_CHARS: usize = 16_000;
 
 /// The changes made in `turn_id`, in the order they were made. `attempts`
 /// are the turn's provider attempts, which give a wrapped call its round.
+/// While the turn is `running`, a wrapper may still be holding part of a
+/// reply it will hand on as it came.
 pub(crate) async fn turn_changes(
     state: &AppState,
     turn_id: Uuid,
     attempts: &[ProviderAttemptRecord],
+    running: bool,
 ) -> Result<Vec<TurnChange>, GatewayError> {
     let mut events = Vec::new();
     for kind in [
@@ -62,17 +69,18 @@ pub(crate) async fn turn_changes(
         .into_iter()
         .map(|call| (call.call_id, call.tool))
         .collect();
-    let rounds: HashMap<&str, usize> = attempts
+    let attempts: HashMap<&str, &ProviderAttemptRecord> = attempts
         .iter()
-        .map(|attempt| (attempt.id.as_str(), attempt.round))
+        .map(|attempt| (attempt.id.as_str(), attempt))
         .collect();
 
     let mut changes = Vec::new();
     let mut replies: Vec<StreamedReply> = Vec::new();
     for event in &events {
-        let round = event.metadata["attempt_id"]
+        let attempt = event.metadata["attempt_id"]
             .as_str()
-            .and_then(|attempt| rounds.get(attempt).copied());
+            .and_then(|id| attempts.get(id));
+        let round = attempt.map(|attempt| attempt.round);
         match event.event_kind.as_str() {
             "turn_graph_step" => changes.extend(step_change(event)),
             InboundRewrite::EVENT_KIND => {
@@ -87,7 +95,11 @@ pub(crate) async fn turn_changes(
             _ => match replies.iter_mut().find(|reply| reply.is_of(event)) {
                 Some(reply) => reply.add(event),
                 None => {
-                    replies.push(StreamedReply::new(event, changes.len()));
+                    let arriving = running
+                        && attempt.is_none_or(|attempt| {
+                            attempt.outcome == ProviderAttemptOutcome::Outstanding
+                        });
+                    replies.push(StreamedReply::new(event, changes.len(), arriving));
                     changes.push(TurnChange {
                         by: wrapper_maker(event),
                         changed: Part::Reply,
@@ -102,10 +114,19 @@ pub(crate) async fn turn_changes(
             },
         }
     }
-    for reply in replies {
-        let change = &mut changes[reply.at];
-        change.before = Value::String(reply.handed);
-        change.after = Value::String(reply.passed);
+    let secrets = state.storage.registered_secret_values().current();
+    // From the last, so each place still holds once a later one is taken out.
+    for reply in replies.into_iter().rev() {
+        let at = reply.at;
+        match reply.change(&secrets) {
+            Some((before, after)) => {
+                changes[at].before = before;
+                changes[at].after = after;
+            }
+            None => {
+                changes.remove(at);
+            }
+        }
     }
     for change in &mut changes {
         change.tool = change
@@ -144,13 +165,23 @@ fn step_change(event: &AuditEvent) -> Option<TurnChange> {
         (_, true) => Part::SummaryRequest,
         (_, false) => Part::Summary,
     };
-    let (before, after) = what_changed(&metadata["input"], &metadata["result"])?;
-    // The record names what served the step. Where that is a variant drawn
-    // in the named filler's place, the step's location stands for it.
+    let (before, after) = if changed == Part::SummaryRequest {
+        // The step answers with the messages alone: its request records the
+        // model under the name it was given, and its result under the
+        // provider's own.
+        let (before, after) = what_changed(
+            &metadata["input"]["messages"],
+            &metadata["result"]["messages"],
+        )?;
+        (json!({ "messages": before }), json!({ "messages": after }))
+    } else {
+        what_changed(&metadata["input"], &metadata["result"])?
+    };
+    // Where a trial can put one plugin in another's place, the record gives
+    // the location, which stands for whichever was drawn. A record that does
+    // not say whether one could is read as though it could.
     let by = match step.filler {
-        StepFiller::Plugin { ref name }
-            if metadata["implementation"] == format!("plugin {name}") =>
-        {
+        StepFiller::Plugin { ref name } if metadata.get("location").is_some_and(Value::is_null) => {
             TurnChangeMaker::Plugin { name: name.clone() }
         }
         StepFiller::Plugin { .. } => TurnChangeMaker::Location {
@@ -229,19 +260,22 @@ struct StreamedReply<'a> {
     call: &'a Value,
     /// Where its change stands among the turn's.
     at: usize,
-    handed: String,
-    passed: String,
+    /// The reply may still be on its way.
+    arriving: bool,
+    handed: Vec<u8>,
+    passed: Vec<u8>,
 }
 
 impl<'a> StreamedReply<'a> {
-    fn new(event: &'a AuditEvent, at: usize) -> Self {
+    fn new(event: &'a AuditEvent, at: usize, arriving: bool) -> Self {
         let mut reply = Self {
             plugin: &event.entity_id,
             wrapper: &event.metadata["wrapper"],
             call: &event.metadata["call_id"],
             at,
-            handed: String::new(),
-            passed: String::new(),
+            arriving,
+            handed: Vec::new(),
+            passed: Vec::new(),
         };
         reply.add(event);
         reply
@@ -259,11 +293,33 @@ impl<'a> StreamedReply<'a> {
                 (&mut self.handed, &part["handed"]),
                 (&mut self.passed, &part["passed"]),
             ] {
-                if let Some(text) = bytes["text"].as_str().or(bytes["base64"].as_str()) {
-                    side.push_str(text);
+                if let Some(bytes) = serde_json::from_value(bytes.clone())
+                    .ok()
+                    .and_then(|bytes| bytes_of(&bytes))
+                {
+                    side.extend_from_slice(&bytes);
                 }
             }
         }
+    }
+
+    /// The reply as it was handed over and as it was passed on, or `None`
+    /// where the wrapper passed it on as it came, however it cut the pieces,
+    /// or is so far only holding the rest of it.
+    fn change(self, secrets: &[String]) -> Option<(Value, Value)> {
+        if self.arriving && self.handed.starts_with(&self.passed) {
+            return None;
+        }
+        // Each piece was masked on its own; a secret the pieces split is
+        // whole only here.
+        let shown = |bytes: &[u8]| match call_bytes(bytes) {
+            CallBytes::Text(mut text) => {
+                swage_core::secret_masking::mask_record_text(&mut text, secrets);
+                text
+            }
+            CallBytes::Base64(encoded) => encoded,
+        };
+        what_changed(&json!(shown(&self.handed)), &json!(shown(&self.passed)))
     }
 }
 
@@ -290,10 +346,10 @@ pub(crate) fn mask(change: &mut TurnChange, secrets: &[String]) {
 
 /// The parts of `before` and `after` that differ, or `None` where nothing
 /// does: an object's fields that differ, and a list without the items both
-/// begin and end with. A field one side lacks and the other holds empty says
-/// the same thing twice, and is no difference.
+/// begin and end with. A field only one side has is a difference whatever it
+/// holds: leaving `false` out can mean something else than saying it.
 pub(crate) fn what_changed(before: &Value, after: &Value) -> Option<(Value, Value)> {
-    if before == after {
+    if same(before, after) {
         return None;
     }
     match (before, after) {
@@ -311,29 +367,29 @@ pub(crate) fn what_changed(before: &Value, after: &Value) -> Option<(Value, Valu
                             is.insert(key.clone(), new);
                         }
                     }
-                    (Some(old), None) if !says_nothing(old) => {
+                    (Some(old), None) => {
                         was.insert(key.clone(), old.clone());
                     }
-                    (None, Some(new)) if !says_nothing(new) => {
+                    (None, Some(new)) => {
                         is.insert(key.clone(), new.clone());
                     }
-                    _ => {}
+                    (None, None) => {}
                 }
             }
-            (!was.is_empty() || !is.is_empty()).then_some((was.into(), is.into()))
+            Some((was.into(), is.into()))
         }
         (Value::Array(old), Value::Array(new)) => {
             let start = old
                 .iter()
                 .zip(new)
-                .take_while(|(old, new)| old == new)
+                .take_while(|(old, new)| same(old, new))
                 .count();
             let (old, new) = (&old[start..], &new[start..]);
             let end = old
                 .iter()
                 .rev()
                 .zip(new.iter().rev())
-                .take_while(|(old, new)| old == new)
+                .take_while(|(old, new)| same(old, new))
                 .count();
             Some((json!(old[..old.len() - end]), json!(new[..new.len() - end])))
         }
@@ -341,13 +397,23 @@ pub(crate) fn what_changed(before: &Value, after: &Value) -> Option<(Value, Valu
     }
 }
 
-fn says_nothing(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => true,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.is_empty(),
-        _ => false,
+/// Whether two values say the same. A script hands `1.0` back as `1`, which
+/// is no change of its own.
+fn same(one: &Value, other: &Value) -> bool {
+    match (one, other) {
+        (Value::Number(one), Value::Number(other)) => {
+            one == other || (one.is_f64() || other.is_f64()) && one.as_f64() == other.as_f64()
+        }
+        (Value::Array(one), Value::Array(other)) => {
+            one.len() == other.len() && one.iter().zip(other).all(|(one, other)| same(one, other))
+        }
+        (Value::Object(one), Value::Object(other)) => {
+            one.len() == other.len()
+                && one
+                    .iter()
+                    .all(|(key, one)| other.get(key).is_some_and(|other| same(one, other)))
+        }
+        _ => one == other,
     }
 }
 

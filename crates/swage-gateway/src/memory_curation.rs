@@ -2711,7 +2711,7 @@ mod tests {
         assert!(steps.iter().all(|event| event.metadata["site"] == "curator"
             && event.metadata["revision"] == revision.revision
             && event.metadata["turn_id"] == json!(pass.turn_id)));
-        let changes = crate::turn::changes::turn_changes(&state, pass.turn_id, &[])
+        let changes = crate::turn::changes::turn_changes(&state, pass.turn_id, &[], false)
             .await
             .unwrap();
         use swage_protocol::client::context::TurnChangePart;
