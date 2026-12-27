@@ -2016,10 +2016,12 @@ pub(super) async fn change_catalogue_on_publish(
     // The first file has no rows to merge into. Establish the catalogue
     // when it changes, leaving a no-op save without a file as before.
     let mut file = on_disk;
-    if !path.exists() && toml_value(&before)? != toml_value(&partial)? {
-        file = partial.clone();
-    } else {
-        update_file_catalogue(&mut file, before, &partial)?;
+    if toml_value(&before)? != toml_value(&partial)? {
+        if path.exists() {
+            update_file_catalogue(&mut file, before, &partial)?;
+        } else {
+            file = partial.clone();
+        }
     }
     file.runtime
         .write_changes(&previous_config.runtime, &next_runtime);
@@ -5573,6 +5575,19 @@ mod tests {
         assert!(
             error.message().contains("diagnosis_reader_model"),
             "{error:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unchanged_save_leaves_empty_catalogue_tables_in_place() {
+        let home = SwageHomeGuard::new();
+        let text = "# Kept by hand\n[providers]\n[models]\n[generation]\n";
+        let state = state_from_file(&home, text);
+        let request = saved_document(&load_settings(&state).await.unwrap());
+        save_settings(&state, request).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(global_config_path(home.path())).unwrap(),
+            text
         );
     }
 
