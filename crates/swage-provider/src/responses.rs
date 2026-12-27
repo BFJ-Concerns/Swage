@@ -194,9 +194,12 @@ impl ResponsesRequest {
             text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .any(|word| word == key)
         };
-        // An earlier reasoning item also has a summary. Changing the
-        // request option cannot repair a complaint about that item.
-        if names("input") || names("items") || names("item") || names("messages") {
+        // An earlier reasoning item also has a summary, and changing the
+        // request option cannot repair a complaint about that item. The
+        // option's own path is never an item's. A validator also says
+        // "input" of any value it was given, so only a place in the
+        // conversation tells the two apart.
+        if param != "reasoning.summary" && names_an_input_item(&text) {
             return false;
         }
         if !server_error && matches!(param, "reasoning.summary" | "summary") {
@@ -244,6 +247,24 @@ impl ResponsesRequest {
         }
         (summary || parent) && rejected
     }
+}
+
+/// Whether a lower-case diagnostic places its complaint in the conversation
+/// sent, as `input[0].summary`, `('body', 'input', 0)`, "input item 2" and
+/// "previous input" do and "Invalid input" does not.
+fn names_an_input_item(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let holds_items = |word| matches!(word, "input" | "item" | "items" | "messages");
+    words.windows(2).any(|pair| {
+        let [first, second] = [pair[0], pair[1]];
+        (holds_items(first)
+            && (second.bytes().all(|byte| byte.is_ascii_digit())
+                || matches!(second, "item" | "items")))
+            || (matches!(first, "previous" | "earlier" | "prior") && holds_items(second))
+    })
 }
 
 /// A tool definition in the Responses format — flattened, not nested under a
@@ -2496,6 +2517,19 @@ mod tests {
             })
         };
         let parent = r#"{"error":{"message":"Unsupported parameter: 'reasoning' is not supported with this model.","param":"reasoning"}}"#;
+        for effort in [None, Some("low".to_owned())] {
+            body.reasoning.as_mut().unwrap().effort = effort;
+            for diagnostic in [
+                r#"{"error":{"param":"reasoning.summary","message":"Input should be 'concise' or 'detailed'"}}"#,
+                r#"{"error":{"param":"reasoning.summary","message":"Invalid input: summaries are not supported by this model"}}"#,
+                r#"{"error":{"param":"reasoning.summary","message":"Invalid input"}}"#,
+                "Invalid input: unsupported parameter 'reasoning.summary'",
+                "Invalid item: unsupported parameter 'reasoning.summary'",
+            ] {
+                assert!(refused(&body, diagnostic), "{diagnostic}");
+            }
+        }
+        body.reasoning.as_mut().unwrap().effort = None;
         assert!(refused(&body, parent));
         assert!(refused(
             &body,
