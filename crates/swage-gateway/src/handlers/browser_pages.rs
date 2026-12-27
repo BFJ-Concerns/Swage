@@ -144,7 +144,7 @@ pub async fn close_browser_page(
 
 /// Said to the person who handed a page back and lost it.
 const NOT_RETURNED: &str = "The page stopped answering, so it closed and did not go back to the \
-     agent, which has been told that the step was not done. Where you signed in, the website may \
+     agent. You marked the step as finished. Where you signed in, the website may \
      still be signed in.";
 
 /// Close the pages the person left open and has not looked at for a while.

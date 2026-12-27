@@ -4629,30 +4629,66 @@ async fn a_page_that_stops_answering_can_still_be_closed() {
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     pressed.abort();
 
-    // One the person had finished with cannot go back to its agent, and they
-    // are told so.
-    let (_, body) = http(&pages.router, "POST", "/api/conversations").await;
-    let session = body["id"].as_str().expect("conversation id").to_owned();
-    let agent = BrowserTurn::new(pages.host.clone(), session.clone(), &pages.browser);
-    agent
-        .navigate(&pages.site.url("/stuck"))
-        .await
-        .expect("open");
+    pages.host.shutdown().await;
+}
+
+/// A person who finishes on a stuck page is not refusing the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_is_finished_even_if_the_page_cannot_be_returned() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let temp = TempDir::new().expect("tempdir");
+    let site = SignInSite::spawn().await;
+    let browser = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    let (navigate, navigate_round) = tokio::sync::mpsc::channel(4);
+    let (hand_over, hand_over_round) = tokio::sync::mpsc::channel(4);
+    let (_finish, finish_round) = tokio::sync::mpsc::channel(4);
+    let provider = ChannelProvider::new(
+        "browser-channel-model",
+        vec![navigate_round, hand_over_round, finish_round],
+    );
+    let (router, addr, host) = start_browser_tool_server(
+        temp.path(),
+        provider,
+        browser.clone(),
+        Arc::new(SqliteStorage::in_memory().unwrap()),
+    )
+    .await;
+    let (session, _kept_up, mut ws_read) =
+        agent_asks_for_a_sign_in(&router, addr, &site, navigate, hand_over).await;
+    ws_recv_until(&mut ws_read, |event| event["type"] == "approval_required").await;
+    let agent = BrowserTurn::new(host.clone(), session.clone(), &browser);
     let (_, taken) = send_json(
-        &pages.router,
+        &router,
         "/api/browser-pages",
         json!({"session_id": session}),
     )
     .await;
     let page = taken["id"].as_str().expect("page id").to_owned();
-    let shown = view_until(&pages.router, &page, |view| {
+    act(
+        &router,
+        &page,
+        json!([{"kind":"open","address":site.url("/stuck")}]),
+    )
+    .await;
+    let shown = view_until(&router, &page, |view| {
         part(view, "button", "Hang").is_some()
     })
     .await;
-    try_to(&pages.router, &page, press("Hang")(&shown)).await;
+    for input in [
+        press("Hang")(&shown),
+        json!([{"kind":"key","key":"Enter"}]),
+        json!([{"kind":"pointer","phase":"down","x":5,"y":5}]),
+    ] {
+        let got = try_to(&router, &page, input).await;
+        assert_eq!(got["done"], 0, "{got}");
+        assert!(got["stopped"].is_string(), "{got}");
+    }
     let (status, body) = tokio::time::timeout(
         std::time::Duration::from_secs(40),
-        close_page(&pages.router, &page, true),
+        close_page(&router, &page, true),
     )
     .await
     .expect("handing back ends");
@@ -4662,7 +4698,16 @@ async fn a_page_that_stops_answering_can_still_be_closed() {
         "{body}"
     );
     assert!(agent.snapshot().await.is_err(), "the agent has no page");
-    pages.host.shutdown().await;
+    let answered = ws_recv_until(&mut ws_read, |event| {
+        event["type"] == "tool_end" && event["call_id"] == "ask-person"
+    })
+    .await;
+    assert_eq!(answered["status"], "error", "{answered}");
+    assert!(
+        answered.to_string().contains("person finished the step"),
+        "{answered}"
+    );
+    host.shutdown().await;
 }
 
 /// A field is replaced as a whole, so the person is given all of what is in it

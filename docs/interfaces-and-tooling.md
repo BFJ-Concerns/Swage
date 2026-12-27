@@ -1952,9 +1952,10 @@ hosts (`allow_hosts` under `[tools.browser]`).
 
 A page you leave open closes after thirty minutes without your looking at it.
 Its agent is not given it, and is told that nobody said the step was done.
-That counts as no answer, not as your refusal. Only handing the page back
-tells an agent that you have finished. If you have set a time limit on
-questions, it does not run while you have the page open.
+That counts as no answer. **Hand back to agent** tells the agent you have
+finished. If the page stops responding during handover, it closes and the
+agent hears that you finished but the page could not be read. If you have
+set a time limit on questions, it does not run while you have the page open.
 
 The browser runs on the gateway's machine, so a passkey kept on your phone or
 computer cannot be used there; choose another way to sign in. Nor can you

@@ -108,10 +108,9 @@ pub(crate) async fn end_sign_in(
     ending: Ending,
 ) -> Result<(), ApiError> {
     let decision = match ending {
-        Ending::HandedBack => ApprovalDecisionValue::Approved,
-        Ending::Finished | Ending::NotFinished | Ending::NotReturned => {
-            ApprovalDecisionValue::Rejected
-        }
+        // The person finished even where the page stopped answering.
+        Ending::HandedBack | Ending::NotReturned => ApprovalDecisionValue::Approved,
+        Ending::Finished | Ending::NotFinished => ApprovalDecisionValue::Rejected,
         // Leaving a page alone is no answer.
         Ending::LeftUnused => {
             return leave_unanswered(state, question, "the page was closed after going unused")
@@ -121,7 +120,8 @@ pub(crate) async fn end_sign_in(
     let decision = swage_agent::ApprovalDecision {
         decision,
         scope: AnswerScope::Once,
-        reason: None,
+        reason: (ending == Ending::NotReturned)
+            .then(|| "The person finished, but the page stopped answering and closed.".into()),
     };
     settle(state, question, decision, &[]).await
 }

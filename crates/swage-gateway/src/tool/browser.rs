@@ -635,7 +635,17 @@ impl Tool for BrowserHandOverTool {
                 .await
         })
         .await
-        .map_err(|error| record.fail(error))?;
+        .map_err(|error| {
+            record.fail(
+                ToolError::ExecutionFailed {
+                    name: self.name().into(),
+                    message: format!(
+                        "The person finished the step, but the page could not be read. {error}"
+                    ),
+                }
+                .after_execution(),
+            )
+        })?;
         finish_read_call(record, ctx, &browser, observation).await
     }
 }

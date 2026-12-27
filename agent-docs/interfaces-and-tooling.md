@@ -3339,7 +3339,9 @@ agent's tool reaches (`GET` and `POST /api/browser-pages`,
   refused unless `allow_hosts` names it.
 - Closing with `finished` hands a session's page back and allows the waiting
   `sign_in` question; with a window of the page's open or a dialog showing it
-  is refused (`validation_error`) and the page stays the person's. Closing
+  is refused (`validation_error`) and the page stays the person's. Where
+  handover fails after that, the question is allowed but the page closes
+  and the tool reports that the person finished without a readable page. Closing
   without it closes the page and refuses the question. A page not viewed for
   30 minutes is closed, and the question expires. No other answer allows the
   question: `approved` on it is refused by every route
