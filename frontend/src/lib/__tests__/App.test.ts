@@ -30,6 +30,7 @@ import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
 import { openShelf, type Shelf } from "../kept-in-browser";
 import { openPage } from "../open-pages";
+import { writeDraftText } from "../stores/drafts";
 import { accessStatus } from "../protocol/client";
 import { lockManager } from "./fixtures/locks";
 import { emptySettings } from "./fixtures/settings";
@@ -677,14 +678,55 @@ describe("ambient channel control path", () => {
       flushSync(() => button("Library", surfacesPane)!.click());
       await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
       expect(window.location.pathname + window.location.search).toBe("/library?session=conv-1");
+      wsClient.disconnect.mockClear();
 
       deleting.resolve({ stopped_work: false, folders_removed: [], folders_kept: [], schedules_deleted: [] });
 
       await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
       await vi.waitFor(() => expect(button("Add to session", library)).toBeUndefined());
+      // Its connection is let go with it, as when it is deleted in view.
+      expect(wsClient.disconnect).toHaveBeenCalled();
       // The person deleted it themselves: nothing tells them it is gone.
       expect(document.body.textContent).not.toContain("no longer exists");
       expect(document.body.textContent).not.toContain("The session you had open was deleted.");
+    });
+
+    function deleteElsewhere(id: string): void {
+      vi.mocked(getConversation).mockImplementation(async (asked: string) => {
+        if (asked === id) throw gone;
+        return detail(asked);
+      });
+    }
+
+    it("stops offering a session deleted elsewhere after the page was reloaded at its library", async () => {
+      const signal = mockSessionSignal();
+      // Nothing is open and nothing is kept for the session: only the
+      // library's address names it.
+      await mountAtLibrary("/library?session=conv-2");
+      await vi.waitFor(() => expect(button("Add to session", library)?.isConnected).toBe(true));
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      expect(button("Add to session", library)).toBeUndefined();
+      expect(document.body.textContent).toContain("That session no longer exists. It may have been deleted.");
+    });
+
+    it("says where the words kept for a session went when it is deleted elsewhere with only its library in view", async () => {
+      const signal = mockSessionSignal();
+      await mountAtLibrary("/library?session=conv-2");
+      writeDraftText("conv-2", "Half a thought");
+
+      deleteElsewhere("conv-2");
+      signal({ type: "session_updated", session_id: "conv-2" });
+
+      await vi.waitFor(() => expect(window.location.pathname + window.location.search).toBe("/library"));
+      // The library stays in view, so the draft the words moved to is not.
+      expect(document.body.textContent).toContain(
+        "A message kept for a deleted session was moved to a new conversation draft.",
+      );
+      expect(button("Open new conversation")?.isConnected).toBe(true);
     });
 
     it("goes to the session the library's address names from Sessions in the rail, on a page reloaded there", async () => {
