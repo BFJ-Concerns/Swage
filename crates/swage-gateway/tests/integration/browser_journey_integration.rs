@@ -4872,6 +4872,72 @@ async fn back_from_an_address_that_did_not_open_shows_the_site_again() {
     pages.host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reloading_a_failed_address_clears_the_notice_only_when_it_opens() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/boxes").await;
+    view_until(&pages.router, &page, |view| {
+        view["address"] == pages.site.url("/boxes")
+    })
+    .await;
+
+    // Keep the port reserved while the server is not listening.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let hello = format!("{address}/hello");
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"open","address":hello}]),
+    )
+    .await;
+    view_until(&pages.router, &page, |v| {
+        v["problem"].is_string() && v["address"] == "chrome-error://chromewebdata/"
+    })
+    .await;
+    act(&pages.router, &page, json!([{"kind":"reload"}])).await;
+    let failed = view_until(&pages.router, &page, |v| {
+        v["address"] == "chrome-error://chromewebdata/"
+    })
+    .await;
+    assert!(failed["problem"].is_string());
+
+    let listener = socket.listen(16).unwrap();
+    let server = Router::new()
+        .route(
+            "/hello",
+            get(|| async { Html(r#"<a href="/next">Next</a>"#) }),
+        )
+        .route("/next", get(|| async { Html("<h1>Finished</h1>") }));
+    let _server = AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, server).await.unwrap()
+    }));
+    act(&pages.router, &page, json!([{"kind":"reload"}])).await;
+    let opened = view_until(&pages.router, &page, |view| {
+        view["address"] == hello && part(view, "link", "Next").is_some()
+    })
+    .await;
+    assert!(opened["problem"].is_null(), "{}", opened["problem"]);
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind":"press","reference":reference(&opened,"link","Next")}]),
+    )
+    .await;
+    let next = view_until(&pages.router, &page, |view| {
+        part(view, "heading", "Finished").is_some()
+    })
+    .await;
+    assert!(next["problem"].is_null(), "{}", next["problem"]);
+    close_page(&pages.router, &page, false).await;
+    pages.host.shutdown().await;
+}
+
 /// A page that stops answering holds the person up for no longer than it
 /// takes to say so, and closes when they are done with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

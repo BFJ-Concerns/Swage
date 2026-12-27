@@ -19,11 +19,13 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::network::LoaderId;
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, Frame, GetFrameTreeParams,
-    GetNavigationHistoryParams, NavigateParams, NavigateToHistoryEntryParams, ReloadParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, EventFrameNavigated, Frame,
+    GetFrameTreeParams, GetNavigationHistoryParams, NavigateParams, NavigateToHistoryEntryParams,
+    ReloadParams,
 };
 use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::error::CdpError;
+use futures::StreamExt;
 use reqwest::Url;
 use swage_protocol::client::browser_page::{
     BrowserPageInput, BrowserPageInputResponse, BrowserPagePicture, BrowserPageSummary,
@@ -1039,17 +1041,39 @@ impl PersonPage {
             session.release_unfinished_navigation().await;
         }
         self.gate().unfinished_navigation = true;
-        let person = Arc::downgrade(self);
+        let owner = Arc::downgrade(self);
         let page = self.page.clone();
         let opening = tokio::spawn(async move {
+            // The failure can be reported before the error page arrives.
+            // Keep it through failed reloads, until a real page opens.
+            let navigations = page.event_listener::<EventFrameNavigated>().await;
             let went = page.goto(NavigateParams::new(url.as_str())).await;
-            let Some(person) = person.upgrade() else {
-                return;
-            };
-            person.gate().unfinished_navigation = false;
-            if let Err(CdpError::ChromeMessage(reason)) = went {
+            {
+                let Some(person) = owner.upgrade() else {
+                    return;
+                };
+                person.gate().unfinished_navigation = false;
+                let Err(CdpError::ChromeMessage(reason)) = went else {
+                    return;
+                };
                 person.now().problem = Some(did_not_open(&url, &reason));
                 person.changed.notify_waiters();
+            }
+            let Ok(mut navigations) = navigations else {
+                return;
+            };
+            while let Some(event) = navigations.next().await {
+                let frame = &event.frame;
+                if frame.parent_id.is_none()
+                    && frame.unreachable_url.is_none()
+                    && !frame.url.starts_with("chrome-error:")
+                {
+                    if let Some(person) = owner.upgrade() {
+                        person.now().problem = None;
+                        person.changed.notify_waiters();
+                    }
+                    return;
+                }
             }
         });
         self.now().opening = Some(AbortOnDropHandle::new(opening));
