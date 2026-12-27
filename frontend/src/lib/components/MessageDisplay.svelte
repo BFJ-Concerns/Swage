@@ -94,7 +94,7 @@
   import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
-  import type { StreamingStore } from "../stores/streaming";
+  import type { SendSource, StreamingStore } from "../stores/streaming";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
@@ -115,6 +115,7 @@
   import { unscopedWebActions, type WebActions } from "../web-actions";
   import CopyMessage from "./CopyMessage.svelte";
   import ReplyControls from "./ReplyControls.svelte";
+  import WorkflowRunStanding from "./WorkflowRunStanding.svelte";
 
   // What the person opened stays open when a reply's record replaces the
   // running reply and its calls are drawn again from the record.
@@ -149,7 +150,7 @@
     onNavigate?: (path: string) => void;
     sendBlockedReason?: () => string | null | undefined;
     refreshSendModels?: () => Promise<void>;
-    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[]) => void | Promise<string | null>;
+    sendRequest?: (content: TurnPrompt, attachments?: MessageAttachment[], source?: SendSource) => void | Promise<string | null>;
     prepareSendRequest?: () => Props["sendRequest"];
   }
 
@@ -414,13 +415,20 @@
     return provider ? `/settings/providers?provider=${encodeURIComponent(provider)}` : "/settings/providers";
   }
 
+  // The causes whose own words say what to do next: no connection was made,
+  // the provider refused the key, or a plugin stopped the call. The gateway
+  // writes each for a person (`ProviderError` in swage-core).
+  function plainCause(detail: string): string | undefined {
+    return detail.match(/(?:^|: )((?:the connection (?:to \S+ )?(?:could not be \w+|was not made)|provider \S+ refused the key|the call to provider \S+ was stopped)\b.*?)(?: for url \(\S+\))?$/s)?.[1];
+  }
+
   function errorSummary(detail: string, model?: string | null, interrupted = false): string {
     if (interrupted) return detail;
     if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
-    let reportedCause: string | undefined;
+    let reportedCause = plainCause(detail);
     const jsonStart = detail.indexOf("{");
-    if (jsonStart >= 0) {
+    if (!reportedCause && jsonStart >= 0) {
       try {
         const body = JSON.parse(detail.slice(jsonStart));
         if (typeof body?.error?.message === "string" && !body.error.message.includes("{")) reportedCause = body.error.message;
@@ -491,7 +499,15 @@
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
-    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+    if (message.role !== "assistant") return undefined;
+    return stopAccount(message) ?? TURN_ENDINGS[message.turn_state ?? ""];
+  }
+
+  // What stopped a turn, where its record says, such as a change to the
+  // conversation's permissions. It is said where the stop is said, in place
+  // of the bare account, and never as a failure: the turn did as it was told.
+  function stopAccount(message: (typeof messages)[number]): string | undefined {
+    return message.turn_state === "cancelled" ? message.failure_message ?? undefined : undefined;
   }
 
   // A recorded message as it is drawn: its passages and calls in the order
@@ -697,10 +713,14 @@
 
   // A retry names its failed attempt. Edits and Ask again already have a
   // branch ending before the request, so they send ordinary input.
-  function retry(request: Resubmission) {
+  function retry(request: Resubmission, source?: SendSource) {
     const prompt = request.retryOf
       ? { content: request.content, retry_of: request.retryOf }
       : request.content;
+    if (source) {
+      if (sendRequest) return sendRequest(prompt, request.attachments, source);
+      return streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments, source);
+    }
     if (sendRequest) return sendRequest(prompt, request.attachments);
     if (request.attachments?.length) {
       streamingStore?.startTurn(prompt, undefined, undefined, undefined, request.attachments);
@@ -868,6 +888,11 @@
             {/if}
           {/each}
         {/if}
+        {#if message.workflow_run_id}
+          {#key message.workflow_run_id}
+            <WorkflowRunStanding runId={message.workflow_run_id} notice />
+          {/key}
+        {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
@@ -885,7 +910,7 @@
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
             <p class="turn-note" class:stopped={message.turn_state === "cancelled"}>
-              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
+              {message.turn_state === "cancelled" ? stopAccount(message) ?? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
@@ -894,7 +919,7 @@
             <p class="turn-note">{notice}</p>
           {/if}
         {/each}
-        {#if message.failure_message && isLastTurnMessage(message)}
+        {#if message.failure_message && message.turn_state !== "cancelled" && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
@@ -1055,7 +1080,11 @@
       <article class="message queued user" aria-label="Waiting message">
         <header class="margin">
           <span class="role-label">You</span>
-          <span class="margin-note">{send.unconfirmed ? "not sent" : notYetSent.has(send.client_id) ? "not sent yet" : "sending"}</span>
+          <span class="margin-note">{
+            send.unconfirmed ? (send.mayHaveArrived ? "delivery uncertain" : "not sent")
+              : send.checkingDelivery ? "checking delivery"
+              : notYetSent.has(send.client_id) ? "not sent yet" : "sending"
+          }</span>
         </header>
         <div class="body">
           {@render pendingMessage(send.content, send.attachments)}
@@ -1067,9 +1096,11 @@
             <div class="error-actions">
               {#if !threadAbandoned}
                 <button type="button" class="text-btn" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
-                  if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) {
-                    retry({ content: send.content, attachments: send.attachments, retryOf: send.retry_of });
-                  }
+                  if (sendBlockedReason?.()) return;
+                  retry(
+                    { content: send.content, attachments: send.attachments, retryOf: send.retry_of },
+                    { replaces: send.client_id },
+                  );
                 }}>Send again</button>
               {/if}
               <button type="button" class="text-btn"
@@ -1120,7 +1151,7 @@
       </span>
       <span class="plate-text">
         <span class="plate-title">{openableTitle(result)}</span>
-        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}</span>
+        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}{#if result.workflowRunId}<WorkflowRunStanding runId={result.workflowRunId} />{/if}</span>
       </span>
       <span class="plate-open" aria-hidden="true"><Icon name="external" size={0.85} /></span>
     </a>

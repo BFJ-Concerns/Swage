@@ -5,6 +5,8 @@ use swage_storage::NewTurn;
 
 use crate::state::AppState;
 use crate::thread_selection::resolve_thread_for_session;
+use crate::turn::ownership::OwnedTurn;
+use crate::turn::{TurnAuthority, TurnInput};
 
 /// Map a placeholder-turn insertion failure to a gateway error.
 ///
@@ -29,11 +31,39 @@ pub async fn create_placeholder_turn(
     agent_id: &str,
     message: &str,
 ) -> Result<Uuid, GatewayError> {
+    if state.turn_ownership.session(session_id).is_held().await {
+        return Err(GatewayError::TurnInProgress { session_id });
+    }
+    record_placeholder(state, session_id, agent_id, message).await
+}
+
+/// Hold the session from the moment the placeholder is recorded so Stop
+/// reaches work done before the turn enters the coordinator.
+pub(crate) async fn claim_placeholder_turn(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+) -> Result<OwnedTurn, GatewayError> {
+    let claim = state
+        .turn_ownership
+        .session(session_id)
+        .claim()
+        .await
+        .ok_or(GatewayError::TurnInProgress { session_id })?;
+    let turn_id = record_placeholder(state, session_id, agent_id, message).await?;
+    Ok(claim.start(turn_id, tokio_util::sync::CancellationToken::new()))
+}
+
+async fn record_placeholder(
+    state: &AppState,
+    session_id: Uuid,
+    agent_id: &str,
+    message: &str,
+) -> Result<Uuid, GatewayError> {
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let existing_turns = state.storage.list_turns_by_thread(thread.id).await?;
-    if existing_turns.iter().any(|turn| !turn.state.is_terminal())
-        || state.turn_ownership.session(session_id).is_held().await
-    {
+    if existing_turns.iter().any(|turn| !turn.state.is_terminal()) {
         return Err(GatewayError::TurnInProgress { session_id });
     }
 
@@ -63,20 +93,53 @@ pub async fn run_placeholder_turn(
     input: impl Into<crate::turn::TurnInput>,
     turn_id: Uuid,
 ) -> Result<String, GatewayError> {
-    let input: crate::turn::TurnInput = input.into();
-    let has_step_dependencies = input.step_failure_plan.is_some();
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-
-    Box::pin(crate::turn::process_turn_with_existing_turn(
+    execute_placeholder(
         state,
         session_id,
         Some(thread.id),
+        input.into(),
+        turn_id,
+        TurnAuthority::Recorded(turn_id),
+    )
+    .await
+}
+
+pub(crate) async fn run_claimed_turn(
+    state: &AppState,
+    owner: OwnedTurn,
+    input: TurnInput,
+) -> Result<String, GatewayError> {
+    execute_placeholder(
+        state,
+        owner.session_id(),
+        None,
+        input,
+        owner.id(),
+        TurnAuthority::Owned(owner),
+    )
+    .await
+}
+
+async fn execute_placeholder(
+    state: &AppState,
+    session_id: Uuid,
+    thread_id: Option<Uuid>,
+    input: TurnInput,
+    turn_id: Uuid,
+    authority: TurnAuthority,
+) -> Result<String, GatewayError> {
+    let has_step_dependencies = input.step_failure_plan.is_some();
+    Box::pin(crate::turn::process_turn_with_existing_turn(
+        state,
+        session_id,
+        thread_id,
         input,
         None,
         None,
         None,
         None,
-        crate::turn::TurnAuthority::Recorded(turn_id),
+        authority,
         crate::turn::TurnAttendance::Unattended,
     ))
     .await?;

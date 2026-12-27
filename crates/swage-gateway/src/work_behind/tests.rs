@@ -362,6 +362,86 @@ async fn what_a_schedule_fired_stays_the_work_of_each_agent_that_set_it_going() 
     assert!(!on.led_to_the_turn_of(agent, the_persons).await);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_calls_follow_immediate_and_queued_continuations_without_sharing_the_host() {
+    use swage_protocol::hosting::ModelCallQuery;
+
+    let on = Installation::new().await;
+    let creator = on.conversation().await;
+    let runner = on.conversation().await;
+    for queued in [false, true] {
+        let host = on.conversation().await;
+        let schedule = on
+            .schedule(
+                SessionPolicy::Continuation { session_id: host },
+                Some(creator),
+            )
+            .await;
+        if queued {
+            on.state
+                .occupy_session(host, tokio_util::sync::CancellationToken::new())
+                .await;
+        }
+        crate::schedule::fire_now(&on.state, schedule, agent_in(runner))
+            .await
+            .unwrap()
+            .begun()
+            .await
+            .unwrap();
+        if queued {
+            on.state.vacate_session(host).await;
+            crate::turn_queue::drain_queue(&on.state, host)
+                .await
+                .unwrap()
+                .expect("queued brief ran");
+        }
+        let turn = on.turns(host).await[0].id;
+        // The stand-in provider has no recorder. File two calls as the
+        // recorder would, only one for the actual scheduled turn.
+        for id in [turn, Uuid::new_v4()] {
+            on.state
+                .storage
+                .record_model_call(
+                    NewAuditEvent {
+                        id: id.to_string(),
+                        session_id: Some(host),
+                        entity_kind: "completion".into(),
+                        entity_id: id.to_string(),
+                        event_kind: "completion".into(),
+                        summary: "Reply".into(),
+                        metadata: serde_json::json!({}),
+                    },
+                    swage_storage::NewModelCall {
+                        turn_id: Some(id),
+                        ..swage_storage::fixtures::new_model_call("test", "finished")
+                    },
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        for parent in [creator, runner] {
+            let page = crate::model_calls::list(
+                &on.state,
+                ModelCallQuery {
+                    session_id: Some(parent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let calls: Vec<_> = page
+                .calls
+                .iter()
+                .filter(|call| call.session_id == Some(host))
+                .map(|call| call.turn_id)
+                .collect();
+            assert_eq!(calls, [Some(turn)], "queued={queued}, parent={parent}");
+            assert!(page.sessions.iter().all(|s| s.id != host));
+        }
+    }
+}
+
 /// A firing that waits behind a running turn, and one that opens a session
 /// of its own.
 #[tokio::test(flavor = "multi_thread")]
@@ -735,4 +815,26 @@ async fn only_the_controls_without_an_ending_are_ended_when_the_gateway_starts()
         assert_eq!(endings.len(), 1);
         assert_eq!(endings[0].metadata["outcome"], outcome);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_check_keeps_the_conversation_after_its_dispatcher_is_deleted() {
+    use swage_provider::attribution::{MadeFor, ModelCallPurpose};
+    let on = Installation::new().await;
+    let parent = on.conversation().await;
+    let child = on
+        .open(SessionOrigin::Delegation {
+            parent_session_id: parent,
+        })
+        .await;
+    let run = on.run_from(Some(child)).await;
+    on.delete(child).await;
+    let purpose = ModelCallPurpose::WorkflowWakeCheck;
+    let behind = of_workers_run(&on.state, run.id)
+        .await
+        .expect("retained ancestry");
+    assert_eq!(
+        crate::model_calls::outside_a_session_for_any(&on.state, purpose, &behind.sessions).await,
+        MadeFor::outside_a_session(purpose, Some(parent))
+    );
 }

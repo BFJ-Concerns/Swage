@@ -561,7 +561,7 @@ pub struct Checked<T> {
 impl<T: Copy> Checked<T> {
     /// `newer` over `held`: a check not made leaves what is held, and one
     /// whose requests failed takes no found answer away.
-    fn newest(held: Option<Self>, newer: Option<Self>) -> Option<Self> {
+    pub fn newest(held: Option<Self>, newer: Option<Self>) -> Option<Self> {
         match (held, newer) {
             (held, None) => held,
             (Some(held), Some(newer)) if newer.failed && held.answer.is_some() => Some(held),

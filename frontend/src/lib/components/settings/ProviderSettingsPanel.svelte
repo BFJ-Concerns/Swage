@@ -243,6 +243,14 @@
     return Boolean(provider.api_key_secret_ref || provider.api_key_env || endpointHasCredentials(provider.base_url));
   }
 
+  /** Checks go to the saved provider. A draft address or API has no findings yet. */
+  function checkEndpoint(id: string): string | null {
+    const saved = savedProviders[id];
+    if (!saved || id in baseUrlDrafts || discoveryWaitingForSave(id)
+      || (saved.api ?? null) !== (settings.providers[id].api ?? null)) return null;
+    return JSON.stringify([id, discoveryFields(saved), saved.api, providerCredentialRevisions[id] ?? 0]);
+  }
+
   function endpointHasCredentials(baseUrl: string | null | undefined): boolean {
     const url = baseUrl && URL.parse(baseUrl);
     return Boolean(url && (url.username || url.password));
@@ -598,7 +606,7 @@
       <ProviderConfiguration
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
-        defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
+        defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
         {deviceCode} startsOpen={addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}

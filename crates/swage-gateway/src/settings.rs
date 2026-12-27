@@ -3255,7 +3255,7 @@ fn provider_key_words(provider_id: &str, display_name: Option<&str>) -> (String,
 
 /// What a provider's pasted key asks to store: a rotation of the managed
 /// credential it names, or a new managed credential. Only rotate a key
-/// used solely by this provider at the same endpoint. A new endpoint or a
+/// owned and used solely by this provider at the same endpoint. A new endpoint or a
 /// shared credential needs a separate key so an earlier address cannot
 /// receive the replacement. A key pasted over a credential read
 /// from elsewhere is refused, naming where it is read from.
@@ -3476,7 +3476,7 @@ pub(super) fn listing_url(
 
 /// An endpoint named by its origin alone, as a discovery error tells it:
 /// a key some providers take in the path or query stays out of the message.
-pub(super) fn endpoint_origin(url: &reqwest::Url) -> String {
+pub(crate) fn endpoint_origin(url: &reqwest::Url) -> String {
     url.origin().ascii_serialization()
 }
 

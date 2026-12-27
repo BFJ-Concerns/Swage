@@ -2779,17 +2779,21 @@ describe("App", () => {
 
   it("refreshes the selected branch transcript and the session queue together on reconnect", async () => {
     vi.mocked(conversationsApi.listBranches).mockResolvedValue([branch]);
-    vi.mocked(conversationsApi.getThread).mockResolvedValue(branchDetail);
-    await openForReconnect(reconnectDetail({ queued: [queuedInput("Stale branch queue", branchThread)] }));
+    const initialQueue = [queuedInput("Stale branch queue", branchThread)];
+    vi.mocked(conversationsApi.getThread).mockResolvedValue({ ...branchDetail, queued: initialQueue });
+    await openForReconnect(reconnectDetail({ queued: initialQueue }));
     await switchReconnectThread(branchThread, "Branch history");
     expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain("Stale branch queue");
 
+    // The queue changed between snapshots. The branch transcript and the
+    // session queue returned with it describe the same instant.
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
       messages: [{ ...recoveredRequest, content: "Root history" }],
-      queued: [queuedInput("Current branch queue", branchThread), queuedInput("Only on root")],
+      queued: initialQueue,
     }));
     vi.mocked(conversationsApi.getThread).mockResolvedValue({
       ...branchDetail, messages: [{ ...branchDetail.messages[0], content: "Updated branch history" }],
+      queued: [queuedInput("Current branch queue", branchThread), queuedInput("Only on root")],
     });
     reconnectConversation();
     await vi.waitFor(() => expect(requestText("Updated branch history")).toBeDefined());
@@ -2798,6 +2802,14 @@ describe("App", () => {
     const queue = document.querySelectorAll('[aria-label="Queued message"]');
     expect(queue).toHaveLength(1);
     expect(queue[0].textContent).toContain("Current branch queue");
+
+    // An omitted queue means it emptied. The older root read cannot refill it.
+    vi.mocked(conversationsApi.getThread).mockResolvedValue({
+      ...branchDetail, messages: [{ ...branchDetail.messages[0], content: "Branch after drain" }],
+    });
+    reconnectConversation();
+    await vi.waitFor(() => expect(requestText("Branch after drain")).toBeDefined());
+    expect(document.querySelector('[aria-label="Queued message"]')).toBeNull();
   });
 
   it("keeps a reconnected root reply off the branch selected during the turn", async () => {

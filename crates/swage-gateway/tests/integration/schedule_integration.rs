@@ -87,9 +87,7 @@ impl LlmProvider for MockProvider {
         )?;
         Ok(CompletionResponse {
             content: reply,
-            input_tokens: 10,
-            output_tokens: 10,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(10, 10)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,
@@ -2872,9 +2870,7 @@ impl LlmProvider for HeldGateProvider {
         }
         Ok(CompletionResponse {
             content: r#"{"verdict": "run", "reasoning": "there is work"}"#.into(),
-            input_tokens: 1,
-            output_tokens: 1,
-            usage_reported: true,
+            usage: Some(swage_core::TokenUsage::new(1, 1)),
             finish_reason: FinishReason::Stop,
             provider_stop_reason: None,
             cost: None,

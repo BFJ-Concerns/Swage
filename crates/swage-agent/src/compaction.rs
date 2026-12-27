@@ -1100,9 +1100,7 @@ mod tests {
             self.requests.lock().expect("request lock").push(request);
             Ok(CompletionResponse {
                 content: self.summary.clone(),
-                input_tokens: 10,
-                output_tokens: 20,
-                usage_reported: true,
+                usage: Some(swage_core::TokenUsage::new(10, 20)),
                 finish_reason: self.finish_reason.clone(),
                 provider_stop_reason: None,
                 cost: None,

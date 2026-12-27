@@ -2521,17 +2521,38 @@ mod tests {
             },
             ..ModelEndpointConfig::default()
         };
-        let documented = crate::effort_control::openai_model_effort_capability("gpt-5").unwrap();
         for protocol in [
             Protocol::OpenAi,
             Protocol::OpenRouter,
             Protocol::OpenAiResponses,
         ] {
-            assert_eq!(
-                reasons("gpt-5").served_effort(&protocol),
-                documented,
-                "{protocol:?}"
-            );
+            for (id, model) in [
+                ("gpt-5", "gpt-5"),
+                ("openai/gpt-5.5", "gpt-5.5"),
+                ("openai/gpt-6.2-sol", "gpt-6.2-sol"),
+                ("openai/o3", "o3"),
+                ("OpenAI/O4-mini", "o4-mini"),
+            ] {
+                let documented =
+                    crate::effort_control::openai_model_effort_capability(model).unwrap();
+                assert_eq!(
+                    protocol.documented_effort_capability(id).as_ref(),
+                    Some(&documented),
+                    "{protocol:?} {id}"
+                );
+                assert_eq!(
+                    reasons(id).served_effort(&protocol),
+                    documented,
+                    "{protocol:?} {id}"
+                );
+            }
+            for id in ["openai/gpt-4o", "another/gpt-5", "openai/openai/o3"] {
+                assert_eq!(
+                    protocol.documented_effort_capability(id),
+                    None,
+                    "{protocol:?} {id}"
+                );
+            }
         }
         assert_eq!(
             reasons("glm-4.6").served_effort(&Protocol::OpenRouter),
@@ -2556,7 +2577,7 @@ mod tests {
             named_field.served_effort(&Protocol::OpenAi),
             EffortCapability::Switch
         );
-        let mut owners = reasons("gpt-5");
+        let mut owners = reasons("openai/gpt-5");
         owners.capabilities.effort = Some(EffortCapability::Switch);
         assert_eq!(
             owners.served_effort(&Protocol::OpenRouter),
@@ -3144,6 +3165,51 @@ mod tests {
             },
         );
         assert_eq!(cfg.compute_cost("m", 0, 0), Some(0));
+    }
+
+    #[test]
+    fn reported_cost_requires_only_cache_counts_that_can_change_the_bill() {
+        use swage_protocol::provider::TokenUsage;
+
+        let mut config = PricingConfig::default();
+        config.models.insert(
+            "m".into(),
+            ModelPricing {
+                input_price_per_mtok: 10_000_000,
+                cache_read_price_per_mtok: Some(1_000_000),
+                cache_write_price_per_mtok: Some(12_000_000),
+                cache_write_long_price_per_mtok: Some(20_000_000),
+                ..Default::default()
+            },
+        );
+        let price = |input, read, written, long| {
+            config.reported_cost(
+                "m",
+                &TokenUsage::new(input, 0).with_cache(read, written, long),
+            )
+        };
+        assert_eq!(price(1_000_000, None, None, None), None);
+        assert_eq!(price(1_000_000, None, Some(0), None), None);
+        assert_eq!(price(1_000_000, Some(0), None, None), None);
+        assert_eq!(price(1_000_000, Some(0), Some(0), None), Some(10_000_000));
+        assert_eq!(price(100, Some(10), Some(50), None), None);
+        assert_eq!(price(100, Some(10), Some(50), Some(0)), Some(1010));
+        assert_eq!(price(100, Some(10), Some(50), Some(20)), Some(1170));
+        assert_eq!(price(100, Some(100), None, None), Some(100));
+        assert_eq!(price(100, None, None, Some(100)), Some(2000));
+        assert_eq!(price(0, None, None, None), Some(0));
+        assert_eq!(price(100, Some(100), Some(1), None), None);
+        let model = config.models.get_mut("m").unwrap();
+        model.cache_read_price_per_mtok = None;
+        model.cache_write_price_per_mtok = None;
+        let usage = TokenUsage::new(100, 0);
+        assert_eq!(config.reported_cost("m", &usage), None);
+        config
+            .models
+            .get_mut("m")
+            .unwrap()
+            .cache_write_long_price_per_mtok = None;
+        assert_eq!(config.reported_cost("m", &usage), Some(1000));
     }
 
     #[test]
