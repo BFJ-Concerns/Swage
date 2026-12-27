@@ -186,17 +186,24 @@
     }
   }
 
+  // What asked for the cancellation, from the gateway's own name for it.
+  // Each says only what that name records. A request that names no agent
+  // came through the API as the person, from this page or another client.
+  // A child is stopped with its parent whether the parent was cancelled,
+  // was stopped after its script returned or had already ended. A topic's
+  // deletion stops its runs before it removes anything, and may then be
+  // given up, as it was wherever this page can still be read.
   function describeCancellationSource(cancellation: { source: string; actor?: string | null }): string {
     const actor = cancellation.actor ?? null;
     switch (cancellation.source) {
       case "agent request":
         return actor ? `Cancelled by agent ${actor}` : "Cancelled by an agent";
       case "API request":
-        return actor ? `Cancelled by ${actor}` : "Cancelled";
+        return "Cancelled by a person, from the web UI or another client signed in as them";
       case "topic deletion":
-        return actor ? `Cancelled when its topic was deleted by agent ${actor}` : "Cancelled when its topic was deleted";
+        return actor ? `Cancelled when agent ${actor} asked to delete its topic` : "Cancelled when a person asked to delete its topic";
       case "parent run cancelled":
-        return "Cancelled because its parent run was cancelled";
+        return "Cancelled because its parent run had ended or been stopped";
       case "turn graph step ended":
         return "Cancelled when its turn graph step ended";
       default:
