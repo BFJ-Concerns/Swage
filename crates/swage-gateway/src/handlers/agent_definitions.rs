@@ -11,7 +11,7 @@ use swage_protocol::hosting::{
     AgentDefinitionListResponse, AgentDefinitionMutationResponse, AgentDefinitionResponse,
     AgentDefinitionScopeQuery, ConversationModelCatalogue, CreateAgentDefinitionRequest,
     EffectiveAgentDefinitionListResponse, EffectiveAgentDefinitionResponse,
-    EffectiveAgentDefinitionSourceScope, UpdateAgentDefinitionRequest,
+    EffectiveAgentDefinitionSourceScope, ScheduleWithoutAgent, UpdateAgentDefinitionRequest,
 };
 
 use crate::{
@@ -298,6 +298,14 @@ fn mutation_response(
         agent_id: change.agent_id,
         topic_id: change.topic_id,
         summary: change.summary,
+        schedules_without_agent: change
+            .schedules_without_agent
+            .into_iter()
+            .map(|schedule| ScheduleWithoutAgent {
+                id: schedule.id,
+                message: schedule.message,
+            })
+            .collect(),
     }
 }
 

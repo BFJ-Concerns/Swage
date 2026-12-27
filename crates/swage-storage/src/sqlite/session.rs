@@ -509,14 +509,7 @@ impl SessionStore for SqliteStorage {
                 crate::sqlite::turn_queue::QueueRemoval::Conversation,
                 id,
             )?;
-            // A schedule outlives the session its run is in where it has
-            // since been pointed elsewhere.
-            crate::sqlite::schedule::end_open_runs(
-                &tx,
-                "session_id = ?1",
-                params![id.to_string()],
-                crate::sqlite::schedule::CONVERSATION_DELETED,
-            )?;
+            super::schedule::before_conversations_deleted(&tx, "SELECT ?1", id, None)?;
             let affected = tx.execute(
                 "DELETE FROM sessions WHERE id = ?1",
                 params![id.to_string()],

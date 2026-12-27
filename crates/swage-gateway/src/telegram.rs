@@ -181,6 +181,15 @@ impl TelegramClient {
                 "refused {method} (HTTP {status}): another program or a webhook may be using this \
                  bot token"
             ))),
+            400 if method == "sendMessage" => Err(self.failed(format_args!(
+                "does not know that chat or would not take the text (HTTP {status})"
+            ))),
+            403 if method == "sendMessage" => Err(self.failed(format_args!(
+                "refused the message because the bot is blocked or was removed from that chat (HTTP {status})"
+            ))),
+            429 if method == "sendMessage" => Err(self.failed(format_args!(
+                "refused the message because the bot has sent too much for now (HTTP {status})"
+            ))),
             _ => Err(self.failed(format_args!("refused {method} (HTTP {status})"))),
         }
     }
