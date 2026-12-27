@@ -688,7 +688,7 @@ pub enum LoginAnswer {
 impl NewSecretRecord {
     pub fn would_answer(&self, request: &LoginRequest) -> bool {
         request.state == LoginRequestState::Waiting
-            && request.name.trim().to_lowercase() == self.name.trim().to_lowercase()
+            && request.asks_for(&self.name)
             && self
                 .details
                 .agents
@@ -3046,8 +3046,8 @@ pub struct TurnAttribution {
     pub attended: bool,
     /// The automation that started this turn owns its recovery.
     pub automation_owned: bool,
-    /// The channel destinations the turn's reply is delivered to, as the
-    /// inputs named them; empty for a turn that delivers to none.
+    /// Where the turn's reply is delivered, as the inputs named it; empty
+    /// for a turn that delivers nowhere.
     pub delivery_targets: Vec<serde_json::Value>,
 }
 
@@ -3239,9 +3239,47 @@ pub struct QueuedTurnOptions {
     /// Schedules whose output this continues, even after history is cleared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resume_schedules: Vec<Uuid>,
-    /// Chats to check against their current links when work continues.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reply_chats: Vec<PendingChannelOrigin>,
+}
+
+impl QueuedTurnOptions {
+    /// What work goes on under when a turn that took up earlier work hands it
+    /// to another: the Stops that end it and the schedules it answers.
+    pub fn carried_on(sources: &[crate::turn_input_account::QueuedInputSource]) -> Self {
+        let mut carried = Self::default();
+        for options in sources
+            .iter()
+            .filter_map(|source| source.queue.as_ref()?.turn_options.as_ref())
+        {
+            carried.add_work(options);
+        }
+        carried
+    }
+
+    /// Take on the work that `other` continues as well.
+    pub fn add_work(&mut self, other: &Self) {
+        for (kept, added) in [
+            (&mut self.resume_turns, &other.resume_turns),
+            (&mut self.resume_runs, &other.resume_runs),
+            (&mut self.resume_schedules, &other.resume_schedules),
+        ] {
+            for id in added {
+                if !kept.contains(id) {
+                    kept.push(*id);
+                }
+            }
+        }
+    }
+
+    /// Whether this is the continuation of the turn or workflow run `work`.
+    pub fn goes_on_from(&self, work: Uuid) -> bool {
+        self.resume_turns.contains(&work) || self.resume_runs.contains(&work)
+    }
+
+    pub fn continues_work(&self) -> bool {
+        !(self.resume_turns.is_empty()
+            && self.resume_runs.is_empty()
+            && self.resume_schedules.is_empty())
+    }
 }
 
 /// A message accepted while the session's turn was running, waiting in
@@ -3291,9 +3329,7 @@ impl QueuedTurnInput {
                     options.retry_of.is_none()
                         && options.output_schema.is_none()
                         && options.compaction_focus.is_none()
-                        && options.resume_turns.is_empty()
-                        && options.resume_runs.is_empty()
-                        && options.resume_schedules.is_empty()
+                        && !options.continues_work()
                 })
         };
         self.thread_id == other.thread_id

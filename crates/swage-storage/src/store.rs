@@ -628,6 +628,17 @@ pub trait TurnQueueStore: Send + Sync {
         }
         self.drain_queued_turn_inputs(session_id, agent_id).await
     }
+    /// Whether the person stopped any of the work that `options` continues,
+    /// or it is gone.
+    async fn work_stopped(
+        &self,
+        options: &crate::model::QueuedTurnOptions,
+    ) -> Result<bool, StorageError>;
+
+    /// Take out of every queue the inputs that would go on with work since
+    /// stopped, and return the conversation and id of each.
+    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError>;
+
     /// Cancel a turn before admission and restore the inputs it took.
     ///
     /// A separately submitted request keeps its reserved ID in the queue.
@@ -2020,6 +2031,10 @@ pub trait ApprovalStore: Send + Sync {
     /// Record each question `turn_id` asked that is still pending as expired
     /// for `reason`. A question already answered or expired keeps its
     /// decision and reason. Returns how many questions were recorded.
+    ///
+    /// The Stop itself is recorded in the same write, so that work the turn
+    /// left waiting stays stopped even where the turn's own ending was
+    /// already being written.
     async fn record_turn_questions_stopped(
         &self,
         turn_id: Uuid,
@@ -3464,6 +3479,15 @@ mod tests {
             _: &str,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
+            unimplemented!()
+        }
+        async fn work_stopped(
+            &self,
+            _: &crate::model::QueuedTurnOptions,
+        ) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
+        async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
             unimplemented!()
         }
         async fn queued_api_request(

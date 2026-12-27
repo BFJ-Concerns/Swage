@@ -142,17 +142,13 @@ pub(crate) async fn queue_input_with_attribution(
     schedule_run_id: Option<Uuid>,
     channel_message_ids: Vec<Uuid>,
     attendance: QueueAttendance,
-    delivery_targets: Vec<crate::channel_gateway::DeliveryTarget>,
+    delivery_targets: Vec<crate::channel_gateway::ReplyDestination>,
     found_holding: Option<Uuid>,
 ) -> Result<QueuedMessageView, GatewayError> {
     let input = NewQueuedTurnInput {
         requested_model,
         turn_options,
-        delivery_targets: delivery_targets
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<Result<_, _>>()
-            .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
+        delivery_targets: crate::channel_gateway::stored_destinations(&delivery_targets)?,
         attended: matches!(attendance, QueueAttendance::Attended),
         own_turn: false,
         client_id: input.client_id,
@@ -429,6 +425,7 @@ async fn drain_claimed(
             let Some(session) = state.storage.get_session(session_id).await? else {
                 return Ok(None);
             };
+            drop_stopped_continuations(state).await?;
             state
                 .storage
                 .drain_queued_turn_inputs_before_shutdown(
@@ -462,6 +459,9 @@ async fn drain_claimed(
     let resume_from = turn_options
         .as_ref()
         .and_then(|options| options.resume_turns.first().copied());
+    let continues = turn_options
+        .clone()
+        .filter(swage_storage::QueuedTurnOptions::continues_work);
     let (output_schema, compaction_focus, retry_of) = match turn_options {
         Some(options) => (
             options.output_schema,
@@ -597,9 +597,7 @@ async fn drain_claimed(
     // which passed, the batch's — while the rest ran as this one. Its
     // schedule run ends on that turn, its inbox rows are attributed to it,
     // and only admitted inputs' destinations are sent the batch's reply.
-    let mut answered_targets = Vec::new();
-    let mut resumed_chats = Vec::new();
-    let mut answered_channel_messages = Vec::new();
+    let mut answered = Vec::new();
     for account in state.storage.turn_input_accounts(turn.id).await? {
         let input = account.source;
         if account.outcome == swage_storage::turn_input_account::InputOutcome::Requeued {
@@ -607,13 +605,7 @@ async fn drain_claimed(
         }
         let admitted = account.outcome == swage_storage::turn_input_account::InputOutcome::Admitted;
         if admitted {
-            if input.origin == MessageOrigin::Platform
-                && let Some(options) = input.queue.and_then(|queue| queue.turn_options)
-            {
-                resumed_chats.extend(options.reply_chats);
-            }
-            answered_targets.extend(input.delivery_targets.iter().cloned());
-            answered_channel_messages.extend(input.channel_message_ids.iter().copied());
+            answered.push(input.clone());
         } else if account.turn_id != settled.id
             && !input.channel_message_ids.is_empty()
             && let Err(error) = state
@@ -653,21 +645,13 @@ async fn drain_claimed(
         }
     }
     if settled.state == TurnState::Completed {
-        let mut targets = crate::channel_gateway::named_targets(answered_targets)?;
-        for chat in resumed_chats {
-            if crate::resumption::still_linked(state, session_id, &chat).await? {
-                targets.extend(crate::channel_gateway::queued_response_targets(state, chat).await?);
-            }
-        }
-        for chat in
-            crate::channel_gateway::chats_answered(state, settled.id, &answered_channel_messages)
-                .await?
-        {
-            targets.extend(crate::channel_gateway::queued_response_targets(state, chat).await?);
-        }
         let mut unique = Vec::new();
-        for target in targets {
-            crate::channel_gateway::push_unique_target(&mut unique, target);
+        for input in answered {
+            let targets =
+                crate::channel_gateway::reply_targets(state, session_id, settled.id, input).await?;
+            for target in targets {
+                crate::channel_gateway::push_unique_target(&mut unique, target);
+            }
         }
         if let Err(error) = crate::channel_gateway::deliver_to_targets(
             state,
@@ -684,11 +668,42 @@ async fn drain_claimed(
             delivery_error.get_or_insert(error);
         }
     }
+    // A Stop of the conversation leaves its queue standing. This turn ended
+    // with work stopped elsewhere, so what waits behind it goes on.
+    if settled.state == TurnState::Cancelled
+        && let Some(options) = &continues
+        && state.storage.work_stopped(options).await?
+    {
+        spawn_drain(state.clone(), session_id);
+    }
     result?;
     if let Some(error) = delivery_error {
         return Err(error);
     }
     Ok(Some(turn.id))
+}
+
+/// Take out of the queues what would go on with work the person has stopped,
+/// and out of the views that show it waiting.
+pub(crate) async fn drop_stopped_continuations(
+    state: &AppState,
+) -> Result<(), swage_core::StorageError> {
+    let mut dropped: std::collections::BTreeMap<Uuid, Vec<Uuid>> = Default::default();
+    for (session_id, queued_id) in state.storage.take_stopped_continuations().await? {
+        dropped.entry(session_id).or_default().push(queued_id);
+    }
+    for (session_id, message_ids) in dropped {
+        state
+            .send_to_session(
+                session_id,
+                &ServerEvent::MessagesRemoved {
+                    session_id,
+                    message_ids,
+                },
+            )
+            .await;
+    }
+    Ok(())
 }
 
 /// After a restart: every session with a queue and no live turn runs its

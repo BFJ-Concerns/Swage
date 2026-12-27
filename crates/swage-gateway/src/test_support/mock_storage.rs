@@ -4926,6 +4926,21 @@ impl ApprovalStore for MockStorage {
             approval.decision_reason = Some(reason.to_owned());
             recorded += 1;
         }
+        let session_id = db
+            .turns
+            .get(&turn_id)
+            .and_then(|turn| db.threads.get(&turn.thread_id))
+            .map(|thread| thread.session_id);
+        db.audit_events.push(swage_storage::AuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            entity_kind: "turn".into(),
+            entity_id: turn_id.to_string(),
+            event_kind: "stop_requested".into(),
+            summary: reason.to_owned(),
+            metadata: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+        });
         Ok(recorded)
     }
 
@@ -5716,6 +5731,54 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         session_id: Uuid,
     ) -> Result<Vec<swage_storage::QueuedTurnInput>, StorageError> {
         Ok(self.db.lock().await.session_queue(session_id))
+    }
+
+    async fn work_stopped(
+        &self,
+        options: &swage_storage::QueuedTurnOptions,
+    ) -> Result<bool, StorageError> {
+        let db = self.db.lock().await;
+        let asked = |kind: &str, id: Uuid, stops: &[&str]| {
+            db.audit_events.iter().any(|event| {
+                event.entity_kind == kind
+                    && event.entity_id == id.to_string()
+                    && stops.contains(&event.event_kind.as_str())
+            })
+        };
+        let turns = options.resume_turns.iter().any(|id| {
+            asked("turn", *id, &["stop_requested"])
+                || db
+                    .turns
+                    .get(id)
+                    .is_none_or(|turn| turn.state == swage_storage::TurnState::Cancelled)
+        });
+        // This store keeps no workflow runs, only what is asked of them.
+        let runs = options.resume_runs.iter().any(|id| {
+            asked(
+                "workflow_run",
+                *id,
+                &["cancellation_requested", "drain_stop_requested"],
+            )
+        });
+        Ok(turns || runs)
+    }
+
+    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+        let waiting = self.db.lock().await.turn_queue.clone();
+        let mut taken = Vec::new();
+        for item in waiting {
+            if let Some(options) = &item.turn_options
+                && self.work_stopped(options).await?
+            {
+                self.db
+                    .lock()
+                    .await
+                    .turn_queue
+                    .retain(|queued| queued.id != item.id);
+                taken.push((item.session_id, item.id));
+            }
+        }
+        Ok(taken)
     }
 
     async fn turn_input_accounts(

@@ -17,6 +17,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use swage_core::{GatewayError, Role};
@@ -218,7 +219,8 @@ async fn handle_inbound(
         ensure_session_for_origin(state, &origin, SessionResolutionPolicy::AllowDefaultTopic)
             .await?;
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
-    let targets = resolve_delivery_targets(
+    // Refused now rather than once the reply has nowhere to go.
+    resolve_delivery_targets(
         Some(&origin),
         DeliveryRoutingRequest {
             home_target: routing
@@ -232,20 +234,21 @@ async fn handle_inbound(
     // queued input, behind that input, as the store records no turn of the
     // message's own while messages wait.
     let found_holding = state.turn_ownership.session(session_id).holder().await;
-    let reply_chat = routing.deliver_to_origin.then(|| PendingChannelOrigin {
+    let chat = PendingChannelOrigin {
         integration: origin.integration.as_metadata_value().into(),
         account: origin.account.clone(),
         conversation: origin.conversation.clone(),
-    });
+    };
+    let reply_to = vec![ReplyDestination::Chat(ReplyChat {
+        linked: linked_session_of(state, &chat).await? == Some(session_id),
+        chat,
+        routing: routing.clone(),
+    })];
     let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         let mut input = crate::turn::TurnInput::text(&text);
-        if reply_chat.is_some() {
-            input
-                .delivery_targets
-                .push(serde_json::json!(origin.home_target()));
-        }
+        input.delivery_targets = stored_destinations(&reply_to)?;
         run_channel_turn(state, session_id, input).await
     };
     let answered = match result {
@@ -257,14 +260,11 @@ async fn handle_inbound(
                 thread.id,
                 crate::turn::TurnInput::text(&text),
                 None,
-                reply_chat.map(|chat| swage_storage::QueuedTurnOptions {
-                    reply_chats: vec![chat],
-                    ..Default::default()
-                }),
+                None,
                 None,
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
-                targets,
+                reply_to,
                 found_holding,
             )
             .await?;
@@ -647,16 +647,146 @@ async fn queue_channel_rows(
     Ok(())
 }
 
-/// The destinations inputs of a shared turn named for its reply, as they are
-/// stored.
-pub(crate) fn named_targets(
-    named: Vec<serde_json::Value>,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    named
-        .into_iter()
-        .map(serde_json::from_value)
+/// Where the reply to a message goes, as kept with the message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ReplyDestination {
+    Named(DeliveryTarget),
+    /// The chat the message came from, whose link says where a reply goes at
+    /// the time it is sent.
+    Chat(ReplyChat),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReplyChat {
+    pub chat: PendingChannelOrigin,
+    /// Whether the chat was linked to the conversation as it wrote. One that
+    /// was hears no more once the person has unlinked it.
+    pub linked: bool,
+    pub routing: DeliveryRoutingRequest,
+}
+
+impl ReplyDestination {
+    /// The chat of a message that reached the conversation through its link.
+    pub(crate) fn linked(chat: PendingChannelOrigin) -> Self {
+        Self::Chat(ReplyChat {
+            chat,
+            linked: true,
+            routing: DeliveryRoutingRequest::default(),
+        })
+    }
+}
+
+pub(crate) fn stored_destinations(
+    destinations: &[ReplyDestination],
+) -> Result<Vec<serde_json::Value>, GatewayError> {
+    destinations
+        .iter()
+        .map(serde_json::to_value)
         .collect::<Result<_, _>>()
         .map_err(|error| GatewayError::ValidationError(error.to_string()))
+}
+
+async fn linked_session_of(
+    state: &AppState,
+    chat: &PendingChannelOrigin,
+) -> Result<Option<Uuid>, GatewayError> {
+    Ok(state
+        .storage
+        .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+        .await?
+        .and_then(|link| link.session_id))
+}
+
+/// Where the reply to `input`, answered by the turn `turn_id` of
+/// `conversation`, goes now.
+///
+/// The reply to a message itself goes to its chat whatever has become of the
+/// link. Work that went on after a wait or a restart asks again: a chat
+/// unlinked since, or linked to another conversation, is sent nothing.
+pub(crate) async fn reply_targets(
+    state: &AppState,
+    conversation: Uuid,
+    turn_id: Uuid,
+    input: swage_storage::turn_input_account::QueuedInputSource,
+) -> Result<Vec<DeliveryTarget>, GatewayError> {
+    let goes_on = matches!(
+        input.origin,
+        swage_storage::MessageOrigin::Platform | swage_storage::MessageOrigin::Delegation
+    );
+    let mut destinations = input
+        .delivery_targets
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<ReplyDestination>, _>>()
+        .map_err(|error| GatewayError::ValidationError(error.to_string()))?;
+    destinations.extend(
+        chats_answered(state, turn_id, &input.channel_message_ids)
+            .await?
+            .into_iter()
+            .map(ReplyDestination::linked),
+    );
+    let mut targets = Vec::new();
+    for destination in destinations {
+        let ReplyChat {
+            chat,
+            linked,
+            routing,
+        } = match destination {
+            ReplyDestination::Named(target) => {
+                push_unique_target(&mut targets, target);
+                continue;
+            }
+            ReplyDestination::Chat(chat) => chat,
+        };
+        let origin = channel_origin(&chat)?;
+        let hears = !goes_on
+            || match linked_session_of(state, &chat).await? {
+                Some(session) => session == conversation,
+                None => !linked,
+            };
+        let resolved = if hears {
+            let home_target = match routing.home_target.clone() {
+                Some(named) => Some(named),
+                None => configured_home_target(state, &origin).await?,
+            };
+            resolve_delivery_targets(
+                Some(&origin),
+                DeliveryRoutingRequest {
+                    home_target,
+                    ..routing
+                },
+            )?
+        } else {
+            // What the message named besides its own chat does not hang on
+            // that chat's link.
+            let own = origin.home_target();
+            routing
+                .explicit_targets
+                .into_iter()
+                .filter(|target| *target != own)
+                .chain(
+                    routing
+                        .store_local_output
+                        .then_some(DeliveryTarget::LocalStorage),
+                )
+                .collect()
+        };
+        for target in resolved {
+            push_unique_target(&mut targets, target);
+        }
+    }
+    let schedules = input
+        .queue
+        .and_then(|queue| queue.turn_options)
+        .map(|options| options.resume_schedules)
+        .unwrap_or_default();
+    for schedule in schedules {
+        for target in crate::schedule::output_targets(state, schedule).await? {
+            push_unique_target(&mut targets, target);
+        }
+    }
+    Ok(targets)
 }
 
 /// The chats whose messages, among `messages`, the turn `turn_id` answers.
@@ -677,21 +807,6 @@ pub(crate) async fn chats_answered(
         }
     }
     Ok(chats)
-}
-
-/// Resolve the shared turn's destinations for an originating chat.
-pub(crate) async fn queued_response_targets(
-    state: &AppState,
-    pending: PendingChannelOrigin,
-) -> Result<Vec<DeliveryTarget>, GatewayError> {
-    let origin = channel_origin(&pending)?;
-    resolve_delivery_targets(
-        Some(&origin),
-        DeliveryRoutingRequest {
-            home_target: configured_home_target(state, &origin).await?,
-            ..Default::default()
-        },
-    )
 }
 
 /// What a channel's immediate turn answered, with the turn that answered

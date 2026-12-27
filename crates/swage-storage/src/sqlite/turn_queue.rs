@@ -282,16 +282,21 @@ fn enqueue_inputs(
     Ok(queued)
 }
 
+/// The record of a Stop accepted for a turn, whatever ending its row takes.
+pub(super) const TURN_STOP_REQUESTED: &str = "stop_requested";
+
 /// Recheck the recorded chain in the transaction that takes the next step.
-/// A workflow's Stop is effective as soon as it is accepted, before it ends.
+/// A Stop is effective as soon as it is accepted, before the work has ended.
 pub(super) fn resumption_stopped(
     conn: &rusqlite::Connection,
     options: &crate::model::QueuedTurnOptions,
 ) -> rusqlite::Result<bool> {
     for turn in &options.resume_turns {
         let stopped: bool = conn.query_row(
-            "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')",
-            [turn.to_string()],
+            "SELECT NOT EXISTS (SELECT 1 FROM turns WHERE id = ?1 AND state <> 'cancelled')
+                 OR EXISTS (SELECT 1 FROM audit_events WHERE entity_kind = 'turn'
+                            AND entity_id = ?1 AND event_kind = ?2)",
+            params![turn.to_string(), TURN_STOP_REQUESTED],
             |row| row.get(0),
         )?;
         if stopped {
@@ -527,17 +532,20 @@ impl TurnQueueStore for SqliteStorage {
                 item.channel_message_ids = channel_message_ids(&tx, item.id)?;
             }
             // A Stop while the answer waited must not start a turn or
-            // prevent the person's next message from running.
-            let mut skipped = 0;
-            for item in &queued {
-                let Some(options) = &item.turn_options else { break };
-                if !resumption_stopped(&tx, options)? {
-                    break;
+            // prevent the person's next message from running. The row itself
+            // goes in `take_stopped_continuations`, which names it for the
+            // views that show it.
+            let mut waiting = Vec::with_capacity(queued.len());
+            for item in queued {
+                let stopped = match &item.turn_options {
+                    Some(options) => resumption_stopped(&tx, options)?,
+                    None => false,
+                };
+                if !stopped {
+                    waiting.push(item);
                 }
-                tx.execute("DELETE FROM turn_queue WHERE id = ?1", [item.id.to_string()])?;
-                skipped += 1;
             }
-            queued.drain(..skipped);
+            let mut queued = waiting;
             let Some(first) = queued.first() else {
                 tx.commit()?;
                 return Ok(None);
@@ -714,6 +722,55 @@ impl TurnQueueStore for SqliteStorage {
                 schedule_run_ids,
                 channel_origins,
             }))
+        })
+        .await
+    }
+
+    async fn work_stopped(
+        &self,
+        options: &crate::model::QueuedTurnOptions,
+    ) -> Result<bool, StorageError> {
+        let options = options.clone();
+        self.with_conn(move |conn| resumption_stopped(conn, &options))
+            .await
+    }
+
+    async fn take_stopped_continuations(&self) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let waiting = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {COLUMNS} FROM turn_queue WHERE turn_options IS NOT NULL"
+                ))?;
+                let rows = stmt.query_map([], row_to_queued)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut taken = Vec::new();
+            for item in waiting {
+                let Some(options) = &item.turn_options else {
+                    continue;
+                };
+                if !resumption_stopped(&tx, options)? {
+                    continue;
+                }
+                // The chat's message was part of the stopped work, and is not
+                // to be taken for one that has yet to be read.
+                for message in channel_message_ids(&tx, item.id)? {
+                    tx.execute(
+                        "UPDATE channel_inbound_messages
+                         SET state = 'discarded', discard_reason = 'stopped'
+                         WHERE id = ?1 AND state = 'pending'",
+                        [message.to_string()],
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM turn_queue WHERE id = ?1",
+                    [item.id.to_string()],
+                )?;
+                taken.push((item.session_id, item.id));
+            }
+            tx.commit()?;
+            Ok(taken)
         })
         .await
     }

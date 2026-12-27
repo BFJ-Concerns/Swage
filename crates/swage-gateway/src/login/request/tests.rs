@@ -402,6 +402,13 @@ async fn opened_by(state: &AppState, beside: Uuid, origin: swage_storage::Sessio
     session.id
 }
 
+/// A conversation that has begun, in a store that keeps to its own rules.
+async fn conversation() -> (AppState, Uuid) {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let session_id = opened_by(&state, beside, swage_storage::SessionOrigin::Direct).await;
+    (state, session_id)
+}
+
 async fn topic_of(state: &AppState, session_id: Uuid) -> Uuid {
     let session = state.storage.get_session(session_id).await.unwrap();
     session.unwrap().topic_id
@@ -559,16 +566,26 @@ async fn the_reply_goes_where_the_schedule_sends_when_its_workflow_asked_or_its_
             .unwrap();
         assert_eq!(queued.len(), 1);
         assert!(!queued[0].attended);
-        let targets = &queued[0].delivery_targets;
+        let targets = crate::channel_gateway::reply_targets(
+            &state,
+            session_id,
+            Uuid::new_v4(),
+            (&queued[0]).into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(targets.len(), 1, "workflow: {through_a_workflow}");
-        assert_eq!(targets[0]["conversation"], "reports");
+        assert_eq!(
+            serde_json::to_value(&targets[0]).unwrap()["conversation"],
+            "reports"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn asking_again_after_stop_gets_an_answer_in_the_new_turn() {
     let _env = crate::secret::tests::with_secret_env().await;
-    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let (state, session_id) = conversation().await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
@@ -635,7 +652,7 @@ async fn a_request_cannot_be_answered_with_swages_own_key() {
 #[tokio::test(flavor = "multi_thread")]
 async fn simultaneous_grants_survive_each_other_and_an_older_edit() {
     let _env = crate::secret::tests::with_secret_env().await;
-    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let (state, session_id) = conversation().await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
@@ -683,7 +700,7 @@ async fn simultaneous_grants_survive_each_other_and_an_older_edit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_prepared_before_a_refusal_gives_nothing() {
     let _env = crate::secret::tests::with_secret_env().await;
-    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let (state, session_id) = conversation().await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
@@ -712,7 +729,7 @@ async fn an_answer_survives_a_failed_queue_write_and_is_delivered_once() {
     use swage_storage::{SessionStore, TopicStore};
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
-    let session_id = storage
+    let beside = storage
         .create_session(swage_storage::fixtures::new_session(topic.id))
         .await
         .unwrap()
@@ -725,6 +742,7 @@ async fn an_answer_survives_a_failed_queue_write_and_is_delivered_once() {
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
+    let session_id = opened_by(&state, beside, swage_storage::SessionOrigin::Direct).await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
@@ -769,7 +787,7 @@ async fn an_answer_survives_a_failed_queue_write_and_is_delivered_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_during_an_unlock_leaves_no_login_or_grant() {
-    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let (state, session_id) = conversation().await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;
@@ -818,7 +836,7 @@ async fn a_refusal_during_an_unlock_leaves_no_login_or_grant() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_becomes_visible_with_its_answer_even_if_the_caller_goes_away() {
     let _env = crate::secret::tests::with_secret_env().await;
-    let (state, session_id) = crate::test_support::sqlite_state_with_session().await;
+    let (state, session_id) = conversation().await;
     state
         .occupy_session(session_id, CancellationToken::new())
         .await;

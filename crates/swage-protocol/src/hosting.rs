@@ -1293,6 +1293,14 @@ pub struct LoginRequest {
     pub settled_at: Option<chrono::DateTime<Utc>>,
 }
 
+impl LoginRequest {
+    /// Whether it asks for a login called `name`. A login's name goes without
+    /// regard to case.
+    pub fn asks_for(&self, name: &str) -> bool {
+        self.name.trim().to_lowercase() == name.trim().to_lowercase()
+    }
+}
+
 /// Whose waiting requests a listing gives.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]

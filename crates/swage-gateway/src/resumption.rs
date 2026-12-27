@@ -11,16 +11,16 @@
 //! conversation that handed it on, in the turn's own branch.
 //!
 //! A turn the person stopped stays stopped. What it asked for is settled
-//! without starting it again.
+//! without starting it again, and what already goes on from it stops with it.
 
 use swage_core::GatewayError;
 use swage_storage::{
-    MessageOrigin, NewAuditEvent, NewQueuedTurnInput, PendingChannelOrigin, QueuedTurnOptions,
-    SessionOrigin, Thread, ThreadState, ThreadStore, Turn, TurnState,
+    MessageOrigin, NewAuditEvent, NewQueuedTurnInput, QueuedTurnOptions, SessionOrigin, Thread,
+    ThreadState, ThreadStore, Turn,
 };
 use uuid::Uuid;
 
-use crate::channel_gateway::DeliveryTarget;
+use crate::channel_gateway::ReplyDestination;
 use crate::state::AppState;
 
 /// As deep as a worker's helper of a worker goes. A longer chain is a fault in
@@ -123,31 +123,25 @@ pub(crate) async fn take_up(
         return Ok(());
     };
     options.resume_schedules.extend_from_slice(schedules);
-    let attended = match turn {
+    let (attended, delivery_targets) = match turn {
         Some(turn) => {
             options
                 .resume_schedules
                 .extend(schedules_of_turn(state, turn.id).await?);
-            options.reply_chats = linked_chats(state, conversation, &turn).await?;
-            turn.attribution.attended
+            asked_from(state, &turn).await?
         }
-        None => {
+        None => (
             schedules.is_empty()
                 && state
                     .storage
                     .get_session(conversation)
                     .await?
-                    .is_some_and(|session| crate::turn::is_person_conversation(&session.origin))
-        }
+                    .is_some_and(|session| crate::turn::is_person_conversation(&session.origin)),
+            Vec::new(),
+        ),
     };
     options.resume_schedules.sort_unstable();
     options.resume_schedules.dedup();
-    let mut delivery_targets = Vec::new();
-    for schedule in &options.resume_schedules {
-        for target in crate::schedule::output_targets(state, *schedule).await? {
-            crate::channel_gateway::push_unique_target(&mut delivery_targets, target);
-        }
-    }
     let receipt = NewAuditEvent {
         id: format!("login-answer-queued-{id}"),
         session_id: Some(conversation),
@@ -164,10 +158,7 @@ pub(crate) async fn take_up(
         content: word.to_owned(),
         attended,
         turn_options: Some(options),
-        delivery_targets: delivery_targets
-            .into_iter()
-            .map(|target| serde_json::json!(target))
-            .collect(),
+        delivery_targets,
         own_turn: false,
         client_id: None,
         requested_model: None,
@@ -231,17 +222,19 @@ async fn asking_place(
         let Some(thread) = ThreadStore::get(storage, turn.thread_id).await? else {
             return Ok(None);
         };
-        if turn.state == TurnState::Cancelled
-            || state
-                .turn_ownership
-                .session(thread.session_id)
-                .stop_reason(id)
-                .await
-                .is_some()
+        if state
+            .turn_ownership
+            .session(thread.session_id)
+            .is_stopping(id)
+            .await
         {
             return Ok(None);
         }
         options.resume_turns.push(id);
+        // A turn that itself took work up again stops with that work too.
+        if let Some(sources) = storage.admitted_queued_sources(id).await? {
+            options.add_work(&QueuedTurnOptions::carried_on(&sources));
+        }
         let Some(session) = storage.get_session(thread.session_id).await? else {
             return Ok(None);
         };
@@ -252,16 +245,6 @@ async fn asking_place(
                 let Some(run) = storage.get_workflow_run(run_id).await? else {
                     return Ok(None);
                 };
-                if run.state == "cancelled"
-                    || crate::workflow::recorded_cancellation(storage, run_id)
-                        .await?
-                        .is_some()
-                    || crate::workflow::recorded_drain_stop(storage, run_id)
-                        .await?
-                        .is_some()
-                {
-                    return Ok(None);
-                }
                 options.resume_runs.push(run_id);
                 if let Some(session_id) = run.dispatching_session_id {
                     dispatch = Some((session_id, run.created_at));
@@ -271,6 +254,9 @@ async fn asking_place(
             }
         }
         if thread.session_id == conversation {
+            if storage.work_stopped(&options).await? {
+                return Ok(None);
+            }
             let thread = if thread.state == ThreadState::Abandoned {
                 crate::thread_selection::resolve_thread_for_session(storage, conversation, None)
                     .await?
@@ -311,6 +297,73 @@ async fn asking_place(
     Ok(None)
 }
 
+/// Why the questions of a turn were left unanswered when the work it went on
+/// from was stopped.
+const WORK_STOPPED: &str = "the work this went on from was stopped";
+
+/// End `turn_id`, which is yet to admit the answer it runs on, as stopped if
+/// the work that answer goes on from has been. Says whether it did.
+pub(crate) async fn end_if_stopped(
+    state: &AppState,
+    conversation: Uuid,
+    turn_id: Uuid,
+) -> Result<bool, GatewayError> {
+    let mut options = QueuedTurnOptions::default();
+    for account in state.storage.turn_input_accounts(turn_id).await? {
+        if let Some(carried) = account.source.queue.and_then(|queue| queue.turn_options) {
+            options.add_work(&carried);
+        }
+    }
+    let asked_in = options.resume_turns.first().copied();
+    if !state.storage.work_stopped(&options).await?
+        && !stopped(state, conversation, asked_in).await?
+    {
+        return Ok(false);
+    }
+    // Refused before the Stop, which would otherwise put it back in the queue.
+    state
+        .storage
+        .settle_queued_input(turn_id, swage_storage::QueuedInputAdmission::Refused)
+        .await?;
+    crate::turn::stop_turn(state, conversation, Some(turn_id), WORK_STOPPED.into()).await;
+    Ok(true)
+}
+
+/// Stop what goes on from `work`, a turn or a workflow run that has just been
+/// stopped: an answer still waiting leaves its queue, and a turn already
+/// running on one is stopped. The turn of `asked_by`, the conversation of an
+/// agent that stopped the work itself, goes on.
+pub(crate) async fn stop_what_follows(state: &AppState, work: Uuid, asked_by: Option<Uuid>) {
+    if let Err(error) = crate::turn_queue::drop_stopped_continuations(state).await {
+        // The queue leaves it out when it is next taken from.
+        tracing::warn!(%work, %error, "an answer to stopped work could not be taken from its queue");
+    }
+    for held in state.turn_ownership.held().await {
+        if Some(held.session_id) == asked_by {
+            continue;
+        }
+        let sources = match state.storage.turn_input_accounts(held.turn_id).await {
+            Ok(accounts) => accounts.into_iter().map(|account| account.source),
+            Err(error) => {
+                tracing::warn!(%work, turn_id = %held.turn_id, %error, "could not tell what a running turn goes on from");
+                continue;
+            }
+        };
+        let goes_on = sources
+            .filter_map(|source| source.queue?.turn_options)
+            .any(|options| options.goes_on_from(work));
+        if goes_on {
+            crate::turn::stop_turn(
+                state,
+                held.session_id,
+                Some(held.turn_id),
+                WORK_STOPPED.into(),
+            )
+            .await;
+        }
+    }
+}
+
 /// Carry the original work to the new turn before its permissions are resolved.
 pub(crate) async fn keep_limits(
     state: &AppState,
@@ -333,58 +386,42 @@ pub(crate) async fn keep_limits(
     keep(state, Some(conversation), TURN, turn, &behind).await
 }
 
-async fn linked_chats(
+/// Whether a person attended the turn, and where its reply went: as the
+/// inputs it admitted had it, since a message refused at admission had no
+/// part in the turn. Where a schedule sends its output is left to the
+/// schedule, which says so when the reply is sent.
+async fn asked_from(
     state: &AppState,
-    conversation: Uuid,
     turn: &Turn,
-) -> Result<Vec<PendingChannelOrigin>, GatewayError> {
-    let mut chats = Vec::new();
-    if let Some(sources) = state.storage.admitted_queued_sources(turn.id).await? {
-        let mut messages = Vec::new();
-        for source in sources {
-            messages.extend(source.channel_message_ids);
-            if let Some(options) = source.queue.and_then(|queue| queue.turn_options) {
-                chats.extend(options.reply_chats);
-            }
+) -> Result<(bool, Vec<serde_json::Value>), GatewayError> {
+    let Some(sources) = state.storage.admitted_queued_sources(turn.id).await? else {
+        return Ok((
+            turn.attribution.attended,
+            turn.attribution.delivery_targets.clone(),
+        ));
+    };
+    let attended = sources.iter().any(|source| source.attended);
+    let mut targets = Vec::new();
+    let mut messages = Vec::new();
+    for source in sources {
+        if source.schedule_run_id.is_none() {
+            targets.extend(source.delivery_targets);
         }
-        chats.extend(crate::channel_gateway::chats_answered(state, turn.id, &messages).await?);
-    } else {
-        let targets =
-            crate::channel_gateway::named_targets(turn.attribution.delivery_targets.clone())?;
-        for target in targets {
-            if let DeliveryTarget::Channel {
-                integration,
-                account,
-                conversation,
-            } = target
-            {
-                chats.push(PendingChannelOrigin {
-                    integration: integration.as_metadata_value().into(),
-                    account,
-                    conversation,
-                });
-            }
-        }
+        messages.extend(source.channel_message_ids);
     }
-    let mut linked = Vec::new();
-    for chat in chats {
-        if !linked.contains(&chat) && still_linked(state, conversation, &chat).await? {
-            linked.push(chat);
-        }
-    }
-    Ok(linked)
-}
-
-pub(crate) async fn still_linked(
-    state: &AppState,
-    conversation: Uuid,
-    chat: &PendingChannelOrigin,
-) -> Result<bool, GatewayError> {
-    Ok(state
-        .storage
-        .get_channel_link(&chat.integration, &chat.account, &chat.conversation)
+    let chats: Vec<_> = crate::channel_gateway::chats_answered(state, turn.id, &messages)
         .await?
-        .is_some_and(|link| link.session_id == Some(conversation)))
+        .into_iter()
+        .map(ReplyDestination::linked)
+        .collect();
+    targets.extend(crate::channel_gateway::stored_destinations(&chats)?);
+    let mut unique = Vec::new();
+    for target in targets {
+        if !unique.contains(&target) {
+            unique.push(target);
+        }
+    }
+    Ok((attended, unique))
 }
 
 #[cfg(test)]

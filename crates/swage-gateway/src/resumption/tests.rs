@@ -8,6 +8,7 @@ use swage_storage::fixtures::{FIXTURE_AGENT_ID, new_session};
 use swage_storage::model::{
     NewChannelInboundMessage, NewSchedule, NewScheduleRun, NewTurn, ScheduleRunUpdate,
 };
+use swage_storage::turn_input_account::QueuedInputSource;
 use swage_storage::{
     NewSession, ScheduleCreator, ScheduleKind, ScheduleRunTrigger, ScheduleStatus, SessionPolicy,
     SqliteStorage, TurnState,
@@ -16,6 +17,47 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::test_support::{MockProvider, make_state_with_session, observe_until};
+
+/// The word that a login is there, sent to `delivery_targets`.
+fn answer_to(attended: bool, delivery_targets: Vec<serde_json::Value>) -> QueuedInputSource {
+    QueuedInputSource {
+        queued_id: Uuid::new_v4(),
+        client_id: None,
+        origin: MessageOrigin::Platform,
+        attended,
+        delivery_targets,
+        channel_message_ids: Vec::new(),
+        schedule_run_id: None,
+        queue: None,
+        skill_names: Vec::new(),
+    }
+}
+
+/// The conversations the reply to `queued` goes to now.
+async fn sent_to(
+    state: &AppState,
+    conversation: Uuid,
+    queued: impl Into<QueuedInputSource>,
+) -> Vec<String> {
+    crate::channel_gateway::reply_targets(state, conversation, Uuid::new_v4(), queued.into())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|target| match target {
+            swage_protocol::client::delivery::DeliveryTarget::Channel { conversation, .. } => {
+                conversation
+            }
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Where the reply goes once work that `turn` asked for something is taken up
+/// again.
+async fn goes_to(state: &AppState, conversation: Uuid, turn: &Turn) -> Vec<String> {
+    let (attended, delivery_targets) = asked_from(state, turn).await.unwrap();
+    sent_to(state, conversation, answer_to(attended, delivery_targets)).await
+}
 
 /// The turns whose replies the chat was sent, in order.
 async fn replied(state: &AppState, session_id: Uuid) -> Vec<Uuid> {
@@ -127,7 +169,7 @@ async fn check_chat_resumption(immediate: bool) {
     // same.
     let next = state.storage.get_turn(replies[1]).await.unwrap().unwrap();
     assert_eq!(next.user_input.as_deref(), Some("The login is there."));
-    let targets = linked_chats(&state, session_id, &next).await.unwrap();
+    let targets = goes_to(&state, session_id, &next).await;
     assert_eq!(targets.len(), 1, "{targets:?}");
 
     // A chat the person has unlinked since hears no more.
@@ -137,14 +179,9 @@ async fn check_chat_resumption(immediate: bool) {
         .await
         .unwrap();
     let first = state.storage.get_turn(asked_in).await.unwrap().unwrap();
-    let targets = linked_chats(&state, session_id, &first).await.unwrap();
+    let targets = goes_to(&state, session_id, &first).await;
     assert!(targets.is_empty(), "{targets:?}");
-    assert!(
-        linked_chats(&state, session_id, &next)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(goes_to(&state, session_id, &next).await.is_empty());
 }
 
 async fn turn_in(state: &AppState, session_id: Uuid, parent_turn_id: Option<Uuid>) -> Turn {
@@ -193,6 +230,7 @@ async fn opened_as(state: &AppState, beside: Uuid, origin: SessionOrigin) -> Uui
 }
 
 async fn reporting_schedule(state: &AppState) -> swage_storage::Schedule {
+    let topic = state.topic_store.general_scope().await.unwrap();
     state
         .storage
         .create_schedule(NewSchedule {
@@ -202,7 +240,7 @@ async fn reporting_schedule(state: &AppState) -> swage_storage::Schedule {
             kind: ScheduleKind::Interval,
             expression: "3600".into(),
             session_policy: SessionPolicy::Fresh {
-                topic_id: None,
+                topic_id: Some(topic.id),
                 agent_id: FIXTURE_AGENT_ID.into(),
             },
             creator: ScheduleCreator::User,
@@ -274,8 +312,10 @@ async fn a_schedules_work_goes_on_unattended_and_replies_where_the_schedule_send
         .await
         .unwrap();
     assert!(!queued[0].attended);
-    assert_eq!(queued[0].delivery_targets.len(), 1);
-    assert_eq!(queued[0].delivery_targets[0]["conversation"], "reports");
+    assert_eq!(
+        sent_to(&state, queued[0].session_id, &queued[0]).await,
+        ["reports"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -468,7 +508,15 @@ async fn retrying_an_answer_after_consumption_does_not_queue_it_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_schedule_in_a_mixed_batch_has_no_part_in_the_login_answer() {
+async fn what_admission_refused_has_no_part_in_the_login_answer() {
+    for refused in [MessageOrigin::Schedule, MessageOrigin::User] {
+        check_mixed_batch(refused).await;
+    }
+}
+
+/// A schedule's brief and a person's message share a turn that asks for a
+/// login, and `refused` is the one admission keeps out of it.
+async fn check_mixed_batch(refused: MessageOrigin) {
     let (state, beside) = crate::test_support::sqlite_state_with_session().await;
     let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
     let thread = state.storage.list_by_session(conversation).await.unwrap()[0].id;
@@ -496,7 +544,11 @@ async fn a_refused_schedule_in_a_mixed_batch_has_no_part_in_the_login_answer() {
             None,
             firing,
             Vec::new(),
-            crate::turn_queue::QueueAttendance::Attended,
+            if firing.is_some() {
+                crate::turn_queue::QueueAttendance::UnattendedUnlessBatched
+            } else {
+                crate::turn_queue::QueueAttendance::Attended
+            },
             Vec::new(),
             None,
         )
@@ -509,10 +561,16 @@ async fn a_refused_schedule_in_a_mixed_batch_has_no_part_in_the_login_answer() {
         .await
         .unwrap()
         .unwrap();
+    assert!(batch.turn.attribution.attended);
+    let (kept_out, admitted) = if refused == MessageOrigin::Schedule {
+        (&batch.messages[0], &batch.messages[1])
+    } else {
+        (&batch.messages[1], &batch.messages[0])
+    };
     state
         .storage
         .refuse_queued_message(
-            batch.messages[0].id,
+            kept_out.id,
             swage_storage::QueuedMessageRefusal::Kept,
             "blocked",
         )
@@ -522,10 +580,7 @@ async fn a_refused_schedule_in_a_mixed_batch_has_no_part_in_the_login_answer() {
         .storage
         .settle_queued_input(
             batch.turn.id,
-            swage_storage::QueuedInputAdmission::Admitted(vec![(
-                batch.messages[1].id,
-                "mail".into(),
-            )]),
+            swage_storage::QueuedInputAdmission::Admitted(vec![(admitted.id, "mail".into())]),
         )
         .await
         .unwrap();
@@ -542,11 +597,252 @@ async fn a_refused_schedule_in_a_mixed_batch_has_no_part_in_the_login_answer() {
         .login_request_schedules(request)
         .await
         .unwrap();
-    assert!(schedules.is_empty());
+    let of_the_schedule = refused == MessageOrigin::User;
+    assert_eq!(schedules.len(), usize::from(of_the_schedule));
     crate::login::request::decline(&state, request)
         .await
         .unwrap();
     let queued = waiting(&state, conversation).await;
     assert_eq!(queued.len(), 1);
-    assert!(queued[0].delivery_targets.is_empty());
+    assert_eq!(queued[0].attended, !of_the_schedule);
+    let targets = sent_to(&state, queued[0].session_id, &queued[0]).await;
+    assert_eq!(targets.len(), usize::from(of_the_schedule), "{targets:?}");
+}
+
+/// A Stop that was accepted counts even where the turn's last write put it
+/// down as finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_accepted_as_the_turn_finished_leaves_its_login_answer_unqueued() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let asked = turn_in(&state, conversation, None).await;
+    let request = ask_in(&state, conversation, asked.id).await;
+    state
+        .storage
+        .record_turn_questions_stopped(asked.id, crate::turn::STOPPED_BY_PERSON)
+        .await
+        .unwrap();
+    hold(&state, conversation).await;
+    crate::login::request::decline(&state, request)
+        .await
+        .unwrap();
+    assert!(waiting(&state, conversation).await.is_empty());
+}
+
+/// Work that asked for a login, was answered, and asked for another: a Stop of
+/// the first turn, or of the workflow behind it, reaches the second answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_the_answer_to_a_second_question() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let first = turn_in(&state, conversation, None).await;
+    let request = ask_in(&state, conversation, first.id).await;
+    hold(&state, conversation).await;
+    crate::login::request::decline(&state, request)
+        .await
+        .unwrap();
+    let batch = state
+        .storage
+        .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let message = &batch.messages[0];
+    state
+        .storage
+        .settle_queued_input(
+            batch.turn.id,
+            swage_storage::QueuedInputAdmission::Admitted(vec![(
+                message.id,
+                message.content.clone(),
+            )]),
+        )
+        .await
+        .unwrap();
+    let second = ask_in(&state, conversation, batch.turn.id).await;
+    state
+        .storage
+        .update_turn_state(batch.turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+    crate::login::request::decline(&state, second)
+        .await
+        .unwrap();
+    let queued = waiting(&state, conversation).await;
+    assert_eq!(queued.len(), 1);
+    let options = queued[0].turn_options.clone().unwrap();
+    assert!(options.goes_on_from(first.id) && options.goes_on_from(batch.turn.id));
+
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    state.listen_to_session(conversation, events).await;
+    state
+        .storage
+        .record_turn_questions_stopped(first.id, crate::turn::STOPPED_BY_PERSON)
+        .await
+        .unwrap();
+    stop_what_follows(&state, first.id, None).await;
+    assert!(waiting(&state, conversation).await.is_empty());
+    let removed = std::iter::from_fn(|| listened.try_recv().ok())
+        .find_map(|event| match event {
+            crate::websocket::ServerEvent::MessagesRemoved { message_ids, .. } => Some(message_ids),
+            _ => None,
+        })
+        .expect("an open view is told the answer has gone");
+    assert_eq!(removed, [queued[0].id]);
+}
+
+/// A turn already running on an answer stops with the work it goes on from,
+/// unless its own agent is the one that stopped that work.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_work_stops_a_turn_running_on_its_answer() {
+    for by_its_own_agent in [false, true] {
+        let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+        let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+        let asked = turn_in(&state, conversation, None).await;
+        let request = ask_in(&state, conversation, asked.id).await;
+        hold(&state, conversation).await;
+        crate::login::request::decline(&state, request)
+            .await
+            .unwrap();
+        let batch = state
+            .storage
+            .drain_queued_turn_inputs(conversation, FIXTURE_AGENT_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        state.vacate_session(conversation).await;
+        let claim = state
+            .turn_ownership
+            .session(conversation)
+            .claim()
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let running = claim.start(batch.turn.id, token.clone());
+        stop_what_follows(&state, Uuid::new_v4(), None).await;
+        assert!(!token.is_cancelled(), "other work was stopped");
+        let asked_by = by_its_own_agent.then_some(conversation);
+        stop_what_follows(&state, asked.id, asked_by).await;
+        assert_eq!(token.is_cancelled(), !by_its_own_agent);
+        running.release(TurnState::Cancelled).await;
+    }
+}
+
+/// A Stop of the work that lands while the answer's turn is being admitted
+/// ends that turn as cancelled, and the answer isn't put back to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_admission_ends_the_answers_turn_as_cancelled() {
+    use swage_storage::store::{SessionStore, TopicStore};
+
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let beside = storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        }])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let asked = turn_in(&state, conversation, None).await;
+    let request = ask_in(&state, conversation, asked.id).await;
+    hold(&state, conversation).await;
+    crate::login::request::decline(&state, request)
+        .await
+        .unwrap();
+    // The Stop is written as the answer is taken from its queue.
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER stop_as_taken AFTER INSERT ON turn_input_accounts BEGIN
+                   UPDATE turns SET state = 'cancelled' WHERE id = '{}';
+                 END;",
+                asked.id
+            ))
+        })
+        .await
+        .unwrap();
+    state.vacate_session(conversation).await;
+    let taken = observe_until(async || {
+        let _ = crate::turn_queue::drain_queue(&state, conversation).await;
+        let threads = state.storage.list_by_session(conversation).await.unwrap();
+        let turns = state
+            .storage
+            .list_turns_by_thread(threads[0].id)
+            .await
+            .unwrap();
+        turns
+            .into_iter()
+            .find(|turn| turn.id != asked.id && turn.state.is_terminal())
+    })
+    .await
+    .expect("the answer's turn ends");
+    assert_eq!(taken.state, TurnState::Cancelled);
+    assert!(waiting(&state, conversation).await.is_empty());
+}
+
+/// What a message named for its reply is kept while the work waits, and
+/// unlinking the chat takes away the chat alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_destination_outlives_the_chats_link() {
+    let (state, beside) = crate::test_support::sqlite_state_with_session().await;
+    let conversation = opened_as(&state, beside, SessionOrigin::Direct).await;
+    let chat = swage_storage::PendingChannelOrigin {
+        integration: "dev_dm".into(),
+        account: "bot".into(),
+        conversation: "chat".into(),
+    };
+    let named = swage_protocol::client::delivery::DeliveryTarget::Channel {
+        integration: swage_protocol::client::delivery::ExternalChannelIntegration::DevDm,
+        account: "bot".into(),
+        conversation: "reports".into(),
+    };
+    let stored = crate::channel_gateway::stored_destinations(&[ReplyDestination::Chat(
+        crate::channel_gateway::ReplyChat {
+            chat,
+            linked: true,
+            routing: swage_protocol::client::delivery::DeliveryRoutingRequest {
+                explicit_targets: vec![named],
+                ..Default::default()
+            },
+        },
+    )])
+    .unwrap();
+    let session = state
+        .storage
+        .get_session(conversation)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .storage
+        .upsert_channel_link(swage_storage::NewChannelLink {
+            integration: "dev_dm".into(),
+            account: "bot".into(),
+            conversation: "chat".into(),
+            topic_id: session.topic_id,
+            agent_id: session.agent_id,
+            session_id: Some(conversation),
+            home_target: None,
+        })
+        .await
+        .unwrap();
+    let answer = answer_to(true, stored);
+    let mut both = sent_to(&state, conversation, answer.clone()).await;
+    both.sort();
+    assert_eq!(both, ["chat", "reports"]);
+    state
+        .storage
+        .delete_channel_link("dev_dm", "bot", "chat")
+        .await
+        .unwrap();
+    assert_eq!(sent_to(&state, conversation, answer).await, ["reports"]);
 }
