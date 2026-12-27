@@ -1345,6 +1345,11 @@ pub enum ChangeMadeBy {
 const HELD_CREDENTIAL_FIELDS: [&str; 4] =
     ["api_key_env", "api_key_secret_ref", "command", "state_dir"];
 
+/// Those of them that say which program runs a provider's turns and where that
+/// keeps its sign-in. Without one the provider's agents would run on another
+/// program, or signed in as another, so clearing it is choosing too.
+const PROGRAM_FIELDS: [&str; 2] = ["command", "state_dir"];
+
 /// A provider's fields that say where and how its requests, and its key,
 /// are sent: its endpoint, and whether a key may travel unencrypted.
 const KEY_TRANSPORT_FIELDS: [&str; 4] =
@@ -1389,7 +1394,9 @@ fn refuse_what_an_agent_may_not_reach(
 /// variable, a stored secret or a program as a provider's key, or changing
 /// where or how a provider that holds a key sends it: its endpoint, or
 /// whether the key may travel unencrypted. A key the agent gives
-/// itself, as `api_key`, reaches nothing it did not already have.
+/// itself, as `api_key`, reaches nothing it did not already have. What the
+/// person chose for the program ([`PROGRAM_FIELDS`]) is not the agent's to
+/// clear either.
 fn refuse_credentials_an_agent_does_not_hold(
     document: &Value,
     change: &serde_json::Map<String, Value>,
@@ -1402,13 +1409,36 @@ fn refuse_credentials_an_agent_does_not_hold(
         let Some(entry) = entry.as_object() else {
             continue;
         };
+        let held = &document["providers"][id.as_str()];
         let given = |field: &str| entry.get(field).is_some_and(|value| !value.is_null());
+        // The page has a field for the command of the one program a person may
+        // start through another of their own.
+        let on_the_page = |field: &str| {
+            let protocol = entry.get("protocol").unwrap_or(&held["protocol"]);
+            field == "command" && *protocol == "claude-subscription"
+        };
+        if let Some(field) = PROGRAM_FIELDS
+            .into_iter()
+            .find(|field| !held[*field].is_null() && entry.get(*field).is_some_and(Value::is_null))
+        {
+            let place = if on_the_page(field) {
+                "on the Providers page"
+            } else {
+                "in the gateway's `config.toml`"
+            };
+            return Err(ApiError::validation(format!(
+                "An agent cannot clear `{field}` on provider '{id}': the person chose with it what \
+                 the provider's turns run on. Ask the person to clear it {place}."
+            )));
+        }
         if let Some(field) = HELD_CREDENTIAL_FIELDS
             .into_iter()
             .find(|field| given(field))
         {
             let the_person = if field == "api_key_secret_ref" {
                 "ask the person to choose the stored secret on the Providers page"
+            } else if on_the_page(field) {
+                "ask the person to set it on the Providers page"
             } else {
                 "ask the person to set it in the gateway's `config.toml`"
             };
@@ -1418,7 +1448,6 @@ fn refuse_credentials_an_agent_does_not_hold(
                  `api_key`, or {the_person}."
             )));
         }
-        let held = &document["providers"][id.as_str()];
         let chosen = |provider: &Value| provider["program_setup"].as_bool().unwrap_or_default();
         if entry.contains_key("program_setup") && chosen(&json!(entry)) != chosen(held) {
             return Err(ApiError::validation(format!(
