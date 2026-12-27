@@ -2326,7 +2326,7 @@ async fn assert_shutdown_accounts_for_in_flight_schedule(
     let counts = swage_gateway::shutdown::recover_orphaned_background_runs(&*state.storage)
         .await
         .unwrap();
-    assert_eq!(counts.schedule_runs_failed, 0);
+    assert_eq!(counts.schedule_runs_ended, 0);
     assert_eq!(
         serde_json::to_value(state.storage.list_delivery_records().await.unwrap()).unwrap(),
         serde_json::to_value(deliveries).unwrap(),
@@ -2472,7 +2472,7 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
     let counts = swage_gateway::shutdown::recover_orphaned_background_runs(&*state.storage)
         .await
         .unwrap();
-    assert_eq!(counts.schedule_runs_failed, 3);
+    assert_eq!(counts.schedule_runs_ended, 3);
     let deliveries = state.storage.list_delivery_records().await.unwrap();
 
     for run_id in [pending.id, running.id] {
@@ -2527,7 +2527,7 @@ async fn restart_recovery_fails_runs_orphaned_by_a_previous_process() {
     let counts = swage_gateway::shutdown::recover_orphaned_background_runs(&*state.storage)
         .await
         .unwrap();
-    assert_eq!(counts.schedule_runs_failed, 0);
+    assert_eq!(counts.schedule_runs_ended, 0);
     assert_eq!(
         serde_json::to_value(state.storage.list_delivery_records().await.unwrap()).unwrap(),
         serde_json::to_value(deliveries).unwrap()

@@ -109,7 +109,6 @@ pub(crate) enum PersonTurnRefusal {
 
 impl PersonTurnRefusal {
     /// The refusal as the error its caller reports.
-    #[cfg(test)]
     pub(crate) fn into_error(self, session_id: Uuid) -> GatewayError {
         match self {
             Self::Held { .. } | Self::Queued => GatewayError::TurnInProgress { session_id },
@@ -118,15 +117,34 @@ impl PersonTurnRefusal {
     }
 }
 
-/// Reserve the session across creation of the pending row. The returned
-/// owner is already addressable by Stop before admission examines the input.
-/// The store records the turn only where nothing waits in the session's
-/// queue, so a message never runs ahead of one accepted before it.
+/// Reserve the session for a message a person sent in Swage, which runs as
+/// theirs: attended, and carrying the submission's client id.
 pub(crate) async fn claim_person_turn(
     state: &AppState,
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
+) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), PersonTurnRefusal> {
+    claim_message_turn(
+        state,
+        session_id,
+        target_thread_id,
+        input,
+        persons_attribution(input),
+    )
+    .await
+}
+
+/// Reserve the session across creation of the pending row. The returned
+/// owner is already addressable by Stop before admission examines the input.
+/// The store records the turn only where nothing waits in the session's
+/// queue, so a message never runs ahead of one accepted before it.
+pub(crate) async fn claim_message_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: &TurnInput,
+    attribution: swage_storage::model::TurnAttribution,
 ) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), PersonTurnRefusal> {
     if state
         .turn_shutdown_started
@@ -143,13 +161,29 @@ pub(crate) async fn claim_person_turn(
         .claim_or_holder()
         .await
         .map_err(|turn_id| PersonTurnRefusal::Held { turn_id })?;
-    let turn = match create_person_turn(state, claim.session_id(), target_thread_id, input).await {
+    let created = create_message_turn(
+        state,
+        claim.session_id(),
+        target_thread_id,
+        input,
+        attribution,
+    )
+    .await;
+    let turn = match created {
         Ok(turn) => turn,
         Err(GatewayError::TurnInProgress { .. }) => return Err(PersonTurnRefusal::Queued),
         Err(error) => return Err(PersonTurnRefusal::Failed(error)),
     };
     let owner = claim.start(turn.id, CancellationToken::new());
     Ok((turn, owner))
+}
+
+fn persons_attribution(input: &TurnInput) -> swage_storage::model::TurnAttribution {
+    swage_storage::model::TurnAttribution {
+        attended: true,
+        client_id: input.client_id,
+        ..Default::default()
+    }
 }
 
 /// The pending turn a person's message runs as, on the thread it names or
@@ -161,6 +195,23 @@ pub(crate) async fn create_person_turn(
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
+) -> Result<swage_storage::Turn, GatewayError> {
+    create_message_turn(
+        state,
+        session_id,
+        target_thread_id,
+        input,
+        persons_attribution(input),
+    )
+    .await
+}
+
+async fn create_message_turn(
+    state: &AppState,
+    session_id: Uuid,
+    target_thread_id: Option<Uuid>,
+    input: &TurnInput,
+    attribution: swage_storage::model::TurnAttribution,
 ) -> Result<swage_storage::Turn, GatewayError> {
     let session = state
         .storage
@@ -183,11 +234,7 @@ pub(crate) async fn create_person_turn(
                 user_input: Some(input.text.clone()),
                 parent_turn_id: None,
             },
-            swage_storage::model::TurnAttribution {
-                attended: true,
-                client_id: input.client_id,
-                ..Default::default()
-            },
+            attribution,
         )
         .await
         .map_err(|error| super::map_turn_creation_error(error, session_id))

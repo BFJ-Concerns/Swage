@@ -512,6 +512,11 @@ pub struct GatewayState {
     /// record of what a stopped turn did is not lost at exit.
     pub(crate) record_writes: tokio_util::task::TaskTracker,
 
+    /// Work that ends by sending something out of Swage: a chat's reply, a
+    /// schedule's output. Shutdown waits a while for it, so what a stopped
+    /// turn has to say, and what a destination answered, is not lost at exit.
+    pub(crate) sends: tokio_util::task::TaskTracker,
+
     /// Workspace operations that finish after a dropped HTTP request.
     pub(crate) workspace_changes: tokio_util::task::TaskTracker,
 
@@ -609,12 +614,27 @@ struct AgentMessageExpiryRuntime {
     shutdown: CancellationToken,
 }
 
+/// How long shutdown waits for messages on their way out of Swage.
+const SENDS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Debug, Clone)]
 pub struct PairingCodeRecord {
     pub expires_at: DateTime<Utc>,
 }
 
 impl AppState {
+    /// Wait for what is being sent out of Swage, no longer than one request
+    /// to a destination may take.
+    pub(crate) async fn drain_sends(&self) {
+        self.sends.close();
+        if tokio::time::timeout(SENDS_WAIT, self.sends.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("something was still being sent out of Swage at shutdown");
+        }
+    }
+
     /// Drain admitted workspace changes after HTTP handlers have exited.
     pub(crate) async fn drain_workspace_changes(&self) {
         self.workspace_changes.close();
@@ -802,6 +822,7 @@ impl AppState {
             turn_interruption: Default::default(),
             restart_completing_turn: Default::default(),
             record_writes: tokio_util::task::TaskTracker::new(),
+            sends: tokio_util::task::TaskTracker::new(),
             workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
