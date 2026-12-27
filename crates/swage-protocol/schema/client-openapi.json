@@ -6703,6 +6703,13 @@
             },
             "type": "object"
           },
+          "key_updates": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Stored key change times as read by the page, by provider.",
+            "type": "object"
+          },
           "light_model": {
             "description": "The Light work model the page read; absent, the page did not read one.",
             "type": [
@@ -8884,6 +8891,13 @@
           },
           "has_credential": {
             "type": "boolean"
+          },
+          "key_updated_at": {
+            "description": "When the stored key last changed, so a page can recognise a\nreplacement even when the reference stayed the same.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "plaintext_credentials": {
             "anyOf": [

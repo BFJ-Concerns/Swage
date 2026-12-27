@@ -93,8 +93,8 @@
   let metadataDrafts = $state<Record<string, string>>({});
   // Unfinished or invalid provider base URL text, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
-  // A key entered before a different address arrived needs a fresh decision.
-  let keysAwaitingReview = $state<Record<string, boolean>>({});
+  // Which half of the connection changed elsewhere during this edit.
+  let keysAwaitingReview = $state<Record<string, "address" | "key">>({});
   function reviewKey(id: string, use: boolean): void {
     if (!settings || !saved) return;
     if (!use) {
@@ -486,8 +486,8 @@
     return rows;
   }
 
-  // A refresh and an unrelated save can both bring back an address from
-  // another window. Never combine it with a key edited here by autosave.
+  // A refresh or an unrelated save can bring either half of a connection
+  // from another window. Keep the pair out of autosave in either order.
   function adoptProviders(draft: Providers, baseline: Providers, live: Providers): Providers {
     const rows = adoptRows(draft, baseline, live);
     for (const id of Object.keys(keysAwaitingReview)) {
@@ -497,13 +497,18 @@
       const before = baseline[id];
       const current = live[id];
       if (!before || !current || !rows[id]) continue;
-      const key = credential(edited);
-      if (requestKey(key) === requestKey(credential(before))) continue;
-      // The reference and the environment variable are alternatives.
-      Object.assign(rows[id], key);
-      if (before.base_url !== current.base_url || before.protocol !== current.protocol || before.adapter !== current.adapter) {
-        keysAwaitingReview[id] = true;
-      }
+      const destinationChanged = (row: Providers[string]) =>
+        before.base_url !== row.base_url || before.protocol !== row.protocol || before.adapter !== row.adapter;
+      const localKey = requestKey(credential(edited)) !== requestKey(credential(before));
+      const incomingKey = (current.api_key_secret_ref || current.api_key_env) && (
+        current.api_key_secret_ref !== before.api_key_secret_ref || current.api_key_env !== before.api_key_env
+        || current.key_updated_at !== before.key_updated_at
+      );
+      // A focused field has not put its address on the row yet.
+      const moving = destinationChanged(edited) || id in baseUrlDrafts;
+      if (localKey) Object.assign(rows[id], credential(edited));
+      if (localKey && destinationChanged(current)) keysAwaitingReview[id] = "address";
+      else if (moving && incomingKey) keysAwaitingReview[id] = "key";
     }
     return rows;
   }
@@ -625,6 +630,8 @@
       const answer = await saveSettings({
         ...withoutUnchangedSettings(request, saved),
         model_baseline: {
+          key_updates: Object.fromEntries(Object.entries(saved.providers).flatMap(([id, row]) =>
+            row.key_updated_at ? [[id, row.key_updated_at]] : [])),
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,

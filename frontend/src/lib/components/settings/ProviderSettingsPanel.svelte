@@ -26,7 +26,7 @@
     focusProvider?: string | null;
     isPersisting: boolean;
     error: string | null;
-    keysAwaitingReview: Record<string, boolean>;
+    keysAwaitingReview: Record<string, "address" | "key">;
     onreviewkey: (id: string, use: boolean) => void;
     // Unfinished or invalid Base URL text, held by the page.
     baseUrlDrafts?: Record<string, string>;
@@ -610,8 +610,8 @@
         {secrets} {secretsError} {secretsReading} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} bind:provider={settings.providers[id]} kindLabel={providerKindLabel(provider)} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
         context={settings.context} lightModel={settings.light_model} {savedModels}
         defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} checkEndpoint={checkEndpoint(id)} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
-        savedAddress={savedProviders[id]?.base_url} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
-        {deviceCode} startsOpen={keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
+        savedAddress={savedProviders[id]?.base_url} keyChangedElsewhere={keysAwaitingReview[id] === "key"} reviewKey={keysAwaitingReview[id] ? (use) => onreviewkey(id, use) : undefined}
+        {deviceCode} startsOpen={!!keysAwaitingReview[id] || addedOnThisVisit.includes(id) || linkedProvider === id || id in baseUrlDrafts} keyRefused={currentListing(id)?.refused ?? false} keySharedWith={keySharedWith(id)} nameRefusal={refusedName} discoveryWaiting={discoveryWaitingForSave(id)} listedCount={listedCount(id)}
         listingError={currentListing(id)?.error}
         listingNote={awaitsKey(settings.providers[id]) ? "Enter the API key and this provider's models are listed here." : currentListing(id)?.note} {isPersisting}
         onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}

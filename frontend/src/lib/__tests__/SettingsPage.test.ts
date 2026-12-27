@@ -2916,6 +2916,72 @@ describe("SettingsPage", () => {
     });
   });
 
+  it.each(["focused", "blurred", "conflict", "in flight", "rotation", "environment"] as const)(
+    "holds the local address when a key arrives elsewhere (%s)", async mode => {
+      const { ApiError } = await import("../api/error");
+      const original = configuredProvider(mode === "rotation" ? "stored" : "none");
+      if (mode === "rotation") original.providers.proxy.key_updated_at = "2026-01-01T00:00:00Z";
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+      offerSavedKey();
+      const revision = writable(0);
+      const live = fromStore(revision);
+      component = mount(SettingsPage, { target: document.body, props: {
+        tab: "providers", get settingsRevision() { return live.current; },
+      } });
+      await flushUi();
+      await openProvider();
+      const save = vi.mocked(settingsApi.saveSettings);
+      const updated = configuredProvider(mode === "environment" ? "environment" : "stored");
+      const remote = updated.providers.proxy;
+      if (mode !== "environment") {
+        if (mode !== "rotation") remote.api_key_secret_ref = "secret:chosen";
+        remote.key_updated_at = "2026-02-01T00:00:00Z";
+      }
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(updated);
+      let release!: (response: SettingsResponse) => void;
+      if (mode === "in flight") {
+        save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+        choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+        await waitForSaveCall();
+        updated.providers.proxy.api = "responses";
+      }
+      const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+      url.focus();
+      type(url, mode === "environment" ? "" : "https://mine.example");
+      if (mode !== "focused") url.blur();
+      if (mode === "conflict") {
+        save.mockRejectedValueOnce(new ApiError(409, "conflict", "Check the destination"));
+        await waitForSaveCall();
+        expect(save.mock.calls[0][0].providers.proxy.api_key_secret_ref).toBeNull();
+      } else if (mode === "in flight") release(updated);
+      else revision.set(1);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("key changed elsewhere"));
+      expect(document.body.textContent).toContain("Check address and key");
+      url.blur();
+      await new Promise(resolve => setTimeout(resolve, 850));
+      expect(save).toHaveBeenCalledTimes(mode === "conflict" || mode === "in flight" ? 1 : 0);
+      expect(saveState()).toBe("Changes not saved yet");
+      save.mockClear();
+      if (mode === "blurred" || mode === "environment") {
+        buttonNamed("Keep current key").click();
+        await flushUi();
+        expect(url.value).toBe("https://Proxy.Example/v1");
+        expect(saveState()).toBe("All changes saved");
+        expect(save).not.toHaveBeenCalled();
+        return;
+      }
+      buttonNamed("Use this key at this address").click();
+      await waitForSaveCall();
+      const request = save.mock.calls[0][0];
+      expect(request.providers.proxy).toMatchObject({
+        base_url: "https://mine.example", api_key_secret_ref: remote.api_key_secret_ref,
+      });
+      expect(request.model_baseline?.providers.proxy.base_url).toBe("https://Proxy.Example/v1");
+      expect(request.model_baseline?.key_updates?.proxy).toBe(remote.key_updated_at);
+      expect(request.providers.proxy).not.toHaveProperty("key_updated_at");
+    },
+  );
+
   it.each(["refresh", "conflict", "in flight"])("asks before applying a key to an address received by %s", async (mode) => {
     const { ApiError } = await import("../api/error");
     const original = configuredProvider("environment");

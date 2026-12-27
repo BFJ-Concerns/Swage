@@ -72,12 +72,27 @@ async fn write_config_atomically(path: &std::path::Path, body: &str) -> Result<(
 }
 
 pub async fn load_settings(state: &AppState) -> Result<SettingsResponse, ApiError> {
-    settings_from_config(
+    let mut settings = settings_from_config(
         state.active_config(),
         state.gateway_run,
         state.restart_required().await?,
         state.can_restart(),
-    )
+    )?;
+    read_key_updates(state, &mut settings).await;
+    Ok(settings)
+}
+
+// A rotation keeps its reference. Compare the store's change time without
+// reading the key itself. Missing metadata must not prevent repairing a key.
+async fn read_key_updates(state: &AppState, settings: &mut SettingsResponse) {
+    for provider in settings.providers.values_mut() {
+        if let Some(reference) = &provider.api_key_secret_ref
+            && let Ok(id) = parse_secret_reference(reference)
+            && let Ok(updated) = state.secret_manager.last_changed(id).await
+        {
+            provider.key_updated_at = Some(updated.to_rfc3339());
+        }
+    }
 }
 
 fn settings_from_config(
@@ -102,6 +117,7 @@ fn settings_from_config(
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
                     api_key_env: provider.api_key_env.clone(),
+                    key_updated_at: None,
                     has_credential: provider.api_key_secret_ref.is_some()
                         || provider.api_key_env.is_some(),
                     command: provider.command.clone(),
@@ -218,6 +234,7 @@ pub(crate) fn as_told_to_an_agent(mut settings: SettingsResponse) -> SettingsRes
         provider.base_url = provider.base_url.as_deref().and_then(told_base_url);
         provider.api_key_env = None;
         provider.api_key_secret_ref = None;
+        provider.key_updated_at = None;
         provider.state_dir = None;
     }
     let mut runtime =
@@ -310,6 +327,10 @@ fn provider_snapshot(
     }
     if let Some(provider) = provider {
         let mut visible = json!(provider);
+        visible
+            .as_object_mut()
+            .expect("provider object")
+            .remove("key_updated_at");
         visible["base_url"] = json!(provider_overview(provider).base_url);
         if let Some(credential) = credential {
             visible["api_key"] = json!(credential);
@@ -857,11 +878,11 @@ pub async fn save_settings(
     state: &AppState,
     request: SaveSettingsRequest,
 ) -> Result<SettingsResponse, ApiError> {
-    change_settings(
+    change_settings_adopting(
         state,
         ConfigChangeCaller::OPERATOR_HTTP,
-        SettingsEntity::Document,
-        |document| {
+        &[],
+        |document, prior| {
             let mut request = request;
             if let Some(baseline) = request.runtime_baseline.take() {
                 request.runtime = apply_runtime_edits(
@@ -896,13 +917,20 @@ pub async fn save_settings(
                     else {
                         continue;
                     };
-                    if supplies_provider_key(edited, before.api_key_secret_ref.as_deref(), before.api_key_env.as_deref())
-                        && (live.base_url != before.base_url
-                            || live.adapter != before.adapter
-                            || json!(live.protocol) != json!(before.protocol))
+                    let destination_changed = |row: &SaveProviderSettings| {
+                        row.base_url != before.base_url || row.adapter != before.adapter
+                            || json!(row.protocol) != json!(before.protocol)
+                    };
+                    let supplies_key = |row| supplies_provider_key(
+                        row, before.api_key_secret_ref.as_deref(), before.api_key_env.as_deref(),
+                    );
+                    let key_replaced = live.api_key_secret_ref.is_some()
+                        && prior.providers[id].key_updated_at.as_ref() != baseline.key_updates.get(id);
+                    if (supplies_key(edited) && destination_changed(live))
+                        || (destination_changed(edited) && (supplies_key(live) || key_replaced))
                     {
                         return Err(ApiError::conflict(format!(
-                            "The address for provider '{id}' changed elsewhere. Check its Base URL before saving the key."
+                            "The address or key for provider '{id}' changed elsewhere. Check both before saving."
                         )));
                     }
                 }
@@ -996,7 +1024,7 @@ pub async fn apply_settings_change_expecting(
             .collect(),
     };
     let named: Vec<String> = change.keys().cloned().collect();
-    change_settings_adopting(state, caller, &adopting, |document| {
+    change_settings_adopting(state, caller, &adopting, |document, _| {
         let mut base = serde_json::to_value(&*document)
             .map_err(|error| ApiError::validation(error.to_string()))?;
         let config = state.active_config();
@@ -1700,7 +1728,7 @@ pub(crate) async fn change_catalogue_with_keys(
         caller,
         entity,
         &[],
-        edit,
+        |document, listings, _| edit(document, listings),
         || {},
     ))
     .await
@@ -1714,7 +1742,7 @@ async fn change_settings_adopting(
     state: &AppState,
     caller: ConfigChangeCaller<'_>,
     adopting: &[String],
-    edit: impl FnOnce(&mut SaveSettingsRequest) -> Result<SettingsEdit, ApiError>,
+    edit: impl FnOnce(&mut SaveSettingsRequest, &SettingsResponse) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
     Box::pin(change_catalogue_on_publish(
@@ -1723,7 +1751,7 @@ async fn change_settings_adopting(
         caller,
         SettingsEntity::Document,
         adopting,
-        |document, _| edit(document),
+        |document, _, prior| edit(document, prior),
         || {},
     ))
     .await
@@ -1798,6 +1826,7 @@ pub(super) async fn change_catalogue_on_publish(
     edit: impl FnOnce(
         &mut SaveSettingsRequest,
         &mut swage_config::ModelListings,
+        &SettingsResponse,
     ) -> Result<SettingsEdit, ApiError>,
     published: impl FnOnce() + Send + 'static,
 ) -> Result<SettingsResponse, ApiError> {
@@ -1810,7 +1839,7 @@ pub(super) async fn change_catalogue_on_publish(
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
-    let SettingsEdit { action, summary } = edit(&mut request, &mut listings)?;
+    let SettingsEdit { action, summary } = edit(&mut request, &mut listings, &prior_settings)?;
     let automatic = request.default_model_automatic
         && (request.default_model.is_empty()
             || request.default_model == prior_settings.default_model);
@@ -2109,11 +2138,19 @@ pub(super) async fn change_catalogue_on_publish(
     ));
     for (id, edited) in &requested_providers {
         let previous = previous_config.providers.entries.get(id);
-        if !supplies_provider_key(
-            edited,
-            previous.and_then(|old| old.api_key_secret_ref.as_deref()),
-            previous.and_then(|old| old.api_key_env.as_deref()),
-        ) {
+        let moved = previous.is_some_and(|old| {
+            let next = &providers[id];
+            old.base_url != next.base_url
+                || old.adapter != next.adapter
+                || old.protocol != next.protocol
+        });
+        if !moved
+            && !supplies_provider_key(
+                edited,
+                previous.and_then(|old| old.api_key_secret_ref.as_deref()),
+                previous.and_then(|old| old.api_key_env.as_deref()),
+            )
+        {
             continue;
         }
         if !written
@@ -2202,7 +2239,7 @@ pub(super) async fn change_catalogue_on_publish(
         .agent_set_endpoints
         .including(&runtime_config.agent_set_endpoints);
     let record_path = swage_config::AgentSetEndpoints::path(&state.config_root);
-    let response = settings_from_config(
+    let mut response = settings_from_config(
         runtime_config.clone(),
         state.gateway_run,
         state.restart_required().await?,
@@ -2475,6 +2512,7 @@ pub(super) async fn change_catalogue_on_publish(
                     error.message()
                 )));
             }
+            read_key_updates(state, &mut response).await;
             Ok(response)
         }
         .in_current_span()
@@ -2992,6 +3030,7 @@ fn settings_response_from_saved_config(
                     base_url: provider.base_url.clone(),
                     api_key_secret_ref: provider.api_key_secret_ref.clone(),
                     api_key_env: provider.api_key_env.clone(),
+                    key_updated_at: None,
                     has_credential: provider.api_key_secret_ref.is_some()
                         || provider.api_key_env.is_some(),
                     command: provider.command.clone(),
@@ -4782,6 +4821,7 @@ mod tests {
         // saved since it read.
         let mut stale = saved_document(&saved);
         stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: HashMap::new(),
             light_model: Some(String::new()),
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
@@ -4810,6 +4850,84 @@ mod tests {
         assert!(written["models"].get("light").is_none(), "{written:?}");
     }
 
+    fn page_edit(initial: &SettingsResponse) -> SaveSettingsRequest {
+        let mut stale = saved_document(initial);
+        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: initial
+                .providers
+                .iter()
+                .filter_map(|(id, provider)| Some((id.clone(), provider.key_updated_at.clone()?)))
+                .collect(),
+            light_model: None,
+            default_provider: stale.default_provider.clone(),
+            providers: stale.providers.clone(),
+            default_model: stale.default_model.clone(),
+            default_model_automatic: false,
+            models: stale.models.clone(),
+            generation_presets: stale.generation_presets.clone(),
+        });
+        stale
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_key_edits_off_a_concurrent_address_edit() {
+        let home = SwageHomeGuard::new();
+        let _key = crate::secret::tests::with_secret_env().await;
+        let state = state_from_file(&home, "");
+        let initial = save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+        let move_address = |page: &SettingsResponse| {
+            let mut change = page_edit(page);
+            change.providers.get_mut("local").unwrap().base_url =
+                Some("https://mine.example".into());
+            change
+        };
+        let mut page = initial;
+        for key in ["first-key", "replacement-key"] {
+            let stale = move_address(&page);
+            let mut change = page_edit(&page);
+            change.providers.get_mut("local").unwrap().api_key = Some(key.into());
+            let saved = save_settings(&state, change).await.unwrap();
+            if page.providers["local"].has_credential {
+                assert_eq!(
+                    page.providers["local"].api_key_secret_ref,
+                    saved.providers["local"].api_key_secret_ref
+                );
+            }
+            assert_ne!(
+                page.providers["local"].key_updated_at,
+                saved.providers["local"].key_updated_at
+            );
+            let path = global_config_path(home.path());
+            let file = std::fs::read(&path).unwrap();
+            let error = save_settings(&state, stale).await.unwrap_err();
+            assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+            page = saved;
+        }
+        let moved = save_settings(&state, move_address(&page)).await.unwrap();
+        assert_eq!(
+            moved.providers["local"].base_url.as_deref(),
+            Some("https://mine.example")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_save_keeps_key_edits_on_disk_off_a_new_address() {
+        let home = SwageHomeGuard::new();
+        let config = "[providers]\ndefault = 'local'\n[providers.entries.local]\nprotocol = 'openai'\nbase_url = 'https://first.example'\n";
+        let state = state_from_file(&home, config);
+        let mut request = page_edit(&load_settings(&state).await.unwrap());
+        request.providers.get_mut("local").unwrap().base_url = None;
+        let path = global_config_path(home.path());
+        let edited = format!("{config}api_key_env = 'OTHER_KEY'\n");
+        std::fs::write(&path, &edited).unwrap();
+        let error = save_settings(&state, request).await.unwrap_err();
+        assert!(error.message().contains("config.toml differs"), "{error:?}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn settings_save_keeps_key_edits_off_an_address_changed_elsewhere() {
         let home = SwageHomeGuard::new();
@@ -4820,16 +4938,7 @@ mod tests {
         let initial = save_settings(&state, initial).await.unwrap();
         assert_eq!(initial.default_provider, "local");
 
-        let mut stale = saved_document(&initial);
-        stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
-            light_model: None,
-            default_provider: stale.default_provider.clone(),
-            providers: stale.providers.clone(),
-            default_model: stale.default_model.clone(),
-            default_model_automatic: false,
-            models: stale.models.clone(),
-            generation_presets: stale.generation_presets.clone(),
-        });
+        let mut stale = page_edit(&initial);
         let mut moved = saved_document(&initial);
         moved.providers.get_mut("local").unwrap().base_url = Some("https://other.example".into());
         let moved = save_settings(&state, moved).await.unwrap();
@@ -4897,6 +5006,7 @@ mod tests {
 
         let mut stale = saved_document(&initial);
         stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: HashMap::new(),
             light_model: None,
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
@@ -4947,6 +5057,7 @@ mod tests {
 
         let mut stale = saved_document(&initial);
         stale.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: HashMap::new(),
             light_model: None,
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
@@ -5083,6 +5194,7 @@ mod tests {
 
         let mut removal = saved_document(&initial);
         removal.model_baseline = Some(swage_protocol::client::settings::ModelCatalogueBaseline {
+            key_updates: HashMap::new(),
             light_model: None,
             default_provider: removal.default_provider.clone(),
             providers: removal.providers.clone(),

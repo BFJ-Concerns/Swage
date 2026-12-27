@@ -53,11 +53,12 @@
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
     onrefresh: (id: string) => void;
     savedAddress?: string | null;
+    keyChangedElsewhere: boolean;
     reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { savedAddress, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedAddress, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -168,6 +169,7 @@
         : selectedSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
       : provider.api_key_env ? "Key from the environment" : "No key");
   const keyStatus = $derived.by(() => {
+    if (keyChangedElsewhere) return "Check address and key";
     if (!provider.api_key && !reviewKey) return credentialSource;
     return isPersisting && baseUrlDraft === undefined && !reviewKey ? "Saving the key…" : "Key not saved yet";
   });
@@ -353,11 +355,11 @@
               <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
             {/if}
             {#if reviewKey}
-              <p class="setting-error" role="alert">The provider’s address changed elsewhere.
+              <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
                 {#if (savedAddress ?? "") !== baseUrlText}The saved address is {savedAddress || "the provider’s own address"}.{/if}
-                Check the Base URL before saving your key change. Keeping the current key also keeps the saved address.</p>
+                Check the key and Base URL before saving. Keeping the current key also keeps the saved address.</p>
               <div class="key-choices">
-                <button type="button" class="btn small" disabled={!!baseUrlError} onclick={() => reviewKey?.(true)}>Apply key change to this address</button>
+                <button type="button" class="btn small" disabled={!!baseUrlError} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
                 <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>
               </div>
             {/if}
