@@ -288,6 +288,21 @@ describe("a page as a picture", () => {
     await vi.waitFor(() => expect(sent()).toEqual([{ kind: "text", text: "hun" }, { kind: "text", text: "2" }]));
   });
 
+  it("gives the keyboard back when the page did not take a key after typing", async () => {
+    await open(showing({}));
+    picture().focus();
+    press(picture(), "Enter");
+    vi.mocked(generated.useBrowserPage).mockResolvedValueOnce({ done: 1, typed: 0, stopped: "The key was not pressed." });
+    press(picture(), "7");
+    press(picture(), "Enter");
+    await vi.waitFor(() => expect(document.querySelector("[role=alert]")?.textContent).toContain("not pressed"));
+    await settle();
+    expect(sent()).toEqual([{ kind: "text", text: "7" }, ENTER]);
+    press(picture(), "8");
+    await settle();
+    expect(sent()).toHaveLength(2);
+  });
+
   it("sends each thing to the window it was done on", async () => {
     await open(showing({ parts: [{ kind: "button", reference: "b", text: "Finish", disabled: false }], window: "w2", popup: true }));
     let finished = () => {};

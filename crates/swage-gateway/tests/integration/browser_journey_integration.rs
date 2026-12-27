@@ -9,7 +9,7 @@ use std::sync::{
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path as RoutePath, Query, State};
+use axum::extract::{Path as RoutePath, Query, RawQuery, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
@@ -4677,6 +4677,188 @@ async fn typing_on_the_picture_follows_a_code_along_its_parts() {
     pages.host.shutdown().await;
 }
 
+/// The first box of a code often has room for all of it, for a phone to fill
+/// in. Typing goes along such a row, on from a digit taken back too, and the
+/// agent reads none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_goes_on_from_a_first_box_with_room_for_all_of_it() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let text = |text: &str| json!({"kind": "text", "text": text});
+    let whole = vec![text(SITE_CODE)];
+    let by_key = SITE_CODE.chars().map(|key| text(&key.to_string()));
+    let put_right = vec![
+        text("46"),
+        json!({"kind": "key", "key": "Backspace"}),
+        text(&SITE_CODE[1..]),
+    ];
+    for kind in ["first-takes-all", "first-of-another-type"] {
+        for typed in [&whole, &by_key.clone().collect(), &put_right] {
+            let steps: Vec<_> = typed
+                .iter()
+                .map(|input| move |_: &Value| json!([input]))
+                .collect();
+            let into_first = |view: &Value| {
+                let first = &fields(view).next().expect("a box")["reference"];
+                json!([{"kind": "text", "text": "", "into": first}])
+            };
+            let mut in_order: Vec<&dyn Fn(&Value) -> Value> = vec![&into_first];
+            in_order.extend(steps.iter().map(|step| step as &dyn Fn(&Value) -> Value));
+            let read = pages
+                .used(&format!("/code-row?{kind}"), &in_order)
+                .await
+                .read;
+            assert!(read.contains("6 boxes filled"), "{kind} {typed:?}: {read}");
+            for digit in SITE_CODE.chars() {
+                assert!(
+                    !read.contains(&format!("value=\"{digit}\"")),
+                    "{kind} {typed:?}: {read}"
+                );
+            }
+        }
+    }
+    pages.host.shutdown().await;
+}
+
+/// Nothing tells a row of plain boxes from the fields of an ordinary form, so
+/// typing stops as the page moves the cursor on, and each box takes its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_stops_at_each_field_that_tells_of_no_code() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let page = pages.open("/code-row?plain").await;
+    let shown = view_until(&pages.router, &page, |view| fields(view).count() == 6).await;
+    let boxes: Vec<_> = fields(&shown)
+        .map(|field| field["reference"].clone())
+        .collect();
+    act(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": "", "into": boxes[0]}]),
+    )
+    .await;
+    let got = try_to(
+        &pages.router,
+        &page,
+        json!([{"kind": "text", "text": SITE_CODE}]),
+    )
+    .await;
+    assert_eq!(
+        (&got["done"], &got["typed"]),
+        (&json!(0), &json!(1)),
+        "{got}"
+    );
+    for (into, digit) in boxes.iter().zip(SITE_CODE.chars()).skip(1) {
+        act(
+            &pages.router,
+            &page,
+            json!([{"kind": "text", "text": digit.to_string(), "into": into}]),
+        )
+        .await;
+    }
+    let shown = view_until(&pages.router, &page, |view| {
+        part(view, "text", "6 boxes filled").is_some()
+    })
+    .await;
+    let held: String = fields(&shown)
+        .filter_map(|field| field["value"].as_str())
+        .collect();
+    assert_eq!(held, SITE_CODE);
+    pages.host.shutdown().await;
+}
+
+/// A key pressed after typing is for the field that was typed in. Where the
+/// page has moved the cursor on, it presses nothing until the person, told so,
+/// presses it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_after_typing_uses_nothing_the_page_moved_the_cursor_to() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let pages = TakenPages::start(&binary).await;
+    let key = |name: &str| json!({"kind": "key", "key": name});
+    let enter = key("Enter");
+    // What is typed, whether the cursor is put in the field first, and what is
+    // pressed.
+    let typed = |kind: &str, name: &str, text: &str, then: Value| {
+        (kind.to_owned(), name.to_owned(), text.to_owned(), then)
+    };
+    for (kind, name, text, then) in [
+        typed("fill", "Code", SITE_CODE, enter.clone()),
+        typed("into", "Code", SITE_CODE, enter.clone()),
+        typed("picture", "Code", SITE_CODE, enter.clone()),
+        typed("picture", "Code", SITE_CODE, key("Tab")),
+        typed(
+            "picture",
+            "Code",
+            SITE_CODE,
+            json!({"kind": "text", "text": " "}),
+        ),
+        typed("fill", "Day", "2026-12-27", enter.clone()),
+        typed("fill", "Coupon", "", enter.clone()),
+        // Taking a character back leaves the person in the field.
+        typed("one too many", "Coupon", "XY", enter.clone()),
+    ] {
+        for together in [true, false] {
+            let page = pages.open("/pays-once-full").await;
+            let shown = view_until(&pages.router, &page, |view| {
+                part(view, "field", &name).is_some()
+            })
+            .await;
+            let into = reference(&shown, "field", &name);
+            let case = format!("{kind} {name} {then} {together}");
+            let mut inputs = match kind.as_str() {
+                "fill" => vec![json!({"kind": "fill", "reference": into, "text": text})],
+                "into" => vec![json!({"kind": "text", "text": text, "into": into})],
+                _ => {
+                    let cursor = json!([{"kind": "text", "text": "", "into": into}]);
+                    act(&pages.router, &page, cursor).await;
+                    vec![json!({"kind": "text", "text": text})]
+                }
+            };
+            if kind == "one too many" {
+                inputs.push(key("Backspace"));
+            }
+            let before = inputs.len();
+            let got = if together {
+                inputs.push(then.clone());
+                try_to(&pages.router, &page, Value::Array(inputs)).await
+            } else {
+                act(&pages.router, &page, Value::Array(inputs)).await;
+                try_to(&pages.router, &page, json!([then.clone()])).await
+            };
+            assert_eq!(
+                got["done"],
+                if together { before } else { 0 },
+                "{case}: {got}"
+            );
+            assert!(
+                got["stopped"].to_string().contains("cursor"),
+                "{case}: {got}"
+            );
+            let shown = view_until(&pages.router, &page, |view| {
+                part(view, "text", "Paid 0").is_some()
+            })
+            .await;
+            assert!(part(&shown, "text", "On Pay").is_some(), "{case}: {shown}");
+            act(&pages.router, &page, json!([enter.clone()])).await;
+            view_until(&pages.router, &page, |view| {
+                part(view, "text", "Paid 1").is_some()
+            })
+            .await;
+            close_page(&pages.router, &page, false).await;
+        }
+    }
+    pages.host.shutdown().await;
+}
+
 /// The last digits complete what the field already holds, on a page that is
 /// gone with them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7348,6 +7530,10 @@ fn parts(view: &Value) -> impl Iterator<Item = &Value> {
     view["parts"].as_array().expect("parts").iter()
 }
 
+fn fields(view: &Value) -> impl Iterator<Item = &Value> {
+    parts(view).filter(|part| part["kind"] == "field")
+}
+
 /// The part of `kind` that is called `name`.
 fn part<'a>(view: &'a Value, kind: &str, name: &str) -> Option<&'a Value> {
     parts(view).find(|part| part["kind"] == kind && (part["label"] == name || part["text"] == name))
@@ -8126,6 +8312,8 @@ impl SignInSite {
             .route("/busy-then-asks", get(busy_then_asks_page))
             .route("/busy-between-keys", get(busy_between_keys_page))
             .route("/code-in-halves", get(code_in_halves_page))
+            .route("/code-row", get(code_row_page))
+            .route("/pays-once-full", get(pays_once_full_page))
             .route("/code-and-quantity", get(code_and_quantity_page))
             .route("/drawn-again-in-pieces", get(drawn_again_in_pieces_page))
             .route("/stuck", get(stuck_page))
@@ -8738,6 +8926,66 @@ async fn busy_between_keys_page() -> Html<&'static str> {
         };
         let keys = 0;
         addEventListener("keyup", () => { if (++keys === 3) port2.postMessage(null); });
+        </script>"#,
+    )
+}
+
+/// Six fields that the page moves along by itself, a character in each, and
+/// back from an empty one.
+async fn code_row_page(RawQuery(kind): RawQuery) -> Html<String> {
+    let kind = kind.expect("which kind of row");
+    let (first, other) = match kind.as_str() {
+        "first-takes-all" => (
+            r#"maxlength="6" inputmode="numeric" autocomplete="one-time-code""#,
+            r#"maxlength="1" inputmode="numeric""#,
+        ),
+        "first-of-another-type" => (
+            r#"maxlength="6" autocomplete="one-time-code""#,
+            r#"type="tel" maxlength="1""#,
+        ),
+        "plain" => ("", ""),
+        other => panic!("no row is marked {other}"),
+    };
+    let others = format!("<input {other}>").repeat(5);
+    Html(format!(
+        r#"<!doctype html>
+        <title>Code</title>
+        <h1>A character in each</h1>
+        <input {first}>{others}
+        <p id="told"></p>
+        <script>
+        const fields = [...document.querySelectorAll("input")];
+        const next = (field, by) => fields[fields.indexOf(field) + by];
+        addEventListener("input", (event) => {{
+            if (event.target.value) next(event.target, 1)?.focus();
+            told.textContent = fields.filter((field) => field.value.length === 1).length + " boxes filled";
+        }});
+        addEventListener("keydown", (event) => {{
+            if (event.key === "Backspace" && !event.target.value) next(event.target, -1)?.focus();
+        }});
+        </script>"#
+    ))
+}
+
+/// Moves the cursor to the button that pays as soon as a field is as it wants
+/// it.
+async fn pays_once_full_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+        <title>Pays once full</title>
+        <label>Code <input id="code" inputmode="numeric" autocomplete="one-time-code"></label>
+        <label>Day <input id="day" type="date"></label>
+        <label>Coupon <input id="coupon" value="TEN"></label>
+        <button id="pay">Pay</button>
+        <p id="paid">Paid 0</p><p id="on"></p>
+        <script>
+        let payments = 0;
+        pay.onclick = () => { paid.textContent = "Paid " + ++payments; };
+        pay.onfocus = () => { on.textContent = "On Pay"; };
+        addEventListener("input", (event) => {
+            const back = event.inputType === "deleteContentBackward";
+            if (code.value.length === 6 || day.value || !coupon.value || back) pay.focus();
+        });
         </script>"#,
     )
 }

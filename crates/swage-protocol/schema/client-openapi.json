@@ -794,7 +794,7 @@
             "type": "object"
           },
           {
-            "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.",
+            "description": "Press a key that types nothing, such as `Enter` or `ArrowDown`, or a\ncombination such as Control with `a`, named as a keyboard event's\n`key` is.\nAfter a `text` or a `fill` it is for the field that was typed in, and\nis not pressed where the page has moved the cursor out of that.",
             "properties": {
               "alt": {
                 "default": false,

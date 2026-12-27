@@ -176,6 +176,9 @@ struct TypingIn {
     field: FieldPart,
     /// The fields that one code goes on in, once this one is full.
     then: Vec<FieldPart>,
+    /// Whether something was taken out of the field since. A page may then
+    /// put the cursor back in an earlier box of the same code.
+    rubbed_out: bool,
 }
 
 impl TypingIn {
@@ -199,7 +202,15 @@ impl TypingIn {
             window: page.target_id().clone(),
             field,
             then,
+            rubbed_out: false,
         })
+    }
+
+    /// Whether `field` is this one or one the same code goes on in.
+    fn goes_on_in(&self, field: &FieldPart) -> bool {
+        std::iter::once(&self.field)
+            .chain(&self.then)
+            .any(|part| part.reference == field.reference)
     }
 
     /// The field that comes next, where this one has no room left.
@@ -875,10 +886,12 @@ impl PersonPage {
         ) {
             self.leave_off_typing(&page).await;
         }
-        // The person goes on typing after a message where they were.
+        // The person goes on typing after a message where they were, and a key
+        // is for the field they typed in.
         if !matches!(
             input,
             BrowserPageInput::Text { into: None, .. }
+                | BrowserPageInput::Key { .. }
                 | BrowserPageInput::AnswerDialog { .. }
                 | BrowserPageInput::Scroll { .. }
                 | BrowserPageInput::Resize { .. }
@@ -886,8 +899,7 @@ impl PersonPage {
                     phase: BrowserPointerPhase::Move | BrowserPointerPhase::Up,
                     ..
                 }
-        ) && !types_one(&input)
-        {
+        ) {
             self.now().typing_in = None;
         }
         match input {
@@ -926,6 +938,16 @@ impl PersonPage {
             BrowserPageInput::Fill { reference, text } => {
                 self.use_part(&page, &reference, Act::Fill(&text)).await?;
                 self.leave_off_typing(&page).await;
+                // A key that follows is for the field, however it was filled.
+                self.now().typing_in.get_or_insert_with(|| TypingIn {
+                    window: page.target_id().clone(),
+                    field: FieldPart {
+                        reference,
+                        room: None,
+                    },
+                    then: Vec::new(),
+                    rubbed_out: false,
+                });
             }
             BrowserPageInput::Choose {
                 reference,
@@ -1134,12 +1156,26 @@ impl PersonPage {
         }
         let key =
             typing::key(name).ok_or_else(|| refused("That key can't be sent to the page."))?;
+        let mut place = match self.where_typing_went(page).await {
+            Err(why) if says_cursor_moved(&why) => return Err(refused(KEY_NOT_PRESSED).into()),
+            Err(_) if self.boxes.now().is_some() => return Err(refused(MESSAGE_BEFORE).into()),
+            place => place?,
+        };
+        let edits = matches!(name, "Backspace" | "Delete");
+        if edits && place.is_none() {
+            place = TypingIn::new(page, &self.cursor_field(page).await?, None);
+        }
         let rubs_out = name == "Backspace" && !modifiers.command();
         if rubs_out {
             self.now().typed.rub_out();
         } else {
             self.leave_off_typing(page).await;
         }
+        // Any other key may be there to move the cursor.
+        self.now().typing_in = place.filter(|_| edits).map(|place| TypingIn {
+            rubbed_out: true,
+            ..place
+        });
         self.press(page, key, modifiers).await?;
         if name == "Delete" || modifiers.command() {
             self.now().typed.may_have_changed();
@@ -1166,19 +1202,8 @@ impl PersonPage {
     /// Type `text`, as far as the page takes it.
     async fn type_text(&self, page: &Page, text: Text<'_>) -> Result<(), Stopped> {
         // Text that follows on from the last goes on where that went.
-        // In another window than that, the person has seen that they are.
-        let went_on = self
-            .now()
-            .typing_in
-            .take()
-            .filter(|place| text.into.is_none() && place.window == *page.target_id());
-        if let Some(mut place) = went_on
-            && let Err(why) = self.still_in(page, &mut place, false).await
-        {
-            if !says_cursor_moved(&why) {
-                self.now().typing_in = Some(place);
-            }
-            return Err(why.into());
+        if text.into.is_none() {
+            self.where_typing_went(page).await?;
         }
         let before = self.cursor_field(page).await?;
         let mut place = TypingIn::new(page, &before, text.into);
@@ -1199,10 +1224,29 @@ impl PersonPage {
         let moved = ended
             .as_ref()
             .is_err_and(|stopped| says_cursor_moved(&stopped.why));
-        if text.into.is_none() && !moved {
-            self.now().typing_in = place;
-        }
+        self.now().typing_in = place.filter(|_| !moved);
         ended
+    }
+
+    /// Where the person was typing, once it is known that the cursor is still
+    /// there. None where they were typing nowhere, or in another window: they
+    /// have seen that they are in this one.
+    async fn where_typing_went(&self, page: &Page) -> Result<Option<TypingIn>, PersonPageError> {
+        let went = self.now().typing_in.take();
+        let Some(mut place) = went.filter(|place| place.window == *page.target_id()) else {
+            return Ok(None);
+        };
+        match self.still_in(page, &mut place, false).await {
+            Ok(()) => Ok(Some(place)),
+            Err(why) => {
+                // Told that the cursor has moved, the person goes on where it
+                // is.
+                if !says_cursor_moved(&why) {
+                    self.now().typing_in = Some(place);
+                }
+                Err(why)
+            }
+        }
     }
 
     /// Whether the cursor is where the text is going: in the field `place`
@@ -1213,6 +1257,15 @@ impl PersonPage {
         place: &mut TypingIn,
         replacing: bool,
     ) -> Result<(), PersonPageError> {
+        if place.rubbed_out {
+            let cursor = self.cursor_field(page).await?;
+            if let Some(now) =
+                TypingIn::new(page, &cursor, None).filter(|now| now.goes_on_in(&place.field))
+            {
+                *place = now;
+                return Ok(());
+            }
+        }
         let mut found = self
             .ask_part(page, &place.field.reference, Act::Ask)
             .await?;
@@ -1834,15 +1887,6 @@ async fn failed_address(page: &Page) -> Result<Option<String>, CdpError> {
     Ok(main_document(page).await?.unreachable_url)
 }
 
-/// Whether `input` is a key that types a character where the cursor is.
-fn types_one(input: &BrowserPageInput) -> bool {
-    matches!(
-        input,
-        BrowserPageInput::Key { key, shift, control, alt, meta }
-            if key.chars().count() == 1 && !Modifiers::new(*shift, *control, *alt, *meta).command()
-    )
-}
-
 fn filled_field(backend_node_id: BackendNodeId) -> RefEntry {
     RefEntry {
         reference: String::new(),
@@ -1860,6 +1904,8 @@ const ERROR_PAGE: &str = "chrome-error:";
 const ANSWER_FIRST: &str = "The page is showing a message. Answer that first.";
 const CURSOR_MOVED: &str =
     "Typing stopped because the field lost the cursor. Check the page before you send the rest.";
+const KEY_NOT_PRESSED: &str = "The page moved the cursor out of the field you typed in, so the key \
+     was not pressed. Check the page before you press it again.";
 const FIELD_GONE: &str =
     "The page no longer has the field this was typed for. Check the page and type it again.";
 const PART_CHANGED: &str = "That part of the page has just changed. Check the page and try again.";

@@ -275,6 +275,8 @@ pub enum BrowserPageInput {
     /// Press a key that types nothing, such as `Enter` or `ArrowDown`, or a
     /// combination such as Control with `a`, named as a keyboard event's
     /// `key` is.
+    /// After a `text` or a `fill` it is for the field that was typed in, and
+    /// is not pressed where the page has moved the cursor out of that.
     Key {
         key: String,
         #[serde(default)]

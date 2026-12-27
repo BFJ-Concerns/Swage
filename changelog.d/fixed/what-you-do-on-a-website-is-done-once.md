@@ -3,6 +3,7 @@
   key press. If a message or a closing window cuts your typing short, the
   box under the picture gets the unsent part back, and the rest of a code
   goes on in the box it had reached. Changing pages no longer sends queued
-  clicks to the next page, and a key meant for a window that has closed no
-  longer reaches the page beneath. You can close a page that has stopped
-  answering.
+  clicks to the next page. A key pressed after typing, such as Enter, no
+  longer presses a button the page has moved the cursor to, and a key meant
+  for a window that has closed no longer reaches the page beneath. You can
+  close a page that has stopped answering.
