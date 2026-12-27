@@ -387,9 +387,25 @@ impl<'a> Matcher<'a> {
 
         let trimmed = text.trim_start();
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(mut document) = serde_json::from_str::<serde_json::Value>(text)
+            && let Ok(ParsedDocument {
+                value: mut document,
+                overwritten,
+            }) = serde_json::from_str::<ParsedDocument>(text)
         {
-            let changed = self.document(&mut document);
+            let mut changed = self.document(&mut document);
+            // The source still contains earlier members of repeated keys.
+            // If one needs masking, write out the effective document even
+            // when its surviving members are all public.
+            // A literal can also span JSON syntax or be a boolean or null.
+            if !overwritten.is_empty() && self.holds(text) {
+                changed = RecordMask::Secret;
+            }
+            for mut discarded in overwritten {
+                if changed == RecordMask::Secret {
+                    break;
+                }
+                changed = changed.merge(self.document(&mut discarded));
+            }
             if self.holds(&document.to_string()) {
                 *text = serde_json::Value::String(REDACTED_SECRET.to_owned()).to_string();
                 return RecordMask::Secret;

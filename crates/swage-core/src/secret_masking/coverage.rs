@@ -237,6 +237,10 @@ fn check_all_pieces(value: &str, input: &str) {
     let values = [value.to_owned()];
     let mut record = input.to_owned();
     assert!(mask_record_text(&mut record, &values), "record {input}");
+    check_streams(input, &values, |shown| shown.contains(REDACTED_SECRET));
+}
+
+fn check_streams(input: &str, values: &[String], safe: impl Fn(&str) -> bool) {
     for pieces in (0..=input.len())
         .filter(|&cut| input.is_char_boundary(cut))
         .map(|cut| vec![&input[..cut], &input[cut..]])
@@ -248,13 +252,10 @@ fn check_all_pieces(value: &str, input: &str) {
         for mut stream in [StreamMasking::default(), StreamMasking::records()] {
             let mut shown = String::new();
             for piece in &pieces {
-                shown += &stream.push(piece, &values);
+                shown += &stream.push(piece, values);
             }
-            shown += &stream.finish(&values);
-            assert!(
-                shown.contains(REDACTED_SECRET),
-                "pieces {pieces:?} gave {shown}"
-            );
+            shown += &stream.finish(values);
+            assert!(safe(&shown), "pieces {pieces:?} gave {shown}");
         }
     }
 }
@@ -392,4 +393,56 @@ fn encoded_document_fields_stay_inside_their_json_strings_in_prose() {
             check_all_pieces(secret, &input);
         }
     }
+}
+
+#[test]
+fn overwritten_members_cannot_leave_a_secret_in_the_source() {
+    for (secret, value) in [
+        ("blue sky", r#""blue\\ sky""#),
+        ("pass/word", r#""pass%5Cu002Fword""#),
+        ("pass/word", r#""pass\u00252Fword""#),
+        ("café bleu", r#""caf\u00e9\\ bleu""#),
+        ("blue sky", r#"{"nested":["blue\\ sky"]}"#),
+        ("blue sky", r#"{"blue\\ sky":true}"#),
+        ("123456", "123456"),
+        ("true", "true"),
+        ("null", "null"),
+        (r#"{"key":"blue\npears"}"#, r#"{"key":"blue%0Apears"}"#),
+    ] {
+        let values = [secret.to_owned()];
+        let object = format!(r#"{{"x":{value},"x":"public"}}"#);
+        for input in [
+            object.clone(),
+            format!(r#"[{{"x":{value},"\u0078":"public"}}]"#),
+            format!(r#"{{"x":"first","x":{value},"x":"public"}}"#),
+        ] {
+            let mut record = input.clone();
+            assert!(mask_record_text(&mut record, &values), "{input}");
+            assert!(!record.contains(value));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&record).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&input).unwrap()
+            );
+            check_streams(&input, &values, |shown| {
+                // A fragment preview can withhold an entire URL-encoded
+                // field. A complete document keeps the final member.
+                shown == record || (shown.contains(REDACTED_SECRET) && !shown.contains(value))
+            });
+        }
+        let prose = format!("note={object} done");
+        let mut record = prose.clone();
+        assert!(mask_record_text(&mut record, &values));
+        assert!(!record.contains(value));
+        check_streams(&prose, &values, |shown| !shown.contains(value));
+    }
+}
+
+#[test]
+fn public_repeated_members_keep_their_original_spelling() {
+    let values = ["blue sky".to_owned()];
+    let input = r#"{ "x":"blue\\ sea", "x":"public" }"#;
+    let mut record = input.to_owned();
+    assert!(!mask_record_text(&mut record, &values));
+    assert_eq!(record, input);
+    check_streams(input, &values, |shown| shown == input);
 }
