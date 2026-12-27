@@ -1897,7 +1897,6 @@ async fn run_body(
     // target or a gate observe it. A continuation resolves its agent again after the gate.
     validate_session_policy(state, &schedule.session_policy).await?;
     refuse_missing_agent(state, schedule, run.id).await?;
-    let previous_outcome = previous_run_outcome(state, schedule, run.id).await?;
 
     // The script comes before the gate, since it costs no model call and
     // what it wrote is something for the gate to go by.
@@ -2004,6 +2003,9 @@ async fn run_body(
                 &behind,
             )
             .await?;
+            // A retry can settle an earlier run while the script or gate
+            // waits. Read its outcome only when composing this opening.
+            let previous_outcome = previous_run_outcome(state, schedule, run.id).await?;
             let input = compose_fresh_opening(
                 &schedule.message,
                 script_output.as_deref(),

@@ -2030,6 +2030,65 @@ async fn responding_webhook(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_opening_includes_a_retry_that_finished_during_the_script() {
+    let fixture = fixture(2, |_| {}).await;
+    let state = &fixture.state;
+    let (url, server, calls) = responding_webhook(vec![429, 200, 200]).await;
+    let id = fixture.schedule("true", ScriptFollowUp::WakeAgent).await;
+    let marker = fixture.marks(id);
+    let command = format!(
+        "if test -f '{0}.first'; then touch '{0}'; \
+         while test -f '{0}' && ! test -f '{0}.release'; do sleep 0.1; done; \
+         else touch '{0}.first'; fi; echo ready",
+        marker.display()
+    );
+    crate::schedule::update_schedule(
+        state,
+        id,
+        wire::UpdateScheduleRequest {
+            routing: Some(to_address(url)),
+            script: Some(wire::ScheduleScriptUpdate::Set(ScheduleScript {
+                command,
+                then: ScriptFollowUp::WakeAgent,
+                timeout_secs: None,
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let first = fixture.run(id).await;
+    assert_eq!(first.state, ScheduleRunState::Failed);
+    assert!(first.error_message.unwrap().contains("status 429"));
+    let firing = fixture.begin(id).await;
+    let resent = crate::schedule::send_run_again(state, id, first.id, RouteCaller::PERSON)
+        .await
+        .unwrap();
+    assert_eq!(resent.state, ScheduleRunState::Completed);
+    assert_eq!(fixture.times_asked(), 1);
+    tokio::fs::write(marker.with_extension("release"), b"")
+        .await
+        .unwrap();
+    let second = Fixture::ended(firing).await.unwrap().run;
+    assert_eq!(second.state, ScheduleRunState::Completed, "{second:?}");
+    let asked = fixture.asked.lock().unwrap();
+    let opening = asked[1]
+        .messages
+        .iter()
+        .map(|message| message.text_content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        opening.contains("## Previous run outcome\n\nSeen to."),
+        "{opening}"
+    );
+    assert!(!opening.contains("The previous run failed"), "{opening}");
+    assert_eq!(*calls.lock().unwrap(), ["Seen to."; 3]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retry_keeps_the_next_brief_and_history_current_after_the_caller_leaves() {
     use axum::http::StatusCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
