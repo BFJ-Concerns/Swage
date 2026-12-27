@@ -235,7 +235,7 @@
   // shows here. Tags being typed are never replaced. tagsRead is the tags
   // the field was last filled from, which what is typed is measured against.
   let tagsFilled = false;
-  let tagsRead: string[] = [];
+  let tagsRead = $state<string[]>([]);
   const tagsTyped = (text: string): string[] => [...new Set(text.split(",").map((tag) => tag.trim()).filter(Boolean))];
   const sameTags = (a: string[], b: string[]): boolean => a.length === b.length && a.every((tag) => b.includes(tag));
   function fillTags(tags: string[]): void {
@@ -331,7 +331,7 @@
   }
 
   async function saveTags(): Promise<void> {
-    if (!topic) return;
+    if (!topic || sameTags(tagsTyped(tagsDraft), tagsRead)) return;
     isMutating = true;
     tagsNotice = null;
     savingTags = true;
@@ -768,7 +768,7 @@
           </label>
           <div class="setting-control">
             <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} oninput={() => tagsNotice = null} />
-            <button type="submit" class="btn" disabled={isMutating}>Save tags</button>
+            <button type="submit" class="btn" disabled={isMutating || sameTags(tagsTyped(tagsDraft), tagsRead)}>Save tags</button>
             {#if tagsNotice}<span class="saved" role="status">{tagsNotice}</span>{/if}
             <p class="setting-note">Separate tags with commas.</p>
           </div>

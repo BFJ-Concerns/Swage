@@ -198,7 +198,11 @@ impl TopicStore for SqliteStorage {
             let Some(held) = held else {
                 return Ok(None);
             };
-            let tags = tags.map(|edit| edit.apply(decode_tags(&held)));
+            let tags = tags.and_then(|edit| {
+                let current = decode_tags(&held);
+                let next = edit.apply(current.clone());
+                (next != current).then_some(next)
+            });
             let now = Utc::now().to_rfc3339();
 
             // COALESCE preserves the existing value when the parameter is NULL,
@@ -210,7 +214,11 @@ impl TopicStore for SqliteStorage {
                      slug           = COALESCE(?4, slug),
                      tags           = COALESCE(?6, tags),
                      updated_at     = ?5
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND (
+                    COALESCE(?2, name) IS NOT name OR
+                    COALESCE(?3, description) IS NOT description OR
+                    COALESCE(?4, slug) IS NOT slug OR ?6 IS NOT NULL
+                 )",
                 params![
                     id_str,
                     name,
@@ -463,6 +471,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(merged.tags, ["status", "daily"]);
+        let repeated = storage
+            .update(
+                created.id,
+                Some("Operations".into()),
+                None,
+                None,
+                Some(TopicTags {
+                    baseline: Some(vec!["ops".into()]),
+                    tags: vec!["daily".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeated.updated_at, merged.updated_at);
+        assert_eq!(repeated.tags, merged.tags);
         assert_eq!(
             storage.get(created.id).await.unwrap().unwrap().tags,
             merged.tags

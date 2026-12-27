@@ -265,7 +265,7 @@ impl PluginService {
             PluginSettingsEdit::Set(values) => Some(values),
             PluginSettingsEdit::Inherit(()) => None,
         };
-        let (target, label, before, after, result) = {
+        let (target, label, before, after, result, unchanged) = {
             let installed = self.read();
             let plugin = installed
                 .get(name)
@@ -329,11 +329,24 @@ impl PluginService {
                 values: effective,
                 overridden: target.map(|_| values.is_some()),
             };
+            // Pinning inherited values is a change even when the values
+            // match. Repeating an existing save or reset is not.
+            let unchanged = origin == prior_origin && result == current;
             let before = settings_state(declared, &current, target, prior_origin);
             let after = settings_state(declared, &result, target, origin);
-            (target, declared.label.clone(), before, after, result)
+            (
+                target,
+                declared.label.clone(),
+                before,
+                after,
+                result,
+                unchanged,
+            )
         };
         let secrets = self.check_setting_secrets(&result.values).await?;
+        if unchanged {
+            return Ok(result);
+        }
         let stored = values.as_ref().map(|values| serde_json::json!(values));
         let (source, session_id) = caller.audit_fields();
         let mut entity = format!("{name}/{section_name}");

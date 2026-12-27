@@ -872,6 +872,7 @@ describe("TopicSettingsPage", () => {
     if (!tags) throw new Error("tags input missing");
     tags.value = "ops, daily";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
     buttonNamed("Save tags").click();
     await flushUi();
 
@@ -889,13 +890,16 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
     expect(tags.value).toBe("ops, weekly");
+    expect(buttonNamed("Save tags").disabled).toBe(true);
     // The person takes one tag off and adds another.
     tags.value = "ops, daily";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
     buttonNamed("Save tags").click();
     await flushUi();
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"], tags_baseline: ["ops", "weekly"] });
     expect(tags.value).toBe("ops, from-an-agent, daily");
+    expect(buttonNamed("Save tags").disabled).toBe(true);
   });
 
   it("keeps tags typed after Save tags is pressed", async () => {
@@ -908,6 +912,7 @@ describe("TopicSettingsPage", () => {
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
     tags.value = "ops";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushUi();
     buttonNamed("Save tags").click();
     await flushUi();
     tags.value = "ops, daily";
@@ -917,6 +922,7 @@ describe("TopicSettingsPage", () => {
     expect(tags.value).toBe("ops, daily");
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops"], tags_baseline: [] });
     vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...topic, tags: ["ops", "remote", "daily"] });
+    await flushUi();
     buttonNamed("Save tags").click();
     await flushUi();
     expect(topicsApi.updateTopic).toHaveBeenLastCalledWith("topic-1", { tags: ["ops", "daily"], tags_baseline: ["ops"] });

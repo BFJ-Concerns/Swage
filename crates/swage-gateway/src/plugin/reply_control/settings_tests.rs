@@ -442,6 +442,15 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
         request("PUT", default, section(1, markdown(true))).await.0,
         StatusCode::OK
     );
+    let count = fixture.storage.list_audit_events().await.unwrap().len();
+    assert_eq!(
+        request("PUT", default, section(1, markdown(true))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.storage.list_audit_events().await.unwrap().len(),
+        count
+    );
     assert_eq!(
         dispatch(scoped("read")).await.unwrap().result["values"],
         markdown(true)
@@ -707,6 +716,12 @@ async fn plugin_settings_cross_operator_and_granted_agent_boundaries() {
     let original = request("GET", key, Value::Null).await.1;
     assert_eq!(original["overridden"], false);
     let first = request("PUT", key, writer("base")).await.1;
+    let count = fixture.storage.list_audit_events().await.unwrap().len();
+    assert_eq!(request("PUT", key, writer("base")).await.0, StatusCode::OK);
+    assert_eq!(
+        fixture.storage.list_audit_events().await.unwrap().len(),
+        count
+    );
     let mut second = section(1, original["values"].clone());
     second["values"]["note"] = json!("new note");
     second["baseline"] = original;
