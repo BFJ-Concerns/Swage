@@ -14,6 +14,7 @@
   import type { ProviderCapabilitiesRequest } from "../../protocol/ProviderCapabilitiesRequest";
   import type { ProviderCapabilitiesResponse } from "../../protocol/ProviderCapabilitiesResponse";
   import { installedProgram } from "../../installed-programs";
+  import { providerAddresses } from "../../protocol/provider-addresses";
   import { settingsLabels } from "../../protocol/settings-labels";
   import { providerBaseUrlError } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
@@ -36,7 +37,7 @@
     context: SettingsResponse["context"];
     lightModel?: string;
     savedModels: SettingsResponse["models"];
-    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; saved: boolean; checkEndpoint: string | null; baseUrlDraft?: string;
+    models: [string, ModelSettings][]; modelEffortChoices: SettingsResponse["model_effort_choices"]; defaultModel: string; automaticDefault: boolean; checkEndpoint: string | null; baseUrlDraft?: string;
     signInState: ProviderSignInState | undefined; deviceCode: { code: string; verificationUrl: string } | null;
     listingError?: string; discoveryWaiting: boolean; listedCount: number | null; listingNote?: string | null; isPersisting: boolean;
     /** Whether the section starts open: the provider was added on this visit, or a link opened the page on it. Every other starts closed. */
@@ -44,6 +45,7 @@
     /** Whether the provider's endpoint refused the key the provider uses now. */
     keyRefused?: boolean;
     /** The other providers, by name, that use the saved key this one uses. */
+    savedKeySharedWith?: readonly string[];
     keySharedWith?: readonly string[];
     /** Why a name cannot be given to a model: another model has it. */
     nameRefusal: (modelKey: string, name: string) => string | null;
@@ -52,10 +54,13 @@
     onremoveprovider: (id: string) => void; onmanualadd: (id: string, model: string) => string | null;
     onremovemodel: (id: string) => void; ondefault: (id: string) => void; onselect: (id: string, open: boolean) => void;
     onrefresh: (id: string) => void;
+    savedProvider?: ProviderSettings;
+    keyChangedElsewhere: boolean;
+    reviewKey?: (use: boolean) => void;
     onbegin: (id: string, method: "browser" | "device_code") => void; oncheck: (id: string) => void; oncopy: () => void; onend: (id: string) => void;
   }
 
-  let { secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, saved, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
+  let { savedProvider, keyChangedElsewhere, reviewKey, secrets, secretsError, onretrysecrets, secretsReading, adapters, adapterListing, id, provider = $bindable(), displayName, kindLabel, context, lightModel, savedModels, models, modelEffortChoices, defaultModel, automaticDefault, checkEndpoint, baseUrlDraft = $bindable(), signInState, deviceCode, listingError, discoveryWaiting, listedCount, listingNote = null, isPersisting, startsOpen = false, keyRefused = false, savedKeySharedWith = [], keySharedWith = [], nameRefusal, agentSetAddress = false, ontrustaddress, onremoveprovider, onmanualadd, onremovemodel, ondefault, onselect, onrefresh, onbegin, oncheck, oncopy, onend }: Props = $props();
   // A provider's section is closed until the person opens it, and then stays
   // as they left it whatever they do with the others. One just added, or one
   // a link named, starts open.
@@ -67,10 +72,9 @@
     onselect(id, opening);
   }
   let confirmingRemoval = $state(false);
-  // Whether the provider names its own address, as a proxy or a server of
-  // the person's own does; a hosted provider has one already, and its field
-  // is there for sending requests through a proxy.
-  const namesItsAddress = untrack(() => Boolean(provider.base_url) || provider.protocol === "plugin");
+  const saved = $derived(!!savedProvider);
+  const savedAddress = $derived(savedProvider && (savedProvider.base_url || providerAddresses[savedProvider.protocol]));
+  const defaultAddress = $derived(providerAddresses[provider.protocol]);
   let manualModelId = $state("");
 
   // The gateway answers what a turn does with this provider's rows as the
@@ -125,8 +129,8 @@
       }
     });
   });
-  // A base URL the page refuses is held as a draft (by the page, so the save
-  // state counts it); the provider keeps its last accepted URL until then.
+  // Empty text selects a real destination, and a partially typed host can
+  // already be a valid URL. Neither is settled while the field is being edited.
   const baseUrlText = $derived(baseUrlDraft ?? provider.base_url ?? "");
   function endpointError(value: string): string | null {
     if (value) return providerBaseUrlError(value);
@@ -134,17 +138,14 @@
   }
 
   const baseUrlError = $derived(endpointError(baseUrlText.trim()));
+  const destination = $derived(baseUrlError ? "" : baseUrlText.trim() || defaultAddress);
 
-  function editBaseUrl(event: Event): void {
-    const text = (event.currentTarget as HTMLInputElement).value;
-    const value = text.trim();
-    if (endpointError(value)) {
-      baseUrlDraft = text;
-      return;
-    }
+  function finishBaseUrl(): void {
+    if (baseUrlDraft === undefined || baseUrlError) return;
+    provider.base_url = baseUrlDraft.trim() || null;
     baseUrlDraft = undefined;
-    provider.base_url = value || null;
   }
+
   const selectedSecret = $derived(secrets.find((secret) => secret.reference === provider.api_key_secret_ref));
   function keyLabel(secret: SecretResponse): string {
     if (!secrets.some(other => other.id !== secret.id && other.name === secret.name)) return secret.name;
@@ -161,33 +162,41 @@
     if (secret.backend_kind === "file") return secret.external_reference ? `read from the file ${secret.external_reference}` : "read from a file";
     return "stored on this machine";
   }
+  const currentSecret = $derived(secrets.find(secret => secret.reference === savedProvider?.api_key_secret_ref));
+  const pendingKey = $derived.by(() => {
+    if (provider.api_key) return "The key you entered is stored on this machine once it is saved, and is never shown again.";
+    if ((provider.api_key_secret_ref ?? null) === (savedProvider?.api_key_secret_ref ?? null)
+      && (provider.api_key_env ?? null) === (savedProvider?.api_key_env ?? null)) return "";
+    if (provider.api_key_secret_ref) return selectedSecret
+      ? `After saving, this provider will use the saved key “${keyLabel(selectedSecret)}”, ${whereKept(selectedSecret)}.`
+      : "A different saved key is selected.";
+    if (provider.api_key_env) return `After saving, this provider will read the key from ${provider.api_key_env}.`;
+    return "After saving, this provider will use no key.";
+  });
   // The key the provider uses now, in a word or two for its heading and
   // beside its field.
   const credentialSource = $derived(keyRefused ? "Key refused"
-    : provider.api_key_secret_ref
-      ? selectedSecret?.backend_kind === "managed" ? "Key stored"
-        : selectedSecret?.backend_kind === "env" ? "Key from the environment"
-        : selectedSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
-      : provider.api_key_env ? "Key from the environment" : "No key");
+    : savedProvider?.api_key_secret_ref
+      ? currentSecret?.backend_kind === "managed" ? "Key stored"
+        : currentSecret?.backend_kind === "env" ? "Key from the environment"
+        : currentSecret?.backend_kind === "file" ? "Key from a file" : "Key saved"
+      : savedProvider?.api_key_env ? "Key from the environment" : "No key");
+  const keyStatus = $derived.by(() => {
+    if (keyChangedElsewhere) return "Check address and key";
+    if (!pendingKey && !reviewKey) return credentialSource;
+    return isPersisting && baseUrlDraft === undefined && !reviewKey ? "Saving the key…" : "Key not saved yet";
+  });
   // The same, in a sentence: which key it is and where it is kept.
   const credentialInUse = $derived.by(() => {
-    if (provider.api_key) return "The key you entered is stored on this machine once it is saved, and is never shown again.";
-    if (provider.api_key_secret_ref) {
-      if (!selectedSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
-      const shared = keySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(keySharedWith)} ${keySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
-      if (storedFor(selectedSecret)) return `This provider's key is stored on this machine as “${keyLabel(selectedSecret)}” and is never shown again.${shared}`;
-      return `This provider uses the saved key “${keyLabel(selectedSecret)}”, ${whereKept(selectedSecret)}.${shared}`;
+    if (savedProvider?.api_key_secret_ref) {
+      if (!currentSecret) return secretsReading === "read" ? "The saved key this provider used cannot be found." : "This provider uses a saved key.";
+      const shared = savedKeySharedWith.length > 0 ? ` ${new Intl.ListFormat("en", { type: "conjunction" }).format(savedKeySharedWith)} ${savedKeySharedWith.length === 1 ? "uses" : "use"} it too.` : "";
+      if (storedFor(currentSecret)) return `This provider's key is stored on this machine as “${keyLabel(currentSecret)}” and is never shown again.${shared}`;
+      return `This provider uses the saved key “${keyLabel(currentSecret)}”, ${whereKept(currentSecret)}.${shared}`;
     }
-    if (provider.api_key_env) return `This provider's key is read from the environment variable ${provider.api_key_env}.`;
+    if (savedProvider?.api_key_env) return `This provider's key is read from the environment variable ${savedProvider.api_key_env}.`;
     return "This provider has no key yet.";
   });
-  // The key in use when a pasted key began to take its place, where that
-  // key is not this provider's own: emptying the field puts it back.
-  let replaced = $state<{ reference: string | null; env: string | null } | null>(null);
-  $effect(() => {
-    if (!provider.api_key) untrack(() => { replaced = null; });
-  });
-
   // Whether a pasted key replaces the key in use: only this provider's own,
   // and only while no other provider uses it, so that a key pasted for one
   // provider never changes the key another sends.
@@ -203,7 +212,7 @@
     ? "A new key can be pasted once saved keys finish loading."
     : !provider.api_key_secret_ref && !provider.api_key_env
       ? "Paste the key from your provider's account."
-      : replaceable || replaced
+      : replaceable
         ? "Paste a new key to replace it."
         : selectedSecret || provider.api_key_env
           ? "Paste a key to store one for this provider in its place; the key in use now stays where it is kept."
@@ -225,15 +234,17 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    if (text && !replaced && hasKeyChoice && !replaceable) {
-      // A key this provider does not hold for itself alone is left as it
-      // is: the pasted one is stored as this provider's own.
-      replaced = { reference: provider.api_key_secret_ref ?? null, env: provider.api_key_env ?? null };
+    // The saved row follows refreshes and survives leaving this tab. A
+    // new provider instead keeps its first choice on the page's draft row.
+    if (!text && provider.api_key && savedProvider) {
+      provider.api_key_secret_ref = savedProvider.api_key_secret_ref;
+      provider.api_key_env = savedProvider.api_key_env;
+      provider.api_key = savedProvider.api_key;
+      return;
+    }
+    if (text && !provider.api_key && savedProvider && !replaceable) {
       provider.api_key_secret_ref = null;
       provider.api_key_env = null;
-    } else if (!text && replaced) {
-      provider.api_key_secret_ref = replaced.reference;
-      provider.api_key_env = replaced.env;
     }
     provider.api_key = text;
   }
@@ -262,9 +273,11 @@
   <div class="setting">
     <div class="setting-text">
       <label for={`provider-${id}-base-url`}>{settingsLabels["providers.*.base_url"]}</label>
-      <small id={`provider-${id}-base-url-help`}>{namesItsAddress
-        ? provider.protocol === "anthropic" ? "Where requests are sent, for example https://api.anthropic.com. Leave off /v1: Swage adds /v1/messages." : "Where requests are sent."
-        : provider.protocol === "anthropic" ? "Leave empty to use the provider's own address. Set it to go through a proxy. Leave off /v1: Swage adds /v1/messages." : "Leave empty to use the provider's own address. Set it to go through a proxy."}</small>
+      <small id={`provider-${id}-base-url-help`}>
+        {#if defaultAddress}Leave empty to use the provider's own address. Requests then go to {defaultAddress}.
+        {:else}Where requests are sent.{/if}
+        {#if provider.protocol === "anthropic"}Leave off /v1: Swage adds /v1/messages.{/if}
+      </small>
     </div>
     <div class="setting-control">
       <input
@@ -275,11 +288,23 @@
         aria-invalid={!!baseUrlError}
         aria-describedby={`provider-${id}-base-url-help${baseUrlError ? ` provider-${id}-base-url-error` : ""}`}
         value={baseUrlText}
-        oninput={editBaseUrl}
-        placeholder={namesItsAddress ? "https://" : "The provider's own address"}
+        oninput={(event) => {
+          const field = event.currentTarget;
+          baseUrlDraft = field.value;
+          // An edit delivered outside the focused field has no blur to follow.
+          if (field !== document.activeElement) finishBaseUrl();
+        }}
+        onblur={finishBaseUrl}
+        onkeydown={(event) => {
+          if (event.key === "Enter" && !event.isComposing) finishBaseUrl();
+        }}
+        placeholder={defaultAddress || "https://"}
         autocomplete="off"
       />
       {#if baseUrlError}<p id={`provider-${id}-base-url-error`} class="setting-error field-error" role="alert">{baseUrlError}</p>{/if}
+      {#if baseUrlDraft !== undefined && !baseUrlError}
+        <p class="setting-note" role="status">Press Enter or leave this field to use {destination}. Until then the key stays unchanged.</p>
+      {/if}
       {#if agentSetAddress && baseUrlDraft === undefined && ontrustaddress}<AgentSetAddressNote ontrust={ontrustaddress} />{/if}
     </div>
   </div>
@@ -293,7 +318,7 @@
         <h2>{displayName}</h2>
         <span class="provider-meta-line"><span class="meta-protocol">{kindLabel}</span>{#if provider.base_url}<span class="meta-endpoint">{provider.base_url}</span>{/if}<span>{offeredModels} {offeredModels === 1 ? "model" : "models"} offered</span></span>
       </span>
-      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : provider.has_credential && !keyRefused}>{program ? signInWords : credentialSource}</span>
+      <span class="credential-status" class:set={program ? signInState?.status === "signed_in" : savedProvider?.has_credential && !keyRefused}>{program ? signInWords : credentialSource}</span>
     </button>
   </div>
   {#if !collapsed}
@@ -318,7 +343,7 @@
             <small id={`provider-${id}-key-help`}>{pasteGuidance}</small>
           </div>
           <div class="setting-control stack">
-            <p class="credential-in-use" id={`provider-${id}-key-in-use`}>{credentialInUse}</p>
+            <p class="credential-in-use" id={`provider-${id}-key-in-use`}>{credentialInUse} {pendingKey}</p>
             <div class="key-val">
               <input
                 id={`provider-${id}-key`}
@@ -333,8 +358,21 @@
                 placeholder={hasKeyChoice ? "Paste a new key" : "Paste the key"}
                 autocomplete="off"
               />
-              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !provider.api_key}>{provider.api_key ? isPersisting ? "Saving the key…" : "Key not saved yet" : credentialSource}</span>
+              <span class="credential-status" class:set={hasKeyChoice && !keyRefused && !pendingKey && !reviewKey}>{keyStatus}</span>
             </div>
+            {#if baseUrlError}
+              <p class="setting-note" role="status">The key in use stays the same until you correct the Base URL.</p>
+            {/if}
+            {#if reviewKey}
+              <p class="setting-error" role="alert">{keyChangedElsewhere ? "The provider’s key changed elsewhere." : "The provider’s address changed elsewhere."}
+                {#if savedAddress && savedAddress !== destination}The saved address is {savedAddress}.{/if}
+                {#if destination}If you apply this change, requests will go to {destination}.{/if}
+                Check the key and Base URL before saving. Keeping the current key also keeps the saved address.</p>
+              <div class="key-choices">
+                <button type="button" class="btn small" disabled={!destination} onclick={() => reviewKey?.(true)}>{keyChangedElsewhere ? "Use this key at this address" : "Apply key change to this address"}</button>
+                <button type="button" class="btn small quiet" onclick={() => reviewKey?.(false)}>Keep current key</button>
+              </div>
+            {/if}
             {#if keyRefused}
               <p id={`provider-${id}-key-refused`} class="setting-error field-error" role="alert">{displayName} refused this key, so its models cannot be listed or used. {replaceable ? "Paste a new key here to replace it." : selectedSecret && selectedSecret.backend_kind !== "managed" ? `It is ${whereKept(selectedSecret)}: change it there, or paste a key here.` : "Paste a key here to use another."}</p>
             {/if}

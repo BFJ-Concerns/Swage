@@ -211,19 +211,25 @@ async fn provider_reply_texts_are_masked_or_left_out() {
             failure_reason: None,
             focus: None,
             calls: vec![SuccessionCall {
-                stage: SuccessionStage::Summary,
+                stage: SuccessionStage::Reader,
                 model: "m".into(),
                 input_tokens: Some(0),
                 output_tokens: Some(0),
                 cost: None,
-                report: None,
+                report: Some(format!("reader {secret}")),
                 failure_reason: Some("filtered".into()),
                 request: Some(serde_json::json!({ "messages": [{ "content": secret }] })),
                 response: Some(format!("echo {secret}")),
                 provider_stop_reason: Some(format!("blocked because of {secret}")),
                 duration_ms: None,
             }],
-            diagnosis: None,
+            diagnosis: Some(swage_protocol::client::context::DiagnosisRecord {
+                signal: "retry".into(),
+                walls: vec![],
+                notes: Some(format!("notes {secret}")),
+                synthesis: Some(format!("synthesis {secret}")),
+                reused_from_turn: None,
+            }),
             duration_ms: None,
         });
         report
@@ -235,6 +241,13 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     assert_eq!(
         call.provider_stop_reason.as_deref(),
         Some("blocked because of [REDACTED_SECRET]")
+    );
+    assert_eq!(call.report.as_deref(), Some("reader [REDACTED_SECRET]"));
+    let diagnosis = masked.compaction_applied[0].diagnosis.as_ref().unwrap();
+    assert_eq!(diagnosis.notes.as_deref(), Some("notes [REDACTED_SECRET]"));
+    assert_eq!(
+        diagnosis.synthesis.as_deref(),
+        Some("synthesis [REDACTED_SECRET]")
     );
     assert!(!serde_json::to_string(&masked).unwrap().contains(secret));
 
@@ -277,6 +290,7 @@ async fn provider_reply_texts_are_masked_or_left_out() {
     assert_eq!(call.provider_stop_reason, None);
     assert_eq!(call.response, None);
     assert_eq!(call.request, None);
+    assert!(!serde_json::to_string(&omitted).unwrap().contains(secret));
 }
 
 /// The request an attempt was recorded with when it left stays in the record

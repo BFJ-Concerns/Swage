@@ -202,6 +202,13 @@ function pick(label: string, typed: string): void {
   flushSync();
 }
 
+function renameBundle(from: string, to: string): void {
+  const field = document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${from}"]`)!;
+  field.value = to;
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+}
+
 // Start a tool bundle under the name given.
 function addBundle(name: string): void {
   keyIn(document.querySelector<HTMLInputElement>('input[aria-label="Name for a new bundle"]')!, name);
@@ -1431,11 +1438,13 @@ describe("SettingsPage", () => {
     await openProvider();
     flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Use no key for Homelab proxy"]')!.click());
     const input = document.querySelector<HTMLInputElement>('input[aria-label="API key for Homelab proxy"]')!;
-    expect(descriptionOf(input)).toContain("This provider has no key yet.");
+    expect(descriptionOf(input)).toContain("After saving, this provider will use no key.");
+    expect(descriptionOf(input)).toContain("Homelab proxy API key");
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
     expect(sent.api_key_secret_ref).toBeNull();
     expect(sent.api_key).toBe("");
+    await vi.waitFor(() => expect(descriptionOf(input)).toContain("This provider has no key yet."));
     // The key is still among the saved ones, to be used again.
     await flushUi();
     const saved = document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]')!;
@@ -2803,9 +2812,403 @@ describe("SettingsPage", () => {
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
   });
 
+  function offerSavedKey() {
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+  }
+
+  function changeKey(source: "paste" | "selection") {
+    if (source === "paste") type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "replacement");
+    else choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+  }
+
+  it.each(["environment", "selected", "shared", "own", "refreshed"] as const)("restores the %s key when cancelling a paste after leaving Providers", async source => {
+    const original = configuredProvider(source === "environment" || source === "refreshed" ? "environment" : "stored");
+    if (source === "shared") original.providers.second = { ...original.providers.proxy, display_name: "Second proxy" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{
+      id: "existing", name: "Saved credential", reference: "secret:existing", material_kind: "provider_key",
+      owner_kind: "provider", backend_kind: "managed", scope_kind: "global",
+      metadata: source === "selected" ? {} : { provider_id: "proxy" },
+      status: "active", created_at: "2026-01-01", updated_at: "2026-01-01",
+    }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    const tab = writable<"tools" | "providers">("providers");
+    const active = fromStore(tab);
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      get tab() { return active.current; }, get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const url = () => document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = () => document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url(), "next.example");
+    type(key(), "temporary");
+    tab.set("tools");
+    await flushUi();
+    expect(key()).toBeNull();
+    const current = source === "refreshed" ? configuredProvider("stored") : original;
+    if (source === "refreshed") {
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(current);
+      revision.set(1);
+      await flushUi();
+    }
+    tab.set("providers");
+    await flushUi();
+    await openProvider();
+    expect(key().value).toBe("temporary");
+    type(key(), "");
+    type(url(), original.providers.proxy.base_url!);
+    await flushUi();
+    if (source === "refreshed") buttonNamed("Use this key at this address").click();
+    await openProvider();
+    // Make a separate edit so the submitted credential is observable even
+    // when cancelling the paste left nothing else to save.
+    type(url(), "https://proxy.example/v2");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy;
+    expect(sent.api_key ?? "").toBe("");
+    expect(sent.api_key_env).toBe(current.providers.proxy.api_key_env);
+    expect(sent.api_key_secret_ref).toBe(current.providers.proxy.api_key_secret_ref);
+  });
+
+  it.each(["cancel", "save"])("keeps the first key choice on a new provider separate from a paste across tabs (%s)", async action => {
+    offerSavedKey();
+    const tab = writable<"tools" | "providers">("providers");
+    const active = fromStore(tab);
+    component = mount(SettingsPage, { target: document.body, props: { get tab() { return active.current; } } });
+    await flushUi();
+    buttonContaining("Add provider").click();
+    await flushUi();
+    buttonContaining("OpenRouter").click();
+    await flushUi();
+    choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+    const key = () => document.querySelector<HTMLInputElement>("#provider-openrouter-key")!;
+    type(key(), "temporary");
+    tab.set("tools");
+    await flushUi();
+    tab.set("providers");
+    await flushUi();
+    await openProvider("openrouter");
+    expect(key().value).toBe("temporary");
+    if (action === "cancel") type(key(), "");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.openrouter;
+    expect(sent.api_key_secret_ref).toBe(action === "cancel" ? "secret:chosen" : null);
+    expect(sent.api_key ?? "").toBe(action === "cancel" ? "" : "temporary");
+  });
+
+  it.each(["selection", "paste"] as const)("distinguishes the current key from a %s waiting for a valid address", async source => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url, "new.example");
+    changeKey(source);
+    await flushUi();
+    expect(descriptionOf(key)).toContain("environment variable PROXY_KEY");
+    expect(descriptionOf(key)).toContain(source === "selection" ? "After saving, this provider will use the saved key “Proxy credential”" : "The key you entered");
+    expect(descriptionOf(key)).not.toContain("replacement");
+    expect(providerHead("proxy").textContent).toContain("Key from the environment");
+    expect(document.querySelector(".key-val .credential-status")?.textContent).toContain("Key not saved yet");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    type(url, "https://new.example");
+    await waitForSaveCall();
+    await flushUi();
+    expect(descriptionOf(key)).not.toContain("PROXY_KEY");
+    if (source === "selection") expect(descriptionOf(key)).toContain("This provider uses the saved key “Proxy credential”");
+  });
+
+  it("keeps a rejected saved key selection separate from the current no-key setting", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("none"));
+    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Save rejected"));
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    changeKey("selection");
+    await waitForSaveCall();
+    await flushUi();
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    expect(descriptionOf(key)).toContain("This provider has no key yet.");
+    expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key “Proxy credential”");
+    expect(providerHead("proxy").textContent).toContain("No key");
+    expect(document.body.textContent).toContain("Key not saved yet");
+  });
+
+  for (const [protocol, destination] of [
+    ["openai", "https://api.openai.com/v1"],
+    ["openai-responses", "https://api.openai.com/v1"],
+    ["anthropic", "https://api.anthropic.com"],
+    ["google", "https://generativelanguage.googleapis.com"],
+    ["openrouter", "https://openrouter.ai/api/v1"],
+  ] as const) {
+    it.each(["paste", "selection"] as const)(`shows the ${protocol} default before confirming a %s after a proxy is removed`, async source => {
+      const original = configuredProvider("environment");
+      original.providers.proxy.protocol = protocol;
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+      offerSavedKey();
+      const revision = writable(0);
+      const live = fromStore(revision);
+      component = mount(SettingsPage, { target: document.body, props: {
+        tab: "providers", get settingsRevision() { return live.current; },
+      } });
+      await flushUi();
+      await openProvider();
+      changeKey(source);
+      const updated = configuredProvider("environment");
+      updated.providers.proxy.protocol = protocol;
+      updated.providers.proxy.base_url = null;
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(updated);
+      revision.set(1);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+      const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+      expect(url.value).toBe("");
+      const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+      expect(descriptionOf(key)).toContain("environment variable PROXY_KEY");
+      if (source === "selection") expect(descriptionOf(key)).toContain("After saving, this provider will use the saved key “Proxy credential”");
+      expect(url.placeholder).toBe(destination);
+      expect(descriptionOf(url)).toContain(destination);
+      expect(document.querySelector(".provider-section [role=alert]")?.textContent).toContain(destination);
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      buttonNamed("Apply key change to this address").click();
+      await waitForSaveCall();
+      expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+        base_url: null,
+        ...(source === "paste" ? { api_key: "replacement" } : { api_key_secret_ref: "secret:chosen" }),
+      });
+    });
+  }
+
+  it.each([
+    ["openai", "paste", "https://next.example"],
+    ["anthropic", "selection", "https://next.example"],
+    ["google", "paste", ""],
+    ["openrouter", "selection", ""],
+  ] as const)("holds the %s key (%s) until the address edit finishes", async (protocol, source, destination) => {
+    const original = configuredProvider("environment");
+    original.providers.proxy.protocol = protocol;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    type(url, "next.example");
+    changeKey(source);
+    url.focus();
+    type(url, "");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    expect(saveState()).toBe("Changes not saved yet");
+    if (destination) {
+      type(url, "https://next");
+      await new Promise(resolve => setTimeout(resolve, 850));
+      expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+      type(url, destination);
+    }
+    if (source === "paste") url.blur();
+    else url.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: destination || null, api_key_env: null,
+      ...(source === "paste" ? { api_key: "replacement" } : { api_key_secret_ref: "secret:chosen" }),
+    });
+  });
+
+  it.each(["paste", "selection"] as const)("discards both the local address and key on Keep current key after a %s", async source => {
+    const original = configuredProvider("environment");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    url.focus();
+    type(url, "https://mine.example");
+    url.blur();
+    changeKey(source);
+    const changed = configuredProvider("environment");
+    changed.providers.proxy.base_url = "https://theirs.example";
+    changed.providers.proxy.api_key_env = "THEIRS";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    revision.set(1);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+    expect(document.body.textContent).toContain("https://theirs.example");
+    if (source === "selection") type(url, "unfinished");
+    buttonNamed("Keep current key").click();
+    await flushUi();
+    expect(url.value).toBe("https://theirs.example");
+    expect(document.body.textContent).toContain("THEIRS");
+    expect(document.querySelector<HTMLInputElement>("#provider-proxy-key")!.value).toBe("");
+    expect(saveState()).toBe("All changes saved");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://theirs.example", api_key_env: "THEIRS",
+    });
+  });
+
+  it("holds a pasted key through an unrelated save until the address is valid", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await openProvider();
+    const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+    const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+    type(url, "next.example");
+    type(key, "replacement");
+    await flushUi();
+    expect(document.body.textContent).toContain("until you correct the Base URL");
+    choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+    await waitForSaveCall();
+    await flushUi();
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://Proxy.Example/v1", api_key_env: "PROXY_KEY", api: "responses",
+    });
+    expect(JSON.stringify(save.mock.calls)).not.toContain("replacement");
+    expect(key.value).toBe("replacement");
+    expect(saveState()).toBe("Changes not saved yet");
+    save.mockClear();
+    type(url, "https://next.example");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://next.example", api_key: "replacement", api_key_env: null,
+    });
+  });
+
+  it.each(["focused", "blurred", "conflict", "in flight", "rotation", "environment"] as const)(
+    "holds the local address when a key arrives elsewhere (%s)", async mode => {
+      const { ApiError } = await import("../api/error");
+      const original = configuredProvider(mode === "rotation" ? "stored" : "none");
+      if (mode === "rotation") original.providers.proxy.key_updated_at = "2026-01-01T00:00:00Z";
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+      offerSavedKey();
+      const revision = writable(0);
+      const live = fromStore(revision);
+      component = mount(SettingsPage, { target: document.body, props: {
+        tab: "providers", get settingsRevision() { return live.current; },
+      } });
+      await flushUi();
+      await openProvider();
+      const save = vi.mocked(settingsApi.saveSettings);
+      const updated = configuredProvider(mode === "environment" ? "environment" : "stored");
+      const remote = updated.providers.proxy;
+      if (mode !== "environment") {
+        if (mode !== "rotation") remote.api_key_secret_ref = "secret:chosen";
+        remote.key_updated_at = "2026-02-01T00:00:00Z";
+      }
+      vi.mocked(settingsApi.fetchSettings).mockResolvedValue(updated);
+      let release!: (response: SettingsResponse) => void;
+      if (mode === "in flight") {
+        save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+        choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+        await waitForSaveCall();
+        updated.providers.proxy.api = "responses";
+      }
+      const url = document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!;
+      url.focus();
+      type(url, mode === "environment" ? "" : "https://mine.example");
+      if (mode !== "focused") url.blur();
+      if (mode === "conflict") {
+        save.mockRejectedValueOnce(new ApiError(409, "conflict", "Check the destination"));
+        await waitForSaveCall();
+        expect(save.mock.calls[0][0].providers.proxy.api_key_secret_ref).toBeNull();
+      } else if (mode === "in flight") release(updated);
+      else revision.set(1);
+      await vi.waitFor(() => expect(document.body.textContent).toContain("key changed elsewhere"));
+      expect(document.body.textContent).toContain("Check address and key");
+      url.blur();
+      await new Promise(resolve => setTimeout(resolve, 850));
+      expect(save).toHaveBeenCalledTimes(mode === "conflict" || mode === "in flight" ? 1 : 0);
+      expect(saveState()).toBe("Changes not saved yet");
+      save.mockClear();
+      if (mode === "blurred" || mode === "environment") {
+        buttonNamed("Keep current key").click();
+        await flushUi();
+        expect(url.value).toBe("https://Proxy.Example/v1");
+        expect(saveState()).toBe("All changes saved");
+        expect(save).not.toHaveBeenCalled();
+        return;
+      }
+      buttonNamed("Use this key at this address").click();
+      await waitForSaveCall();
+      const request = save.mock.calls[0][0];
+      expect(request.providers.proxy).toMatchObject({
+        base_url: "https://mine.example", api_key_secret_ref: remote.api_key_secret_ref,
+      });
+      expect(request.model_baseline?.providers.proxy.base_url).toBe("https://Proxy.Example/v1");
+      expect(request.model_baseline?.key_updates?.proxy).toBe(remote.key_updated_at);
+      expect(request.providers.proxy).not.toHaveProperty("key_updated_at");
+    },
+  );
+
+  it.each(["refresh", "conflict", "in flight"])("asks before applying a key to an address received by %s", async (mode) => {
+    const { ApiError } = await import("../api/error");
+    const original = configuredProvider("environment");
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(original);
+    offerSavedKey();
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: {
+      tab: "providers", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    await openProvider();
+    const changed = configuredProvider("environment");
+    changed.providers.proxy.base_url = "https://next.example";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(changed);
+    const save = vi.mocked(settingsApi.saveSettings);
+    let release!: (response: SettingsResponse) => void;
+    if (mode === "in flight") {
+      save.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      choose(document.querySelector<HTMLSelectElement>("#provider-proxy-api")!, "responses");
+      await waitForSaveCall();
+      changed.providers.proxy.api = "responses";
+    }
+    if (mode === "conflict") {
+      save.mockRejectedValueOnce(new ApiError(409, "conflict", "Address changed"));
+      type(document.querySelector<HTMLInputElement>("#provider-proxy-key")!, "made-up");
+      await waitForSaveCall();
+      expect(save.mock.calls[0][0].providers.proxy.base_url).toBe(original.providers.proxy.base_url);
+    } else {
+      choose(document.querySelector<HTMLSelectElement>('select[aria-label^="Use another saved key"]')!, "secret:chosen");
+      if (mode === "refresh") revision.set(1);
+      else release(changed);
+    }
+    await vi.waitFor(() => expect(document.body.textContent).toContain("address changed elsewhere"));
+    expect(document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!.value).toBe("https://next.example");
+    await new Promise(resolve => setTimeout(resolve, 850));
+    expect(save).toHaveBeenCalledTimes(mode === "refresh" ? 0 : 1);
+    save.mockClear();
+    if (mode === "in flight") {
+      buttonNamed("Keep current key").click();
+      await flushUi();
+      expect(saveState()).toBe("All changes saved");
+      expect(document.body.textContent).toContain("PROXY_KEY");
+      return;
+    }
+    buttonNamed("Apply key change to this address").click();
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].providers.proxy).toMatchObject({
+      base_url: "https://next.example", api_key_env: null,
+      ...(mode === "refresh" ? { api_key_secret_ref: "secret:chosen" } : { api_key: "made-up" }),
+    });
+  });
+
   it("uses another saved key by reference without putting its value in the key's field", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("environment"));
-    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "chosen", name: "Proxy credential", reference: "secret:chosen", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", scope_id: null, metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01", revoked_at: null, revealed_value: null }], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    offerSavedKey();
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
     await openProvider();
     const select = document.querySelector<HTMLSelectElement>('select[aria-label="Use another saved key for Homelab proxy"]');
@@ -3098,6 +3501,95 @@ describe("SettingsPage", () => {
     expect(offered.textContent).toContain("Stands for url_fetch, file_read.");
   });
 
+  it.each(["members", "destination"])("keeps the bundle as read when its %s changed during a rename", async (conflict) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    const revision = writable(0);
+    const current = fromStore(revision);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools", get settingsRevision() { return current.current; } } });
+    await flushUi();
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Name of the bundle reading"]')!;
+    name.value = "looking";
+    name.dispatchEvent(new Event("change", { bubbles: true }));
+    const live = emptySettings();
+    live.tools.bundles = conflict === "members"
+      ? { reading: ["file_read", "url_fetch"] }
+      : { reading: ["file_read"], looking: ["url_fetch"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+    await waitForSaveCall();
+    const [sent] = vi.mocked(settingsApi.saveSettings).mock.calls[0];
+    expect(sent.runtime_baseline?.tools?.bundles).toEqual({ reading: ["file_read"] });
+  });
+
+  it.each(["rename", "add"])("keeps the saved name after a refused bundle rename on a second %s", async (action) => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    vi.mocked(settingsApi.saveSettings).mockRejectedValueOnce(new Error("Change the topic deny rule for reading first."));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    const name = (bundle: string) => document.querySelector<HTMLInputElement>(`input[aria-label="Name of the bundle ${bundle}"]`);
+    renameBundle("reading", "looking");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).toContain("Change the topic deny rule for reading first.");
+    if (action === "rename") renameBundle("writing", "reading");
+    else {
+      const field = document.querySelector<HTMLInputElement>('input[aria-label="Name for a new bundle"]')!;
+      keyIn(field, "reading");
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+    }
+    expect(name("reading")).toBeNull();
+    expect(name("writing")?.value).toBe("writing");
+    expect(document.body.textContent).toContain("reading is still a saved bundle");
+    expect(document.body.textContent).not.toContain("Restore saved bundle reading");
+    // The original rename can be undone without reloading Settings.
+    renameBundle("looking", "reading");
+    await flushUi();
+    expect(name("reading")?.value).toBe("reading");
+    expect(document.body.textContent).toContain("All changes saved");
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a bundle name only after the rename saves", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"], writing: ["file_edit"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    renameBundle("reading", "looking");
+    renameBundle("writing", "reading");
+    expect(document.body.textContent).toContain("reading is still a saved bundle");
+    await waitForSaveCall();
+    await flushUi();
+    expect(document.body.textContent).not.toContain("reading is still a saved bundle");
+    const save = vi.mocked(settingsApi.saveSettings);
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], writing: ["file_edit"] });
+    save.mockClear();
+    renameBundle("writing", "reading");
+    await waitForSaveCall();
+    expect(save.mock.calls[0][0].tools?.bundles).toEqual({ looking: ["file_read"], reading: ["file_edit"] });
+  });
+
+  it("restores the saved tools when undoing a pending bundle removal", async () => {
+    const initial = emptySettings();
+    initial.tools.bundles = { reading: ["file_read"] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(initial);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "tools" } });
+    await flushUi();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Remove the bundle reading"]')!.click();
+    flushSync();
+    addBundle("reading");
+    buttonNamed("Restore saved bundle reading").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Tools in reading"]')?.textContent).toContain("file_read");
+    expect(settingsApi.saveSettings).not.toHaveBeenCalled();
+  });
+
   it("keeps a renamed bundle in the allow rules under its new name", async () => {
     const settings = emptySettings();
     settings.tools.allow = ["reading", "shell"];
@@ -3117,6 +3609,7 @@ describe("SettingsPage", () => {
   it("holds a tool's name once in the allow rules when a bundle is renamed to it", async () => {
     const settings = emptySettings();
     settings.tools.allow = ["research", "shell"];
+    settings.tools.require_approval = [];
     settings.tools.bundles = { research: ["web_search"] };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "tools", topicId: null } });

@@ -42,23 +42,34 @@ pub(crate) async fn read(state: &AppState) -> Result<SettingsChoicesResponse, Ga
         catalogues,
         ..Default::default()
     };
-    // Failed loads, upgrades and removals can all leave a tool out of
-    // today's offer. Read just the declared names from saved manifests,
-    // including revisions whose other fields the current loader may reject.
-    let mut unavailable = BTreeSet::new();
-    for revision in state.storage.list_plugin_revisions().await? {
-        if let Some(tools) = revision.manifest["provides"]["tools"].as_array() {
-            for name in tools.iter().filter_map(|tool| tool["name"].as_str()) {
-                if !response.offers(SettingsCatalogue::Tool, name) {
-                    unavailable.insert(name.to_owned());
-                }
-            }
-        }
-    }
+    let unavailable: Vec<_> = rule_tool_names(state)
+        .await?
+        .into_iter()
+        .filter(|name| !response.offers(SettingsCatalogue::Tool, name))
+        .collect();
     if !unavailable.is_empty() {
-        response.unavailable_tool_names = Some(unavailable.into_iter().collect());
+        response.unavailable_tool_names = Some(unavailable);
     }
     Ok(response)
+}
+
+/// Both the picker and a save protect names a tool may reclaim when
+/// enabled again. Read the saved manifests even for failed plugin loads.
+pub(super) async fn rule_tool_names(state: &AppState) -> Result<BTreeSet<String>, GatewayError> {
+    let mut names = state.tool_names();
+    if !state.active_config().runtime.tools.python_execute.enabled {
+        names.insert("python_execute".into());
+    }
+    for revision in state.storage.list_plugin_revisions().await? {
+        if let Some(tools) = revision.manifest["provides"]["tools"].as_array() {
+            names.extend(
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned)),
+            );
+        }
+    }
+    Ok(names)
 }
 
 /// The first sentence of a description written for a model, which by this

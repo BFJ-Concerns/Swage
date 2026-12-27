@@ -7,6 +7,7 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
   import type { SettingsChoicesResponse } from "../settings-choices";
   import { restartAndWait } from "../gateway-restart";
@@ -90,13 +91,25 @@
   // Preset metadata text that does not parse as JSON, by preset: held here
   // so it outlives the Generation page and counts toward what is not saved.
   let metadataDrafts = $state<Record<string, string>>({});
-  // Provider base URL text the page refuses, by provider, held the same way.
+  // Unfinished or invalid provider base URL text, by provider, held the same way.
   let baseUrlDrafts = $state<Record<string, string>>({});
+  // Which half of the connection changed elsewhere during this edit.
+  let keysAwaitingReview = $state<Record<string, "address" | "key">>({});
+  function reviewKey(id: string, use: boolean): void {
+    if (!settings || !saved) return;
+    if (!use) {
+      // Restoring only the key would send it to any address edited here.
+      Object.assign(settings.providers[id], connection(saved.providers[id]));
+      delete baseUrlDrafts[id];
+    }
+    delete keysAwaitingReview[id];
+  }
+
   let providerCredentialRevisions = $state<Record<string, number>>({});
   // A refused field is sent as last saved, so the request alone can match
   // what was saved while the field shows an edit that has not been.
   let unreadableNumbers = $state({});
-  const refusedEditsShown = $derived(Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
+  const refusedEditsShown = $derived(Object.keys(keysAwaitingReview).length > 0 || Object.keys(unreadableNumbers).length > 0 || Object.keys(refusals).length > 0 || Object.keys(metadataDrafts).length > 0 || Object.keys(baseUrlDrafts).length > 0 || (settings !== null && saved !== null && modelsWithRefusedNames(settings.models, saved.models).length > 0));
 
   // A number field gives its figure, and a field that finds a choice the
   // text typed in it, when the person leaves it or presses Enter. Until then
@@ -331,21 +344,48 @@
     return models;
   }
 
+  type Providers = SettingsResponse["providers"];
+  function credential(provider?: Providers[string]) {
+    return {
+      api_key_secret_ref: provider?.api_key_secret_ref,
+      api_key_env: provider?.api_key_env,
+      api_key: provider?.api_key,
+    };
+  }
+
+  function connection(provider: Providers[string]) {
+    return {
+      protocol: provider.protocol,
+      base_url: provider.base_url,
+      adapter: provider.adapter,
+      api: provider.api,
+      ...credential(provider),
+    };
+  }
+
+  function connectionForSave(id: string, provider: Providers[string], last?: Providers[string]) {
+    if (keysAwaitingReview[id] && last) return connection(last);
+    const fields = connection(provider);
+    if (id in baseUrlDrafts) {
+      if (last) fields.base_url = last.base_url;
+      Object.assign(fields, credential(last));
+    } else if (fields.api_key && fields.api_key_secret_ref !== last?.api_key_secret_ref) {
+      // A new provider can keep a selection behind a paste for cancellation.
+      // Never ask the gateway to replace that selected key with the paste.
+      fields.api_key_secret_ref = null;
+    }
+    return fields;
+  }
+
   function providersForSave(current: SettingsResponse, last: SettingsResponse): SettingsPayload["providers"] {
     const providers: SettingsPayload["providers"] = {};
     for (const [id, provider] of Object.entries(current.providers)) {
       providers[id] = {
         display_name: provider.display_name,
-        protocol: provider.protocol,
         worker_staleness_threshold_ms: provider.worker_staleness_threshold_ms,
-        base_url: id in baseUrlDrafts && last.providers[id] ? last.providers[id].base_url : provider.base_url,
-        api_key_secret_ref: provider.api_key_secret_ref,
-        api_key_env: provider.api_key_env,
-        api_key: provider.api_key,
+        ...connectionForSave(id, provider, last.providers[id]),
         command: provider.command,
-        adapter: provider.adapter,
         state_dir: provider.state_dir,
-        api: provider.api,
         plaintext_credentials: provider.plaintext_credentials,
       };
     }
@@ -450,6 +490,47 @@
     return rows;
   }
 
+  // A refresh or an unrelated save can bring either half of a connection
+  // from another window. Keep the pair out of autosave in either order.
+  function adoptProviders(draft: Providers, baseline: Providers, live: Providers): Providers {
+    const rows = adoptRows(draft, baseline, live);
+    for (const id of Object.keys(keysAwaitingReview)) {
+      if (!rows[id]) delete keysAwaitingReview[id];
+    }
+    for (const [id, edited] of Object.entries(draft)) {
+      const before = baseline[id];
+      const current = live[id];
+      if (!before || !current || !rows[id]) continue;
+      const destinationChanged = (row: Providers[string]) =>
+        before.base_url !== row.base_url || before.protocol !== row.protocol || before.adapter !== row.adapter;
+      const localKey = requestKey(credential(edited)) !== requestKey(credential(before));
+      const incomingKey = (current.api_key_secret_ref || current.api_key_env) && (
+        current.api_key_secret_ref !== before.api_key_secret_ref || current.api_key_env !== before.api_key_env
+        || current.key_updated_at !== before.key_updated_at
+      );
+      // A focused field has not put its address on the row yet.
+      const moving = destinationChanged(edited) || id in baseUrlDrafts;
+      if (localKey) Object.assign(rows[id], credential(edited));
+      if (localKey && destinationChanged(current)) keysAwaitingReview[id] = "address";
+      else if (moving && incomingKey) keysAwaitingReview[id] = "key";
+    }
+    return rows;
+  }
+
+  // A removal (including the old name in a rename) takes the whole
+  // bundle. Keep the original reading for the gateway's conflict check
+  // if someone changed its members or took the new name meanwhile.
+  function keepBundleReading(draft: SettingsResponse, read: SettingsResponse, live: SettingsResponse): SettingsResponse {
+    const original = read.tools.bundles;
+    const edited = draft.tools.bundles;
+    const current = live.tools.bundles;
+    const removed = Object.keys(original).filter(name => !Object.hasOwn(edited, name));
+    if (!removed.length) return live;
+    const changed = removed.some(name => requestKey(current[name]) !== requestKey(original[name]));
+    const taken = Object.keys(edited).some(name => !Object.hasOwn(original, name) && Object.hasOwn(current, name));
+    return changed || taken ? { ...live, tools: read.tools } : live;
+  }
+
   // Take the live value of each runtime setting the draft leaves as the
   // baseline had it, and keep each one edited since.
   function adoptRuntime(draft: SettingsResponse, baseline: Record<string, object>, live: SettingsResponse): void {
@@ -507,9 +588,10 @@
     void fetchSettings().then(live => {
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       const draft = settings;
+      live = keepBundleReading(draft, baseline, live);
       keepTypedText(() => {
         adoptCatalogue(draft, baseline, live);
-        draft.providers = adoptRows(draft.providers, baseline.providers, live.providers);
+        draft.providers = adoptProviders(draft.providers, baseline.providers, live.providers);
         adoptRuntime(draft, runtimeSections(baseline), live);
         draft.sandbox = live.sandbox;
         draft.restart_required = live.restart_required;
@@ -545,6 +627,12 @@
     // sent, and the answer would be put over it.
     const sentCopy = $state.snapshot(settings) as SettingsResponse;
     const sentProviders = sentCopy.providers;
+    // A withheld edit is still pending when this save comes back.
+    for (const [id, provider] of Object.entries(sentProviders)) {
+      if (keysAwaitingReview[id] || id in baseUrlDrafts) {
+        Object.assign(provider, connectionForSave(id, provider, saved.providers[id]));
+      }
+    }
     const sentRuntime = runtimeSections(sentCopy);
     for (const [section, sent] of Object.entries(runtimeSettingsForSave(sentCopy, $state.snapshot(saved) as SettingsResponse, refusals))) {
       sentRuntime[section] = { ...sentRuntime[section], ...sent };
@@ -558,9 +646,11 @@
     status = "";
     saveSucceeded = false;
     try {
-      const answer = await saveSettings({
+      const response = await saveSettings({
         ...withoutUnchangedSettings(request, saved),
         model_baseline: {
+          key_updates: Object.fromEntries(Object.entries(saved.providers).flatMap(([id, row]) =>
+            row.key_updated_at ? [[id, row.key_updated_at]] : [])),
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,
@@ -570,6 +660,7 @@
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
       });
+      const answer = keepBundleReading(settings, sentCopy, response);
       const stored: SettingsPayload = structuredClone(request);
       for (const [id, sent] of Object.entries(request.providers)) {
         if (sent.api_key?.trim() && answer.providers[id]) {
@@ -578,7 +669,7 @@
       }
       const draft = settings;
       keepTypedText(() => {
-        draft.providers = adoptRows(draft.providers, sentProviders, answer.providers);
+        draft.providers = adoptProviders(draft.providers, sentProviders, answer.providers);
         adoptCatalogue(draft, request, answer);
         adoptRuntime(draft, sentRuntime, answer);
         draft.restart_required = answer.restart_required;
@@ -599,6 +690,10 @@
       dropDraftsOfRemovedRows(draft);
       return true;
     } catch (err) {
+      if (err instanceof ApiError && err.is("conflict")) {
+        readSettingsRevision = settingsRevision - 1;
+        refreshAttempts += 1;
+      }
       failedSave = {
         draft: sentDraft,
         message: err instanceof Error ? err.message : "Could not save settings.",
@@ -808,6 +903,7 @@
         {isPersisting}
         bind:error
         bind:baseUrlDrafts
+        {keysAwaitingReview} onreviewkey={reviewKey}
         {restarting}
         onrestart={() => void restart()}
       />
@@ -819,7 +915,7 @@
       <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} {choices} />
     {:else if tab === "tools" && settings}
       {@render choicesNotice()}
-      <AutomationSettingsPanel bind:settings savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
+      <AutomationSettingsPanel bind:settings savedBundles={saved?.tools.bundles} savedSearch={saved?.tools.search} {choices} {choicesCurrent} {onNavigate} {refusals} />
     {:else if tab === "security"}
       <SecuritySettingsPanel {settingsRevision} {choices} bundles={saved?.tools.bundles} onSaved={securitySaved} {onNavigate} />
     {:else if tab === "agents"}

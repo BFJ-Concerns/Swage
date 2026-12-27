@@ -248,3 +248,17 @@ for (const list of ["allow", "deny"] as const) {
     }
   });
 }
+
+it.each(["allow", "deny", "require_approval"] as const)("refuses a rename onto an existing %s rule", (list) => {
+  const settings = emptySettings();
+  settings.tools[list] = ["checks"];
+  settings.tools.bundles = { review: ["shell"] };
+  component = mount(AutomationSettingsPanel, { target: document.body, props: { settings, choices: { catalogues: [] } } });
+  flushSync();
+  const field = document.querySelector<HTMLInputElement>('[aria-label="Name of the bundle review"]')!;
+  field.value = "checks";
+  field.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  expect(field.value).toBe("review");
+  expect(document.querySelector('[role="alert"]')).toHaveTextContent("checks");
+});
