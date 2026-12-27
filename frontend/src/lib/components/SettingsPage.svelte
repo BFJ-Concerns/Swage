@@ -7,6 +7,7 @@
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, setContext, tick, untrack } from "svelte";
+  import { providerKeyChoice } from "./settings/provider-endpoint";
   import { ROW_EDITS, type RowEdits } from "./settings/row-edits";
   import { ApiError } from "../api/error";
   import { fetchSettings, fetchSettingsChoices, saveSettings } from "../api/settings";
@@ -369,11 +370,7 @@
 
   type Providers = SettingsResponse["providers"];
   function credential(provider?: Providers[string]) {
-    return {
-      api_key_secret_ref: provider?.api_key_secret_ref,
-      api_key_env: provider?.api_key_env,
-      api_key: provider?.api_key,
-    };
+    return { ...providerKeyChoice(provider), api_key: provider?.api_key };
   }
 
   function connection(provider: Providers[string]) {
@@ -525,7 +522,13 @@
     for (const [id, edited] of Object.entries(draft)) {
       const before = baseline[id];
       const current = live[id];
-      if (heldProviders.has(id) || !before || !current || !rows[id]) continue;
+      if (heldProviders.has(id)) {
+        // Freeze the last choice before this provider disappeared. A
+        // later row under the same name belongs to another connection.
+        if (edited.api_key) edited.keyBeforePaste ??= providerKeyChoice(before);
+        continue;
+      }
+      if (!before || !current || !rows[id]) continue;
       const destinationChanged = (row: Providers[string]) =>
         (before.base_url ?? null) !== (row.base_url ?? null) || before.protocol !== row.protocol
         || (before.adapter ?? null) !== (row.adapter ?? null);

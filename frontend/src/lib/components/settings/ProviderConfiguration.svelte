@@ -17,7 +17,7 @@
   import { installedProgram } from "../../installed-programs";
   import { providerAddresses } from "../../protocol/provider-addresses";
   import { settingsLabels } from "../../protocol/settings-labels";
-  import { providerBaseUrlError } from "./provider-endpoint";
+  import { providerBaseUrlError, providerKeyChoice } from "./provider-endpoint";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { OpenAiApi } from "../../protocol/OpenAiApi";
   import type { PlaintextCredentialPolicy } from "../../protocol/PlaintextCredentialPolicy";
@@ -244,21 +244,20 @@
   /** Take what is typed in the key's field as the provider's new key. */
   function enterKey(event: Event): void {
     const text = (event.currentTarget as HTMLInputElement).value;
-    // A draft selection may outlive the provider's first save when
-    // the address is unfinished. Otherwise cancellation follows the
-    // latest saved key, including replacements made in another tab.
+    // Only a continuous saved row can supply a newer choice. A held
+    // draft and a local selection keep their own choice across saves.
     if (!text && provider.api_key) {
-      const choice = provider.keyBeforePaste;
-      provider.api_key_secret_ref = choice === undefined ? savedProvider?.api_key_secret_ref : choice;
-      provider.api_key_env = choice === undefined ? savedProvider?.api_key_env : null;
-      provider.api_key = savedProvider?.api_key;
+      const choice = provider.keyBeforePaste ?? savedProvider;
+      Object.assign(provider, providerKeyChoice(choice));
+      delete provider.api_key;
       delete provider.keyBeforePaste;
       return;
     }
     if (text && !provider.api_key) {
-      if ((provider.api_key_secret_ref ?? null) !== (savedProvider?.api_key_secret_ref ?? null)
-        || (provider.api_key_env ?? null) !== (savedProvider?.api_key_env ?? null)) {
-        provider.keyBeforePaste = provider.api_key_secret_ref ?? null;
+      if (draftHeld || !savedProvider
+        || (provider.api_key_secret_ref ?? null) !== (savedProvider.api_key_secret_ref ?? null)
+        || (provider.api_key_env ?? null) !== (savedProvider.api_key_env ?? null)) {
+        provider.keyBeforePaste = providerKeyChoice(provider);
       }
       if (!replaceable) {
         provider.api_key_secret_ref = null;

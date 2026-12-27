@@ -61,8 +61,9 @@ export type ProviderSettings = Omit<
   api_key_secret_ref?: string | null;
   api_key_env?: string | null;
   api_key?: string;
-  // Unsaved selection hidden by a paste. Null is an explicit choice of no key.
-  keyBeforePaste?: string | null;
+  // The choice a paste hides when it cannot follow a saved provider.
+  // Both fields empty means no key. Never keep a copy of the paste here.
+  keyBeforePaste?: Pick<WireProviderSettings, "api_key_secret_ref" | "api_key_env">;
   command?: string | null;
   state_dir?: string | null;
 };

@@ -3408,6 +3408,96 @@ describe("SettingsPage", () => {
     expect(sent.api_key).toBeFalsy();
   });
 
+  function providerForPaste(source: "own" | "shared" | "environment" | "none") {
+    const initial = configuredProvider(source === "own" || source === "shared" ? "stored" : source);
+    if (source === "shared") initial.providers.second = { ...initial.providers.proxy, display_name: "Second" };
+    vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [
+      { id: "existing", name: "Original key", reference: "secret:existing", material_kind: "provider_key",
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" },
+      { id: "theirs", name: "Other key", reference: "secret:theirs", material_kind: "provider_key",
+        owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: { provider_id: "proxy" },
+        status: "active", created_at: "2026-01-02", updated_at: "2026-01-02" },
+    ], problems: [], managed_backend: { status: "ready", detail: "", key_source: null } });
+    return initial;
+  }
+
+  for (const source of ["own", "shared", "environment"] as const) {
+    it.each(["before removal", "after removal", "under review"])(
+      `restores the ${source} key after clearing a paste made %s`, async when => {
+        const initial = providerForPaste(source);
+        const original = structuredClone(initial.providers.proxy);
+        const refresh = await editingAcrossReadings("providers", initial);
+        await openProvider("proxy");
+        const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+        if (when === "after removal") type(document.querySelector<HTMLInputElement>("#provider-proxy-base-url")!, "https://mine.example");
+        else type(key, "temporary");
+        if (when === "under review") {
+          const moved = configuredProvider(source === "environment" ? "environment" : "stored");
+          moved.providers.proxy.base_url = "https://moved.example";
+          await refresh(moved);
+          expect(buttonNamed("Keep current key")).toBeTruthy();
+        }
+        const gone = emptySettings();
+        if (source === "shared") gone.providers.second = { ...original, display_name: "Second" };
+        await refresh(gone);
+        if (when === "after removal") type(key, "temporary");
+        type(key, "");
+        await flushUi();
+        expect(descriptionOf(key)).toContain(source === "environment" ? "PROXY_KEY" : "Original key");
+        vi.useFakeTimers();
+        buttonNamed("Restore provider").click();
+        await vi.advanceTimersByTimeAsync(1000);
+        const save = vi.mocked(settingsApi.saveSettings);
+        if (when === "under review") {
+          expect(save).not.toHaveBeenCalled();
+          buttonNamed("Apply key change to this address").click();
+          await vi.advanceTimersByTimeAsync(1000);
+        }
+        expect(save).toHaveBeenCalledTimes(1);
+        const sent = save.mock.calls[0][0].providers.proxy;
+        expect(sent.api_key_secret_ref).toBe(original.api_key_secret_ref);
+        expect(sent.api_key_env).toBe(original.api_key_env);
+        expect(sent.api_key).toBeFalsy();
+        expect(sent.base_url).toBe(when === "under review" ? "https://moved.example"
+          : when === "after removal" ? "https://mine.example" : original.base_url);
+        if (source === "shared") expect(save.mock.calls[0][0].providers.second.api_key_secret_ref).toBe("secret:existing");
+      });
+  }
+
+  it.each(["own", "shared", "environment", "none"] as const)(
+    "clearing a paste keeps the %s choice separate from a provider added under the same name", async source => {
+      const initial = providerForPaste(source);
+      const original = structuredClone(initial.providers.proxy);
+      const refresh = await editingAcrossReadings("providers", initial);
+      await openProvider("proxy");
+      const key = document.querySelector<HTMLInputElement>("#provider-proxy-key")!;
+      type(key, "temporary");
+      await refresh(emptySettings());
+      const other = configuredProvider("stored");
+      other.providers.proxy.base_url = "https://theirs.example";
+      other.providers.proxy.api_key_secret_ref = "secret:theirs";
+      await refresh(other);
+      type(key, "");
+      await flushUi();
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(1000);
+      const save = vi.mocked(settingsApi.saveSettings);
+      expect(save).not.toHaveBeenCalled();
+      buttonNamed("Replace saved provider").click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(save).toHaveBeenCalledTimes(1);
+      const sent = save.mock.calls[0][0];
+      expect(sent.model_baseline?.providers.proxy).toMatchObject({
+        api_key_secret_ref: "secret:theirs", base_url: "https://theirs.example",
+      });
+      expect(sent.providers.proxy).toMatchObject({
+        base_url: original.base_url, api_key_secret_ref: original.api_key_secret_ref, api_key_env: original.api_key_env,
+      });
+      expect(JSON.stringify(sent)).not.toContain("temporary");
+      expect(JSON.stringify(sent)).not.toContain("keyBeforePaste");
+    });
+
   it.each(["discard", "restore", "remove after restore"])("holds a paste when a provider disappears during key review until I %s", async action => {
     const original = configuredProvider("environment");
     const changed = structuredClone(original);
