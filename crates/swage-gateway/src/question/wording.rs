@@ -564,6 +564,9 @@ async fn security_words(state: &AppState, session_id: Uuid, arguments: &Value) -
             .map_or_else(|| "a topic".to_owned(), |name| format!("the topic {name}")),
         None => "everything in Swage".to_owned(),
     };
+    if arguments["action"] == "read" {
+        return format!("read what limits agents in {place}");
+    }
     let labels = &*settings_labels::SECURITY_SETTINGS;
     let mut lines = Vec::new();
     for (key, value) in arguments.as_object().into_iter().flatten() {

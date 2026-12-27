@@ -286,6 +286,16 @@ async fn a_change_to_the_list_says_what_moves_on_and_off_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reading_the_security_settings_is_not_asked_about_as_a_change() {
+    let gateway = started().await;
+    let subject = tool("security_settings");
+    let call = json!({ "action": "read", "scope": "install" });
+    let question = asked(&gateway, subject, ("security_settings", call)).await;
+    assert!(question.contains("read what limits agents"), "{question}");
+    assert!(!question.contains("change"), "{question}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_socket_and_a_plugin_around_model_calls_say_what_they_give() {
     let gateway = started().await;
     let limits = QuestionSubject::for_resource(&Resource::the_limits());

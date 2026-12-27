@@ -527,15 +527,14 @@ fn security_change_states(
     let mut before = json!({"overrides": {}, "effective": {}});
     let mut after = before.clone();
     let install = new["scope"]["kind"] == "install";
-    for key in [
-        "sandbox_enabled",
-        "sandbox_network",
-        "require_approval",
-        "access_gate",
-        "permission_preset",
-        "waits_for_yes",
-        "ask_before_changes",
-    ] {
+    let settings: std::collections::BTreeSet<&String> = [prior, new]
+        .into_iter()
+        .filter_map(|state| state["effective"].as_object())
+        .flat_map(|effective| effective.keys())
+        // Whether questions are skipped is set apart from the rest, below.
+        .filter(|key| *key != "questions_skipped")
+        .collect();
+    for key in settings {
         let section = if prior["overrides"][key] != new["overrides"][key] {
             "overrides"
         } else if install {
@@ -643,6 +642,42 @@ mod tests {
                 "new": "high",
             }])
         );
+    }
+
+    /// A change to any security setting is in the record, under the name
+    /// Settings gives it.
+    #[test]
+    fn no_security_setting_changes_without_the_record_saying_so() {
+        use swage_protocol::client::security_settings::EffectiveSecurityChecks;
+
+        let settings = json!(EffectiveSecurityChecks {
+            sandbox_enabled: true,
+            sandbox_network: Default::default(),
+            require_approval: Vec::new(),
+            access_gate: Default::default(),
+            permission_preset: Default::default(),
+            waits_for_yes: Vec::new(),
+            ask_before_changes: false,
+            questions_skipped: false,
+            local_sockets: Vec::new(),
+            egress_hosts: Vec::new(),
+            browser_hosts: Vec::new(),
+            environment_passthrough: Vec::new(),
+        });
+        let state = |setting: &str, value: &str| json!({ "scope": { "kind": "install" }, "effective": { setting: value } });
+        for setting in settings.as_object().unwrap().keys() {
+            let metadata = recorded(
+                swage_tool::configuration::SECURITY_SETTINGS.kind(),
+                state(setting, "before"),
+                state(setting, "after"),
+            );
+            let changes = metadata["changes"].as_array().unwrap();
+            assert_eq!(changes.len(), 1, "{setting}: {metadata}");
+            assert_eq!(changes[0]["prior"], "before", "{setting}");
+            assert_eq!(changes[0]["new"], "after", "{setting}");
+            let label = changes[0]["label"].as_str().unwrap();
+            assert!(!label.contains(setting.as_str()), "{setting}: {label}");
+        }
     }
 
     /// The rows a save of the Settings document records for two states.
