@@ -1093,7 +1093,7 @@
                 <summary>View script</summary>
                 <pre>{schedule.script.command}</pre>
                 {#if schedule.script.needs?.length}
-                  <p>It needs {#each schedule.script.needs as need, at (need)}{at ? ", " : ""}<code>{need}</code>{/each}.</p>
+                  <p>It needs {#each schedule.script.needs as need, at}{at ? ", " : ""}<code>{need}</code>{/each}.</p>
                 {/if}
               </details>
               {#if lastScript && scriptWrote(lastScript)}

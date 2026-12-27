@@ -876,6 +876,20 @@ describe("SchedulesPage", () => {
     expect(fieldLabelled("Script").value).toBe("login swordfish");
   });
 
+  it("lists a schedule whose script names one need twice", async () => {
+    vi.mocked(operatorApi.listSchedules).mockResolvedValue({
+      schedules: [
+        {
+          ...SCHEDULE,
+          script: { command: "./check.sh", then: "deliver_output", timeout_secs: 20, needs: ["site:example.org", "site:example.org"] },
+        },
+      ],
+    });
+    render();
+    await flushUi();
+    expect(scheduleItem(SCHEDULE.message).textContent).toContain("It needs site:example.org");
+  });
+
   it("changes a schedule's script, and drops the check when the script becomes the whole job", async () => {
     vi.mocked(operatorApi.listSchedules).mockResolvedValue({
       schedules: [
