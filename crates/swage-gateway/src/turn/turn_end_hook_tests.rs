@@ -1229,7 +1229,7 @@ async fn turn_context(
 /// hook then asks a model, and its context says the figure is still to come
 /// until the hook has finished.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_turn_is_charged_for_its_reply_and_its_end_hook() {
+async fn a_stopped_turn_is_charged_what_its_reply_had_told_of_and_its_end_hook() {
     let root = tempfile::tempdir().unwrap();
     let provider = StallsMidReply::new(0);
     let (state, session_id) = priced_gateway(root.path(), provider.clone()).await;
@@ -1264,10 +1264,13 @@ async fn a_stopped_turn_is_charged_for_its_reply_and_its_end_hook() {
     handle.await.unwrap().unwrap();
     let turn = settled(&state, turn_id).await;
     assert_eq!(turn.state, TurnState::Cancelled);
-    assert_eq!(turn.cost_microcents, Some(13));
+    // The reply was cut short, so what it had reported is the least it cost.
+    assert_eq!(turn.cost_microcents, None);
+    assert_eq!(turn.known_cost_microcents, Some(13));
     let context = turn_context(&state, turn_id).await;
     assert!(!context.cost_pending);
-    assert_eq!(context.cost_microcents, Some(13));
+    assert_eq!(context.cost_microcents, None);
+    assert_eq!(context.known_cost_microcents, Some(13));
 }
 
 /// A turn that failed before it resolved its hooks is charged for what they

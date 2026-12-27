@@ -9,8 +9,9 @@
 //! itself stopped under is settled as the gateway starts again, from the
 //! calls on record ([`settle_after_restart`]).
 //!
-//! A call whose price is not known never passes for a free one: the cost is
-//! then kept as what is known of it, and not as a total.
+//! A call whose price is not known never passes for a free one, nor what a
+//! call cut short had reported for all it cost: the turn's cost is then kept
+//! as what is known of it, and not as a total.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
@@ -28,9 +29,16 @@ struct Charge {
     usage: swage_core::TokenUsage,
     cost_usd: Option<f64>,
     sent: bool,
+    /// The call finished, so that what it reported is all it cost. One that
+    /// failed or was stopped can have cost more than it had said.
+    finished: bool,
 }
 
 impl Charge {
+    fn whole(&self) -> bool {
+        self.finished || !self.sent
+    }
+
     fn price(&self, prices: &PricingConfig) -> Option<i64> {
         if !self.sent {
             return Some(0);
@@ -79,20 +87,22 @@ struct Figures {
 struct Sum(TurnCost);
 
 impl Sum {
-    fn add(&mut self, cost: Option<i64>) {
+    /// Add what is known of one cost, and whether that is all of it.
+    fn add(&mut self, cost: Option<i64>, whole: bool) {
+        self.0.complete &= whole;
         match cost.and_then(|cost| cost.checked_add(self.0.known_microcents.unwrap_or(0))) {
             Some(sum) => self.0.known_microcents = Some(sum),
             None => self.0.complete = false,
         }
     }
 
-    fn of(costs: impl IntoIterator<Item = Option<i64>>) -> TurnCost {
+    fn of(costs: impl IntoIterator<Item = (Option<i64>, bool)>) -> TurnCost {
         let mut sum = Self(TurnCost {
             known_microcents: None,
             complete: true,
         });
-        for cost in costs {
-            sum.add(cost);
+        for (cost, whole) in costs {
+            sum.add(cost, whole);
         }
         if sum.0.complete {
             // A turn that asked no model anything cost nothing.
@@ -109,19 +119,23 @@ impl Figures {
     fn cost(&self) -> TurnCost {
         let recorded = self.calls.iter().any(|call| call.reply_round);
         let reply = match self.attempts {
-            Some(cost) => Some(Some(cost)),
+            Some(cost) => Some((Some(cost), true)),
             None if recorded => None,
             None => match self.unrecorded {
                 UnrecordedReply::None => None,
-                UnrecordedReply::Unpriced => Some(None),
-                UnrecordedReply::Cost(cost) => Some(Some(cost)),
+                UnrecordedReply::Unpriced => Some((None, false)),
+                UnrecordedReply::Cost(cost) => Some((Some(cost), true)),
             },
         };
         Sum::of(
             self.calls
                 .iter()
                 .filter(|call| !call.reply_round || self.attempts.is_none())
-                .map(|call| call.charge.get()?.price(&self.prices))
+                .map(|call| {
+                    call.charge.get().map_or((None, false), |charge| {
+                        (charge.price(&self.prices), charge.whole())
+                    })
+                })
                 .chain(reply),
         )
     }
@@ -246,6 +260,7 @@ pub(super) fn ended(completion: &CompletionAccount) {
             usage: completion.usage.totals().unwrap_or_default(),
             cost_usd: completion.cost,
             sent: completion.may_have_been_sent(),
+            finished: completion.error.is_none() && !completion.interrupted,
         });
     }
 }
@@ -322,22 +337,18 @@ pub(crate) async fn settle_after_restart(
     state: &AppState,
 ) -> Result<usize, swage_core::StorageError> {
     let prices = state.active_config().runtime.pricing;
-    let mut turns: HashMap<Uuid, Vec<Option<i64>>> = HashMap::new();
+    let mut turns: HashMap<Uuid, Vec<(Option<i64>, bool)>> = HashMap::new();
     for call in state.storage.list_calls_of_unsettled_turns().await? {
         if let Some(turn) = call.turn_id {
             turns
                 .entry(turn)
                 .or_default()
-                .push(crate::model_calls::cost_microcents(&call, &prices));
+                .push((crate::model_calls::cost_microcents(&call, &prices), false));
         }
     }
     let settled = turns.len();
     for (turn, costs) in turns {
-        let cost = TurnCost {
-            complete: false,
-            ..Sum::of(costs)
-        };
-        state.storage.update_cost(turn, cost).await?;
+        state.storage.update_cost(turn, Sum::of(costs)).await?;
     }
     Ok(settled)
 }

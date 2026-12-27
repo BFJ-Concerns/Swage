@@ -419,9 +419,11 @@ and otherwise its tokens at the prices set for its model under
 `cache_write_long_price_per_mtok`, each in microcents for a million tokens.
 Where the price for writes kept longer is left out, they are charged at
 `cache_write_price_per_mtok`. Any other cache price left out prices that input
-as any other. A turn that ran in an installed program is costed the same way,
-from the tokens and cache use the program reported for each call it made in the
-turn. Codex and
+as any other. A call that failed or was stopped part way can have cost more
+than it had reported, so its cost reads **at least**.
+
+A turn that ran in an installed program is costed the same way, from the tokens
+and cache use the program reported for each call it made in the turn. Codex and
 Antigravity do not say how long a write to the cache is kept, so the price
 for the longer lifetime applies to none of theirs.
 

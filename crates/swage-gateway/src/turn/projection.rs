@@ -130,7 +130,7 @@ pub(super) fn compute_turn_cost(
 }
 
 /// What the reply's recorded attempts cost together, where every one that
-/// may have been sent can be priced.
+/// may have been sent finished and can be priced.
 fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Option<i64> {
     use serde::Deserialize;
     use swage_protocol::client::context::ProviderAttemptOutcome;
@@ -138,10 +138,11 @@ fn attempts_cost(attempts: &[serde_json::Value], prices: &PricingConfig) -> Opti
     // Read just the billing fields. An attempt also contains a copy of
     // the entire request, which can be much larger than the reply.
     attempts.iter().try_fold(0_i64, |total, attempt| {
-        if ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()?
-            == ProviderAttemptOutcome::NotSent
-        {
-            return Some(total);
+        match ProviderAttemptOutcome::deserialize(attempt.get("outcome")?).ok()? {
+            ProviderAttemptOutcome::NotSent => return Some(total),
+            ProviderAttemptOutcome::Succeeded => {}
+            // One cut short can have cost more than it had reported.
+            _ => return None,
         }
         // A partial sum would present an unreported attempt as free.
         let usage = swage_core::TokenUsage::deserialize(attempt.get("usage")?).ok()?;

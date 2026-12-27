@@ -976,6 +976,9 @@ fn compute_turn_cost_prices_each_attempt_at_its_serving_model() {
         serde_json::json!({"usage": {"input_tokens": 20}}),
         serde_json::json!({"usage": {"output_tokens": 0}}),
         serde_json::json!({"model_id": "unpriced"}),
+        // Cut short after it had reported this much.
+        serde_json::json!({"outcome": "failed"}),
+        serde_json::json!({"outcome": "interrupted"}),
     ] {
         let mut second = report_json["provider_attempts"][0].clone();
         second
