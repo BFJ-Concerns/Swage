@@ -32,7 +32,26 @@ export async function fetchSettingsChoices(): Promise<SettingsChoicesResponse> {
 }
 
 export async function saveSettings(payload: SettingsPayload): Promise<SettingsResponse> {
-  return generated.saveSettings(payload);
+  const baseline = payload.model_baseline;
+  if (!baseline) return generated.saveSettings(payload);
+
+  // Only rows present on one side are additions or removals. Leave an
+  // unchanged row out of both, and leave gateway findings off both copies.
+  const before: SettingsPayload["models"] = Object.create(null);
+  const after: SettingsPayload["models"] = Object.create(null);
+  for (const key of new Set([...Object.keys(baseline.models), ...Object.keys(payload.models)])) {
+    const original = Object.hasOwn(baseline.models, key) ? editableModel(baseline.models[key]) : undefined;
+    const edited = Object.hasOwn(payload.models, key) ? editableModel(payload.models[key]) : undefined;
+    if (JSON.stringify(original) === JSON.stringify(edited)) continue;
+    if (original) before[key] = original;
+    if (edited) after[key] = edited;
+  }
+  return generated.saveSettings({ ...payload, models: after, model_baseline: { ...baseline, models: before } });
+}
+
+function editableModel(row: SettingsPayload["models"][string]) {
+  const { answers, found, listed, checked, missing_from_listing, from_listing, ...editable } = row;
+  return editable;
 }
 
 // Name a service address as the person's own: one an agent set is called
