@@ -137,7 +137,7 @@ impl Drop for AbortTaskOnDrop {
 /// unchanged.
 #[derive(Default)]
 pub(crate) struct ModelOutputWitness {
-    saw_output: bool,
+    pub(crate) saw_output: bool,
     /// The stream delivered a completion with model output or a cause for
     /// having none.
     pub(crate) completed: bool,
