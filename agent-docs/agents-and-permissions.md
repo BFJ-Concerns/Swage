@@ -1140,22 +1140,22 @@ not found.
 Sandboxing is on by default: eligible local tool calls run inside a two-layer
 sandbox (`swage-sandbox`):
 
-1. **Bubblewrap (bwrap)** — Linux namespace isolation (PID, mount, user,
-   IPC, UTS, and the network unless the policy shares the host's), with
-   `--die-with-parent`. The sandbox reads broadly and writes narrowly:
-   the root is bound read-only, private paths are masked (SSH and GnuPG
-   key material, cloud and cluster credentials, plaintext token files,
-   package-registry tokens, keyrings, the gateway's data root), and the
-   write set is the workspace (when its grant allows), a linked
-   worktree's git metadata, temporary space, the shared caches under the
-   home (created first where their tool is installed) and attachments
-   granted write. Of `~/.ssh`, `config`, `known_hosts` and the `.pub`
-   files reopen read-only; the shipped skills' directory under the data
-   root reopens read-only, as does each active skill's `skills/<name>`
-   directory under the data root (`skill/files.rs`,
-   `TurnSkillFiles::read_roots`; the file tools read the same set and
-   refuse writes there). A grant naming the data root reopens it.
-   The gateway's file tools hold the same line (`PrivatePlace`,
+1. **Bubblewrap (bwrap)** — Linux namespace isolation (PID, mount, user, IPC,
+   UTS, and the network unless the policy shares the host's), with
+   `--die-with-parent`. The sandbox reads broadly and writes narrowly: the
+   root is bound read-only, private paths are masked (SSH and GnuPG key
+   material, cloud and cluster credentials, plaintext token files,
+   package-registry tokens, keyrings, the gateway's data root), and the write
+   set is the workspace (when its grant allows), a linked worktree's git
+   metadata, temporary space, the shared caches under the home (where the
+   tool's own variable puts them; created first where the tool is installed),
+   attachments granted write, and locations a remembered answer allowed for
+   writing. Of `~/.ssh`, `config`, `known_hosts` and the `.pub` files reopen
+   read-only; the shipped skills' directory under the data root reopens
+   read-only, as does each active skill's `skills/<name>` directory under the
+   data root (`skill/files.rs`, `TurnSkillFiles::read_roots`; the file tools
+   read the same set and refuse writes there). A grant naming the data root
+   reopens it. The gateway's file tools hold the same line (`PrivatePlace`,
    `tool/workspace.rs`, from `masked_paths`): a path in a masked place
    resolves only through a granted root at or beneath that place, so an
    attached workspace that contains one raises a location question, whose
@@ -1171,9 +1171,9 @@ sandbox (`swage-sandbox`):
    Applies what the kernel offers on older ones. Restrictions are
    irrevocable within the process.
 
-The policy is built per turn in `build_sandbox_config`
-(`crates/swage-gateway/src/turn/dispatcher.rs`) and carried to the child as
-`SandboxPolicy` (`swage-protocol/src/hosting/sandbox.rs`).
+The policy is built per turn by `PolicySource::derive`
+(`crates/swage-gateway/src/turn/sandbox_policy.rs`) and carried to the child
+as `SandboxPolicy` (`swage-protocol/src/hosting/sandbox.rs`).
 
 A running turn's policy follows the record
 (`crates/swage-gateway/src/turn/sandbox_policy.rs`). The turn derives it
@@ -1299,12 +1299,13 @@ gateway process; tools with resolved secret parameters also stay on the host
 so their raw values do not cross sandbox IPC. These host/device executions
 are not confined by the bubblewrap and Landlock layers described here.
 
-The bubblewrap child's environment is cleared and rebuilt from a named
-list (`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
-`RUSTUP_*` settings, git's configuration-file selectors) plus what the
-policy adds. Explicit names in `sandbox.environment_passthrough` are copied
-when present, including provider credential variables. Nothing inside the
-sandbox calls a model: the child serves tool calls only.
+The bubblewrap child's environment is cleared and rebuilt from a named list
+(see [Sandbox configuration](#sandbox-configuration)) plus what the policy
+adds: `SSH_AUTH_SOCK`, `XDG_RUNTIME_DIR` as `/tmp/runtime`, and on the host's
+network the proxy variables. Explicit names in
+`sandbox.environment_passthrough` are copied when present, including provider
+credential variables. Nothing inside the sandbox calls a model: the child
+serves tool calls only.
 
 ### Sandbox configuration
 
@@ -1349,25 +1350,27 @@ event of its own for a disabled sandbox; `Degraded` and
 `execution_isolation_degraded` are kept for a sandbox that was meant to run
 and could not.
 
-No process the gateway starts for an agent inherits the gateway's
-environment, sandboxed or not — a command, the Python worker, the driven
-browser, or the operator's git credential and signing programs run for a
-sandboxed git. Each gets the variables `constructed_environment`
-(`swage-sandbox/src/environment.rs`) names: path, home, locale, terminal,
-tool caches and git configuration selectors; the operator's SSH agent and
-proxy variables (a sandboxed command is given the agent by its policy, and
-the proxy only on the host's network); for a process on the host — the
-operator's own programs, and any command or worker with the sandbox off —
-also their session bus, runtime directory and GnuPG home
-(`CommandPlacement::Host`); and the names in the install's
-`sandbox.environment_passthrough`, read when the gateway starts. A topic's
-or an agent's `config.toml` that sets that list fails to load. Nothing filters
-that list: a provider key or the secret store's key named in
-`environment_passthrough` reaches every such process, so they are absent
-only while the install leaves them off it. The exception is an installed
-program that runs turns on the operator's own account
-(`CommandPlacement::OperatorAccount`: Antigravity, Claude Code), which takes
-what a host process does without that list.
+No process the gateway starts for an agent inherits the gateway's environment,
+sandboxed or not — a command, the Python worker, the driven browser, or the
+operator's git credential and signing programs run for a sandboxed git. `codex
+app-server` is the exception: it inherits the whole environment, and is told
+to pass its own commands no more than a sandboxed command gets. Each of the
+others gets the variables `constructed_environment`
+(`swage-sandbox/src/environment.rs`) names: path, home, user, shell, locale,
+terminal, time zone, temporary directory, the Cargo, Rust, Go, uv and npm
+locations, the cache, config and data XDG directories, and git's configuration
+selectors; the operator's SSH agent and proxy variables (a sandboxed command
+is given the agent by its policy, and the proxy only on the host's network);
+for a process on the host — the operator's own programs, the driven browser
+always, and any command or worker with the sandbox off — also their session
+bus, runtime directory and GnuPG home (`CommandPlacement::Host`); and the
+names in the install's `sandbox.environment_passthrough`, read when the
+gateway starts. A topic's or an agent's `config.toml` that sets that list
+fails to load. Nothing filters that list: a provider key or the secret store's
+key named in `environment_passthrough` reaches every such process, so they are
+absent only while the install leaves them off it. An installed program that
+runs turns on the operator's own account (`CommandPlacement::OperatorAccount`:
+Antigravity, Claude Code) takes what a host process does without that list.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -1377,15 +1380,20 @@ enabled = false
 ```
 
 Whether the machine can sandbox is found once per process, at startup
-(`swage-gateway/src/host_sandbox.rs`, probe in
-`swage_sandbox::probe_host`): bubblewrap on `PATH`, and able to start a
-sandbox with the namespaces and mounts a turn's sandbox uses. Turns read
-that finding rather than probe again. A start whose finding differs from
-the last recorded one adds a `host_sandbox_probed` audit event. `GET
-/api/host/sandbox` (`HostSandboxResponse`) carries the finding and whether
-the install's own settings ask for the sandbox; `swage gateway start` and
-`status` print it, and the web UI shows it with a button that saves the
-install's `sandbox_enabled = false` through the security settings route.
+(`swage-gateway/src/host_sandbox.rs`, probe in `swage_sandbox::probe_host`):
+bubblewrap on `PATH`, and able to start a sandbox with the namespaces and
+mounts a turn's sandbox uses. Turns read that finding rather than probe again.
+A start whose finding differs from the last recorded one adds a
+`host_sandbox_probed` audit event. `GET /api/host/sandbox`
+(`HostSandboxResponse`) carries the finding (`problem`, `detail`, `limits`),
+the install's `sandbox_enabled` and `allow_degraded_execution`, and
+`ssh_agent_empty`: `true` where the operator's SSH agent holds no key, `false`
+where it holds one, null where the sandbox is off or cannot start or the agent
+gives no clear answer. Load a key with `ssh-add`; `~/.ssh/known_hosts` is
+read-only in the sandbox, so a new host is trusted from the operator's own
+shell; `swage gateway start` and `status` print it, and the web UI shows it
+with a button that saves the install's `sandbox_enabled = false` through the
+security settings route.
 
 When `enabled` is true and the machine cannot sandbox, or a turn's sandbox
 fails to start, the recovery path depends on the turn's attendance:
@@ -1421,14 +1429,15 @@ fails to start, the recovery path depends on the turn's attendance:
 Three outcomes are recorded differently. A refused setup records
 `sandbox_setup_failed` (`record_sandbox_setup_failure`) and nothing ran. A
 successful degraded build — the fallback permitted by approval or by
-`allow_degraded_execution` — records `execution_isolation_degraded`
-before its tools run; on an attended turn whose setup failed first, both
-are recorded. Each build's records go to its `BuildAuditOwner`, which is
-not always the session the build executes in: for a turn, its own session
-and turn; for a delegated child, which executes with no session, the
-sender's session and turn, with the child's `agent_id` in the metadata;
-for an external delegate message sent without a sender turn, the message
-itself (`agent_message` entity, no session).
+`allow_degraded_execution` — records `execution_isolation_degraded` before its
+tools run; on an attended turn whose setup failed first, both are recorded.
+Each build's records go to its `BuildAuditOwner`, which is not always the
+session the build executes in: for a turn, its own session and turn; for a
+delegated child, which executes with no session, the sender's session and
+turn, with the child's `agent_id` in the metadata; for an external delegate
+message sent without a sender turn, the message itself (`agent_message`
+entity, no session); for a schedule's script, the `schedule_run`; for a plugin
+reply control, the session.
 
 `allow_degraded_execution = true` also opts in to unsandboxed execution
 without the question, for both attended and unattended turns. Like
@@ -1440,16 +1449,18 @@ of how it was authorised.
 true. Its worker takes the boundary the turn's commands run under
 (`WorkerBoundary`): inside bubblewrap under the turn's policy; in the
 permitted fallback, through the governor (`swage_sandbox::governed_command`)
-that the shell and plugin processes also start under; and plainly on the
-host only where the turn's sandbox is switched off. The governor applies the
-policy's writable paths as Landlock rules, restricting the access rights
-the running kernel's Landlock ABI supports (`swage_sandbox::landlock`); on a kernel without it, `LandlockRuleset::apply` returns
-`Unavailable` and the command runs with no confinement, which an
-approval to run without the sandbox accepts. The fallback has no mount
-layer, so masked paths stay readable (the degraded record's `unmasked:`
-list). Where no Python runtime resolves or the worker pool cannot start,
-the registered tool refuses each call with the reason
-(`PythonExecuteTool::unavailable`).
+that the shell and plugin processes also start under; and plainly on the host
+only where the turn's sandbox is switched off. The governor applies the
+policy's writable paths as Landlock rules, restricting the access rights the
+running kernel's Landlock ABI supports (`swage_sandbox::landlock`); on a
+kernel without it, `LandlockRuleset::apply` returns `Unavailable` and the
+command runs with no confinement, which an approval to run without the sandbox
+accepts. The fallback has no mount layer, so masked paths stay readable (the
+degraded record's `unmasked:` list), and it shares the host's network whatever
+`sandbox.network` says: under `proxy` only programs that honour the proxy
+variables are judged and recorded. Where no Python runtime resolves or the
+worker pool cannot start, the registered tool refuses each call with the
+reason (`PythonExecuteTool::unavailable`).
 
 ### Requests beyond the grants
 
@@ -1722,12 +1733,14 @@ recorded in the audit trail.
 
 ### Selection lifetime
 
-On first use, the gateway selects and records the session's variant for
-that location. It reuses the recorded choice on later turns. If the record
-cannot be read or written, the default serves. Configuration changes
-— the global switch, a location's `enabled` flag, a `forced_variant` — bind
-only for sessions that reach the location after the change; a session that
-already recorded a selection keeps serving it.
+On first use, the gateway selects and records the session's variant for that
+location: with no `forced_variant`, each registered variant and the default is
+equally likely, drawn from the session's id and the location. Experimentation
+is on as shipped. It reuses the recorded choice on later turns. If the record
+cannot be read or written, the default serves. Configuration changes — the
+global switch, a location's `enabled` flag, a `forced_variant` — bind only for
+sessions that reach the location after the change; a session that already
+recorded a selection keeps serving it.
 
 ### When changes take effect
 
@@ -1738,13 +1751,14 @@ are made by editing `config.toml`. Restart the gateway to apply them:
 - **Desktop app:** quit and reopen the app.
 - **Standalone process:** stop and start the process.
 
-Only the global layer needs the restart: its `config.toml` and
-`instructions/` are read when the gateway starts, and each turn takes the
-running configuration's instructions as given. Settings saves rewrite the
-global `config.toml` and apply at once. A topic's or
+Only the global layer needs the restart: its `config.toml` and `instructions/`
+are read when the gateway starts, and each turn takes the running
+configuration's instructions as given. A Settings save writes and applies only
+the settings it changes; other hand edits to the file wait for a restart, as a
+saved provider call wrapper placement does (`restart_required`). A topic's or
 agent's `config.toml` and `instructions/` are read at each turn and overlaid
-on the running configuration, so an edit there applies to the next turn
-under that scope, in every session alike, with no restart.
+on the running configuration, so an edit there applies to the next turn under
+that scope, in every session alike, with no restart.
 
 ### Global switch
 
@@ -1801,12 +1815,15 @@ A location with one variant always serves it, and forcing any other name is
 refused.
 
 Plugin packages add locations by their `variant_of` declarations:
-`slot.<slot>`, `tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
-`web_actions.<name>`, `hooks.<point>.<function>` and `provider_wrappers.<name>`. Their variants are
-the names of the plugins that share the function and, for a slot, the filler
-the turn graph names, which is its default. A web action also has the
-default `built_in`, which serves when the location is absent. The same `enabled` and
-`forced_variant` keys apply.
+`slot.<slot>` (for a step added beside a slot, `slot.<step id>`),
+`tools.<name>`, `providers.<name>`, `reply_controls.<name>`,
+`web_actions.<name>`, `hooks.<point>.<function>` and
+`provider_wrappers.<name>`. Their variants are the names of the plugins that
+share the function and, for a slot, the filler the turn graph names, which is
+its default. A web action also has the default `built_in`, which serves when
+the location is absent. The same `enabled` and `forced_variant` keys apply. A
+turn-graph branch that shadows succession adds `turn_graph.<branch id>`, with
+variants `live` (the default) and `shadow`.
 
 `prompts.request_judge` is read from the install's settings alone; a topic's
 or an agent's entry for it has no effect.
@@ -1815,12 +1832,14 @@ or an agent's entry for it has no effect.
 
 What can be forced or drawn at a location depends on the alternatives
 registered there. Those of `context.assembly` are JavaScript files the
-operator writes; every other location's are the ones in the table above.
+operator writes, a plugin location's are the plugins that share it, and every
+other's are given above.
 
 A context assembly alternative is a `<name>.js` file placed in an
-`assemblies/` directory under the config hierarchy (global, topic, or
-agent — the most specific wins). List it in `[context] alternatives` so the
-selection loop includes it:
+`assemblies/` directory under the config hierarchy (global, topic, or agent —
+the most specific wins). `<name>` takes lower-case letters, digits and
+hyphens; a file named otherwise is never found. List it in `[context]
+alternatives` so the selection loop includes it:
 
 ```toml
 [context]
@@ -1854,6 +1873,12 @@ with four globals:
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.
 
+Element names for `add()` and `omit()`: `orientation`, `working_norms`,
+`memory`, `materials` (with active reference material), `prompts`, `skills`,
+`history`, each briefing's `elements/<name>.md` name, and `succession` after a
+compaction. A baseline element neither added nor omitted is restored with a
+warning.
+
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
 ```js
@@ -1880,11 +1905,12 @@ the assembly also falls back to the default.
 When a location is selected:
 
 - The `turn.` locations are selected at the session's first turn, and later
-  turns reuse the record. `turn.recent_result_images` is the exception: it is
-  selected at the first turn that runs on a model that reads images while
-  `[tools] recent_result_images` is unset, which may be a later turn or none.
-  A model's own `reasoning_replay` or `short_replies`, and a count set in
-  `[tools] recent_result_images`, override what is selected.
+  turns reuse the record. A delegated session selects none of them and serves
+  their defaults. `turn.recent_result_images` is the exception: it is selected
+  at the first turn that runs on a model that reads images while `[tools]
+  recent_result_images` is unset, which may be a later turn or none. A model's
+  own `reasoning_replay` or `short_replies`, and a count set in `[tools]
+  recent_result_images`, override what is selected.
 - `browser.snapshot_priority` is selected when a snapshot with accessibility
   page content first exceeds `max_snapshot_bytes`; a flat DOM fallback selects
   none. `page-outline` elides subtrees holding a heading or navigation last;
@@ -1898,11 +1924,10 @@ When a location is selected:
 
 ### Where selections are shown
 
-**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
-reason, session and turn that made the selection. Later turns reuse the
-session's recorded selection without adding another event. If the gateway
-cannot read or write a selection record, it uses the default. A missing
-event for a particular turn does not identify a recording failure.
+**Activity → Record → Variants chosen** lists recorded selections with the
+location, variant, reason, session and turn that made the selection. Later
+turns add no further event. A missing event for a particular turn does not
+identify a recording failure.
 
 ### Configuration cascade
 
@@ -1925,12 +1950,14 @@ settles it for ordinary and delegated turns alike.
 - A later turn sends the recorded elements and compares what they would say
   now with what the model has been told, part by part
   (`swage_context::opening::changes`). What differs is told once, as a text
-  part on the turn's first user message ahead of its time, each part between
-  tags that name it and, where its text does not hold that name, quote how the
-  text it replaces begins (`opening::change_note`). The note is recorded in
-  `turn_openings.told_text` and replayed with that message.
-  The beginning quoted is the text's first line, and as many more as set it
-  apart from every other text the model has been told.
+  part on the turn's first user message ahead of its time. A part with new
+  text stands between tags that name it and, where the first line of the
+  earlier text does not hold that name, quote how it began; parts that no
+  longer apply, and tools withdrawn or given back, are listed by name
+  (`opening::change_note`). The note is recorded in `turn_openings.told_text`
+  and replayed with that message. The beginning quoted is the text's first
+  line, and as many more as set it apart from every other text the model has
+  been told.
 - What the person has taken away is not told, since the kept opening would go
   on sending it. Each `turn_openings` row lists in `lent_json` the trusted
   folders (by path) and the reference material (by id) the turn's instructions
@@ -1950,8 +1977,9 @@ settles it for ordinary and delegated turns alike.
   when a token budget cuts the history; `assembly`, the context program leaves
   out other elements than the opening's did, or a program that may leave
   elements out meets one the opening did not have; `taken_away` and `secret`,
-  as above; `unrecoverable`, the record could not be read back, or not checked
-  for stored secrets.
+  as above; `unrecoverable`, the stored secrets could not be read to check the
+  opening, or there was a change to tell and no message to tell it on. An
+  opening that cannot be read back is reported as `first`.
 - A turn that opens afresh tells of one thing: each skill a `skill_activate`
   call in the history loaded that the session no longer has. The call's result
   is still in the conversation, and the note that withdrew the skill is not.
@@ -2056,14 +2084,14 @@ malformed streams, and connection errors — do not trigger wall succession.
 A provider refusal sets the turn state to `Refused` and leaves the window
 unchanged.
 
-The compaction record carries strategy `succession-degradation` and includes a
-diagnosis record with the walls answered, the synthesis and the notes, and
-each model call's stage, model, usage, report, duration, and any failure
-reason, with the pass's own
-`duration_ms`: the time the turn spent preparing before its first request.
-The three readers share the older history by size, each slice near a third
-of its tokens and never parting a tool call from its result
-(`reader_slices`). A reused diagnosis names the turn it was originally
-written for. The assembly report retains compaction decisions
-from the first assembly and the successor in pass order, even when their names
+The compaction record carries `requested_strategy` `succession-degradation`,
+and `actual_strategy` `succession`, or `none` where the pass failed. It
+includes a diagnosis record with the walls answered, the synthesis and the
+notes, and each model call's stage, model, usage, report, duration, and any
+failure reason, with the pass's own `duration_ms`: the time the turn spent
+preparing before its first request. The three readers share the older history
+by size, each slice near a third of its tokens and never parting a tool call
+from its result (`reader_slices`). A reused diagnosis names the turn it was
+originally written for. The assembly report retains compaction decisions from
+the first assembly and the successor in pass order, even when their names
 match.

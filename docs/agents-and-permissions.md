@@ -272,10 +272,11 @@ turns that [the changes above](#configuration-in-conversation) are.
   Settings say whose work each such answer leaves out. It cannot allow a
   conversation's switch to unrestricted, or answer for you a request to use a
   browser page yourself: those wait for you.
-- `workflow_question` answers a question a workflow run is waiting on, in
-  any topic: a [decision hold](workflow-engine.md#decision-holds), with one
-  of its verdicts, or an event the script is waiting for. The agent reads
-  what the run asks with `workflow`, so grant it both.
+- `workflow_question` answers a question a workflow run is waiting on, in any
+  topic: a [decision hold](workflow-engine.md#decision-holds), with one of its
+  verdicts, or an event the script is waiting for. An agent refused because
+  the work it is doing came from that run can answer once that turn is over.
+  The agent reads what the run asks with `workflow`, so grant it both.
 
 None changes anything in the agent's own work: the conversation it is
 running in, one that started it, one it started, one started by the same
@@ -740,8 +741,11 @@ working in, as that preset stands when the work starts:
   continues,** is worked on under that conversation's preset or the agent's,
   whichever allows less. The conversation keeps its own preset for what you
   send it.
-- **A schedule an agent made or changed** follows the session it did that in
-  each time it runs, and so does the script it runs first.
+- **A schedule an agent made, changed or resumed** follows the session it did
+  that in each time it runs, and so does the script it runs first. Once that
+  session is deleted, the schedule keeps to the preset the session had when
+  the agent did it. Editing the schedule yourself does not lift the limit:
+  make the schedule again to have one without it.
 
 Switch a helper's own session yourself and your choice stands for that helper.
 A switch that stops the conversation's turn stops the helpers that turn
@@ -1022,15 +1026,16 @@ are readable and runnable but not writable, and so is the folder of each
 skill active in the turn. A grant that names the data
 root reopens it.
 
-Writes go only to the workspace (when its grant allows), the workspace's
-git metadata where a linked worktree keeps it outside the tree, temporary
-space, the shared build and package caches under the home (`~/.cache`,
-the `registry` and `git` caches in Cargo's home — `CARGO_HOME`, else
-`~/.cargo`, the rest of which stays read-only — `~/.npm`,
-`~/.local/share/pnpm/store`, `~/go/pkg`) and any attachment
-granted write. A cache that does not exist yet is created before the turn
-where its tool is installed, so a first fetch can fill it; a token kept
-inside a cache stays masked.
+Writes go only to the workspace (when its grant allows), the workspace's git
+metadata where a linked worktree keeps it outside the tree, temporary space,
+the shared build and package caches under the home (`~/.cache`, the `registry`
+and `git` caches in Cargo's home — `CARGO_HOME`, else `~/.cargo`, the rest of
+which stays read-only — `~/.npm`, `~/.local/share/pnpm/store`, `~/go/pkg`,
+each moved where the tool's own environment variable says), any attachment
+granted write, and any location you allowed for writing and had remembered. A
+cache that does not exist yet is created before the turn where its tool is
+installed, so a first fetch can fill it; a token kept inside a cache stays
+masked.
 
 A turn's sandbox follows its grants while the turn runs. A folder attached
 to the topic, detached from it, or whose trust is changed part-way through a
@@ -1042,12 +1047,10 @@ next turn works in the topic's remaining default folder, or in its scratch
 directory if there is none. Each such change of a running turn's sandbox is in the audit
 trail as a `sandbox_policy_changed` event, with the policy it changed to.
 
-The child receives only named settings from the gateway's environment
-(`PATH`, `HOME`, the locale, the XDG directories, `CARGO_HOME`, the
-`RUSTUP_*` settings and git's configuration-file selectors), plus any names
-the install lists in `environment_passthrough` (below), and no provider
-credential unless that list names one. Nothing inside the sandbox calls a model: the child runs
-the turn's tool calls, and the gateway makes every model request itself.
+The child receives only named settings from the gateway's environment, listed
+under [Configuration](#configuration), and no provider credential unless you
+name one there. Nothing inside the sandbox calls a model: the child runs the
+turn's tool calls, and the gateway makes every model request itself.
 
 ### Git on the operator's behalf
 
@@ -1057,20 +1060,24 @@ with the repository's own. Configuration carried in the gateway's
 environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`) and repository
 selectors (`GIT_DIR`, `GIT_WORK_TREE`) do not cross into the sandbox.
 
-Authentication goes through the operator's agent and credential helpers,
-never through key or token files inside the sandbox. Over SSH, the sandbox
-is given the operator's SSH agent (`SSH_AUTH_SOCK`), and ssh reads the
-system's configuration and the operator's own `~/.ssh/config`, with the
-files they include. Inside the sandbox's user namespace a file owned by
-root or another user shows as owned by nobody, which OpenSSH refuses, so
-the sandbox shows each such included file as a copy owned by the operator.
-Over HTTPS, the
+Authentication goes through the operator's agent and credential helpers, never
+through key or token files inside the sandbox. Over SSH, the sandbox is given
+the operator's SSH agent (`SSH_AUTH_SOCK`), and ssh reads the system's
+configuration and the operator's own `~/.ssh/config`, with the files they
+include. Inside the sandbox's user namespace a file owned by root or another
+user shows as owned by nobody, which OpenSSH refuses, so the sandbox shows
+each such included file as a copy owned by the operator. Over HTTPS, the
 sandboxed git's one credential helper asks the gateway through the turn's
-private socket, and the gateway runs `git credential fill` on the host, so
-the operator's own helpers answer with their own stores. A secret
-registered with the gateway is never an answer: governed secrets do not
-reach the sandbox. Nothing prompts, and every lookup is in the audit
-trail.
+private socket, and the gateway runs `git credential fill` on the host, so the
+operator's own helpers answer with their own stores. A secret registered with
+the gateway is never an answer: governed secrets do not reach the sandbox.
+Nothing prompts, and every lookup is in the audit trail.
+
+Git over SSH works in the sandbox only while the SSH agent the gateway was
+started with holds a key, so load one with `ssh-add` in your own shell. `swage
+gateway start` and `status` tell you when it holds none. The sandbox cannot
+add to `~/.ssh/known_hosts` either: connect to a new host once from your own
+shell and check its key there.
 
 Commit signing runs on the host: when the operator signs commits with SSH
 (`gpg.format ssh` and a `user.signingkey`), the sandboxed git is configured
@@ -1174,7 +1181,11 @@ A command has a `/tmp` of its own, so name a socket kept in the machine's
 connect to sockets in a folder beneath `/tmp` that its turn can already see,
 such as a workspace or a `TMPDIR` kept there.
 
-What listens on a socket runs outside the sandbox, with its own reach. Naming
+What listens on a socket runs outside the sandbox, with its own reach. A
+folder you list is searched for sockets six folders deep. A command finds the
+session bus through `DBUS_SESSION_BUS_ADDRESS`, which the sandbox leaves out,
+so a command that uses `systemctl --user` needs that name in
+`sandbox.environment_passthrough` as well as the bus's socket listed. Naming
 Docker's (`/run/docker.sock`) lets a command start a container that can read
 and change anything on the machine, the gateway's data included.
 
@@ -1197,7 +1208,9 @@ setting and no socket is hidden, and the notice says so.
 
 The sandbox does not keep a command from everything:
 
-- It can read every file you can, other than the private places listed above.
+- It can read every file you can, other than the private places listed above,
+  your session's runtime directory, and the machine's `/tmp` and `/dev`, in
+  place of which it has its own.
 - With the network `open`, it can use any other service on this machine or
   your network that answers on a TCP or UDP port without asking who is
   calling. One that passes requests on, such as a reverse proxy in front of
@@ -1242,27 +1255,26 @@ config options govern sandbox behaviour:
 
 A command an agent runs never inherits the gateway's own environment,
 sandboxed or not. It is given the program path, home, user, shell, locale,
-terminal, time zone and temporary directory; the XDG, Cargo, Rust, Go, uv
-and npm locations; the git configuration selectors; your SSH agent, so
-`git push` over SSH works with the sandbox on or off; and, where it reaches
-the host's network, the proxy variables. Any other variable the gateway was
-started with, the secret store's key and provider keys included, stays with
-the gateway unless you name it in `environment_passthrough`. A command run
-with the sandbox off, and each program of yours
-the gateway runs on a sandboxed command's behalf — your git credential
-helpers and signing program — also gets your session bus, runtime directory
-and GnuPG home, so a credential helper that keeps its token in your desktop
-keyring, or a commit signed through your GnuPG agent, works as it does in
-your own shell. The
-driven browser gets the same environment as a command. To give all of them
-another variable, name it in `environment_passthrough`, in the install's
-`config.toml`; the list is read once, when the gateway starts, and a
-topic's or an agent's `config.toml` that sets it fails to load. Every name on
-the list is passed as it stands, with no exception for credentials: naming a
-provider key or the secret store's key there hands it to every command. The
-programs of an Antigravity or Claude subscription provider are the exception:
-they are given none of the list, so that a key on it is never billed for a
-turn meant to run on your subscription.
+terminal, time zone and temporary directory; the XDG, Cargo, Rust, Go, uv and
+npm locations; the git configuration selectors; your SSH agent, so `git push`
+over SSH works with the sandbox on or off; and, where it reaches the host's
+network, the proxy variables. Any other variable the gateway was started with,
+the secret store's key and provider keys included, stays with the gateway
+unless you name it in `environment_passthrough`. A command run with the
+sandbox off, and each program of yours the gateway runs on a sandboxed
+command's behalf — your git credential helpers and signing program — also gets
+your session bus, runtime directory and GnuPG home, so a credential helper
+that keeps its token in your desktop keyring, or a commit signed through your
+GnuPG agent, works as it does in your own shell. The driven browser always
+gets what a command does with the sandbox off. To give all of them another
+variable, name it in `environment_passthrough`, in the install's
+`config.toml`; the list is read once, when the gateway starts, and a topic's
+or an agent's `config.toml` that sets it fails to load. Every name on the list
+is passed as it stands, with no exception for credentials: naming a provider
+key or the secret store's key there hands it to every command. The programs of
+an Antigravity or Claude subscription provider are the exception: they are
+given none of the list, so that a key on it is never billed for a turn meant
+to run on your subscription.
 
 ```toml
 [sandbox]
@@ -1275,24 +1287,21 @@ sandbox isolation, and each turn's record says the sandbox was switched off
 sandbox failed to start. `allow_degraded_execution` is not required for
 this configuration choice.
 
-The audit trail records each change to the security checks — the sandbox,
-its network, the hosts and local sockets it lets commands reach, the
-variables it passes them, the approval list and the access gate — once, as a
-`configuration_change` event holding the settings before and after and
-saying which way each check moved (relaxed, restored, and so on). A change
-saved under **Settings → Security** is recorded when it is saved.
-That page lists each check that stands below what Swage ships with, and says
-that every shipped check is in force only where none does. A local socket
-allowed to sandboxed commands counts as one, and so does a variable of the
-gateway's environment passed to every command. The installation's page also
-names each topic that has relaxed a check of its own.
-The gateway records an edit to the install's `config.toml` when it
-restarts with the changed settings. An edit to a topic's or agent's file
-is recorded on the first tool build that uses it. The turns store their
-boundary separately. A turn whose dispatcher settles with
-sandboxing disabled has `execution_isolation = sandbox_disabled` in its
-turn record. It does not add a new `configuration_change` audit event just
-by running under that setting.
+The audit trail records each change to the security checks — the sandbox, its
+network, the hosts and local sockets it lets commands reach, the variables it
+passes them, the approval list, the preset new sessions start under, whether
+questions are skipped, and the access gate — once, as a `configuration_change`
+event holding the settings before and after and saying which way each check
+moved (relaxed, restored, and so on). A change saved under **Settings →
+Security** is recorded when it is saved. That page lists each check that
+stands below what Swage ships with, and says that every shipped check is in
+force only where none does. A local socket allowed to sandboxed commands
+counts as one, and so does a variable of the gateway's environment passed to
+every command. The installation's page also names each topic that has relaxed
+a check of its own. The gateway records an edit to the install's `config.toml`
+when it restarts with the changed settings. An edit to a topic's or agent's
+file is recorded on the first tool build that uses it. A turn that runs with
+the sandbox off records so on the turn itself, and adds no such event.
 
 To turn sandboxing off for a topic, add this to its `config.toml`:
 
@@ -1317,21 +1326,20 @@ give the two ways out:
   recorded as a security relaxation, and Settings → Security turns it back on.
 
 Until one is taken, an attended conversation under the **Workspace** preset
-asks before a turn runs without sandbox isolation; an attended
-**Read-only** turn fails as an unattended one does. Allowing the question lets that turn run, and lets the
-conversation's later attended turns run without the sandbox, without asking
-again, whenever theirs cannot start; a turn whose sandbox does start still
-runs in it. The approval never reaches unattended work. A refusal leaves
-the turn **Failed** and the next message asks again. An unanswered
-question is recorded as expired. The `reject` timeout policy leaves the
-turn **Failed**, and the `interrupt` policy leaves it **Interrupted**. An unattended turn fails, naming what stops
-the sandbox and the ways out. A delegation whose sandbox cannot start is
-refused before the delegated agent runs at all: the delegating turn gets
-the refusal back as the delegation's error, and no delegated turn exists.
-Setting `allow_degraded_execution` to `true` runs such turns without the
-question, for attended, unattended and delegated turns alike. A topic's or
-agent's own configuration can set either setting differently from the
-install's, and the turn follows its own.
+asks before a turn runs without sandbox isolation; an attended **Read-only**
+turn fails as an unattended one does. Allowing the question lets that turn
+run, and lets the conversation's later attended turns run without the sandbox,
+without asking again, whenever theirs cannot start; a turn whose sandbox does
+start still runs in it. The approval never reaches unattended work. A refusal
+leaves the turn **Failed** and the next message asks again. The question waits
+until you answer it, unless you set it [a timer](#timeout-behaviour). An
+unattended turn fails, naming what stops the sandbox and the ways out. A
+delegation whose sandbox cannot start is refused before the delegated agent
+runs at all: the delegating turn gets the refusal back as the delegation's
+error, and no delegated turn exists. Setting `allow_degraded_execution` to
+`true` runs such turns without the question, for attended, unattended and
+delegated turns alike. A topic's or agent's own configuration can set either
+setting differently from the install's, and the turn follows its own.
 
 The audit trail tells these apart. A sandbox that failed to start is
 recorded as a failed setup, whether or not anything then ran; a turn that
@@ -1347,10 +1355,12 @@ turn's commands do:
   allowed, or `allow_degraded_execution`): the shell and Python run on the
   host, held by Landlock to what the turn may write and kept from the
   gateway's port and from your local sockets, as far as the running kernel's
-  Landlock supports; on a kernel without Landlock nothing confines them. The
-  sockets a sandboxed command reaches stay open to them: your SSH agent,
-  those in the folders the turn was given, the system's lookups of names,
-  and any you list as `sandbox.local_sockets`.
+  Landlock supports; on a kernel without Landlock nothing confines them. They
+  share the machine's network whatever `sandbox.network` says: `none` cuts
+  nothing off, and under `proxy` only a program that uses the proxy variables
+  goes through the proxy. The sockets a sandboxed command reaches stay open to
+  them: your SSH agent, those in the folders the turn was given, the system's
+  lookups of names, and any you list as `sandbox.local_sockets`.
 - **Sandbox turned off** (`enabled = false`, or *Sandbox: Off*): both run
   on the host with no such rules.
 
@@ -1440,14 +1450,15 @@ asked about at the browser's next move there.
 
 ### Timeout behaviour
 
-A question has no timer by default: it waits until you answer it or stop
-the turn, however long you are away. To give questions a timer, set
-`hitl.timeout` in seconds, or set it under **Settings → Tools**. When a
-timer runs out its policy applies: **Reject**, the default, treats the
-question as refused, tells the agent, and lets the turn go on; **Interrupt**
-ends the turn — no further tool calls or completions are issued. The
-question whether to run without the sandbox is the exception: refusing it,
-or letting its timer run out under **Reject**, fails the turn.
+A question has no timer by default: it waits until you answer it or stop the
+turn, however long you are away. To give questions a timer, set **Approval
+timeout** under **Settings → Tools**, or `hitl.timeout`, in seconds. When a
+timer runs out the **Timeout policy** applies. **Deny request and continue**
+(`reject`), the default, treats the question as refused, tells the agent, and
+lets the turn go on. **Stop the turn** (`interrupt`) ends it, with no further
+tool calls or completions. The question whether to run without the sandbox is
+the exception: refusing it, or letting its timer run out under **Deny request
+and continue**, fails the turn.
 
 A question a turn asked does not survive a gateway restart. Every such
 question still waiting when the gateway starts again expires, timer or not,
@@ -1580,12 +1591,15 @@ section of `config.toml` governs the selection.
 
 ### Selection lifetime
 
-On first use, the gateway selects and records the session's variant for
-that location. It reuses the recorded choice on later turns. If the record
-cannot be read or written, the default serves. Configuration changes
-— the global switch, a location's `enabled` flag, a `forced_variant` — bind
-only for sessions that reach the location after the change; a session that
-already recorded a selection keeps serving it.
+On first use, the gateway selects and records the session's variant for that
+location. Experimentation is on as shipped, and each variant registered at a
+location is equally likely, the default among them, unless one is forced.
+`context.opening` and `browser.snapshot_priority` serve their default until
+the configuration has an entry for them. It reuses the recorded choice on
+later turns. If the record cannot be read or written, the default serves.
+Configuration changes — the global switch, a location's `enabled` flag, a
+`forced_variant` — bind only for sessions that reach the location after the
+change; a session that already recorded a selection keeps serving it.
 
 ### When changes take effect
 
@@ -1597,13 +1611,13 @@ them:
 - **Desktop app:** quit and reopen the app.
 - **Standalone process:** stop and start the process.
 
-Only the global layer needs the restart: its `config.toml` and
-`instructions/` are read when the gateway starts, and each turn takes the
-running configuration's instructions as given. Settings saves rewrite the
-global `config.toml` and apply at once. A topic's or
-agent's `config.toml` and `instructions/` are read at each turn and overlaid
-on the running configuration, so an edit there applies to the next turn
-under that scope, in every session alike, with no restart.
+Only the global layer needs the restart: its `config.toml` and `instructions/`
+are read when the gateway starts, and each turn takes the running
+configuration's instructions as given. A save in Settings writes and applies
+only the settings you changed; your other edits to the file still wait for the
+restart. A topic's or agent's `config.toml` and `instructions/` are read at
+each turn and overlaid on the running configuration, so an edit there applies
+to the next turn under that scope, in every session alike, with no restart.
 
 ### Disabling experimentation
 
@@ -1634,13 +1648,13 @@ forced_variant = "family-fallback"
 - **`enabled`** — defaults to `true`. Set to `false` to disable variant
   selection for this location only; the default variant serves.
 - **`forced_variant`** — pins the location to a specific named variant for
-  every session that reaches it after the change. The variant must be registered at the location's choice point;
-  an unrecognised name is refused. Remove the key to return to random
-  selection.
+  every session that reaches it after the change. The variant must be one the
+  location has. A wrong name does not stop the gateway starting: for most
+  locations, the turn that first reaches it fails and names the variants there
+  are. Remove the key to return to random selection.
 
-In the install's `config.toml`, restart the gateway after changing either
-key; in a topic's or an agent's `config.toml` the change applies from the next
-turn under that scope (see *When changes take effect*).
+See [When changes take effect](#when-changes-take-effect) for when a change to
+either key applies.
 
 The shipped locations:
 
@@ -1682,8 +1696,9 @@ and agent settings do not affect this location.
 What can be forced or drawn at a location depends on the alternatives
 registered there. For `context.assembly`, alternatives are operator-authored:
 each is a `<name>.js` file placed in an `assemblies/` directory under the
-config hierarchy (global, topic, or agent — the most specific wins). List a
-new assembly in `[context] alternatives` so the selection loop includes it:
+config hierarchy (global, topic, or agent — the most specific wins). The name
+takes lower-case letters, digits and hyphens. List a new assembly in
+`[context] alternatives` so the selection loop includes it:
 
 ```toml
 [context]
@@ -1717,6 +1732,13 @@ The script receives four globals:
 - `omit(name, reason)` — declares that the composition deliberately leaves
   the named element out. Any baseline element neither added nor declared
   through `omit` is restored with a warning.
+
+The elements a script can `add()` or `omit()` are `orientation`,
+`working_norms`, `memory`, `materials` (where the conversation has reference
+material), `prompts`, `skills` and `history`, one for each briefing, named
+after its file `elements/<name>.md`, and `succession` once a conversation has
+been compacted. One it leaves out without `omit()` is put back, with a warning
+in the turn's report.
 
 A minimal reordering assembly (`assemblies/my-variant.js`):
 
@@ -1757,11 +1779,10 @@ so a provider reads the whole conversation again whenever one of them changes.
 
 ### Where selections are shown
 
-**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
-reason, session and turn that made the selection. Later turns reuse the
-session's recorded selection without adding another event. If the gateway
-cannot read or write a selection record, it uses the default. A missing
-event for a particular turn does not identify a recording failure.
+**Activity → Record → Variants chosen** lists recorded selections with the
+location, variant, reason, session and turn that made the selection. Later
+turns add no further event. A missing event for a particular turn does not
+identify a recording failure.
 
 ### Cascading
 
@@ -1827,7 +1848,8 @@ applies, and is told so again where the conversation opens afresh or is cut
 short with the skill's instructions still in it.
 
 The [turn context inspector](interfaces-and-tooling.md#turn-context-inspector)
-says which turn's opening a turn kept and what it told the model had changed.
+says whether a turn kept an earlier opening, or why it sent a fresh one, and
+what it told the model had changed.
 
 ## Succession compaction
 
@@ -1847,26 +1869,31 @@ result, and keeps a tool-using exchange from the request that began it,
 wherever the history holds a user message to open on. Each cut gets there
 its own way, and each says below what it does where it cannot:
 
-- **Succession**, splitting summary from kept history, moves the split
-  forward to the next message a person wrote, or back to the nearest
-  earlier one where there is none after it. Delivered material in the
-  user's place, such as a delegated agent's result, and platform notices
-  do not count. With neither, the turn has no successor.
+- **Succession**, splitting summary from kept history, moves the split forward
+  to the next message a person wrote, or back to the nearest earlier one where
+  there is none after it. Delivered material in the user's place, such as a
+  delegated agent's result, and platform notices do not count. It aims to
+  summarise the older half of the messages. With no such message, the turn has
+  no successor.
 - **A context `budget`** too small for the whole history drops whole old
-  rounds, oldest first, until what is left fits and opens on a user
-  message, or until no droppable round is left. System messages and the
-  latest exchange are never dropped, so a context whose latest exchange
-  alone exceeds the budget stays over it.
-- **The agent's own truncation** keeps the most recent rounds and, where
-  they do not open on a user message, puts the request they answer back
-  in front of them, so the opening request is kept while the rounds
-  between are dropped. A message a summary kept is kept only where the
-  cut also has room for the turn's own latest request; otherwise the
-  latest request is kept. A cut never leaves the system messages alone,
-  and in a conversation where every user message is delivered material,
-  such as a delegated agent's result, the cut opens on one of those
+  rounds, oldest first, until what is left fits and opens on a user message,
+  or until no droppable round is left. System messages and the latest exchange
+  are never dropped, so a context whose latest exchange alone exceeds the
+  budget stays over it. This is the default assembly's doing: what a script
+  composes is sent as it stands, with a warning in the report where it is over
+  the budget.
+- **The agent's own truncation** runs where there is no successor or it is
+  still too large, and once no summary brings the conversation within the
+  limit. It keeps the most recent rounds and, where they do not open on a user
+  message, puts the request they answer back in front of them, so the opening
+  request is kept while the rounds between are dropped. A message a summary
+  kept is kept only where the cut also has room for the turn's own latest
+  request; otherwise the latest request is kept. A cut never leaves the system
+  messages alone, and in a conversation where every user message is delivered
+  material, such as a delegated agent's result, the cut opens on one of those
   messages: where it does not already start on one, it reaches back to the
-  latest one before it.
+  latest one before it. If the conversation is still too large after that, the
+  turn fails and says so.
 
 ### Wall-triggered succession
 
@@ -1899,8 +1926,11 @@ synthesis.
   ordinary compaction threshold is exceeded.
 
 The diagnosis models are selected by model catalogue entry or alias, resolved
-the same way as ordinary turns resolve a model. When neither key is set, the
-session's own model handles both stages.
+the same way as ordinary turns resolve a model. `diagnosis_reader_model` names
+the readers' and `diagnosis_synthesis_model` the one that writes what went
+wrong, both under `[context]`; each left unset is the session's own model. The
+notes on what the conversation established are always written by the session's
+own model.
 
 If a reader fails, or its report is empty or cut short, or the synthesis or
 the notes cannot be written, the turn falls back to threshold-only compaction — it compacts only when the

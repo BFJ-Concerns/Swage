@@ -365,8 +365,9 @@ would leave text the column's masking trigger would change. The schema's
 triggers (tool-call settlement and delivery included) insert into
 `audit_events` directly and stay inline whatever their size; the column's
 masking trigger covers them. Deleting a session removes the events and
-`model_calls` rows filed under it; an event filed under no session stays (see
-[Configuration in
+`model_calls` rows filed under it, save that a call another session also
+caused (a `model_call_cause` event there) moves to that session; an event
+filed under no session stays (see [Configuration in
 conversation](agents-and-permissions.md#configuration-in-conversation)). The
 store removes a payload when its last event reference is deleted. Archiving a
 session retains its events.
@@ -391,13 +392,20 @@ turn) and assembly decisions.
 `GET /api/operator/runs` lists runs as `RunSummary` (`kind` beside the
 flattened `RunRecord`: `id`, `status`, `title`, `session_id`, `topic_id`,
 `started_at`, `updated_at`, `completed_at`). `GET
-/api/operator/runs/{kind}/{id}`, `kind` one of `user_turn`,
-`delegated_turn` and `schedule_run`, answers `RunDetailResponse`, tagged by
-`kind` at the top level: `{ kind, run, detail }`, where `detail` is a
-`TurnRunDetail` for either turn kind and a `ScheduleRunDetail` for a
-schedule run, and holds that kind's fields only (`swage-protocol/src/hosting.rs`). A turn is
-`delegated_turn` exactly when it has a parent turn; asking for it under the
-other turn kind answers `404`.
+/api/operator/runs/{kind}/{id}`, `kind` one of `user_turn`, `delegated_turn`
+and `schedule_run`, answers `RunDetailResponse`, tagged by `kind` at the top
+level: `{ kind, run, detail }`, where `detail` is a `TurnRunDetail` for either
+turn kind and a `ScheduleRunDetail` for a schedule run, and holds that kind's
+fields only (`swage-protocol/src/hosting.rs`). A turn is `delegated_turn`
+exactly when it has a parent turn; asking for it under the other turn kind
+answers `404`.
+
+`GET /api/operator/usage` adds up tokens and cost for what its query names:
+`session_id`, `schedule_id`, or `run_kind` with `run_id`. The answer's
+`session` and `schedule` are each a `UsageAggregate` (`run_count`,
+`input_tokens`, `output_tokens`, `cost_microcents`) and `run` is a `RunUsage`.
+A total is null where any part of it is unknown, and the matching `known_`
+field then gives what is known.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
 event is written by storage triggers (`trg_tool_calls_*_audit` in
@@ -955,7 +963,9 @@ a saved provider's section is opened in Settings (a closed one is not asked),
 on **Refresh models**, and by `settings`' `discover_provider_models` (`POST
 /api/settings/providers/{id}/models/refresh`; 422 `provider_key_unavailable`
 where the configured key could not be read locally, 502 `provider_error` where
-the provider cannot be read, and 502 `provider_refused_key` where its endpoint
+the provider cannot be read, 500 `internal_error` where Codex could not be
+started or asked and 503 `provider_runtime_unavailable` where Antigravity or
+Claude Code could not, and 502 `provider_refused_key` where its endpoint
 answered 401 or 403, answered 400 with a code, type, status or reason that
 names a refused key (`invalid_api_key`, `authentication_error`,
 `UNAUTHENTICATED`, Google's `API_KEY_INVALID` and `API_KEY_EXPIRED` among
@@ -989,6 +999,10 @@ key typed and not saved, returns the models and saves nothing.
 - A new or changed `default_effort` that no request would carry: any on a
   model served no effort control, and any but `off` on one that can only be
   switched off.
+- A key, address, protocol or adapter for a provider whose key or address was
+  changed elsewhere since the `model_baseline` the request carries: 409, "The
+  address or key for provider '<id>' changed elsewhere. Check both before
+  saving."
 - A change to the models, the generation presets, the set of providers, or a
   provider's protocol or `api`, that breaks a topic's or an agent's
   `config.toml`. The refusal names each file and setting.
@@ -1184,15 +1198,18 @@ that is switched off or names no model is a configuration problem on
 `models.light`.
 
 A conversation's model is the catalogue key in `selected_model_id`
-(`ConversationSummary`, `ConversationDetail`). One created without a key
-takes its scope's default when its first turn starts, by a write that
-leaves a key chosen meanwhile in place. The composer's choices for a scope
-are `model_catalogue` (`ConversationModelCatalogue`: `offered`, key to
-display name; `switched_off`; `default_model`; `configuration_error`) on
-each entry of `GET /api/agent-definitions` and
-`GET /api/topics/{topic_id}/agent-definitions`. Every turn checks the key
-against the session's scope (`conversation_model_config`,
-`turn/configuration.rs`) and is refused, never moved to the default:
+(`ConversationSummary`, `ConversationDetail`). A delegated child without one
+runs on the model it was started with, which
+`ConversationDetail.inherited_model` gives as `{key, name, effort_choices,
+unavailable_reason?}`. One created without a key takes its scope's default
+when its first turn starts, by a write that leaves a key chosen meanwhile in
+place. The composer's choices for a scope are `model_catalogue`
+(`ConversationModelCatalogue`: `offered`, key to display name; `switched_off`;
+`default_model`; `configuration_error`) on each entry of `GET
+/api/agent-definitions` and `GET /api/topics/{topic_id}/agent-definitions`.
+Every turn checks the key against the session's scope
+(`conversation_model_config`, `turn/configuration.rs`) and is refused, never
+moved to the default:
 
 - a key the scope no longer offers: "This conversation's model '<key>' is
   switched off in Settings." or "… is no longer offered.", opening "The model
@@ -2520,9 +2537,10 @@ gateway: the running providers do not take up the imported keys by themselves.
 An import is refused with 422 "gateway recovery import requires a fresh
 instance" where the gateway has a topic, a General session, a channel link, a
 device or a schedule. An import that fails part-way keeps the rows it had
-written, so a retry is refused too: start again on an empty data root. Secrets
-keep their ids and references, and a revoked one stays revoked; one owned by
-`agent` becomes `operator`'s. Topics, sessions and schedules get new ids.
+written. A retry is refused once any of those five is among them: start again
+on an empty data root. Secrets keep their ids and references, and a revoked
+one stays revoked; one owned by `agent` becomes `operator`'s. Topics, sessions
+and schedules get new ids.
 
 ## Wire error contract
 
@@ -2745,18 +2763,20 @@ Answer it with `approval_decision` (`approval_id`, `decision` `approved` or
 
 Wait for `attached` before submitting over HTTP.
 
-Keep reading the socket and send `POST /api/turns` with
-`Content-Type: application/json` and a body such as
-`{"conversation_id":"<id>","message":"Summarise this conversation."}`.
-The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
-turn, including when `status` is `queued`, and polling it always says what
-became of the request. Polling returns `state: "queued"` while the request
-waits behind a running turn or earlier messages; requests from every route
-reach turns in the order they were accepted. When the queue drains, an API
-submission starts its own unattended turn with the same ID and the options
-supplied in the request. The `queue_drained` event names that turn, and
-`queued_message_sent` maps the original queued message ID to the recorded
-message ID. A request that turn refuses ends it `failed`, with
+Keep reading the socket and send `POST /api/turns` with `Content-Type:
+application/json` and a body such as
+`{"conversation_id":"<id>","message":"Summarise this conversation."}`. The
+HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted turn,
+including when `status` is `queued`, and polling it always says what became of
+the request. Polling returns `state: "queued"` while the request waits behind
+a running turn or earlier messages; requests from every route reach turns in
+the order they were accepted. A turn that ends `cancelled` or `interrupted`
+does not start the queue: a request behind it stays `queued` until another
+message is sent to the conversation or the gateway restarts. When the queue
+drains, an API submission starts its own unattended turn with the same ID and
+the options supplied in the request. The `queue_drained` event names that
+turn, and `queued_message_sent` maps the original queued message ID to the
+recorded message ID. A request that turn refuses ends it `failed`, with
 `failure_message` saying why:
 
 - Refused at admission, or blocked by an inbound hook from the gateway's
@@ -2776,7 +2796,10 @@ message ID. A request that turn refuses ends it `failed`, with
   conversation's socket.
 
 A request removed before it ran, because its conversation or topic was
-deleted, polls as `state: "discarded"` with `failure_message` saying how.
+deleted, polls as `state: "discarded"` with `failure_message` saying how. A
+turn that was running then polls as `cancelled`, with `failure_message` "The
+reply was stopped to delete the conversation." (or "… the topic."), and is
+still answered once the conversation is gone.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -2963,7 +2986,7 @@ passes through. On the wire they are snake_case, as `awaiting_approval`:
 | `Refused` | The provider refused the request |
 | `Incomplete` | The reply was cut short by the output token limit or a provider content filter |
 | `Failed` | An error ended the turn |
-| `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy |
+| `Interrupted` | Ended by a gateway restart or shutdown, or by a question timer under the `interrupt` policy. The turn that asked for the restart (`restart_gateway`) ends `completed` instead, and the gateway adds "Swage restarted and is running." to its conversation once it is back |
 | `Cancelled` | Stopped by the user, by an agent in another conversation, or by a change to the conversation's permissions; `failure_message` says which |
 | `AwaitingApproval` | Paused for a human approval decision |
 | `Delegating` | Dispatching a child turn |
@@ -3349,12 +3372,16 @@ or its key.
 
 Built-in tools are in `crates/swage-gateway/src/tool/`. The executor
 dispatches to a non-local device before consulting
-`Tool::requires_device_execution`. In the local path, `true` executes
-the tool in the gateway process. The default `false` permits the sandbox
-execution strategy. A tool with secret parameters also stays in the
+`Tool::requires_device_execution`. A session on a paired device is offered
+only the tools the connected device advertised
+(`build_gateway_advertisement_filter`), none while its folders lie outside the
+device's workspace roots, and no plugin tools; a call to another fails with
+`device '<id>' does not expose tool '<tool>'`. In the local path, `true`
+executes the tool in the gateway process. The default `false` permits the
+sandbox execution strategy. A tool with secret parameters also stays in the
 gateway locally. `shell` is the sandbox-eligible built-in tool.
-`python_execute` runs in the gateway and starts its program under the
-turn's sandbox.
+`python_execute` runs in the gateway and starts its program under the turn's
+sandbox.
 
 Use the tool definition supplied with the current turn for its exact
 argument schema and required fields. Tool availability depends on the
@@ -3461,12 +3488,12 @@ held, so it is not held; a dialog it shows as its document first loads can go
 unheard, and holds up nothing but that window.
 
 `browser_hand_over` raises a `sign_in` question on every preset, and where
-permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns
-a snapshot of the page once the person hands it back. It is refused, with
-nobody asked, in an unattended turn and where the session has no website
-open. While the person has a session's page, because of this or because they
-took it unasked, every browser call of that session is refused before it
-runs (`Slot::with_person` in `browser/session_pages.rs`).
+permissions are skipped (`TurnApprovalScope::asks_for_a_tool`), and returns a
+snapshot of the page once the person hands it back. It is refused, with nobody
+asked, in an unattended turn and where the session has no website open. While
+the person has a session's page, because of this or because they took it
+unasked, every browser call of that session is refused before it runs
+(`PageUse::with_person` in `browser/session_pages.rs`).
 
 #### Pages the person uses
 
@@ -3599,13 +3626,13 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `workflow_run` | Start a workflow by name. |
+| `workflow_run` | Start a workflow: exactly one of `name`, a saved one, or `source`, JavaScript to run once unsaved; optional `args`, `budget` and `wait`. `wait: true` returns when the run first leaves `running`, or after ten minutes. |
 | `workflow_list` | List workflows available to the session. |
 | `model_list` | `model_list.rs` — the model the conversation is on (`conversation_model`) and the calling agent's model catalogue: ids, aliases, provider model name, vendor family (`ModelFamily` in `swage-context`), and the effort levels each serves (`effort_levels`, from `turn::runtime_launch::effort_capability_for_model`). |
 | `workflow_save` | Save a workflow script for future runs. |
 | `workflow_run_account` | `workflow_run_account.rs` — reads a run's terminal account. Scoped to the caller's session topic; a run in another topic reads as absent. |
 | `workflow_hold` | `hold.rs` — lists the open decision holds runs wait on (`action=list`) and answers one with an accepted verdict (`action=answer`) |
-| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, each with its undelivered events (a pipeline's pending hold among them), or reads one named run in any state. Workers are summarised unless the request names both `run_id` and `worker_id` from `workers[].id`, which selects one full worker entry. Same topic scoping as `workflow_run_account`. |
+| `workflow_run_status` | `workflow_run_status.rs` — lists the topic's runs that have not ended, or reads one named run (`run_id`) in any state. Each run gives its newest five undelivered events, five open holds and five workers as summaries, with `pending_event_count`, `open_hold_count` and `worker_count` for the whole. A summary leaves out a payload unless it is a small `decision.needed` (`payload_omitted`). With `run_id`, one of these narrows the answer: `event_seq` (one event in full; `latest_decision_seq` names the newest unanswered question), `before_event_seq` or `before_worker_seq` (an older page), or `worker_id` (one worker in full). `ended_runs` lists up to 100 endings the session has not acknowledged, `more_ended_runs` says whether there are more, and `acknowledge_run_ids` clears them. Same topic scoping as `workflow_run_account`. |
 
 ### Surfaces and delivery
 
@@ -3620,7 +3647,7 @@ Each browser tool returns a text accessibility snapshot. Over `max_snapshot_byte
 
 | Tool | Use |
 |---|---|
-| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
+| `schedule` | Manage scheduled work: create, list, update, pause, resume, remove; `run_now` starts one run outside the schedule's timing as the Schedules page's Run now does (`schedule::fire_now`), and answers with that run once it is under way (`started`), or `skipped`, `stopped` or `failed` where it never began, waiting no more than 10 seconds for a script (`RUN_NOW_WAIT`); a run already over answers `finished`, and one still pending says what it waits for; `stop_script` stops the script that the schedule named by `schedule_id` is running, and with it that run; `send_again` sends what the run named by `run_id` could not send, and what may not have arrived once nothing else is left (`schedule::send_run_again`); `runs` lists the schedule's recorded runs. A cron expression starts with seconds and is evaluated in UTC; a one-shot `at` is RFC 3339. |
 | `wake_me_later` | Schedule a later wake for this session. |
 
 ### Definition authoring
@@ -3687,43 +3714,44 @@ the source repository's `crates/swage-protocol/schema/plugin-process.json` as
 the `images` of a process's `result` value
 (`ToolResultValue`); the result's other fields stay open.
 
-- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the
-  call's `GatewayToolContext` (`refresh_attachment_roots` included), runs
-  the call under it, and then calls `save_result_images`
-  (`tool/result_images.rs`) with that same context, for every call,
-  built-in or plugin. `result_image_sources` takes each entry's source: a
-  `{data}` entry is decoded (and loses `data`); a `{path}` entry is
+- `GatewayExecutionStrategy::execute` (`tool_executor.rs`) builds the call's
+  `GatewayToolContext` (`refresh_attachment_roots` included), runs the call
+  under it, and then calls `save_result_images` (`tool/result_images.rs`) with
+  that same context, for every call, built-in or plugin.
+  `result_image_sources_except` takes the source of each entry not already
+  settled: a `{data}` entry is decoded (and loses `data`); a `{path}` entry is
   resolved once by `resolve_context_path`, the file tools' resolver, so the
   call's working directory, allowed and attached paths, tool output and
   private places decide it exactly as for `file_read` (no tool grant is
-  consulted: a session without `file_read` still has the image read), and
-  read as a regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote device
-  (`remote_device`) reads no named path: the entry is marked, as the file
-  is on the device. `ResultImage::check` sniffs the bytes
+  consulted: a session without `file_read` still has the image read), and read
+  as a regular file (`O_NONBLOCK`, ≤ 5 MiB). A call that ran on a remote
+  device (`remote_device`) reads no named path: the entry is marked, as the
+  file is on the device. `ResultImage::check` sniffs the bytes
   (`swage_core::sniff_image`: PNG, JPEG, GIF, WebP; ≤ 5 MiB), the copy is
-  written through `create_pending_tool_output_artifact` as
-  `image-<n>.<ext>` in the call's tool-output directory, and
-  `settle_result_image` rewrites the entry to `{path, media_type, width?,
-  height?}` naming the copy's absolute path; a refused entry keeps the
-  tool's path and gains `not_attached: <reason>`. The copy's path is made
-  absolute (`std::path::absolute`), and `effective_root_path` makes a
-  relative `SWAGE_HOME` absolute, since a later request reads only an
-  absolute path. A write that fails or is dropped removes its file where it
-  can (`PendingToolOutput`'s drop); a gateway killed mid-write leaves it.
+  written through `create_pending_tool_output_artifact` as `image-<n>.<ext>`
+  in the call's tool-output directory, and `settle_result_image` rewrites the
+  entry to `{path, media_type, width?, height?}` naming the copy's absolute
+  path; a refused entry keeps the tool's path and gains `not_attached:
+  <reason>`. The copy's path is made absolute (`std::path::absolute`), and
+  `effective_root_path` makes a relative `SWAGE_HOME` absolute, since a later
+  request reads only an absolute path. A write that fails or is dropped
+  removes its file where it can (`PendingToolOutput`'s drop); a gateway killed
+  mid-write leaves it.
 - After the call hook's `after_dispatch` (the turn graph's steps after tool
   dispatch, a plugin's included), the dispatcher hands the result to
   `ToolExecutionStrategy::settle_hooked_result`; the gateway strategy runs
-  `save_result_images` again (`SavedBy::StepAfterCall`) under the same file
-  access, saving each entry a step added as `step-image-<n>.<ext>` and
-  leaving those that already name a copy in this call's tool output or
-  carry `not_attached`.
-- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes
-  the settled entries with `settled_result_images` (an entry still holding
-  `data` is marked `not saved`). The result is the stored record and the
-  `ToolEnd` content; a record that cannot be settled drops the call's
-  images with its result. Each image becomes a `ToolResultImage` on the
-  round's `ToolReplayPart::ToolResult` (`images`, `data: None`), attached
-  by `ChatMessage::with_result_images`.
+  `save_result_images` again (`SavedBy::Hook`) under the same file access,
+  saving each entry a step added as `step-image-<uuid>-<n>.<ext>` and leaving
+  those that already name a copy in this call's tool output or carry
+  `not_attached`.
+- The agent loop (`swage-agent/src/agent.rs`, `take_result_images`) takes the
+  settled entries with `settled_result_images` (an entry still holding `data`
+  is marked `not saved`). The result is the stored record and the `ToolEnd`
+  content; a record that cannot be settled drops the call's images with its
+  result. Each image becomes a `ToolResultImage` on the round's
+  `ToolReplayPart::ToolResult` (`images`, `data: None`), attached by its
+  result's place in the round (`ChatMessage::with_images_at_result`), since
+  calls can share an id.
 - History rebuild (`turn/history.rs`, `record_result_images`) recovers the
   same entries from each stored record's result, and `with_image_paths`
   names on a line before the replay any path its stored preview cut off
@@ -3731,32 +3759,36 @@ the `images` of a process's `result` value
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (the turn graph has no tool step of its own:
-  a step after tool dispatch adds images through `settle_hooked_result`, as
-  above; a slot or hook handler's `swage.callTool` is refused by
-  `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
-  before the compaction threshold check (where `AgentConfig.reads_images` is
-  false — `turn_reads_images`, the routed model answering no — the context
-  is measured as `ChatMessage::without_images` instead), and in `consume_provider_stream`
-  on the messages each request sends, after the before-model steps. It
-  calls `swage_core::carry_recent_result_images`, which loads the newest
-  `AgentConfig.recent_result_images` images (`load_saved_result_image`:
-  read only where the path, links resolved, lies under the turn's
+- In the main agent loop only (the turn graph has no tool step of its own: a
+  step after tool dispatch adds images through `settle_hooked_result`, as
+  above; a step before the model call adds them as `data` entries on a
+  `tool_result` part, saved as `model-step-image-<n>.<ext>` under
+  `<turn_id>/model-step-<uuid>/`, the result's text gaining `Images saved by
+  this step: <paths>` or `Image N was not attached: <reason>.`; a slot or hook
+  handler's `swage.callTool` is refused by `SlotHost`),
+  `Agent::carry_recent_result_images` runs on the assembled context before the
+  compaction threshold check (where `AgentConfig.reads_images` is false —
+  `turn_reads_images`, the routed model answering no — the context is measured
+  as `ChatMessage::without_images` instead), and in `consume_provider_stream`
+  on the messages each request sends, after the before-model steps. It calls
+  `swage_core::carry_recent_result_images`, which loads the newest
+  `AgentConfig.recent_result_images` images (`load_saved_result_image`: read
+  only where the path, links resolved, lies under the turn's
   `<tool_output_directory or working_directory>/.swage/tool-output`, as a
-  regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64
-  `data` and clears `data` on the rest. The count is
-  `turn_recent_result_images`: zero where the session model reads none,
-  else `[tools] recent_result_images`, else the session's draw at
+  regular file opened with `O_NONBLOCK`, size cap, re-sniff) as base64 `data`
+  and clears `data` on the rest. The count is `turn_recent_result_images`:
+  zero where the session model reads none, else `[tools]
+  recent_result_images`, else the session's draw at
   `turn.recent_result_images` (`LOCATION_RECENT_RESULT_IMAGES`, only the
-  authored variant `AUTHORED_RECENT_RESULT_IMAGES` = 3 registered), drawn
-  only where `recent_result_images_drawn` says the count is open.
-- A delegated child's tool-output directory is made from the sender's
-  turn ID before the child's session exists, so the child's session
-  records it (`TOOL_OUTPUT_DIRECTORY_METADATA_KEY`), and
-  `session_tool_output_directory` takes it for a later turn in that
-  session where it is one of the scope's managed scratch directories.
-  Explicit context transfer (`context_transfer.rs`) carries each message
-  `without_images`, so a delegation's stored payload holds no image bytes.
+  authored variant `AUTHORED_RECENT_RESULT_IMAGES` = 3 registered), drawn only
+  where `recent_result_images_drawn` says the count is open.
+- A delegated child's tool-output directory is named `delegation-<uuid>`
+  before the child's session exists, so the child's session records it
+  (`TOOL_OUTPUT_DIRECTORY_METADATA_KEY`), and `session_tool_output_directory`
+  takes it for a later turn in that session where it is one of the scope's
+  managed scratch directories. Explicit context transfer
+  (`context_transfer.rs`) carries each message `without_images`, so a
+  delegation's stored payload holds no image bytes.
 - `ProviderConfig::messages_for_model` gives a model that reads no images
   `ChatMessage::without_images`: attached `ImageUrl` parts become the
   `IMAGE_NOT_SENT` note and result images lose their `data`.
@@ -3804,37 +3836,41 @@ Local gateway sessions store tool artefacts in managed session scratch,
 independently of attached workspace write permission:
 
 ```
-<session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
+<session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<record_id>/<filename>
 ```
 
 `shell` and `python_execute` keep a stream's artefact when the stream was
 truncated, or when it holds bytes that are not UTF-8, however short; any other
 stream that fits in the result is reported inline with no artefact file.
-With screenshots enabled, `browser_act` can capture the page after a click,
-selection or scroll. It skips capture after typing. The executor identifies
-registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
-A secret the tool typed is kept for the page's lifetime (`SiteGate::typed_secrets`, held through `PageSession.sites`), and a
-capture is discarded when the browser's own DOM snapshot
-(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
-in any string, before or after the capture. The snapshot covers in-process
-frames and shadow roots, open or closed; a frame rendered in another
-process (a cross-site `iframe`, `frame`, `object`, `embed` or
-`fencedframe` with no document in it) cannot be searched, so it discards
-the capture (`snapshot_may_hold`), as does a snapshot that cannot be
-taken. Every browser tool writes the full accessibility snapshot
-as `snapshot.txt`, named by the result's `full_snapshot`, only when the
-returned snapshot was elided or cut; otherwise the snapshot is inline with
-no full-snapshot artefact. `browser_act` still calls `write_screenshot`
-after `click`, `select` and `scroll` (not `type`), so an inline snapshot can
-come with a screenshot artefact. `url_fetch` keeps every successfully fetched body
-whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
-other text — and reports the artefact even when the body fits inline.
+`browser_act` captures the page after a click, selection or scroll, and not
+after typing, unless `screenshots` under `[tools.browser]` is `off`
+(`actions`, the default, and `all` do the same). The executor identifies
+registered secrets it resolved (`GatewayToolContext::resolved_secret`). A
+secret the tool typed is kept for the page's lifetime
+(`SiteGate::typed_secrets`, held through `PageSession.sites`), and a capture
+is discarded when the browser's own DOM snapshot
+(`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds one,
+or the value of any registered secret, in any string, before or after the
+capture. The snapshot covers in-process frames and shadow roots, open or
+closed; a frame rendered in another process (a cross-site `iframe`, `frame`,
+`object`, `embed` or `fencedframe` with no document in it) cannot be searched,
+so it discards the capture where a secret was typed on the page
+(`snapshot_may_hold`), as does a snapshot that cannot be taken. Every browser
+tool writes the full accessibility snapshot as `snapshot.txt`, named by the
+result's `full_snapshot`, only when the returned snapshot was elided or cut;
+otherwise the snapshot is inline with no full-snapshot artefact, though a
+screenshot can still come with it. `url_fetch` keeps every successfully
+fetched body whole, whatever its size — `raw-body.html` for HTML,
+`raw-body.txt` for other text — and reports the artefact even when the body
+fits inline.
 
-The local tool result reports the artefact's full path. `file_read` can open text
-artefacts directly; it refuses binary content, so screenshots are not
+The local tool result reports the artefact's full path. `file_read` can open
+text artefacts directly; it refuses binary content, so screenshots are not
 readable through `file_read`; a browser action's screenshot is its result's
-`images` entry instead (see Images in tool results). The `<turn_id>/<call_id>` structure prevents
-repeated calls from overwriting each other.
+`images` entry instead (see Images in tool results). `<record_id>` is the UUID
+of the call's stored record, since calls of one turn can share a call id; work
+with no such record (a plugin reply action, a schedule's script) has no such
+level.
 
 On first write, the gateway creates `.swage/tool-output/` in session scratch
 and writes a `.gitignore` containing `*` into it. Local gateway tool output

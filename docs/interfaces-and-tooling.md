@@ -451,7 +451,10 @@ calls plugins make as it ends included, whether the turn finished, failed or
 was stopped. It says the cost is not final while such a call may still come.
 Where a call reported no usage, its model has no price, or its provider left
 out a cache count that your prices need, it says what the turn cost at least,
-or that the cost is unknown.
+or that the cost is unknown. The cost is worked out once, at the prices set
+when the turn started, and a price you add or change later leaves it alone.
+The **Model calls** list prices each call as you open it, at the prices set
+now.
 
 Each entry under **Setting changes** names the settings that changed, in the
 words Settings uses for them, with their prior and new values. A setting of
@@ -461,19 +464,20 @@ effort". The whole prior and new objects are collapsed beneath the entry.
 A completion's entry also holds what the provider's prompt cache did for
 the call; see [Prompt cache](#prompt-cache).
 
-The local audit store can keep a single copy of each base64 data URL
-payload of at least 4 KiB, measured before base64 encoding, across events
-and conversations. It does this for the events Swage's own services
-record, such as each step of a turn. Events the database records itself
-when a record is written or changes state — a turn, approval, remembered
-answer, scheduled run, tool call, delivery or inbound channel message —
-keep their metadata whole, so an image in a tool result is stored there in
-full. An event is also kept whole when taking a payload out would leave its
-remaining text spelling a registered secret. Swage masks registered secrets
-in the metadata before storing it and restores the URLs when it serves the
-audit record. Deleting a conversation removes the audit events filed under it
-and any payloads those events held exclusively. What is filed under no
-conversation stays, the record of the deletion among it (see [What is
+The local audit store can keep a single copy of each base64 data URL payload
+of at least 4 KiB, measured before base64 encoding, across events and
+conversations. It does this for the events Swage's own services record, such
+as each step of a turn. Events the database records itself when a record is
+written or changes state — a turn, approval, remembered answer, scheduled run,
+tool call, delivery or inbound channel message — keep their metadata whole, so
+an image in a tool result is stored there in full. An event is also kept whole
+when taking a payload out would leave its remaining text spelling a registered
+secret. Swage masks registered secrets in the metadata before storing it and
+restores the URLs when it serves the audit record. Deleting a conversation
+removes the audit events filed under it and any payloads those events held
+exclusively. The record of a model call that another conversation also caused
+moves to that one. What is filed under no conversation stays, the record of
+the deletion among it (see [What is
 recorded](agents-and-permissions.md#what-is-recorded)). Archived conversations
 retain their audit records.
 
@@ -581,12 +585,19 @@ are grouped by their source conversation, schedule or workflow run, and show
 their latest message.
 
 The list is the **Sessions** place, at the top of the bar on the left; it
-stays beside the open session. Narrow it to one topic with the **All
-topics** filter, or choose **Show archived** to find sessions hidden after
-inactivity. Select an entry to reopen it with its surfaces. Automated
-sessions are folded under their source until you open the group, or while
-one of them is running or waiting on you. A session whose latest turn ended
-early says so: **Stopped**, **Interrupted** or **Last response failed**.
+stays beside the open session. Narrow it to one topic with the **All topics**
+filter, or choose **Show archived** to find sessions hidden after inactivity.
+Select an entry to reopen it with its surfaces. Automated sessions are folded
+under their source until you open the group, or while one of them is running
+or waiting on you. A session whose latest turn ended early says so:
+**Stopped**, **Interrupted** or **Last response failed**.
+
+**Copy message** under a message copies its text. **Session actions → Download
+transcript…** saves the thread in view, the main one or a branch, as Markdown,
+PDF or plain text. It holds the messages Swage has saved, with pictures only
+marked, and leaves out reasoning, tool calls and what helpers were asked
+unless you add them under **Customise what to include**. **Delete session…**
+in the same menu removes the session, and any schedule that continues it.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
 delay is set under **Settings → Tools → Session archiving**. A session with
@@ -943,7 +954,9 @@ an environment variable or a file. Paste a key there to store one for the
 provider, or to replace the one stored for it; a key kept in the environment
 or a file, or one another provider also uses, is left where it is and the
 pasted key is stored for this provider in its place, so a key pasted for one
-provider never changes the key another sends. The same goes for a key that a
+provider never changes the key another sends. A key pasted in the same save as
+a new address, protocol or adapter is also stored beside the old one, which
+stays among the saved keys until you revoke it. The same goes for a key that a
 topic's or an agent's own `config.toml` names: that topic or agent goes on
 using the old key until you change its file. The control names the other
 providers that use the same key. **Use another saved key** switches to a key
@@ -983,13 +996,16 @@ provider offers](#models-a-provider-offers) says which models are offered, and
 [What a model listing declares](#what-a-model-listing-declares) what Swage
 learns about each.
 
-Settings saves as you go. A save that changes nothing leaves `config.toml` as
-it is on disk. One that changes something writes the file again without its
-comments and hand formatting, so keep notes of your own elsewhere. It changes
-only the settings you changed, leaving hand edits to other settings in place
-until restart, including edits to providers, models and generation presets. If
-the combined changes would prevent Swage from loading the file, the save is
-refused and tells you what to check.
+Settings saves as you go: a choice at once, and text or a number when you
+leave the field or press Enter. The checks under **Settings → Security** and
+the plugins around provider calls are the exceptions, each with a save button
+of its own. A save that changes nothing leaves `config.toml` as it is on disk.
+One that changes something writes the file again without its comments and hand
+formatting, so keep notes of your own elsewhere. It changes only the settings
+you changed, leaving hand edits to other settings in place until restart,
+including edits to providers, models and generation presets. If the combined
+changes would prevent Swage from loading the file, the save is refused and
+tells you what to check.
 
 A save that changes your providers, models or generation presets is refused if
 it would break a topic's or an agent's own `config.toml` that loads today, for
@@ -1209,8 +1225,10 @@ the next. Swage finds them by sending the model a few small requests:
 - **Whether it sees reasoning a plugin supplies**, and **whether its provider
   drops reasoning from before your latest message**.
 - **Whether it reads images, takes tools, and makes several tool calls in one
-  reply**, where its listing does not say. Over the Responses API, Swage still
-  asks for one tool call at a time, whatever the last one says.
+  reply**, where its listing does not say. You can set the last yourself, as
+  **Multiple tool calls per reply** on the model's row. Over the Responses
+  API, Swage still asks for one tool call at a time, whatever the last one
+  says.
 
 The rest is asked soon after the first use, or after you switch a model on,
 add it, or make it the default or the Light work model. It waits for a moment
@@ -1363,17 +1381,18 @@ The models Swage offers are two things combined:
 
 A model can have a name of your own. Open a model's row in Settings and fill
 in **Name**: the composer, the **Default model** and **Light work model**
-choices, an agent's definition and a topic's settings then show that name
-in place of the model's key, and the key stays in view on the row and when
-you point at the name. The name is the first of the model's `aliases`, so the model also
-answers to it wherever a model is named: an agent's definition, a workflow's
-`model`, `swage run --model`. A model with no name of yours is shown by the
-name its provider's listing gives it, and with neither by its key. The row
+choices, an agent's definition and a topic's settings then show that name in
+place of the model's key, and the key stays in view on the row and when you
+point at the name. The name is the first of the model's `aliases`, so the
+model also answers to it wherever a model is named: an agent's definition, a
+workflow's `model`, `swage run --model`. A model with no name of yours is
+shown by the name its provider's listing gives it, and with neither by its
+key. Where two models share a name the composer adds the key to each. The row
 shows any other aliases the configuration holds, to be changed or removed;
-they stay where they are while you retype the name, and a model whose name
-you leave empty is shown by the first of them.
-A name another model has, as its key or as one of its aliases, is refused
-as you type it, with the model that has it, and is not saved.
+they stay where they are while you retype the name, and a model whose name you
+leave empty is shown by the first of them. A name another model has, as its
+key or as one of its aliases, is refused as you type it, with the model that
+has it, and is not saved.
 
 Each model's row in Settings opens with a switch, labelled for screen
 readers **Offer** and the model's key. A model switched off
@@ -1445,15 +1464,17 @@ not restarted into, refuses no save that leaves it alone; naming a model
 the catalogue does not offer, or switching off a model a diagnosis setting
 names, is refused, naming the setting.
 
-A conversation keeps the model it was started on, or the one last chosen
-for it. When that model leaves the catalogue, because its listing drops it
-or you switch it off, the composer says so and asks for another model, and
-a message sent to the conversation without one is refused rather than
-sent to the default model. An agent whose definition chooses a model the
-catalogue no longer offers is refused the same way, in conversations that
-have no model of their own and when it is delegated to. Where a topic's or
-an agent's configuration switches off every model it has, a message is
-refused, saying every model the conversation could run on is switched off.
+A conversation keeps the model it was started on, or the one last chosen for
+it. When that model leaves the catalogue, because its listing drops it or you
+switch it off, the composer says so and asks for another model, and a message
+sent to the conversation without one is refused rather than sent to the
+default model. A helper's own conversation goes on with the model the helper
+was started on, which its **Model** menu shows as **Current**, until you
+choose another there. An agent whose definition chooses a model the catalogue
+no longer offers is refused the same way, in conversations that have no model
+of their own and when it is delegated to. Where a topic's or an agent's
+configuration switches off every model it has, a message is refused, saying
+every model the conversation could run on is switched off.
 
 A conversation carried over from release 0.0.2 or 0.0.3 keeps the model it
 had chosen there, under that model's key. Where the name it had chosen
@@ -1495,8 +1516,9 @@ again:
 - when an agent asks for a provider's models with the `settings` tool;
 - when a script calls `POST /api/settings/providers/{id}/models/refresh`,
   which answers with the models, or with the reason: 502 where the provider
-  could not be read, and 422 where its key could not be read on Swage's own
-  machine;
+  could not be read, 500 or 503 where Codex, Antigravity or Claude Code could
+  not be started or asked, and 422 where its key could not be read on Swage's
+  own machine;
 - when the gateway starts, in the background, and every hour after that,
   for every provider but those that run their turns in an
   installed program (Codex, Antigravity and Claude subscription).
@@ -1854,10 +1876,10 @@ does not promise to mask it in every log. Two things are left as they are:
   into a provider's address, for instance, shows there. Treat a recovery
   export as you would a password.
 
-A secret Swage cannot read does not affect the others. **Settings →
-Security** names each such secret under **Stored secrets that need
-attention**, says why, and takes a new value for one Swage keeps itself. It
-names a secret too short to be hidden there too.
+A secret Swage cannot read does not affect the others. **Settings → Security**
+names each such secret under **Stored secrets that need attention**, says why,
+and takes a new value for one Swage keeps itself. **Revoke** there gives up
+any of them. It names a secret too short to be hidden there too.
 
 Three backends determine where a secret's value lives:
 
@@ -2750,9 +2772,11 @@ about at the end are:
   the request once. A partial reply or tool call keeps the request that
   prompted it in the model's history.
 
-A turn you stop is **Cancelled**; one ended by a gateway restart or
-shutdown, or by a question timer under the `interrupt` policy, is
-**Interrupted**; one the provider refused is **Refused**. An interrupted or
+A turn you stop is **Cancelled**; one ended by a gateway restart or shutdown,
+or by a question timer whose policy is **Stop the turn**, is **Interrupted**;
+one the provider refused is **Refused**. The turn of an agent you asked to
+restart Swage is the exception: it ends as completed, and once Swage is back
+the conversation says "Swage restarted and is running." An interrupted or
 cancelled turn also keeps its tool calls and any explanation. The tool calls
 appear on the assistant reply, including a partial reply. If there is no
 assistant reply, they appear on the turn's last message. The explanation
@@ -3039,9 +3063,11 @@ configuration keys.
 
 For a session on the local device, most built-in tools execute in the gateway
 process. `shell` uses the turn's sandbox when available. `python_execute`
-starts in the gateway and runs the program under the turn's sandbox.
-For a session targeting a paired device, the gateway dispatches tool calls
-to that device.
+starts in the gateway and runs the program under the turn's sandbox. For a
+session targeting a paired device, the gateway dispatches tool calls to that
+device. The session is offered only the tools the device said it can run, and
+none while the session's folders lie outside the device's workspace; plugin
+tools are left out.
 
 **Filesystem and shell** — `file_read`, `file_write`, `file_edit`, `file_list`,
 `file_search`, `shell`, and `python_execute`.
@@ -3228,10 +3254,9 @@ or set `shell_timeout_secs` under `[tools]` in a topic's or an agent's
 shorten or extend one command by passing `timeout_secs` in whole seconds
 from 1 to 3,600.
 
-Open a failed call to see how the command ended and what it printed.
-At the deadline Swage stops the command’s process group and keeps the
-output captured so far. Check for changes on disk before repeating the
-command. Stopping a command does not undo work it already did.
+Open a failed call to see how the command ended and what it printed. Check for
+changes on disk before repeating the command. Stopping a command does not undo
+work it already did.
 
 ### Time and output limits
 
@@ -3264,41 +3289,39 @@ sessions store these in the session's managed scratch directory, independently
 of the attached workspace's write permission:
 
 ```
-<session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<filename>
+<session scratch directory>/.swage/tool-output/<turn_id>/<call_id>/<record_id>/<filename>
 ```
 
 `shell` and `python_execute` keep a stream's artefact when the stream was
 truncated, or when it holds bytes that are not UTF-8, however short, so its
-exact bytes survive the replacement characters in the result. Any other
-stream that fits in the tool result is reported inline and has no artefact
-file. The two shell streams share the output limit: a short
-stream is reported whole beside a long one, and two long streams take half
-the limit each. With screenshots enabled, `browser_act` can capture the page
-after a click, selection or scroll. It skips capture after typing.
-Once the tool has entered a registered secret on a page, no
-screenshot of that page is written while the browser's copy of the page's
-document holds the secret — in a field, in its text, in a frame or shadow
-root, or on a form the page restores when you go back to it. Each piece of
-text is searched on its own, so a value the page draws itself, as an image
-or on a canvas, or splits across separate elements is not found. A page
-holding a frame, object or embed whose document the browser's copy does
-not include, as a frame from another site rendered apart often is, counts
-as holding the secret, since its contents cannot be searched.
-Every browser tool writes the full
-accessibility snapshot as `snapshot.txt` only when the snapshot it returns
-was cut down; otherwise the snapshot is inline and no snapshot file is
-written, though a click, selection or scroll can still save a screenshot. `url_fetch` keeps
+exact bytes survive the replacement characters in the result. Any other stream
+that fits in the tool result is reported inline and has no artefact file. The
+two shell streams share the output limit: a short stream is reported whole
+beside a long one, and two long streams take half the limit each.
+`browser_act` captures the page after a click, selection or scroll, and not
+after typing. `screenshots = "off"` under `[tools.browser]` in `config.toml`
+stops it. No screenshot is written of a page while the browser's copy of its
+document holds the value of a registered secret — in a field, in its text, in
+a frame or shadow root, or on a form the page restores when you go back to it.
+Each piece of text is searched on its own, so a value the page draws itself,
+as an image or on a canvas, or splits across separate elements is not found.
+Once the tool has typed a secret on a page, a page holding a frame, object or
+embed whose document the browser's copy does not include, as a frame from
+another site rendered apart often is, counts as holding the secret, since its
+contents cannot be searched. Every browser tool writes the full accessibility
+snapshot as `snapshot.txt` only when the snapshot it returns was cut down;
+otherwise the snapshot is inline and no snapshot file is written, though a
+click, selection or scroll can still save a screenshot. `url_fetch` keeps
 every body it fetches whole, whatever its size — `raw-body.html` for HTML,
-`raw-body.txt` for other text — and reports the file even when the body
-fits inline.
+`raw-body.txt` for other text — and reports the file even when the body fits
+inline.
 
 The tool result reports the full path to an artefact in managed scratch.
-`file_read` can open text
-artefacts directly, but it refuses binary content — so a screenshot written
-by a browser action tool is not readable through `file_read`; it reaches a
-model that reads images as the result's image instead. The
-`<turn_id>/<call_id>` structure keeps repeated calls from overwriting each
-other.
+`file_read` can open text artefacts directly, but it refuses binary content —
+so a screenshot written by a browser action tool is not readable through
+`file_read`; it reaches a model that reads images as the result's image
+instead. `<record_id>` is the id of the call's record. It keeps two calls of a
+turn apart where the provider gave them the same call id.
 
 The first time a tool writes output, the gateway creates
 `.swage/tool-output/` and places a `.gitignore` containing `*` inside it.
@@ -3333,14 +3356,17 @@ absolute path, with its `media_type`, and its `width` and `height` where
 the image's header gives them; an entry whose image cannot be taken says
 why under `not_attached`, and the call still stands.
 
-Images reach the model from tool calls the main agent loop makes. A step
-of the turn graph placed after a tool's dispatch can add images to the result it is
-handed, and they are saved as the call's own; a slot or hook
-handler cannot call a tool at all: the host refuses its `swage.callTool`.
-The model reads the images with the tool's result only where it reads images
-(see [Models that read images](#models-that-read-images)). Elsewhere the
-result reaches it as text, still naming where each image is saved, and
-nothing fails. Each adapter carries the images in its provider's own form:
+Images reach the model from tool calls the main agent loop makes. A step of
+the turn graph placed after a tool's dispatch can add images to the result it
+is handed, and they are saved as the call's own. A step before the model call
+can add them too, as inline data on a tool's result in the messages it
+returns. Those are saved under `<turn_id>/model-step-<id>/`, and the result's
+text says where each went or why it was left out. A slot or hook handler
+cannot call a tool at all: the host refuses its `swage.callTool`. The model
+reads the images with the tool's result only where it reads images (see
+[Models that read images](#models-that-read-images)). Elsewhere the result
+reaches it as text, still naming where each image is saved, and nothing fails.
+Each adapter carries the images in its provider's own form:
 
 | Protocol | Where the images go |
 |---|---|
@@ -4260,8 +4286,10 @@ to load its choices again.
 
 The module has no imports. It exports `memory`, `alloc(length: i32) -> i32`
 and `run(address: i32, length: i32) -> i64`. The page writes UTF-8 input at
-the address returned by `alloc`. The high 32 bits of the result of `run`
-give the output address and the low 32 bits give its length in bytes.
+the address returned by `alloc`. The high 32 bits of the result of `run` give
+the output address and the low 32 bits give its length in bytes. Each press
+has 30 seconds. One that runs out of time, traps or returns something unusable
+fails, and the built-in action is not run in its place.
 
 - `copy_message` receives only the source text of the message or partial
   reply and returns UTF-8 clipboard text.
