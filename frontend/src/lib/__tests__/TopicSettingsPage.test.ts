@@ -34,7 +34,6 @@ vi.mock("../api/topics", () => ({
   attachTopicWorkspace: vi.fn(),
   deleteTopic: vi.fn(),
   detachTopicWorkspace: vi.fn(),
-  getTopic: vi.fn(),
   relinkTopicWorkspace: vi.fn(),
   listTopicSessions: vi.fn(),
   listTopicWorkspaces: vi.fn(),
@@ -109,7 +108,6 @@ describe("TopicSettingsPage", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
-    vi.mocked(topicsApi.getTopic).mockResolvedValue(topic);
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([
       {
         id: "workspace-1",
@@ -155,6 +153,54 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Save").click();
     await vi.waitFor(() => expect(onTopicsChanged).toHaveBeenCalledOnce());
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { name: "Field Research" });
+  });
+
+  it("keeps both Overview drafts typed after the save began", async () => {
+    let answer!: (saved: Topic) => void;
+    vi.mocked(topicsApi.updateTopic).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic } });
+    await flushUi();
+    const name = inputLabelled("Topic name");
+    const about = document.querySelector<HTMLTextAreaElement>("#topic-about")!;
+    for (const input of [name, about]) {
+      input.value = "First";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    await tick();
+    buttonNamed("Save").click();
+    await tick();
+    for (const input of [name, about]) {
+      input.value += " continued";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    answer({ ...topic, name: "First", description: "First" });
+    await flushUi();
+    expect(name.value).toBe("First continued");
+    expect(about.value).toBe("First continued");
+    expect(buttonNamed("Save").disabled).toBe(false);
+  });
+
+  it("keeps a name changed back to its original value through the topic reload", async () => {
+    const selected = writable(topic);
+    const live = fromStore(selected);
+    const updated = { ...topic, name: "Submitted" };
+    let answer!: (saved: Topic) => void;
+    vi.mocked(topicsApi.updateTopic).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    component = mount(TopicSettingsPage, { target: document.body, props: {
+      get topic() { return live.current; }, onTopicsChanged: () => selected.set(updated),
+    } });
+    await flushUi();
+    const name = inputLabelled("Topic name");
+    name.value = updated.name;
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    buttonNamed("Save").click();
+    name.value = topic.name;
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    answer(updated);
+    await flushUi();
+    expect(name.value).toBe(topic.name);
+    expect(buttonNamed("Save").disabled).toBe(false);
   });
 
   it("says what deleting the topic does to its sessions' files, its schedules and its running work", async () => {
@@ -466,6 +512,31 @@ describe("TopicSettingsPage", () => {
       require_approval: undefined,
     });
     expect(document.body.textContent).toContain("Every shipped check is in force for this topic.");
+  });
+
+  it("refreshes the topic’s tools and bundles without losing an approval edit", async () => {
+    const reading: SecuritySettingsResponse = {
+      available_tools: ["shell", "file_write"], scope: { kind: "topic" as const, topic_id: topic.id },
+      effective: { local_sockets: [], egress_hosts: [], environment_passthrough: [], permission_preset: "workspace", questions_skipped: false,  sandbox_enabled: true, sandbox_network: "open" as const, access_gate: "token" as const,
+        require_approval: [{ tool: "shell", timeout: 12, timeout_policy: "interrupt" as const }] },
+      overrides: { require_approval: [{ tool: "shell", timeout: 12, timeout_policy: "interrupt" }] }, relaxed: [],
+    };
+    vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue(reading);
+    const revision = writable(0);
+    const live = fromStore(revision);
+    component = mount(TopicSettingsPage, { target: document.body, props: {
+      topic, tab: "security", get settingsRevision() { return live.current; },
+    } });
+    await flushUi();
+    const timeout = document.querySelector<HTMLInputElement>('[aria-label="Timeout for shell"]')!;
+    timeout.value = "27";
+    timeout.dispatchEvent(new Event("change", { bubbles: true }));
+    vi.mocked(settingsApi.fetchTopicSecuritySettings).mockResolvedValue({ ...reading, available_tools: ["shell", "plugin_tool", "review_bundle"] });
+    revision.set(1);
+    await flushUi();
+    const options = document.querySelectorAll<HTMLOptionElement>('[aria-label="Tool to require approval"] option');
+    expect([...options].map(option => option.value)).toEqual(["", "plugin_tool", "review_bundle"]);
+    expect(timeout.value).toBe("27");
   });
 
   it("edits a topic approval timeout while preserving policy, and removes a tool", async () => {
@@ -791,7 +862,7 @@ describe("TopicSettingsPage", () => {
     buttonNamed("Save tags").click();
     await flushUi();
 
-    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"] });
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"], tags_baseline: [] });
     expect(document.querySelector('[role="status"]')?.textContent).toBe("Saved.");
   });
 
@@ -800,8 +871,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
     const tagged = { ...topic, tags: ["ops", "weekly"] };
     // An agent tags the topic after the page read it.
-    vi.mocked(topicsApi.getTopic).mockResolvedValue({ ...tagged, tags: ["ops", "weekly", "from-an-agent"] });
-    vi.mocked(topicsApi.updateTopic).mockImplementation(async (_id, request) => ({ ...tagged, tags: request.tags ?? [] }));
+    vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...tagged, tags: ["ops", "from-an-agent", "daily"] });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic: tagged, tab: "surfaces" } });
     await flushUi();
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]')!;
@@ -811,7 +881,7 @@ describe("TopicSettingsPage", () => {
     tags.dispatchEvent(new Event("input", { bubbles: true }));
     buttonNamed("Save tags").click();
     await flushUi();
-    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "from-an-agent", "daily"] });
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"], tags_baseline: ["ops", "weekly"] });
     expect(tags.value).toBe("ops, from-an-agent, daily");
   });
 
@@ -829,10 +899,15 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     tags.value = "ops, daily";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
-    answer({ ...topic, tags: ["ops"] });
+    answer({ ...topic, tags: ["ops", "remote"] });
     await flushUi();
     expect(tags.value).toBe("ops, daily");
-    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops"] });
+    expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops"], tags_baseline: [] });
+    vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...topic, tags: ["ops", "remote", "daily"] });
+    buttonNamed("Save tags").click();
+    await flushUi();
+    expect(topicsApi.updateTopic).toHaveBeenLastCalledWith("topic-1", { tags: ["ops", "daily"], tags_baseline: ["ops"] });
+    expect(tags.value).toBe("ops, remote, daily");
   });
 
   it("shows a default surface, and a library surface, that anyone else adds while the tab is open", async () => {

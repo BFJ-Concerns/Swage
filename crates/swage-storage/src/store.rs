@@ -43,6 +43,30 @@ use crate::model::{
 // Store sub-traits
 // ---------------------------------------------------------------------------
 
+/// A replacement list, or the differences from the tags shown to the editor.
+pub struct TopicTags {
+    pub tags: Vec<String>,
+    pub baseline: Option<Vec<String>>,
+}
+
+impl TopicTags {
+    pub fn apply(self, mut held: Vec<String>) -> Vec<String> {
+        let Some(read) = self.baseline else {
+            return self.tags;
+        };
+        if held == read {
+            return self.tags;
+        }
+        held.retain(|tag| !read.contains(tag) || self.tags.contains(tag));
+        for tag in self.tags {
+            if !read.contains(&tag) && !held.contains(&tag) {
+                held.push(tag);
+            }
+        }
+        held
+    }
+}
+
 #[async_trait]
 pub trait TopicStore: Send + Sync {
     async fn create(&self, topic: NewTopic) -> Result<Topic, StorageError>;
@@ -68,7 +92,7 @@ pub trait TopicStore: Send + Sync {
         name: Option<String>,
         description: Option<String>,
         slug: Option<TopicSlug>,
-        tags: Option<Vec<String>>,
+        tags: Option<TopicTags>,
     ) -> Result<Topic, StorageError>;
     /// Whether [`TopicStore::delete`] would refuse the topic for what it is
     /// or holds, found by deleting it and putting everything back. A refusal
@@ -2793,7 +2817,7 @@ mod tests {
             _: Option<String>,
             _: Option<String>,
             _: Option<TopicSlug>,
-            _: Option<Vec<String>>,
+            _: Option<TopicTags>,
         ) -> Result<Topic, StorageError> {
             unimplemented!()
         }

@@ -19,8 +19,9 @@
   import { listed } from "../../utils/listed";
   import { latestSecurityRequest, savedInstallSecurity, securityRequestOrder } from "../../stores/install-security";
 
-  let { topicId = null, choices, bundles, onSaved, onNavigate }: {
+  let { topicId = null, settingsRevision = 0, choices, bundles, onSaved, onNavigate }: {
     topicId?: string | null;
+    settingsRevision?: number;
     choices?: SettingsChoicesResponse | null;
     bundles?: Record<string, string[]>;
     onSaved?: () => void | Promise<void>;
@@ -151,9 +152,14 @@
       } else show(saved.asked, saved.value);
     });
     subscribed = true;
+    return unsubscribe;
+  });
+  // A topic's reading includes the tools and bundles in its own scope.
+  // Keep the panel mounted so a new reading preserves controls being edited.
+  $effect(() => {
+    void settingsRevision;
     void reload();
     void readTopicsOwnChecks();
-    return unsubscribe;
   });
   async function save(): Promise<void> {
     busy = true; saveError = null; notice = "";

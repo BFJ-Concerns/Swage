@@ -403,7 +403,7 @@
         {#if settingsTopicSlug}
           <!-- The address stays put while deletion removes the topic from the list. -->
           {#key settingsTopicSlug}
-            <TopicSettingsPage topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {generalName} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
+            <TopicSettingsPage {settingsRevision} topic={settingsTopic} tab={settingsTopicTab ?? undefined} {modelNames} {generalName} {onNavigate} deleteTopic={onDeleteTopic} onTopicsChanged={() => topicStore?.loadTopics()} />
           {/key}
         {/if}
       </div>

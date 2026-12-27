@@ -19,7 +19,6 @@
     attachTopicWorkspace,
     deleteTopic as deleteTopicAtGateway,
     detachTopicWorkspace,
-    getTopic,
     listTopicSessions,
     listTopicWorkspaces,
     relinkTopicWorkspace,
@@ -40,6 +39,7 @@
 
   interface Props {
     topic: Topic | null;
+    settingsRevision?: number;
     tab?: TopicSettingsTab;
     onNavigate?: (path: string) => void;
     // The topic's description changed or the topic was deleted: the parent
@@ -55,7 +55,7 @@
     generalName?: string;
   }
 
-  let { topic, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {}, generalName = "General" }: Props = $props();
+  let { topic, settingsRevision, tab = "overview", onNavigate, onTopicsChanged, deleteTopic = deleteTopicAtGateway, modelNames = {}, generalName = "General" }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
@@ -107,7 +107,9 @@
   let nameDraft = $state("");
   let aboutDraft = $state("");
   let aboutNotice = $state<string | null>(null);
-  let readTopic: { id: string; name: string; description: string } | null = null;
+  let readTopic = $state.raw<{ id: string; name: string; description: string } | null>(null);
+  let savingAbout = false;
+  let savingTags = false;
   // Replacement paths the person typed or browsed to, for workspaces whose
   // folder is missing. One they have not touched has no entry.
   let typedPlaces = $state<Record<string, string>>({});
@@ -117,6 +119,7 @@
   $effect(() => {
     const next = topic ? { id: topic.id, name: topic.name, description: topic.description ?? "" } : null;
     untrack(() => {
+      if (savingAbout && readTopic?.id === next?.id) return;
       if (readTopic?.id !== next?.id || nameDraft === readTopic?.name) nameDraft = next?.name ?? "";
       if (readTopic?.id !== next?.id || aboutDraft === readTopic?.description) aboutDraft = next?.description ?? "";
       readTopic = next;
@@ -130,6 +133,9 @@
   $effect(() => {
     const selected = topicId;
     untrack(() => {
+      tagsFilled = false;
+      tagsNotice = null;
+      aboutNotice = null;
       workspaceLoad += 1;
       workspaces = [];
       workspacesLoaded = false;
@@ -239,7 +245,7 @@
   $effect(() => {
     const held = topic?.tags ?? [];
     untrack(() => {
-      if (tagsFilled && !sameTags(held, tagsRead) && sameTags(tagsTyped(tagsDraft), tagsRead)) fillTags(held);
+      if (!savingTags && tagsFilled && !sameTags(held, tagsRead) && sameTags(tagsTyped(tagsDraft), tagsRead)) fillTags(held);
     });
   });
   $effect(() => {
@@ -328,25 +334,30 @@
     if (!topic) return;
     isMutating = true;
     tagsNotice = null;
+    savingTags = true;
     try {
       // What is saved is what the person added and took away, over the
       // tags the topic holds now: a tag someone else added since the
       // field was filled stays, and one they took off stays off.
+      const id = topic.id;
       const pressed = tagsDraft;
       const typed = tagsTyped(pressed);
-      const held = (await getTopic(topic.id)).tags ?? [];
-      const tags = sameTags(held, tagsRead)
-        ? typed
-        : [...held.filter((tag) => typed.includes(tag) || !tagsRead.includes(tag)), ...typed.filter((tag) => !tagsRead.includes(tag) && !held.includes(tag))];
-      const updated = await updateTopic(topic.id, { tags });
-      tagsRead = [...(updated.tags ?? [])];
-      // Tags typed after the press are left as typed, to be saved next.
-      if (tagsDraft === pressed) tagsDraft = tagsRead.join(", ");
-      tagsNotice = "Saved.";
+      const updated = await updateTopic(id, { tags: typed, tags_baseline: tagsRead });
+      if (topic?.id !== id) return;
+      if (tagsDraft === pressed) {
+        fillTags(updated.tags ?? []);
+        tagsNotice = "Saved.";
+      } else {
+        // The person continued from the list submitted, not from the
+        // reply. Unseen tags in that reply cannot count as removals.
+        tagsRead = typed;
+      }
+      savingTags = false;
       await onTopicsChanged?.();
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not save tags.";
     } finally {
+      savingTags = false;
       isMutating = false;
     }
   }
@@ -380,20 +391,30 @@
     if (!topic) return;
     isMutating = true;
     aboutNotice = null;
+    savingAbout = true;
     try {
+      const id = topic.id;
+      const submittedName = nameDraft;
+      const submittedAbout = aboutDraft;
       const name = nameDraft.trim();
       const description = aboutDraft.trim();
       const updated = await updateTopic(topic.id, {
-        name: name !== topic.name ? name : undefined,
-        description: description !== (topic.description ?? "") ? description : undefined,
+        name: name !== readTopic?.name ? name : undefined,
+        description: description !== readTopic?.description ? description : undefined,
       });
-      nameDraft = updated.name;
-      aboutDraft = updated.description ?? "";
-      aboutNotice = "Saved.";
+      if (topic?.id !== id) return;
+      savingAbout = false;
+      readTopic = { id, name: updated.name, description: updated.description ?? "" };
+      const keptName = nameDraft !== submittedName;
+      const keptAbout = aboutDraft !== submittedAbout;
+      if (!keptName) nameDraft = updated.name;
+      if (!keptAbout) aboutDraft = updated.description ?? "";
+      if (!keptName && !keptAbout) aboutNotice = "Saved.";
       await onTopicsChanged?.();
     } catch (err) {
       error = err instanceof Error ? err.message : "Could not save topic details.";
     } finally {
+      savingAbout = false;
       isMutating = false;
     }
   }
@@ -527,7 +548,7 @@
       >
         <div class="setting">
           <label class="setting-text" for="topic-name">{labels.name}</label>
-          <div class="setting-control"><input id="topic-name" class="input" required bind:value={nameDraft} /></div>
+          <div class="setting-control"><input id="topic-name" class="input" required bind:value={nameDraft} oninput={() => aboutNotice = null} /></div>
         </div>
         <div class="setting">
           <label class="setting-text" for="topic-about">
@@ -535,13 +556,13 @@
             <small>What this topic is for. Shown to agents in this topic's sessions.</small>
           </label>
           <div class="setting-control">
-            <textarea id="topic-about" class="input" aria-label="Topic about text" rows="3" bind:value={aboutDraft}></textarea>
+            <textarea id="topic-about" class="input" aria-label="Topic about text" rows="3" bind:value={aboutDraft} oninput={() => aboutNotice = null}></textarea>
           </div>
         </div>
         <div class="setting">
           <span class="setting-text"></span>
           <div class="setting-control">
-            <button type="submit" class="btn primary" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === topic.name && aboutDraft.trim() === (topic.description ?? ""))}>Save</button>
+            <button type="submit" class="btn primary" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === readTopic?.name && aboutDraft.trim() === readTopic?.description)}>Save</button>
             {#if aboutNotice}<span class="saved" role="status">{aboutNotice}</span>{/if}
           </div>
         </div>
@@ -667,7 +688,7 @@
         </div>
       </form>
     {:else if tab === "security"}
-      {#key topic.id}<SecuritySettingsPanel topicId={topic.id} />{/key}
+      {#key topic.id}<SecuritySettingsPanel {settingsRevision} topicId={topic.id} />{/key}
     {:else if tab === "surfaces"}
       <section class="settings-group">
         <h2>Open in every new session</h2>
@@ -746,7 +767,7 @@
             <small>Library surfaces carrying one of these tags are listed first for agents in this topic. A tag gives access to nothing.</small>
           </label>
           <div class="setting-control">
-            <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} />
+            <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} oninput={() => tagsNotice = null} />
             <button type="submit" class="btn" disabled={isMutating}>Save tags</button>
             {#if tagsNotice}<span class="saved" role="status">{tagsNotice}</span>{/if}
             <p class="setting-note">Separate tags with commas.</p>
