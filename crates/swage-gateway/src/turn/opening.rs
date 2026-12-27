@@ -404,6 +404,22 @@ fn withdrawn_skills(history: &[ChatMessage], now: &[KeptElement]) -> Vec<Opening
         .collect()
 }
 
+impl SentOpening {
+    /// Whether the model was sent under this opening what `other` would have
+    /// it sent.
+    fn says_the_same_as(&self, other: &Self) -> bool {
+        let sent = |elements: &[KeptElement]| -> Vec<KeptElement> {
+            let sent = elements.iter();
+            sent.filter(|element| !self.left_out.contains(&element.name))
+                .cloned()
+                .collect()
+        };
+        self.model == other.model
+            && self.tools == other.tools
+            && sent(&self.elements) == sent(&other.elements)
+    }
+}
+
 impl StandingOpening {
     /// Whether what going on from here would send again holds one of the
     /// `values` stored as secrets.
@@ -854,7 +870,9 @@ pub(super) async fn settle(
                 ..
             } = standing;
             let rests_on = RestsOn {
-                as_it_stands: sent == afresh && notes.is_empty() && changed.is_empty(),
+                as_it_stands: sent.says_the_same_as(&afresh)
+                    && notes.is_empty()
+                    && changed.is_empty(),
                 told_of_another_element: notes
                     .iter()
                     .flat_map(|note| &note.changes)

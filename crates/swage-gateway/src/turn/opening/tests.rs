@@ -1324,6 +1324,95 @@ async fn a_program_goes_on_through_another_assembly_that_keeps_what_it_was_told_
     }
 }
 
+/// Where a plugin writes the summaries, each turn over the threshold is
+/// summarised again. A program goes on through that while what it was sent
+/// ahead of the conversation stands, an upgrade behind it or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_goes_on_where_a_plugin_summarises_what_is_sent() {
+    // The conversation's own store holds no plugins.
+    let plugins_root = tempfile::tempdir().unwrap();
+    let store = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let with_plugins = AppState::new_with_config_root(
+        Arc::clone(&store) as Arc<dyn swage_storage::store::Storage>,
+        store,
+        Arc::new(crate::test_support::PendingProvider),
+        swage_config::ResolvedConfig::default(),
+        ToolDispatcher::allow_all(vec![]),
+        None,
+        plugins_root.path().to_path_buf(),
+    );
+    let plugins = &with_plugins.plugins;
+    let package = tempfile::tempdir().unwrap();
+    std::fs::write(
+        package.path().join("plugin.toml"),
+        "name = \"gist\"\nversion = \"1\"\ndescription = \"Summarises.\"\n\
+         script = \"plugin.js\"\ngrants = [\"model\"]\n\
+         variant_of = [\"slot.succession\"]\n\
+         [[provides.slots]]\nname = \"succession\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.path().join("plugin.js"),
+        r#"swage.provide.slot("succession", () => ({ summary: "The gist." }));"#,
+    )
+    .unwrap();
+    plugins
+        .install(package.path(), &[], None)
+        .await
+        .expect("installs");
+    plugins
+        .set_enablement("gist", None, true, None)
+        .await
+        .expect("enables");
+    for upgraded in [false, true] {
+        let mut conversation = Conversation::new(Vec::new()).await;
+        conversation.state.plugins = Arc::clone(plugins);
+        let claude = Claude::installed();
+        // The conversation keeps to the variant its first turn drew.
+        let summarised_by_the_plugin = |config: &mut swage_config::ResolvedConfig| {
+            claude.serve(config, "a-model");
+            config.experimentation.locations.insert(
+                "slot.succession".into(),
+                swage_config::model::ExperimentLocationConfig {
+                    enabled: true,
+                    forced_variant: Some("gist".into()),
+                },
+            );
+        };
+        conversation.configure(summarised_by_the_plugin);
+        conversation.turn("First").await;
+        // The opening the upgrade makes afresh notes what the program was told
+        // under the one before.
+        if upgraded {
+            std::fs::write(conversation.root().join("AGENTS.md"), "Release on Mondays.").unwrap();
+        }
+        conversation.turn("Second").await;
+        if upgraded {
+            conversation.upgrade().await;
+        }
+        conversation.turn("Third").await;
+        conversation.configure(|config| {
+            summarised_by_the_plugin(config);
+            config.runtime.context.compaction_threshold =
+                Some(swage_protocol::client::settings::CompactionThresholdConfig::Messages(2));
+        });
+        conversation.turn("Fourth").await;
+        conversation.turn("Fifth").await;
+
+        let db = conversation.storage.db.lock().await;
+        let report = &db.snapshots[&db.turns_written[3]].0;
+        assert!(report.contains("The gist."), "{report}");
+        drop(db);
+        for run in 2..=5 {
+            assert_eq!(
+                claude.resumed(run).as_deref(),
+                Some("conversation-1"),
+                "turn {run}, upgraded: {upgraded}"
+            );
+        }
+    }
+}
+
 /// A budget cuts what is sent of the conversation, not what the program keeps
 /// of it.
 #[tokio::test(flavor = "multi_thread")]
