@@ -2145,7 +2145,8 @@ keep the sign-in in another folder, name the folder as the Codex provider's
 `state_dir` in the configuration file. At startup, and when you change the
 folder, the gateway registers file-backed access-token and refresh-token
 records pointing into that document, whether or not a Codex provider is
-configured. Signing in is a
+configured. The tokens Codex had before, in the former folder or before it
+renewed them, stay masked until Swage is restarted. Signing in is a
 separate step, in Settings → Providers. These OAuth-token records cannot be
 used as `provider_key` secrets for API providers.
 

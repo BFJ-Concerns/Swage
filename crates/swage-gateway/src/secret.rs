@@ -17,13 +17,13 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use swage_core::secret_masking::{SHORTEST_MASKED_SECRET, is_long_enough_to_mask};
+use swage_core::secret_masking::{HeldSecretValue, SHORTEST_MASKED_SECRET, is_long_enough_to_mask};
 use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     NewAuditEvent, NewSecretRecord, SecretRecord, managed_secret_encryption_diagnostics,
@@ -81,6 +81,18 @@ pub struct SecretManager {
     /// each creation, rotation, revocation and restoration names it, and an
     /// agent's change is held to what an agent may do.
     caller: HeldConfigChangeCaller,
+    codex_tokens: Arc<Mutex<CodexTokens>>,
+}
+
+/// The tokens Codex has had since the gateway started. Whoever Codex calls
+/// can repeat one that has been renewed since, and a Codex that is finishing a
+/// turn goes on in the folder it was started with after another is named, so
+/// each is masked for as long as the gateway runs.
+#[derive(Default)]
+struct CodexTokens {
+    /// The files Codex has kept them in.
+    auth_stores: Vec<PathBuf>,
+    held: Vec<HeldSecretValue>,
 }
 
 pub use swage_storage::model::{AGENT_OWNER, PERSON_OWNER};
@@ -231,6 +243,7 @@ impl SecretManager {
         Self {
             storage,
             caller: ConfigChangeCaller::OPERATOR_HTTP.into(),
+            codex_tokens: Arc::default(),
         }
     }
 
@@ -239,6 +252,7 @@ impl SecretManager {
         Self {
             storage: Arc::clone(&self.storage),
             caller: caller.into(),
+            codex_tokens: Arc::clone(&self.codex_tokens),
         }
     }
 
@@ -673,6 +687,7 @@ impl SecretManager {
     /// contributes nothing. The values read become the set the store masks
     /// out of every record it writes.
     pub async fn known_values(&self) -> Result<Vec<String>, GatewayError> {
+        self.hold_codex_tokens().await;
         let reading = self.storage.registered_secret_values().begin_read();
         let records = self
             .storage
@@ -697,6 +712,38 @@ impl SecretManager {
         Ok(reading.finish(values).as_ref().clone())
     }
 
+    fn codex_tokens(&self) -> std::sync::MutexGuard<'_, CodexTokens> {
+        self.codex_tokens
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Mask the tokens Codex keeps now in each folder it has been given.
+    async fn hold_codex_tokens(&self) {
+        let auth_stores = self.codex_tokens().auth_stores.clone();
+        for auth_store in auth_stores {
+            // There is none until somebody signs in, and one that is being
+            // written is read the next time.
+            let Some(kept) = tokio::fs::read(&auth_store)
+                .await
+                .ok()
+                .and_then(|kept| serde_json::from_slice::<Value>(&kept).ok())
+            else {
+                continue;
+            };
+            let mut tokens = self.codex_tokens();
+            for (_, _, pointer) in CODEX_AUTH_TOKENS {
+                if let Some(token) = kept.pointer(pointer).and_then(Value::as_str)
+                    && !token.is_empty()
+                    && tokens.held.iter().all(|held| held.value() != token)
+                {
+                    let held = self.storage.registered_secret_values().hold(token);
+                    tokens.held.push(held);
+                }
+            }
+        }
+    }
+
     /// Bring a harness-owned credential store under governance: the Codex
     /// CLI keeps its ChatGPT OAuth tokens in `auth.json` under its own
     /// state directory and refreshes them itself. Two `file` records — the
@@ -704,12 +751,19 @@ impl SecretManager {
     /// resolution, audit, and redaction all see the tokens the harness is
     /// currently using. Idempotent: an existing active record for either
     /// token is re-pointed at the current path rather than duplicated.
-    /// Registration precedes sign-in, so the file need not exist yet.
+    /// Registration precedes sign-in, so the file need not exist yet. The
+    /// tokens of the paths before it stay masked ([`CodexTokens`]).
     pub async fn register_codex_auth_store(
         &self,
         state_dir: &Path,
     ) -> Result<Vec<SecretResponse>, GatewayError> {
         let auth_store = state_dir.join("auth.json");
+        {
+            let mut tokens = self.codex_tokens();
+            if !tokens.auth_stores.contains(&auth_store) {
+                tokens.auth_stores.push(auth_store.clone());
+            }
+        }
         let mut registered = Vec::with_capacity(CODEX_AUTH_TOKENS.len());
         for (name, material_kind, pointer) in CODEX_AUTH_TOKENS {
             registered.push(
@@ -1531,6 +1585,47 @@ pub(crate) mod tests {
         let values = manager.known_values().await.unwrap();
         assert!(values.contains(&"live-access".to_string()));
         assert!(values.contains(&"live-refresh".to_string()));
+    }
+
+    /// Codex goes on with a turn under the folder it was started with once
+    /// another is named, and renews its tokens there, so they stay hidden.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tokens_of_a_folder_codex_was_moved_from_stay_masked() {
+        let _guard = with_secret_env().await;
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let manager = SecretManager::new(storage.clone());
+        let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let signs_in = |folder: &tempfile::TempDir, token: &str| {
+            std::fs::write(
+                folder.path().join("auth.json"),
+                json!({"tokens":{"access_token":token,"refresh_token":format!("{token}-again")}})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        let shown = |token: &str| {
+            let mut text = format!("refused {token}");
+            storage.registered_secret_values().mask(&mut text);
+            text.contains(token)
+        };
+        signs_in(&before, "the-former-token");
+        signs_in(&after, "the-later-token");
+        manager
+            .register_codex_auth_store(before.path())
+            .await
+            .unwrap();
+        manager
+            .register_codex_auth_store(after.path())
+            .await
+            .unwrap();
+        assert!(!shown("the-former-token"));
+        assert!(!shown("the-later-token"));
+
+        signs_in(&before, "the-renewed-token");
+        manager.refresh_registered_values().await;
+        for token in ["the-renewed-token", "the-former-token", "the-later-token"] {
+            assert!(!shown(token), "{token}");
+        }
     }
 
     /// The store masks a value from the moment it is registered, and stops

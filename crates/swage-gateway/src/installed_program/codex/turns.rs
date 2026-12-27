@@ -15,6 +15,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use swage_codex::{AppServerClient, ClientError, ServerEvent};
+use swage_core::secret_masking::RegisteredSecretValues;
 use tokio::sync::Notify;
 
 /// The request that ends every command left running on a thread.
@@ -37,6 +38,8 @@ pub(super) struct CodexTurns {
     /// Told of each turn that comes onto the account, so that a stop under
     /// way takes it in.
     added: Arc<Notify>,
+    /// Kept out of the log, where what Codex says can hold them.
+    secrets: RegisteredSecretValues,
 }
 
 #[derive(Default)]
@@ -179,6 +182,13 @@ impl Account {
 }
 
 impl CodexTurns {
+    pub(super) fn new(secrets: RegisteredSecretValues) -> Self {
+        Self {
+            secrets,
+            ..Self::default()
+        }
+    }
+
     fn account(&self) -> MutexGuard<'_, Account> {
         self.account
             .lock()
@@ -423,7 +433,7 @@ impl CodexTurns {
                 }
             }
         }
-        let commands = match ask_to_stop(client, STOP_COMMANDS, on_thread).await {
+        let commands = match self.ask_to_stop(client, STOP_COMMANDS, on_thread).await {
             Ok(()) => Commands::Stopped,
             // Nobody is left to ask.
             Err(ClientError::Closed) => Commands::NotKnown,
@@ -441,7 +451,7 @@ impl CodexTurns {
     /// Have Codex interrupt one turn, and note whether it did.
     async fn interrupt(&self, client: &AppServerClient, thread_id: &str, turn_id: String) {
         let params = json!({ "threadId": thread_id, "turnId": turn_id });
-        let stopped = match ask_to_stop(client, "turn/interrupt", params).await {
+        let stopped = match self.ask_to_stop(client, "turn/interrupt", params).await {
             Ok(()) | Err(ClientError::Closed) => true,
             Err(ClientError::Rpc { message, .. }) => is_over(&message),
             Err(_) => false,
@@ -455,6 +465,40 @@ impl CodexTurns {
             } else {
                 Stands::NotStopped
             };
+        }
+    }
+
+    /// Ask Codex to stop something, again where it refuses for any reason but
+    /// that there is nothing to stop.
+    async fn ask_to_stop(
+        &self,
+        client: &AppServerClient,
+        method: &str,
+        params: Value,
+    ) -> Result<(), ClientError> {
+        let mut attempt = 1;
+        loop {
+            let error = match client.request(method, params.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(error) => error,
+            };
+            // One that does not answer is not asked over and over while the
+            // person waits.
+            let ask_again = attempt < STOP_ATTEMPTS
+                && matches!(&error, ClientError::Rpc { message, .. } if !is_over(message));
+            if !ask_again {
+                return Err(error);
+            }
+            let mut error = error.to_string();
+            self.secrets.mask(&mut error);
+            tracing::warn!(
+                error,
+                method,
+                attempt,
+                "Codex did not stop what it was asked to"
+            );
+            tokio::time::sleep(STOP_WAIT * attempt).await;
+            attempt += 1;
         }
     }
 
@@ -486,32 +530,6 @@ impl Drop for StopsIfDropped {
 /// Whether a refusal to stop a turn says that there is none to stop.
 fn is_over(refusal: &str) -> bool {
     refusal.to_ascii_lowercase().contains("no active turn")
-}
-
-/// Ask Codex to stop something, again where it refuses: a turn it has only
-/// just begun is one it may not yet stop.
-async fn ask_to_stop(
-    client: &AppServerClient,
-    method: &str,
-    params: Value,
-) -> Result<(), ClientError> {
-    let mut attempt = 1;
-    loop {
-        let error = match client.request(method, params.clone()).await {
-            Ok(_) => return Ok(()),
-            Err(error) => error,
-        };
-        // One that does not answer is not asked over and over while the
-        // person waits.
-        let ask_again = attempt < STOP_ATTEMPTS
-            && matches!(&error, ClientError::Rpc { message, .. } if !is_over(message));
-        if !ask_again {
-            return Err(error);
-        }
-        tracing::warn!(%error, method, attempt, "Codex did not stop what it was asked to");
-        tokio::time::sleep(STOP_WAIT * attempt).await;
-        attempt += 1;
-    }
 }
 
 #[cfg(test)]

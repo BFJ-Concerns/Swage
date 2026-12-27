@@ -529,7 +529,7 @@ impl<'a> Codex<'a> {
             confinement,
             grants,
             judged,
-            turns: CodexTurns::default(),
+            turns: CodexTurns::new(state.storage.registered_secret_values()),
             thread: Mutex::default(),
             waited: AtomicBool::new(false),
         })

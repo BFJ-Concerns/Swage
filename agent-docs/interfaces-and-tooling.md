@@ -1934,7 +1934,9 @@ The records select:
 Registration is idempotent: an existing active record for either token is
 re-pointed at the current path. Registration precedes sign-in, so the file
 need not exist yet. Both tokens resolve, audit, and redact through the
-governed system.
+governed system. Each token read from any of the folders Codex has been given
+since the gateway started stays masked until the gateway stops, since the
+former app server may still finish a turn in the former folder.
 
 ## Surfaces
 
